@@ -1,0 +1,497 @@
+//! Per-project rows: CRUD, bench purge, cascading delete.
+//!
+//! Deleting a project blocklists its sessions' `external_id`s in the same
+//! transaction, so the next discovery rescan cannot resurrect it; the bench
+//! purge deliberately does not blocklist (see `purge_bench_projects`).
+use std::cmp::Ordering
+use std::path::Path
+
+use pkg::base::path_filter::has_ignored_ancestor
+use pkg::base::types::{NotificationMode, Project}
+use pkg::db::schema::query_all
+use pkg::db::schema::{Database, meta_get, meta_set}
+
+/// `app_meta` key recording that [`Database::purge_bench_projects`] has run
+/// against this database. Its value is the number of projects the sweep
+/// removed — informational only; presence is what makes the sweep one-shot.
+pub const BENCH_PURGE_MARKER: &str = "bench_purge_completed"
+
+const PROJECT_COLUMNS: &str = "id, name, path, bg_color, terminal_theme, discovered, auto_accept, transcripts_enabled, notifications_mode, created_at, updated_at, workspace, archived"
+
+fn opt_text(r: &sqlite::Row, name: &str) -> Result<Option<String>, sqlite::Error> {
+    if r.is_null_by_name(name)? {
+        Ok(None)
+    } else {
+        Ok(Some(r.get_text_by_name(name)?))
+    }
+}
+
+/// Directory containing a project's `path`, used as the tiebreaker when two
+/// projects share the same name (e.g. `/work/app` → `/work`). Returns `""` for
+/// a path with no parent so it sorts ahead of any real directory.
+pub fn parent_dir(path: &str) -> String {
+    match Path::new(path).parent() {
+        Some(p) => p.to_string_lossy()
+        None => String::new()
+    }
+}
+
+/// Shared project row-mapper. Reads by COLUMN NAME, not index, so feeding
+/// SELECTs can add/reorder columns without silently shifting an index.
+/// Every SELECT that builds a `Project` must list the same column names.
+pub fn row_to_project(r: &sqlite::Row) -> Result<Project, sqlite::Error> {
+    let transcripts = if r.is_null_by_name("transcripts_enabled")? {
+        None
+    } else {
+        Some(r.get_i64_by_name("transcripts_enabled")? != 0)
+    }
+    // An unrecognised stored value reads as "inherit" rather than
+    // erroring the whole query — see `NotificationMode::parse`.
+    let notifications = match opt_text(r, "notifications_mode")? {
+        Some(s) => NotificationMode::parse(&s)
+        None => None
+    }
+    Ok(
+        Project {
+            id: r.get_i64_by_name("id")?,
+            name: r.get_text_by_name("name")?,
+            path: r.get_text_by_name("path")?,
+            bg_color: opt_text(r, "bg_color")?,
+            terminal_theme: opt_text(r, "terminal_theme")?,
+            discovered: r.get_i64_by_name("discovered")? != 0,
+            auto_accept: r.get_i64_by_name("auto_accept")? != 0,
+            transcripts_enabled: transcripts,
+            notifications_mode: notifications,
+            created_at: opt_text(r, "created_at")?,
+            updated_at: opt_text(r, "updated_at")?,
+            workspace: opt_text(r, "workspace")?,
+            archived: r.get_i64_by_name("archived")? != 0,
+        },
+    )
+}
+
+fn opt_str_value(v: Option<&str>) -> sqlite::Value {
+    match v {
+        Some(s) => sqlite::Value::Text(s.to_string())
+        None => sqlite::Value::Null
+    }
+}
+
+fn bool_value(b: bool) -> sqlite::Value {
+    if b {
+        sqlite::Value::Integer(1)
+    } else {
+        sqlite::Value::Integer(0)
+    }
+}
+
+/// Cascade-delete every row that references `project_id`, then the project
+/// row itself, in FK-safe order. Operates on a caller-provided connection
+/// or transaction so the work can be composed into a larger atomic unit
+/// (see `purge_bench_projects`) or stand alone (see `delete_project`).
+fn delete_project_stmts(conn: &sqlite::Connection, project_id: i64) -> Result<(), sqlite::Error> {
+    conn.execute(
+        "DELETE FROM supporting_terminals WHERE session_id IN (SELECT id FROM sessions WHERE project_id = ?1)",
+        &[sqlite::Value::Integer(project_id)],
+    )?
+    conn.execute(
+        "DELETE FROM active_panes WHERE session_id IN (SELECT id FROM sessions WHERE project_id = ?1)",
+        &[sqlite::Value::Integer(project_id)],
+    )?
+    conn.execute(
+        "DELETE FROM sessions WHERE project_id = ?1",
+        &[sqlite::Value::Integer(project_id)],
+    )?
+    conn.execute(
+        "DELETE FROM active_panes WHERE project_id = ?1",
+        &[sqlite::Value::Integer(project_id)],
+    )?
+    conn.execute(
+        "DELETE FROM project_favorites WHERE project_id = ?1",
+        &[sqlite::Value::Integer(project_id)],
+    )?
+    conn.execute("DELETE FROM projects WHERE id = ?1", &[sqlite::Value::Integer(project_id)])?
+    Ok(())
+}
+
+impl Database {
+    /// Move a project into a workspace, or out of every one. Stored verbatim
+    /// after trimming; an empty string becomes `None`, since keeping both
+    /// would put an unnamed section in the sidebar.
+    pub fn set_project_workspace(&self, project_id: i64, workspace: Option<&str>) -> Result<
+        (),
+        sqlite::Error,
+    > {
+        let trimmed = match workspace {
+            Some(w) => {
+                let t = w.trim()
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(t.to_string())
+                }
+            }
+            None => None
+        }
+        let value = match &trimmed {
+            Some(s) => sqlite::Value::Text(s.clone())
+            None => sqlite::Value::Null
+        }
+        let conn = self.conn()?
+        conn.execute(
+            "UPDATE projects SET workspace = ?2, updated_at = datetime('now') WHERE id = ?1",
+            &[sqlite::Value::Integer(project_id), value],
+        )?
+        self.pool.put(conn)
+        Ok(())
+    }
+    /// Hide a project from the main list, or bring it back.
+    ///
+    /// Deliberately not a delete: the sessions, transcripts and spend stay, so
+    /// the digest and the search still answer for a project that is finished.
+    pub fn set_project_archived(&self, project_id: i64, archived: bool) -> Result<
+        (),
+        sqlite::Error,
+    > {
+        let conn = self.conn()?
+        conn.execute(
+            "UPDATE projects SET archived = ?2, updated_at = datetime('now') WHERE id = ?1",
+            &[sqlite::Value::Integer(project_id), bool_value(archived)],
+        )?
+        self.pool.put(conn)
+        Ok(())
+    }
+    pub fn upsert_project(
+        &self,
+        name: &str,
+        path: &str,
+        bg_color: Option<&str>,
+        discovered: bool,
+    ) -> Result<i64, sqlite::Error> {
+        let conn = self.conn()?
+        conn.execute(
+            "INSERT INTO projects (name, path, bg_color, discovered, updated_at)
+             VALUES (?1, ?2, ?3, ?4, datetime('now'))
+             ON CONFLICT(path) DO UPDATE SET
+                 name       = excluded.name,
+                 bg_color   = excluded.bg_color,
+                 discovered = excluded.discovered,
+                 updated_at = datetime('now')",
+            &[
+                sqlite::Value::Text(name.to_string()),
+                sqlite::Value::Text(path.to_string()),
+                opt_str_value(bg_color),
+                bool_value(discovered),
+            ],
+        )?
+        // Always re-query to get the id reliably (last_insert_rowid is unreliable on conflict).
+        let id = conn.query_row(
+            "SELECT id FROM projects WHERE path = ?1",
+            &[sqlite::Value::Text(path.to_string())],
+            fn(r) { Ok(r.i64(0)) },
+        )
+        self.pool.put(conn)
+        id
+    }
+    /// Race-free upsert keyed by `path`: two concurrent callers can't both
+    /// observe "missing" and both insert, with one losing on UNIQUE(path).
+    ///
+    /// Returns `(project_id, was_new)`. When `was_new` is false, existing
+    /// `name`/`bg_color`/`terminal_theme`/`auto_accept`/`discovered` are
+    /// preserved — only `updated_at` moves, so a session-start never clobbers
+    /// user-assigned settings. `upsert_project` overwrites everything on
+    /// conflict instead; use that when you want that.
+    pub fn upsert_project_returning_id(&self, name: &str, path: &str) -> Result<
+        (i64, bool),
+        sqlite::Error,
+    > {
+        let conn = self.conn()?
+        // INSERT OR IGNORE: 1 row changed = insert, 0 = conflict. On conflict
+        // we still bump updated_at via a follow-up UPDATE, without touching
+        // name/bg_color/etc. Both statements share one connection, so no
+        // concurrent caller can slip an insert in between them.
+        let inserted = conn.execute(
+            "INSERT OR IGNORE INTO projects (name, path, discovered, updated_at)
+             VALUES (?1, ?2, 0, datetime('now'))",
+            &[sqlite::Value::Text(name.to_string()), sqlite::Value::Text(path.to_string())],
+        )?
+        let was_new = inserted == 1
+        if !was_new {
+            conn.execute(
+                "UPDATE projects SET updated_at = datetime('now') WHERE path = ?1",
+                &[sqlite::Value::Text(path.to_string())],
+            )?
+        }
+        let id = conn.query_row(
+            "SELECT id FROM projects WHERE path = ?1",
+            &[sqlite::Value::Text(path.to_string())],
+            fn(r) { Ok(r.i64(0)) },
+        )
+        self.pool.put(conn)
+        match id {
+            Ok(v) => Ok((v, was_new))
+            Err(e) => Err(e)
+        }
+    }
+    pub fn get_project_by_path(&self, path: &str) -> Result<Option<Project>, sqlite::Error> {
+        let conn = self.conn()?
+        let sql = format("SELECT {PROJECT_COLUMNS} FROM projects WHERE path = ?1")
+        let found = conn.query_row(&sql, &[sqlite::Value::Text(path.to_string())], row_to_project)
+        self.pool.put(conn)
+        match found {
+            Ok(p) => Ok(Some(p))
+            Err(e) => {
+                if e.code == 101 {
+                    Ok(None)
+                } else {
+                    Err(e)
+                }
+            }
+        }
+    }
+    pub fn get_project_by_id(&self, project_id: i64) -> Result<Option<Project>, sqlite::Error> {
+        let conn = self.conn()?
+        let sql = format("SELECT {PROJECT_COLUMNS} FROM projects WHERE id = ?1")
+        let found = conn.query_row(&sql, &[sqlite::Value::Integer(project_id)], row_to_project)
+        self.pool.put(conn)
+        match found {
+            Ok(p) => Ok(Some(p))
+            Err(e) => {
+                if e.code == 101 {
+                    Ok(None)
+                } else {
+                    Err(e)
+                }
+            }
+        }
+    }
+    pub fn list_projects(&self) -> Result<Vec<Project>, sqlite::Error> {
+        let conn = self.conn()?
+        let sql = format("SELECT {PROJECT_COLUMNS} FROM projects ORDER BY name COLLATE NOCASE ASC")
+        let mut projects = query_all(&conn, &sql, &[], row_to_project)
+        self.pool.put(conn)
+        let mut projects = projects?
+        // Primary order is case-insensitive by name (matching the SQL above);
+        // when two projects share a name, fall back to their parent directory
+        // so duplicates appear in a stable, human-readable order.
+        projects.sort_by(
+            fn(a, b) {
+                let ord = a.name.to_lowercase().cmp(&b.name.to_lowercase())
+                if ord != Ordering::Equal {
+                    ord
+                } else {
+                    parent_dir(&a.path).to_lowercase().cmp(&parent_dir(&b.path).to_lowercase())
+                }
+            },
+        )
+        Ok(projects)
+    }
+    pub fn set_project_auto_accept(&self, project_id: i64, enabled: bool) -> Result<
+        (),
+        sqlite::Error,
+    > {
+        let conn = self.conn()?
+        conn.execute(
+            "UPDATE projects SET auto_accept = ?1, updated_at = datetime('now') WHERE id = ?2",
+            &[bool_value(enabled), sqlite::Value::Integer(project_id)],
+        )?
+        self.pool.put(conn)
+        Ok(())
+    }
+    pub fn update_project_color(&self, project_id: i64, color: Option<&str>) -> Result<
+        (),
+        sqlite::Error,
+    > {
+        let conn = self.conn()?
+        conn.execute(
+            "UPDATE projects SET bg_color = ?1, updated_at = datetime('now') WHERE id = ?2",
+            &[opt_str_value(color), sqlite::Value::Integer(project_id)],
+        )?
+        self.pool.put(conn)
+        Ok(())
+    }
+    /// Override `[transcripts] enabled` for one project, or clear with `None`
+    /// to follow the global setting again. Tri-state on purpose: "inherit"
+    /// must be distinguishable from explicit "on", or turning recording off
+    /// globally wouldn't stop projects toggled on individually.
+    pub fn set_project_transcripts_enabled(&self, project_id: i64, enabled: Option<bool>) -> Result<
+        (),
+        sqlite::Error,
+    > {
+        let value = match enabled {
+            Some(v) => sqlite::Value::Integer(
+                if v {
+                    1
+                } else {
+                    0
+                },
+            )
+            None => sqlite::Value::Null
+        }
+        let conn = self.conn()?
+        conn.execute(
+            "UPDATE projects SET transcripts_enabled = ?1, updated_at = datetime('now') WHERE id = ?2",
+            &[value, sqlite::Value::Integer(project_id)],
+        )?
+        self.pool.put(conn)
+        Ok(())
+    }
+    /// Per-project notification scope. `None` clears the override so the
+    /// project follows `[notifications]` again — the same tri-state reasoning
+    /// as [`Self::set_project_transcripts_enabled`], for the same reason.
+    pub fn set_project_notifications(
+        &self,
+        project_id: i64,
+        mode: Option<NotificationMode>,
+    ) -> Result<(), sqlite::Error> {
+        let value = match mode {
+            Some(m) => sqlite::Value::Text(m.as_str().to_string())
+            None => sqlite::Value::Null
+        }
+        let conn = self.conn()?
+        conn.execute(
+            "UPDATE projects SET notifications_mode = ?1, updated_at = datetime('now') WHERE id = ?2",
+            &[value, sqlite::Value::Integer(project_id)],
+        )?
+        self.pool.put(conn)
+        Ok(())
+    }
+    pub fn set_project_terminal_theme(&self, project_id: i64, theme: Option<&str>) -> Result<
+        (),
+        sqlite::Error,
+    > {
+        let conn = self.conn()?
+        conn.execute(
+            "UPDATE projects SET terminal_theme = ?1, updated_at = datetime('now') WHERE id = ?2",
+            &[opt_str_value(theme), sqlite::Value::Integer(project_id)],
+        )?
+        self.pool.put(conn)
+        Ok(())
+    }
+    /// Insert a project with caller-supplied id (for replace-mode import where the
+    /// table was just truncated and we want to preserve PKs so foreign keys land
+    /// on the same rows). Skips id collisions silently — merge-mode imports don't
+    /// preserve ids and this helper isn't reached in that path.
+    pub fn insert_project_with_id(
+        &self,
+        id: i64,
+        name: &str,
+        path: &str,
+        bg_color: Option<&str>,
+        terminal_theme: Option<&str>,
+        discovered: bool,
+        auto_accept: bool,
+        created_at: Option<&str>,
+        updated_at: Option<&str>,
+    ) -> Result<(), sqlite::Error> {
+        let conn = self.conn()?
+        conn.execute(
+            "INSERT OR IGNORE INTO projects
+                (id, name, path, bg_color, terminal_theme, discovered, auto_accept,
+                 created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7,
+                 COALESCE(?8, datetime('now')), COALESCE(?9, datetime('now')))",
+            &[
+                sqlite::Value::Integer(id),
+                sqlite::Value::Text(name.to_string()),
+                sqlite::Value::Text(path.to_string()),
+                opt_str_value(bg_color),
+                opt_str_value(terminal_theme),
+                bool_value(discovered),
+                bool_value(auto_accept),
+                opt_str_value(created_at),
+                opt_str_value(updated_at),
+            ],
+        )?
+        self.pool.put(conn)
+        Ok(())
+    }
+    /// Genuinely-one-shot maintenance sweep: delete every project whose path
+    /// lives under a benchmark `bench/` tree (see
+    /// [`pkg::path_filter::has_bench_ancestor`]), removing its sessions,
+    /// supporting terminals, panes and favourites with it. Returns the paths
+    /// removed, or `None` if the sweep already ran.
+    ///
+    /// This deletes user data on a *directory-name heuristic* — `bench` is an
+    /// ordinary directory name someone's real project could live under — so
+    /// it is fenced three ways:
+    ///
+    /// 1. **Opt-in**, via `[session_discovery] purge_bench_projects = true`
+    ///    (default `false`): for databases polluted before the ingestion
+    ///    filter landed, not standing behaviour.
+    /// 2. **One-shot for real**: [`BENCH_PURGE_MARKER`] is written in the same
+    ///    transaction as the deletions, so the purge and the record of it
+    ///    commit atomically.
+    /// 3. **No blocklisting** of removed sessions' `external_id`s: redundant,
+    ///    since `has_bench_ancestor` already makes `insert_external_session`
+    ///    refuse the path — and blocklisting would make a session
+    ///    unrecoverable if the user later moved the project out of `bench/`.
+    pub fn purge_bench_projects(&self) -> Result<Option<Vec<String>>, sqlite::Error> {
+        let components = self.ignored_path_components()
+        // One transaction for the whole sweep: marker check, cascade deletes,
+        // and marker write commit together or not at all — no partial
+        // progress, and no two concurrent callers both sweep.
+        let purged = self.with_tx(
+            move fn(tx) {
+                match meta_get(tx, BENCH_PURGE_MARKER)? {
+                    Some(_) => Ok(None)
+                    None => {
+                        let rows = query_all(
+                            tx,
+                            "SELECT id, path FROM projects",
+                            &[],
+                            fn(r) { Ok((r.i64(0), r.text(1)?)) },
+                        )?
+                        let mut bench: Vec<(i64, String)> = Vec::new()
+                        for (id, path) in rows {
+                            if has_ignored_ancestor(&path, &components) {
+                                bench.push((id, path))
+                            }
+                        }
+                        for (id, _) in bench.iter() {
+                            delete_project_stmts(tx, *id)?
+                        }
+                        meta_set(tx, BENCH_PURGE_MARKER, &format("{}", bench.len()))?
+                        let mut paths: Vec<String> = Vec::new()
+                        for (_, path) in bench {
+                            paths.push(path)
+                        }
+                        Ok(Some(paths))
+                    }
+                }
+            },
+        )?
+        // Cache invalidation runs only after the commit, and only if the sweep
+        // actually ran — a spent marker leaves the DB untouched.
+        if let Some(_) = &purged {
+            self.bump_supporting_terminals_generation()
+            self.reset_discovery_watermarks()?
+        }
+        Ok(purged)
+    }
+    pub fn delete_project(&self, project_id: i64) -> Result<(), sqlite::Error> {
+        self.with_tx(
+            fn(tx) {
+                // Blocklist first, inside the same transaction as the delete: the
+                // watermark reset below makes every one of this project's files
+                // eligible for import again, and the next rescan is seconds away.
+                // Without this the whole project reappears — and for Claude Code
+                // the trash then removes the transcripts after the undo window,
+                // so the resurrected rows point at files that no longer exist.
+                tx.execute(
+                    "INSERT OR IGNORE INTO deleted_external_ids (external_id)
+                 SELECT external_id FROM sessions
+                  WHERE project_id = ?1 AND external_id IS NOT NULL",
+                    &[sqlite::Value::Integer(project_id)],
+                )?
+                delete_project_stmts(tx, project_id)
+            },
+        )?
+        self.bump_supporting_terminals_generation()
+        // The rows are gone, so discovery must stop treating their files as
+        // already-seen; the blocklist above is what keeps them from being
+        // re-imported rather than merely re-examined.
+        self.reset_discovery_watermarks()?
+        Ok(())
+    }
+}

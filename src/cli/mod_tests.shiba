@@ -1,0 +1,576 @@
+//! Tests for `mod.shiba`. `run` takes byte writers.
+use std::env
+use std::fs
+use std::io::Write
+use std::path::PathBuf
+use std::time::{DateTime, Duration}
+
+use flate::gzip
+
+use pkg::base::types::{Project, SessionStatus, TokenTotals}
+use pkg::cli::args::LsArgs
+use pkg::cli::{EXIT_OK, EXIT_USAGE, build_doctor_report, chrono_duration, cost_rows, inspect_mode, ls_rows, redacted_tail, resolve_project, run, run_for_terminal, sanitize_for_terminal}
+use pkg::config::loader::Config
+use pkg::db::schema::Database
+use pkg::registry::tool_registry::builtin_specs
+
+fn run_to_string(argv: &[&str]) -> (i32, String, String) {
+    let args: Vec<String> = argv.iter().map(fn(s) { (*s).to_string() }).collect()
+    let mut out: Vec<u8> = Vec::new()
+    let mut err: Vec<u8> = Vec::new()
+    let code = run(&args, &mut out, &mut err)
+    (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+}
+
+fn run_tty_to_string(argv: &[&str]) -> (i32, String, String) {
+    let args: Vec<String> = argv.iter().map(fn(s) { (*s).to_string() }).collect()
+    let mut out: Vec<u8> = Vec::new()
+    let mut err: Vec<u8> = Vec::new()
+    let code = run_for_terminal(&args, &mut out, &mut err, true)
+    (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+}
+
+fn now_utc() -> DateTime {
+    DateTime::from_system_time_utc(std::time::SystemTime::now())
+}
+
+#[test]
+fn help_goes_to_stdout_and_exits_zero() {
+    let (code, out, err) = run_to_string(&[])
+    assert_eq(code, EXIT_OK)
+    assert(out.contains("USAGE:"), &format("out: {out}"))
+    assert(err.is_empty())
+}
+
+#[test]
+fn a_usage_error_goes_to_stderr_with_its_own_exit_code() {
+    let (code, out, err) = run_to_string(&["explode"])
+    assert_eq(code, EXIT_USAGE)
+    assert(out.is_empty(), &format("stdout stays clean: {out:?}"))
+    assert(err.contains("shibaterm help"), &format("err: {err}"))
+}
+
+/// The missing-database message used to promise a "point at
+/// another data directory" option via a `--data-dir` flag; there is no such
+/// flag, so the sentence pointed users at a fix that does not exist. The real
+/// message names `SHIBATERM_DATA_DIR` instead. Calls production
+/// `open_existing`.
+#[test]
+fn a_missing_database_message_does_not_promise_a_nonexistent_data_dir_flag() {
+    let dir = fs::TempDir::new().unwrap()
+    let missing = dir.path().join("db.sqlite")
+    assert(!missing.exists())
+    let Err(err) = Database::open_existing(missing.as_path()) else {
+        panic("a missing database must be refused")
+    }
+    assert(!err.message.contains("--data-dir"), &format("msg: {}", err.message))
+    assert(err.message.contains("SHIBATERM_DATA_DIR"), &format("msg: {}", err.message))
+    assert(err.message.contains("Start the ShibaTerm app once"), &format("msg: {}", err.message))
+}
+
+#[test]
+fn version_prints_the_crate_version() {
+    let (code, out, _) = run_to_string(&["version"])
+    assert_eq(code, EXIT_OK)
+    assert(out.contains(pkg::base::version::VERSION), &format("out: {out}"))
+}
+
+fn seeded() -> (Database, i64) {
+    let db = Database::open_in_memory().unwrap()
+    let project = db.upsert_project("shibaterm", "/code/shiba", None, false).unwrap()
+    let other = db.upsert_project("api", "/code/api", None, false).unwrap()
+    let sid = db.create_session(project, "claude-code", None, None, "/code/shiba").unwrap()
+    db.set_session_title(sid, "fix the reaper").unwrap()
+    db.add_session_usage(
+        sid,
+        TokenTotals {
+            input: 500_000,
+            output: 40_000,
+            cached: 0,
+            cache_write: 0,
+            cache_write_1h: 0,
+        },
+        Some("claude-opus-4-6"),
+        0,
+    ).unwrap()
+    db.create_session(other, "codex", None, None, "/code/api").unwrap()
+    (db, project)
+}
+
+#[test]
+fn ls_labels_a_session_by_its_title_and_falls_back_to_its_cwd() {
+    let (db, _) = seeded()
+    let mut a = LsArgs::default()
+    a.limit = 10
+    let rows = ls_rows(&db, &a, now_utc()).unwrap()
+    assert_eq(rows.len(), 2)
+    let mut titled_label: Option<String> = None
+    let mut untitled_label: Option<String> = None
+    for r in rows.iter() {
+        if r.id == 1 {
+            titled_label = Some(r.label.clone())
+        }
+        if r.id == 2 {
+            untitled_label = Some(r.label.clone())
+        }
+    }
+    assert_eq(titled_label.unwrap(), "fix the reaper")
+    assert_eq(untitled_label.unwrap(), "/code/api")
+}
+
+#[test]
+fn ls_filters_by_project_and_by_tool() {
+    let (db, _) = seeded()
+    let mut a = LsArgs::default()
+    a.limit = 10
+    a.project = Some("shiba".to_string())
+    let by_project = ls_rows(&db, &a, now_utc()).unwrap()
+    assert_eq(by_project.len(), 1)
+    assert_eq(by_project[0].project, "shibaterm")
+    let mut b = LsArgs::default()
+    b.limit = 10
+    b.tool = Some("codex".to_string())
+    let by_tool = ls_rows(&db, &b, now_utc()).unwrap()
+    assert_eq(by_tool.len(), 1)
+    assert_eq(by_tool[0].tool, "codex")
+}
+
+#[test]
+fn touched_lists_the_session_that_edited_a_file() {
+    let (home, db_path, sid) = seed_cli_home()
+    let _guard_home = env::scoped_var("HOME", home.path().to_string_lossy().as_str())
+    let _guard_data = env::scoped_unset("SHIBATERM_DATA_DIR")
+    let dir = db_path.parent().unwrap().join("transcripts")
+    fs::create_dir_all(&dir).unwrap()
+    let index = pkg::monitor::conversation_index::ConversationIndex::open(
+        &dir.join("conversation-index.db"),
+    ).unwrap()
+    let turns = vec![
+        pkg::monitor::conversation_turns::Turn {
+            role: pkg::monitor::conversation_turns::TurnRole::Tool,
+            tool_name: Some("Edit".to_string()),
+            file_path: Some("/code/shiba/reaper.rs".to_string()),
+            body: "Edit reaper.rs".to_string(),
+        },
+    ]
+    index.append(sid, 0, &turns, 1, "/tmp/x.jsonl").unwrap()
+    let (code, out, err) = run_to_string(&["touched", "REAPER"])
+    assert_eq(code, EXIT_OK, &format("err: {err}"))
+    assert(out.contains("fix the reaper"), &out)
+}
+
+#[test]
+fn ls_narrows_by_status_and_by_failure() {
+    let (db, _) = seeded()
+    db.set_session_status(1, &SessionStatus::Active).unwrap()
+    db.end_session(2, Some(3)).unwrap()
+    let mut a = LsArgs::default()
+    a.limit = 10
+    a.failed = true
+    let failed = ls_rows(&db, &a, now_utc()).unwrap()
+    assert_eq(failed.len(), 1)
+    assert_eq(failed[0].id, 2)
+    let mut b = LsArgs::default()
+    b.limit = 10
+    b.status = Some("active".to_string())
+    let active = ls_rows(&db, &b, now_utc()).unwrap()
+    assert_eq(active.len(), 1)
+    assert_eq(active[0].id, 1)
+    let mut c = LsArgs::default()
+    c.limit = 10
+    c.status = Some("crashed".to_string())
+    let crashed = ls_rows(&db, &c, now_utc()).unwrap()
+    assert_eq(crashed.len(), 1)
+    assert_eq(crashed[0].id, 2)
+}
+
+#[test]
+fn an_unknown_project_is_an_error_rather_than_an_empty_list() {
+    let (db, _) = seeded()
+    let mut a = LsArgs::default()
+    a.limit = 10
+    a.project = Some("nope".to_string())
+    let err = ls_rows(&db, &a, now_utc()).unwrap_err()
+    assert(err.contains("no project matches"), &format("err: {err}"))
+}
+
+fn projects(names: &[(i64, &str, &str)]) -> Vec<Project> {
+    let mut out: Vec<Project> = Vec::new()
+    for (id, name, path) in names.iter() {
+        out.push(
+            Project {
+                id: *id,
+                name: (*name).to_string(),
+                path: (*path).to_string(),
+                bg_color: None,
+                terminal_theme: None,
+                discovered: false,
+                auto_accept: false,
+                transcripts_enabled: None,
+                notifications_mode: None,
+                created_at: None,
+                updated_at: None,
+                workspace: None,
+                archived: false,
+            },
+        )
+    }
+    out
+}
+
+#[test]
+fn a_project_needle_matches_the_path_as_well_as_the_name() {
+    let list = projects(&[(7, "web", "/code/frontend")])
+    assert_eq(resolve_project(&list, "frontend").unwrap(), 7)
+    assert_eq(resolve_project(&list, "WEB").unwrap(), 7)
+}
+
+#[test]
+fn an_ambiguous_needle_lists_the_candidates_instead_of_guessing() {
+    let list = projects(&[(1, "api-gateway", "/a"), (2, "api-worker", "/b")])
+    let err = resolve_project(&list, "api").unwrap_err()
+    assert(err.contains("api-gateway"), &format("err: {err}"))
+    assert(err.contains("api-worker"), &format("err: {err}"))
+}
+
+#[test]
+fn an_exact_name_beats_a_longer_partial_match() {
+    let list = projects(&[(1, "api", "/a"), (2, "api-gateway", "/b")])
+    assert_eq(resolve_project(&list, "api").unwrap(), 1)
+}
+
+#[test]
+fn cost_prices_the_rollup_the_digest_would_have_priced() {
+    let (db, _) = seeded()
+    let (rows, start) = cost_rows(&db, Duration::from_secs(7 * 86_400), now_utc()).unwrap()
+    let mut found = false
+    let mut api_present = false
+    for r in rows.iter() {
+        if r.project == "shibaterm" {
+            found = true
+            assert_eq(r.sessions, 1)
+            assert_eq(r.tokens, 540_000)
+            assert(r.usd > 0.0)
+        }
+        if r.project == "api" {
+            api_present = true
+        }
+    }
+    assert(found)
+    assert(start.unix_seconds() < now_utc().unix_seconds())
+    assert(api_present)
+}
+
+#[test]
+fn a_window_longer_than_chrono_can_hold_is_clamped_rather_than_panicking() {
+    assert_eq(
+        chrono_duration(Duration::from_secs(u64::MAX)),
+        Duration::from_secs(9_223_372_036_854_775),
+    )
+    assert_eq(chrono_duration(Duration::from_secs(60)), Duration::from_secs(60))
+}
+
+#[test]
+fn sanitize_for_terminal_only_strips_control_bytes_for_a_real_terminal() {
+    let live = "ok\u{1b}\u{1b}[0m]52;c;cm0gLXJmIH4K\u{7}done".to_string()
+    let untouched = sanitize_for_terminal(live.clone(), false)
+    assert_eq(untouched, live)
+    let for_tty = sanitize_for_terminal(live, true)
+    assert_eq(for_tty, "ok]52;c;cm0gLXJmIH4Kdone")
+    assert(!for_tty.contains('\u{1b}'))
+    assert(!for_tty.contains('\u{7}'))
+}
+
+#[test]
+fn transcript_tail_redacts_before_cutting() {
+    let pem = "$ cat ~/.ssh/id_rsa\n[REDACTED]\n$ echo done\n"
+    let mut err: Vec<u8> = Vec::new()
+    let out = redacted_tail(pem, Some(120), &mut err)
+    assert(!out.contains("b3BlbnNzaC1rZXktdjEA"), &format("the key body leaked: {out:?}"))
+    assert(!out.contains("AAAAMwAAAAtzc2gtZWQyNTUxOQ"), &format("the key body leaked: {out:?}"))
+    assert(out.contains("$ echo done"), &format("out: {out:?}"))
+}
+
+#[test]
+fn doctor_reports_an_allow_policy_and_a_declared_launch_command() {
+    let builtin = builtin_specs().into_iter().next().unwrap()
+    let mut config = Config::default()
+    config.terminal_permissions.osc52_clipboard = pkg::config::loader::Osc52ClipboardPolicy::Allow
+    let mut spec = builtin.clone()
+    spec.id = "newcli".to_string()
+    spec.exe = "newcli".to_string()
+    config.ai_tools.push(spec)
+    let report = build_doctor_report(&config, None, false)
+    let mut has_osc = false
+    let mut has_newcli = false
+    let mut has_notfound = false
+    for l in report.posture.iter() {
+        if l.contains("OSC 52") && l.contains("allow") {
+            has_osc = true
+        }
+        if l.contains("newcli") {
+            has_newcli = true
+        }
+    }
+    for l in report.health.iter() {
+        if l.contains("database: not found") {
+            has_notfound = true
+        }
+    }
+    assert(has_osc, &format("{:?}", report.posture))
+    assert(has_newcli, &format("{:?}", report.posture))
+    assert(has_notfound, &format("{:?}", report.health))
+}
+
+#[test]
+fn doctor_reports_a_loose_mode_and_perms_fixes_it() {
+    let tmp = fs::TempDir::new().unwrap()
+    let dir = tmp.path().join("d")
+    fs::create_dir(&dir).unwrap()
+    fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap()
+    let mut reported: Vec<String> = Vec::new()
+    inspect_mode("d", &dir, true, false, &mut reported)
+    assert(reported[0].contains("755"), &format("reported: {reported:?}"))
+    let mode_after = fs::metadata(&dir).unwrap().permissions().mode() & 0o777
+    assert_eq(mode_after, 0o755)
+    let mut fixed: Vec<String> = Vec::new()
+    inspect_mode("d", &dir, true, true, &mut fixed)
+    assert(fixed[0].contains("fixed"), &format("fixed: {fixed:?}"))
+    let mode_fixed = fs::metadata(&dir).unwrap().permissions().mode() & 0o777
+    assert_eq(mode_fixed, 0o700)
+}
+
+#[test]
+fn doctor_reports_database_integrity() {
+    let db = Database::open_in_memory().unwrap()
+    let report = build_doctor_report(&Config::default(), Some(&db), false)
+    assert(
+        report.health.contains(&"database integrity: ok".to_string()),
+        &format("{:?}", report.health),
+    )
+}
+
+#[test]
+fn doctor_json_has_all_three_sections() {
+    let report = build_doctor_report(&Config::default(), None, false)
+    let json = std::json::to_string_pretty(&report)
+    for key in ["posture", "health", "permissions"] {
+        assert(json.contains(key), &format("missing {key}: {json}"))
+    }
+}
+
+// --- End to end ---
+// Shiba tests run in-process, so these call `run` directly under a scoped
+// `HOME` pointing at a seeded *file* database — the same resolution the binary
+// performs (`database_path` -> `open_existing`), minus the process spawn.
+// Seeding goes through `Database::open`, the app's own entry point. The scoped
+// env cannot race another test: `shibac test` forks one process per test, so no
+// sibling test observes this process's `HOME`.
+fn cli_home_root(home: &PathBuf) -> PathBuf {
+    home.join("Library/Application Support/shibaterm")
+}
+
+fn seed_cli_home() -> (fs::TempDir, PathBuf, i64) {
+    let home = fs::TempDir::new().unwrap()
+    let root = cli_home_root(home.path())
+    fs::create_dir_all(&root).unwrap()
+    let db_path = root.join("sessions.db")
+    let sid
+    {
+        let db = Database::open(db_path.as_path()).unwrap()
+        let project = db.upsert_project("shibaterm", "/code/shiba", None, false).unwrap()
+        sid = db.create_session(project, "claude-code", None, None, "/code/shiba").unwrap()
+        db.set_session_title(sid, "fix the reaper").unwrap()
+        let mut totals = TokenTotals::default()
+        totals.input = 500_000
+        totals.output = 40_000
+        totals.cached = 1_000_000
+        db.add_session_usage(sid, totals, Some("claude-opus-4-6"), 0).unwrap()
+    }
+    (home, db_path, sid)
+}
+
+fn stamp_cli_user_version(db_path: &PathBuf, version: i64) {
+    let conn = sqlite::Connection::open(
+        &db_path.to_string_lossy(),
+        sqlite::Flags::create(),
+    ).unwrap()
+    conn.exec(&format("PRAGMA user_version = {version};")).unwrap()
+}
+
+fn cli_version_at(db_path: &PathBuf) -> i64 {
+    let conn = sqlite::Connection::open(
+        &db_path.to_string_lossy(),
+        sqlite::Flags::create(),
+    ).unwrap()
+    conn.user_version().unwrap()
+}
+
+#[test]
+fn ls_prints_the_seeded_session_as_a_table() {
+    let (home, _db_path, _sid) = seed_cli_home()
+    let _guard_home = env::scoped_var("HOME", home.path().to_string_lossy().as_str())
+    let _guard_data = env::scoped_unset("SHIBATERM_DATA_DIR")
+    let (code, out, err) = run_to_string(&["ls"])
+    assert_eq(code, EXIT_OK, &format("err: {err}"))
+    assert(out.starts_with("ID  STATUS"), &format("out: {out}"))
+    assert(out.contains("shibaterm"), &format("out: {out}"))
+    assert(out.contains("fix the reaper"), &format("out: {out}"))
+}
+
+#[test]
+fn ls_json_is_the_only_thing_on_stdout() {
+    let (home, _db_path, _sid) = seed_cli_home()
+    let _guard_home = env::scoped_var("HOME", home.path().to_string_lossy().as_str())
+    let _guard_data = env::scoped_unset("SHIBATERM_DATA_DIR")
+    let (code, out, err) = run_to_string(&["ls", "--json"])
+    assert_eq(code, EXIT_OK, &format("err: {err}"))
+    let parsed: std::json::Value = std::json::from_str(&out).unwrap()
+    assert_eq(parsed.get_i64("version"), Some(1))
+    let rows = parsed.get("rows").unwrap().as_array().unwrap()
+    assert_eq(rows.len(), 1)
+    assert_eq(rows[0].get_str("label"), Some("fix the reaper"))
+    assert_eq(rows[0].get_str("tool"), Some("claude-code"))
+    assert(rows[0].get("path").unwrap().is_string(), "a row names its project's path")
+}
+
+#[test]
+fn an_empty_ls_json_is_an_empty_array_with_the_notice_on_stderr() {
+    let (home, _db_path, _sid) = seed_cli_home()
+    let _guard_home = env::scoped_var("HOME", home.path().to_string_lossy().as_str())
+    let _guard_data = env::scoped_unset("SHIBATERM_DATA_DIR")
+    let (code, out, err) = run_to_string(&["ls", "--json", "--tool", "nonesuch"])
+    assert_eq(code, EXIT_OK)
+    let parsed: std::json::Value = std::json::from_str(&out).unwrap()
+    assert_eq(parsed.get_i64("version"), Some(1))
+    assert_eq(parsed.get("rows").unwrap().as_array().unwrap().len(), 0)
+    assert(err.contains("no sessions matched"), &format("err: {err}"))
+}
+
+#[test]
+fn cost_reports_the_seeded_spend_and_puts_the_window_on_stderr() {
+    let (home, _db_path, _sid) = seed_cli_home()
+    let _guard_home = env::scoped_var("HOME", home.path().to_string_lossy().as_str())
+    let _guard_data = env::scoped_unset("SHIBATERM_DATA_DIR")
+    let (code, out, err) = run_to_string(&["cost", "--since", "30d"])
+    assert_eq(code, EXIT_OK, &format("err: {err}"))
+    assert(out.starts_with("PROJECT"), &format("out: {out}"))
+    assert(out.contains("shibaterm"), &format("out: {out}"))
+    assert(!out.contains("since "), &format("out: {out}"))
+    assert(err.contains("since "), &format("err: {err}"))
+}
+
+#[test]
+fn cost_json_carries_exact_figures_rather_than_the_abbreviated_ones() {
+    let (home, _db_path, _sid) = seed_cli_home()
+    let _guard_home = env::scoped_var("HOME", home.path().to_string_lossy().as_str())
+    let _guard_data = env::scoped_unset("SHIBATERM_DATA_DIR")
+    let (code, out, err) = run_to_string(&["cost", "--json"])
+    assert_eq(code, EXIT_OK, &format("err: {err}"))
+    let parsed: std::json::Value = std::json::from_str(&out).unwrap()
+    assert_eq(parsed.get_i64("version"), Some(1))
+    assert(
+        parsed.get("since").unwrap().is_string(),
+        &format("a cost envelope must say what window it covers: {parsed}"),
+    )
+    let rows = parsed.get("rows").unwrap().as_array().unwrap()
+    assert_eq(rows.len(), 1)
+    assert_eq(rows[0].get_i64("tokens"), Some(1_540_000))
+    assert(rows[0].get("usd").unwrap().as_f64().unwrap() > 0.0)
+}
+
+#[test]
+fn resume_prints_a_pasteable_command() {
+    let (home, _db_path, sid) = seed_cli_home()
+    let _guard_home = env::scoped_var("HOME", home.path().to_string_lossy().as_str())
+    let _guard_data = env::scoped_unset("SHIBATERM_DATA_DIR")
+    let (code, out, err) = run_to_string(&["resume", &sid.to_string()])
+    assert_eq(code, EXIT_OK, &format("err: {err}"))
+    assert(out.starts_with("cd /code/shiba && claude"), &format("out: {out}"))
+    assert(!out.contains("--dangerously-skip-permissions"), &format("out: {out}"))
+}
+
+#[test]
+fn resume_includes_the_skip_flag_only_when_asked() {
+    let (home, _db_path, sid) = seed_cli_home()
+    let _guard_home = env::scoped_var("HOME", home.path().to_string_lossy().as_str())
+    let _guard_data = env::scoped_unset("SHIBATERM_DATA_DIR")
+    let (code, out, err) = run_to_string(&["resume", &sid.to_string(), "--auto-accept"])
+    assert_eq(code, EXIT_OK, &format("err: {err}"))
+    assert(out.contains("--dangerously-skip-permissions"), &format("out: {out}"))
+}
+
+#[test]
+fn a_missing_session_says_where_to_find_a_real_one() {
+    let (home, _db_path, _sid) = seed_cli_home()
+    let _guard_home = env::scoped_var("HOME", home.path().to_string_lossy().as_str())
+    let _guard_data = env::scoped_unset("SHIBATERM_DATA_DIR")
+    let (code, out, err) = run_to_string(&["resume", "999"])
+    assert_eq(code, 1, "not a usage error")
+    assert(out.is_empty(), "stdout stays clean")
+    assert(err.contains("shibaterm ls"), &format("err: {err}"))
+}
+
+#[test]
+fn a_usage_error_and_a_missing_thing_have_different_exit_codes() {
+    let (home, _db_path, _sid) = seed_cli_home()
+    let _guard_home = env::scoped_var("HOME", home.path().to_string_lossy().as_str())
+    let _guard_data = env::scoped_unset("SHIBATERM_DATA_DIR")
+    assert_eq(run_to_string(&["explode"]).0, 2)
+    assert_eq(run_to_string(&["ls", "--limit", "x"]).0, 2)
+    assert_eq(run_to_string(&["transcript", "42"]).0, 1)
+}
+
+#[test]
+fn help_is_stdout_and_exits_zero() {
+    let (home, _db_path, _sid) = seed_cli_home()
+    let _guard_home = env::scoped_var("HOME", home.path().to_string_lossy().as_str())
+    let _guard_data = env::scoped_unset("SHIBATERM_DATA_DIR")
+    let (code, out, err) = run_to_string(&[])
+    assert_eq(code, EXIT_OK)
+    assert(out.contains("USAGE:"), &format("out: {out}"))
+    assert(err.is_empty())
+}
+
+#[test]
+fn a_database_at_another_schema_is_refused_rather_than_migrated() {
+    let (home, db_path, _sid) = seed_cli_home()
+    stamp_cli_user_version(&db_path, 3)
+    let _guard_home = env::scoped_var("HOME", home.path().to_string_lossy().as_str())
+    let _guard_data = env::scoped_unset("SHIBATERM_DATA_DIR")
+    let (code, _out, err) = run_to_string(&["ls"])
+    assert_eq(code, 1)
+    assert(err.contains("schema 3"), &format("err: {err}"))
+    assert(err.contains("will not rewrite"), &format("err: {err}"))
+    assert_eq(cli_version_at(&db_path), 3)
+}
+
+#[test]
+fn a_missing_database_names_the_path_it_looked_at() {
+    let home = fs::TempDir::new().unwrap()
+    let db_path = cli_home_root(home.path()).join("sessions.db")
+    let _guard_home = env::scoped_var("HOME", home.path().to_string_lossy().as_str())
+    let _guard_data = env::scoped_unset("SHIBATERM_DATA_DIR")
+    let (code, _out, err) = run_to_string(&["ls"])
+    assert_eq(code, 1)
+    assert(err.contains("sessions.db"), &format("err: {err}"))
+    assert(err.contains("Start the ShibaTerm app once"), &format("err: {err}"))
+    assert(!db_path.exists(), "refusing must not have created one")
+}
+
+#[test]
+fn transcript_on_a_terminal_strips_control_bytes() {
+    let dir = fs::TempDir::new().unwrap()
+    let data = dir.path().join("data")
+    let tdir = data.join("transcripts")
+    fs::create_dir_all(&tdir).unwrap()
+    let raw = "before \u{1b}[31mred\u{1b}[0m after\n"
+    fs::write(tdir.join("1.txt.gz"), gzip::compress(raw.as_bytes(), 6)).unwrap()
+    let _guard_data = env::scoped_var("SHIBATERM_DATA_DIR", data.to_string_lossy().as_str())
+    let (code, out, err) = run_tty_to_string(&["transcript", "1"])
+    assert_eq(code, EXIT_OK, &format("err: {err}"))
+    assert(!out.contains('\u{1b}'), &format("tty transcript leaked ESC: {out:?}"))
+    assert(out.contains("red"), &format("out: {out:?}"))
+    let (_code, out2, _err2) = run_to_string(&["transcript", "1"])
+    assert(out2.contains('\u{1b}'), &format("piped transcript should keep bytes: {out2:?}"))
+}

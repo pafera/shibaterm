@@ -1,0 +1,496 @@
+//! Tests for `render.shiba`.
+use pkg::base::fmt::group_digits
+use pkg::cli::render::{Align, CostRow, JsonEnvelope, JSON_SCHEMA_VERSION, LABEL_CHAR_CAP, LsRow, SearchRow, cost_table, display_width, format_age, format_tokens, format_usd, ls_table, one_line, sanitise_line, search_results, short_path, table}
+use pkg::monitor::transcript::TranscriptSnippet
+
+fn row(id: i64, project: &str, age: i64) -> LsRow {
+    LsRow {
+        id,
+        status: "ended".to_string(),
+        tool: "claude-code".to_string(),
+        project: project.to_string(),
+        path: String::new(),
+        label: "a title".to_string(),
+        age_secs: age,
+    }
+}
+
+#[test]
+fn columns_are_padded_to_their_widest_cell() {
+    let out = ls_table(&[row(1, "a", 0), row(200, "a-much-longer-name", 0)])
+    let lines: Vec<&str> = out.lines().collect()
+    let mut offsets: Vec<usize> = Vec::new()
+    for l in lines.iter() {
+        match l.find("STATUS") {
+            Some(i) => offsets.push(i)
+            None => offsets.push(l.find("ended").unwrap())
+        }
+    }
+    assert(offsets.windows(2).all(fn(w) { w[0] == w[1] }), &format("ragged columns: {out}"))
+}
+
+#[test]
+fn ls_table_never_prints_a_control_byte_from_the_tool_column() {
+    let mut hostile = row(1, "p", 1)
+    hostile.tool = "zz\u{1b}]0;x\u{7}".to_string()
+    assert(!ls_table(&[hostile]).contains("\u{1b}"), "escaped")
+}
+
+#[test]
+fn no_line_carries_trailing_whitespace() {
+    let out = ls_table(&[row(1, "a", 0)])
+    for line in out.lines() {
+        assert_eq(line, line.trim_end())
+    }
+}
+
+#[test]
+fn a_short_row_is_padded_rather_than_dropped() {
+    let out = table(
+        &["A", "B", "C"],
+        &[Align::Left, Align::Left, Align::Left],
+        &[vec!["one".to_string(), "two".to_string()]],
+    )
+    assert_eq(out.lines().count(), 2)
+    assert(out.contains("one"))
+}
+
+#[test]
+fn a_multibyte_name_does_not_shift_the_columns_after_it() {
+    let out = ls_table(&[row(1, "naïve", 0), row(2, "abcde", 0)])
+    let lines: Vec<&str> = out.lines().skip(1).collect()
+    let mut offsets: Vec<usize> = Vec::new()
+    for l in lines.iter() {
+        let at = l.find("a title").unwrap()
+        offsets.push(l[..at].chars().count())
+    }
+    assert_eq(offsets[0], offsets[1])
+}
+
+#[test]
+fn ages_coarsen_and_never_show_three_units() {
+    assert_eq(format_age(0), "just now")
+    assert_eq(format_age(59), "just now")
+    assert_eq(format_age(60), "1m")
+    assert_eq(format_age(3_599), "59m")
+    assert_eq(format_age(3_600), "1h")
+    assert_eq(format_age(3_600 + 1_200), "1h 20m")
+    assert_eq(format_age(86_400), "1d")
+    assert_eq(format_age(86_400 + 7_200), "1d 2h")
+    assert_eq(format_age(9 * 86_400 + 7_200), "9d")
+    assert_eq(format_age(-5), "just now")
+}
+
+#[test]
+fn token_counts_abbreviate_at_every_scale() {
+    assert_eq(format_tokens(0), "0")
+    assert_eq(format_tokens(847), "847")
+    assert_eq(format_tokens(1_000), "1.0k")
+    assert_eq(format_tokens(12_400), "12k")
+    assert_eq(format_tokens(1_830_000), "1.83M")
+    assert_eq(format_tokens(24_000_000), "24.0M")
+    assert_eq(format_tokens(1_540_000_000), "1.54B")
+    assert_eq(format_tokens(25_772_900_000), "25.8B")
+    assert_eq(format_tokens(3_100_000_000_000), "3.10T")
+    assert_eq(format_tokens(i64::MAX), "9223372.0T")
+    assert_eq(format_tokens(-1), "—")
+}
+
+#[test]
+fn token_counts_agree_with_the_shared_fixture() {
+    let text = std::fs::read_to_string("tests/vectors/format-tokens-fixture.json").unwrap()
+    let doc: std::json::Value = std::json::from_str(&text).unwrap()
+    let cases = doc.get("cases").unwrap().as_array().unwrap()
+    let mut mismatches = 0
+    for case in cases.iter() {
+        let pair = case.as_array().unwrap()
+        let n = pair[0].as_i64().unwrap()
+        let want = pair[1].as_str().unwrap()
+        let got = format_tokens(n)
+        if got != want {
+            mismatches += 1
+            if mismatches <= 5 {
+                eprintln("format_tokens({n}) = {got}, want {want}")
+            }
+        }
+    }
+    assert(mismatches == 0, &format("{mismatches} fixture mismatches"))
+}
+
+#[test]
+fn a_long_label_is_cut_and_says_so() {
+    let long = "a".repeat(200)
+    let cut = one_line(&long, LABEL_CHAR_CAP)
+    assert_eq(cut.chars().count(), LABEL_CHAR_CAP + 1)
+    assert(cut.ends_with('…'))
+}
+
+#[test]
+fn a_title_with_a_newline_stays_on_one_line() {
+    let cut = one_line("first line\nsecond\tthird", 60)
+    assert_eq(cut, "first line second third")
+    assert(!cut.contains('\n'))
+}
+
+#[test]
+fn control_characters_and_runs_of_space_are_collapsed() {
+    assert_eq(one_line("a\u{1b}[31mb", 60), "a [31mb")
+    assert_eq(one_line("  leading   and   inner  ", 60), "leading and inner")
+    assert_eq(one_line("", 60), "")
+}
+
+#[test]
+fn a_short_label_is_left_exactly_as_it_is() {
+    assert_eq(one_line("fix the reaper", LABEL_CHAR_CAP), "fix the reaper")
+}
+
+#[test]
+fn a_multibyte_label_is_cut_on_a_character_boundary() {
+    let cut = one_line(&"é".repeat(100), 10)
+    assert_eq(cut.chars().count(), 11)
+    assert(cut.ends_with('…'))
+}
+
+#[test]
+fn costs_keep_the_precision_their_magnitude_deserves() {
+    assert_eq(format_usd(0.0), "—")
+    assert_eq(format_usd(0.0004), "<$0.001")
+    assert_eq(format_usd(0.837), "$0.837")
+    assert_eq(format_usd(14.2), "$14.20")
+    assert_eq(format_usd(1_402.4), "$1,402")
+    assert_eq(format_usd(f64::NAN), "—")
+    assert_eq(format_usd(-3.0), "—")
+}
+
+#[test]
+fn thousands_are_grouped_with_ascii_commas() {
+    assert_eq(group_digits(0), "0")
+    assert_eq(group_digits(999), "999")
+    assert_eq(group_digits(1_000), "1,000")
+    assert_eq(group_digits(1_234_567), "1,234,567")
+    assert_eq(group_digits(-1_000), "-1,000")
+}
+
+fn cost(project: &str, sessions: i64, tokens: i64, usd: f64, unpriced: i64) -> CostRow {
+    CostRow {
+        project: project.to_string(),
+        path: String::new(),
+        sessions,
+        tokens,
+        usd,
+        unpriced_sessions: unpriced,
+    }
+}
+
+#[test]
+fn the_cost_total_is_summed_from_the_rows_it_prints() {
+    let out = cost_table(&[cost("a", 2, 1_000, 4.0, 0), cost("b", 3, 2_000, 6.0, 1)])
+    let total = out.lines().last().unwrap()
+    assert(total.starts_with("TOTAL"), &format("out: {out}"))
+    assert(total.contains('5'), &format("sessions summed: {total}"))
+    assert(total.contains("$10.00"), &format("cost summed: {total}"))
+    assert(total.contains('1'), &format("unpriced summed: {total}"))
+}
+
+#[test]
+fn a_single_project_gets_no_total_line() {
+    let out = cost_table(&[cost("a", 2, 1_000, 4.0, 0)])
+    assert(!out.contains("TOTAL"), &format("out: {out}"))
+    assert_eq(out.lines().count(), 2)
+}
+
+#[test]
+fn a_fully_priced_project_leaves_the_unpriced_cell_empty() {
+    let out = cost_table(&[cost("a", 2, 1_000, 4.0, 0)])
+    let row = out.lines().nth(1).unwrap()
+    assert(row.ends_with("$4.00"), &format("out: {out}"))
+}
+
+#[test]
+fn an_empty_table_is_still_its_header() {
+    let out = cost_table(&[])
+    assert_eq(out.lines().count(), 1)
+    assert(out.starts_with("PROJECT"))
+}
+
+fn snippet(line: usize, text: &str) -> TranscriptSnippet {
+    TranscriptSnippet {
+        line,
+        text: text.to_string(),
+    }
+}
+
+fn hit(id: i64, match_count: usize, snippets: Vec<usize>) -> SearchRow {
+    let mut snips: Vec<TranscriptSnippet> = Vec::new()
+    for n in snippets.iter() {
+        snips.push(snippet(*n, "cargo test --lib"))
+    }
+    SearchRow {
+        id,
+        tool: "claude-code".to_string(),
+        project: "shibaterm".to_string(),
+        path: String::new(),
+        label: "/code/shibaterm".to_string(),
+        match_count,
+        snippets: snips,
+    }
+}
+
+#[test]
+fn search_results_name_the_session_and_show_why_it_matched() {
+    let out = search_results(&[hit(42, 2, vec![10, 88])])
+    assert(out.contains("42"), &format("out: {out}"))
+    assert(out.contains("claude-code"), &format("out: {out}"))
+    assert(out.contains("shibaterm"), &format("out: {out}"))
+    assert(out.contains("(2 matches)"), &format("out: {out}"))
+    assert(out.contains("10: cargo test --lib"), &format("out: {out}"))
+    assert(out.contains("88: cargo test --lib"), &format("out: {out}"))
+}
+
+#[test]
+fn one_match_is_not_pluralised() {
+    let out = search_results(&[hit(1, 1, vec![3])])
+    assert(out.contains("(1 match)"), &format("out: {out}"))
+    assert(!out.contains("matches"), &format("out: {out}"))
+}
+
+#[test]
+fn a_hit_with_more_matches_than_snippets_says_how_many_it_withheld() {
+    let out = search_results(&[hit(7, 30, vec![1, 2, 3])])
+    assert(out.contains("… 27 more lines"), &format("out: {out}"))
+}
+
+#[test]
+fn a_hit_showing_every_match_withholds_nothing() {
+    let out = search_results(&[hit(7, 2, vec![1, 2])])
+    assert(!out.contains("more line"), &format("out: {out}"))
+}
+
+#[test]
+fn control_characters_in_a_snippet_cannot_repaint_the_readers_terminal() {
+    let mut row = hit(1, 1, Vec::new())
+    row.snippets = vec![snippet(4, "before\u{1b}[2Jafter\rand\u{7}more")]
+    let out = search_results(&[row])
+    assert(!out.contains('\u{1b}'), &format("escape survived: {out:?}"))
+    assert(!out.contains('\r'), &format("carriage return survived: {out:?}"))
+    assert(!out.contains('\u{7}'), &format("bell survived: {out:?}"))
+    assert(out.contains("before"), &format("out: {out}"))
+    assert(out.contains("more"), &format("out: {out}"))
+}
+
+#[test]
+fn a_tab_survives_sanitising() {
+    assert_eq(sanitise_line("a\tb"), "a\tb")
+}
+
+#[test]
+fn no_hits_render_as_nothing_rather_than_a_header() {
+    assert_eq(search_results(&[]), "")
+}
+
+#[test]
+fn display_width_counts_terminal_columns_not_scalars() {
+    assert_eq(display_width("项目"), 4)
+    assert_eq(display_width("abcd"), 4)
+    assert_eq(display_width("naïve"), 5)
+}
+
+#[test]
+fn ls_table_sanitises_the_project_cell() {
+    let out = ls_table(&[row(1, "P\u{1b}]0;PWNED\u{7}", 0)])
+    assert(!out.contains('\u{1b}'), &format("out: {out:?}"))
+    assert(!out.contains('\u{7}'), &format("out: {out:?}"))
+}
+
+#[test]
+fn cost_table_sanitises_the_project_cell() {
+    let out = cost_table(&[cost("P\u{1b}]0;PWNED\u{7}", 1, 100, 1.0, 0)])
+    assert(!out.contains('\u{1b}'), &format("out: {out:?}"))
+}
+
+#[test]
+fn search_results_sanitises_the_header_and_label_lines() {
+    let mut row = hit(1, 1, Vec::new())
+    row.project = "P\u{1b}]0;PWNED\u{7}".to_string()
+    row.label = "L\u{1b}[31mred".to_string()
+    let out = search_results(&[row])
+    assert(!out.contains('\u{1b}'), &format("out: {out:?}"))
+    assert(!out.contains('\u{7}'), &format("out: {out:?}"))
+}
+
+#[test]
+fn one_line_strips_bidi_overrides() {
+    assert_eq(one_line("fix\u{202E}exe.evil", 60), "fixexe.evil")
+}
+
+#[test]
+fn colliding_project_names_are_disambiguated_by_path() {
+    let mut a = row(1, "starling", 0)
+    a.path = "/Users/a/starling".to_string()
+    let mut b = row(2, "starling", 0)
+    b.path = "/Users/b/starling".to_string()
+    let out = ls_table(&[a, b])
+    assert(out.contains("starling (a/starling)"), &format("out: {out}"))
+    assert(out.contains("starling (b/starling)"), &format("out: {out}"))
+}
+
+#[test]
+fn an_unambiguous_project_name_is_not_lengthened() {
+    let mut a = row(1, "shibaterm", 0)
+    a.path = "/code/shiba".to_string()
+    let mut b = row(2, "shibaterm", 0)
+    b.path = "/code/shiba".to_string()
+    let out = ls_table(&[a, b])
+    assert(out.contains("shibaterm"), &format("out: {out}"))
+    assert(!out.contains('('), &format("out: {out}"))
+}
+
+#[test]
+fn short_path_keeps_the_last_two_components() {
+    assert_eq(short_path("/Users/sam/projects/starling"), "projects/starling")
+    assert_eq(short_path("/starling"), "starling")
+    assert_eq(short_path(""), "")
+}
+
+#[test]
+fn every_json_row_type_carries_its_project_path() {
+    let ls = std::json::to_value(&row(1, "a", 0))
+    assert(ls.get("path").is_some(), &format("ls: {ls}"))
+    let c = std::json::to_value(&cost("a", 1, 1, 1.0, 0))
+    assert(c.get("path").is_some(), &format("cost: {c}"))
+    let s = std::json::to_value(&hit(1, 1, Vec::new()))
+    assert(s.get("path").is_some(), &format("search: {s}"))
+}
+
+#[test]
+fn json_envelope_carries_a_version_and_omits_since_when_absent() {
+    let env = JsonEnvelope::new(vec![1, 2, 3])
+    let v = std::json::to_value(&env)
+    assert_eq(v.get_i64("version").unwrap(), 1)
+    assert(v.get("since").is_none(), &format("v: {v}"))
+    assert_eq(v.get("rows").unwrap().as_array().unwrap().len(), 3)
+}
+
+#[test]
+fn json_envelope_carries_the_window_it_reports() {
+    let since = "2026-01-02T03:04:05+00:00"
+    let env = JsonEnvelope::since(vec![1], since.to_string())
+    let v = std::json::to_value(&env)
+    assert_eq(v.get_str("since").unwrap(), since)
+}
+
+/// First 5 mismatches printed.
+#[test]
+fn cli_render_vectors_match() {
+    let text = std::fs::read_to_string("tests/vectors/cli_render.json").unwrap()
+    let root: std::json::Value = std::json::from_str(&text).unwrap()
+    let cases = root.get("cases").unwrap().as_array().unwrap()
+    assert(!cases.is_empty(), "cli_render: no cases")
+    let ls_rows: Vec<LsRow> = vec![
+        LsRow {
+            id: 1,
+            status: "active".to_string(),
+            tool: "claude-code".to_string(),
+            project: "proj".to_string(),
+            path: "/oracle/work".to_string(),
+            label: "Fix the parser".to_string(),
+            age_secs: 125,
+        },
+        LsRow {
+            id: 2,
+            status: "ended".to_string(),
+            tool: "codex".to_string(),
+            project: "proj".to_string(),
+            path: "/oracle/work".to_string(),
+            label: "/oracle/work".to_string(),
+            age_secs: 90000,
+        },
+    ]
+    let cost_rows: Vec<CostRow> = vec![
+        CostRow {
+            project: "proj".to_string(),
+            path: "/oracle/work".to_string(),
+            sessions: 3,
+            tokens: 12345,
+            usd: 1.25,
+            unpriced_sessions: 1,
+        },
+    ]
+    let search_rows: Vec<SearchRow> = vec![
+        SearchRow {
+            id: 7,
+            tool: "claude-code".to_string(),
+            project: "proj".to_string(),
+            path: "/oracle/work".to_string(),
+            label: "Fix it".to_string(),
+            match_count: 2,
+            snippets: vec![TranscriptSnippet { line: 3, text: "a needle here".to_string() }],
+        },
+    ]
+    let mut failures: Vec<String> = Vec::new()
+    for case in cases.iter() {
+        let name = case.get_str("name").unwrap()
+        let want = case.get("output").unwrap()
+        let got: String = if name == "table-basic" {
+            table(
+                &["ID", "NAME"],
+                &[Align::Right, Align::Left],
+                &[
+                    vec!["1".to_string(), "one".to_string()],
+                    vec!["22".to_string(), "two".to_string()],
+                ],
+            )
+        } else if name == "table-empty" {
+            table(&["A"], &[Align::Left], &[])
+        } else if name == "table-wide" {
+            table(
+                &["X"],
+                &[Align::Left],
+                &[vec!["\u{4e2d}\u{6587}".to_string()], vec!["ab".to_string()]],
+            )
+        } else if name.starts_with("one-line-") {
+            one_line(
+                case.get_str("input").unwrap(),
+                usize::saturating_from(case.get_i64("max").unwrap()),
+            )
+        } else if name.starts_with("age:") {
+            format_age(case.get_i64("input").unwrap())
+        } else if name.starts_with("tokens:") {
+            format_tokens(case.get_i64("input").unwrap())
+        } else if name.starts_with("usd:") {
+            format_usd(case.get("input").unwrap().as_f64().unwrap())
+        } else if name == "ls-table" {
+            ls_table(&ls_rows)
+        } else if name == "ls-json" {
+            std::json::to_string(&JsonEnvelope::new(ls_rows.clone()).to_json())
+        } else if name == "cost-table" {
+            cost_table(&cost_rows)
+        } else if name == "cost-json" {
+            std::json::to_string(&JsonEnvelope::new(cost_rows.clone()).to_json())
+        } else if name == "search-results" {
+            search_results(&search_rows)
+        } else if name == "search-json" {
+            std::json::to_string(&JsonEnvelope::new(search_rows.clone()).to_json())
+        } else if name == "json-schema-version" {
+            JSON_SCHEMA_VERSION.to_string()
+        } else {
+            if failures.len() < 5 {
+                failures.push(format("{name}: unhandled case"))
+            }
+            continue
+        }
+        let want_text = if name == "json-schema-version" {
+            want.as_i64().unwrap().to_string()
+        } else {
+            want.as_str().unwrap().to_string()
+        }
+        if got != want_text && failures.len() < 5 {
+            failures.push(format("{name}: got {got:?}, want {want_text:?}"))
+        }
+    }
+    for f in failures.iter() {
+        eprintln("{f}")
+    }
+    assert(cases.len() == 40, &format("cases: {}", cases.len()))
+    assert(failures.is_empty(), &format("cli_render mismatches: {failures:?}"))
+}

@@ -1,0 +1,12 @@
+use pkg::config::pricing::PricingConfig
+
+#[test]
+fn an_unlisted_gpt_dot_version_is_flagged_stale() {
+    let pricing = PricingConfig::default()
+    for model in ["gpt-5.7", "gpt-5.9-sol"] {
+        assert(pricing.resolved_generation_is_stale(model))
+    }
+    for model in ["gpt-5", "gpt-5.1-codex", "gpt-5.5", "gpt-4.1-mini"] {
+        assert(!pricing.resolved_generation_is_stale(model))
+    }
+}

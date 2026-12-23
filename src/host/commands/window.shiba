@@ -1,0 +1,163 @@
+//! Window-management IPC.
+//!
+//! - **`main` owns the persisted layout.** It alone restores/writes
+//!   `tab_position` at startup; secondary windows open empty and persist
+//!   nothing. Two authors of one global tab order would race on close, and
+//!   the loser's layout would vanish on next launch.
+//! - **Secondary windows are satellites, not peers.** They share the session
+//!   database and PTY manager: a session opened in two windows is one process
+//!   viewed twice, and closing it anywhere closes it everywhere.
+//! - **Labels are `shiba-<n>`,** matching the capability manifest's `shiba-*`
+//!   pattern and the window-state plugin's per-label persistence.
+//!
+//! **Host seam:** actually creating a webview window is the host's job — there
+//! is no Tauri here. [`open_new_window`] carries the label draw and URL, then
+//! builds the window off its UI thread through [`OpenWindowFn`] (title
+//! [`SECONDARY_WINDOW_TITLE`], size [`SECONDARY_WINDOW_SIZE`], resizable, URL
+//! [`window_url_for`]), surfacing build failures; with no seam the router
+//! errors `missing host seam`.
+//!
+//! `set_pty_subscriptions`'s `tab_ids` is `tabIds`, and its window label and
+//! sink arrive from the IPC frame / channel argument (the router maps them).
+use std::sync::Arc
+use std::sync::atomic::AtomicU32
+
+use pkg::app::state::AppState
+use pkg::base::error::ShibatermError
+use pkg::pty::routes::{PtySink, TabRoutes}
+
+/// Prefix every secondary window's label carries. Must match the `shiba-*`
+/// entry in `capabilities/default.json`; a mismatch leaves new windows with no
+/// IPC permissions, which presents as a window that opens and renders nothing.
+pub const SECONDARY_LABEL_PREFIX: &str = "shiba-"
+
+pub use pkg::base::limits::MAX_WINDOWS
+
+/// Kept as named constants so the seam parameters live in one place.
+pub const SECONDARY_WINDOW_TITLE: &str = "ShibaTerm"
+
+/// Inner size (width, height) of a secondary window.
+pub const SECONDARY_WINDOW_SIZE: (f64, f64) = (1200.0, 800.0)
+
+/// Source of unique labels within one process run. A counter, not a
+/// lowest-unused-index search: reusing a just-closed window's label would
+/// inherit its saved size/position from the window-state plugin.
+static NEXT_WINDOW_ID: AtomicU32 = AtomicU32::new(1)
+
+/// The label for the `n`th secondary window of this process run.
+pub fn secondary_label(n: u32) -> String {
+    format("{SECONDARY_LABEL_PREFIX}{n}")
+}
+
+/// Is `label` one [`secondary_label`] hands out? Inverse of the builder; exists
+/// to test that generated labels match the manifest's `shiba-*` pattern, since
+/// the manifest is JSON and nothing else can assert the two agree.
+pub fn is_secondary_label(label: &str) -> bool {
+    match label.strip_prefix(SECONDARY_LABEL_PREFIX) {
+        Some(rest) => {
+            if rest.is_empty() {
+                return false
+            }
+            for c in rest.chars() {
+                if !c.is_ascii_digit() {
+                    return false
+                }
+            }
+            true
+        }
+        None => false
+    }
+}
+
+/// The URL a secondary window loads: the same entry point as `main`, with
+/// `session_id` in the query when opening straight onto a session.
+///
+/// Carried in the **URL**, not a follow-up event: the window exists before
+/// its renderer registers any listener and the builder has no "ready"
+/// signal to wait on, whereas a query parameter is present in
+/// `location.search` by the first line of the bundle. See
+/// `hooks/useStartupRestore.ts`, which reads it. Formatted from an `i64`,
+/// nothing to escape; the renderer re-parses with `Number.parseInt` and
+/// checks the row exists rather than trusting it.
+pub fn window_url_for(session_id: Option<i64>) -> String {
+    match session_id {
+        Some(id) => format("index.html?session={id}")
+        None => "index.html".to_string()
+    }
+}
+
+/// Refuse once `open_windows` secondary+main windows are already up, and draw
+/// the next label. Split from [`open_new_window`] so the ceiling and the
+/// counter are testable without a window host.
+pub fn next_window_label(open_windows: usize) -> Result<String, ShibatermError> {
+    if open_windows >= MAX_WINDOWS {
+        return Err(
+            ShibatermError::Other { message: format(
+                "at most {MAX_WINDOWS} windows can be open at once",
+            ) },
+        )
+    }
+    Ok(secondary_label(NEXT_WINDOW_ID.fetch_add(1)))
+}
+
+/// The router raises it after arg decoding but before the build seam, so a
+/// missing seam never masks the ceiling error.
+pub fn too_many_windows_error() -> ShibatermError {
+    ShibatermError::Other { message: format("at most {MAX_WINDOWS} windows can be open at once") }
+}
+
+/// Build a secondary window for `label` loading `url`. Failures surface as
+/// `could not open a new window: {e}` in [`open_new_window`].
+pub type OpenWindowFn = fn(&str, &str) -> Result<(), String>
+
+/// IPC: open another application window, loading the same entry point as
+/// `main` but not restoring/persisting tabs (see module docs). Returns the
+/// new window's label.
+///
+/// `session_id` opens that session directly instead of leaving the window
+/// empty (secondary windows have no other way to get a session into them).
+///
+/// **Host seam:** `open` ([`OpenWindowFn`]) builds the window (title
+/// [`SECONDARY_WINDOW_TITLE`], size [`SECONDARY_WINDOW_SIZE`], resizable, URL
+/// [`window_url_for`]) off its UI thread; its error surfaces. `open_windows` is
+/// the host's live window count.
+///
+/// Wire args: `sessionId`.
+pub fn open_new_window(open_windows: usize, session_id: Option<i64>, open: OpenWindowFn) -> Result<
+    String,
+    ShibatermError,
+> {
+    let label = next_window_label(open_windows)?
+    let url = window_url_for(session_id)
+    match open(&label, &url) {
+        Ok(()) => Ok(label)
+        Err(e) => Err(ShibatermError::Other { message: format("could not open a new window: {e}") })
+    }
+}
+
+/// IPC: declare the tabs this window is showing, so its PTY output routes to
+/// it instead of broadcasting to every window. See `pkg::pty::routes` for
+/// routing rules and the unclaimed-tab broadcast fallback.
+///
+/// `window_label` comes from the IPC frame, not an argument — same reason as
+/// `renderer_heartbeat`: a frontend-supplied label would let one window
+/// redirect another's output to itself. `routes` is the `TabRoutes` state the
+/// host owns, and `sink` must be a *fresh* channel every call — see
+/// `pkg::pty::routes`.
+///
+/// Wire args: `tabIds`; the label and sink arrive via the frame/channel.
+pub fn set_pty_subscriptions(
+    state: &AppState,
+    routes: &Arc<TabRoutes>,
+    window_label: &str,
+    tab_ids: &[i64],
+    sink: PtySink,
+) {
+    // One write lock, one reindex — was two of each (split `set_sink` + `claim`).
+    let claimed = routes.claim_with_sink(window_label, tab_ids, sink)
+    // Earlier output went to windows that may never have acknowledged it; a
+    // window now showing the tab must not inherit that debt.
+    for sid in claimed {
+        state.terminals.pty.reset_credit(sid)
+    }
+}

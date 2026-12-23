@@ -1,0 +1,42 @@
+use pkg::db::digest
+use pkg::db::metrics
+use pkg::db::schema::Database
+
+fn sql(db: &Database, text: &str) {
+    let conn = db.conn().unwrap()
+    conn.exec(text).unwrap()
+    db.pool.put(conn)
+}
+
+fn scalar(db: &Database, text: &str) -> i64 {
+    let conn = db.conn().unwrap()
+    let n = conn.query_row(text, &[], fn(r) { Ok(r.i64(0)) }).unwrap()
+    db.pool.put(conn)
+    n
+}
+
+#[test]
+fn a_usage_day_resync_takes_midnight_to_midnight() {
+    let db = Database::open_in_memory().unwrap()
+    let p = db.upsert_project("p", "/code/p", None, false).unwrap()
+    let s = db.create_session(p, "claude-code", None, None, "/code/p").unwrap()
+    // 2025-12-31T23:59:59, 2026-01-01T00:00:00, 23:59:59, 2026-01-02T00:00:00
+    for (at, n) in [(1767225599, 1000), (1767225600, 1), (1767311999, 2), (1767312000, 4000)] {
+        sql(
+            &db,
+            &format(
+                "INSERT INTO session_usage_samples (session_id, bucket_start, model, tokens, input, output, cached, cache_write) VALUES ({s}, {at}, 'm', {n}, {n}, 0, 0, 0)",
+            ),
+        )
+    }
+    let days = vec!["2026-01-01".to_string()]
+    let total = "SELECT COALESCE(SUM(input), 0) FROM usage_daily WHERE day='2026-01-01'"
+    let conn = db.conn().unwrap()
+    digest::resync_usage_daily_partitions_tx(&conn, p, "", &days).unwrap()
+    db.pool.put(conn)
+    assert_eq(scalar(&db, total), 3)
+    let conn = db.conn().unwrap()
+    metrics::resync_usage_daily_partitions_tx(&conn, p, "", &days).unwrap()
+    db.pool.put(conn)
+    assert_eq(scalar(&db, total), 3)
+}

@@ -1,0 +1,119 @@
+//! The exit-detection phase of the monitor tick: notice that a session's
+//! process is gone, record it, and tell everyone who is watching.
+//!
+//! One of the tick phases split out of `pane_tracker` — see the note in
+//! `pkg::app::pane_tracker::budgets` for why the file was split along these seams.
+use std::collections::Set
+
+use pkg::app::pane_tracker::core::{PaneTracker, StatusEmitter, TickContext, notify_subject}
+use pkg::base::types::Tool
+use pkg::monitor::process::ProcessMonitor
+
+impl PaneTracker {
+    /// Detect sessions whose PID is no longer running, mark
+    /// them ended in the DB, emit `session_status_changed = "ended"`, and route
+    /// the finish notification. Returns the set of session ids that ended this
+    /// tick so `prune_watchers` can drop their watchers same-tick.
+    pub fn detect_session_exits(
+        &mut self,
+        ctx: &TickContext,
+        emitter: &dyn StatusEmitter,
+        process_monitor: &mut ProcessMonitor,
+    ) -> Set<i64> {
+        let mut ended_this_tick: Set<i64> = Set::new()
+        // App shutdown is draining the PTY map: the "PID gone → ended
+        // or crashed" classifier below would find every live child gone and
+        // mark them all crashed. Shutdown owns the terminal statuses.
+        let shutting_down = match self.pty.as_ref() {
+            Some(p) => p.is_shutting_down()
+            None => false
+        }
+        if shutting_down {
+            return ended_this_tick
+        }
+        for session in ctx.sessions.iter() {
+            if let Some(pid) = session.pid {
+                // Compare against the PID's captured start_time so a recycled
+                // PID (reassigned to an unrelated live process) is not
+                // mistaken for the session still running. `expected` is None
+                // the first time we see this PID; the baseline is captured below.
+                let expected: Option<u64> = match self.session_pid_start_time.get(&session.id) {
+                    Some(st) => Some(*st)
+                    None => None
+                }
+                let still_running = process_monitor.is_process_alive(pid, expected)
+                if still_running {
+                    if expected.is_none() {
+                        if let Some(st) = process_monitor.process_start_time(pid) {
+                            let _ = self.session_pid_start_time.insert(session.id, st)
+                        }
+                    }
+                    continue
+                }
+                {
+                    // Detects exit by the PID disappearing, which carries no
+                    // exit status of its own. Sessions closed via the UI go
+                    // through `close_session -> end_session(Some(0))` and leave
+                    // `active_sessions` before this pass, so anything still
+                    // seen here died out-of-band.
+                    //
+                    // For a PTY ShibaTerm spawned, `reap_drained` sampled the
+                    // child's real status before killing it and handed it to
+                    // `record_reaped_exits`, so prefer that: `/exit` exits 0
+                    // and is reported as ended rather than crashed.
+                    //
+                    // Without a real code, fall back to the shape of the
+                    // session: a shell exiting -> Some(0) -> 'ended'; an AI
+                    // tool process vanishing while still tracked as live is
+                    // abnormal -> None -> 'crashed'.
+                    let exit_code: Option<i32> = match self.reaped_exit_codes.remove(&session.id) {
+                        Some(code) => Some(code)
+                        None => {
+                            if session.tool == Tool::Shell {
+                                Some(0)
+                            } else {
+                                None
+                            }
+                        }
+                    }
+                    let ended_status = if exit_code == Some(0) {
+                        "ended"
+                    } else {
+                        "crashed"
+                    }
+                    match self.db.end_session(session.id, exit_code) {
+                        Ok(true) => {
+                            self.active_session_count.fetch_sub(1)
+                            // Without this the OutputCapture entry persists
+                            // until `delete_session`, leaking dead buffer
+                            // entries. Mirrors teardown_session_ptys.
+                            if let Some(capture) = self.output_capture.as_ref() {
+                                capture.remove(session.id)
+                            }
+                            emitter.emit_status(session.id, ended_status)
+                            ended_this_tick.insert(session.id)
+                            let project_info = ctx.project_of(session)
+                            let surface = ctx.surface(self.is_frontmost())
+                            if let Some(nm) = self.notification_manager.as_mut() {
+                                nm.clear_waiting(session.id)
+                                if let Ok(ended_session) = self.db.get_session(session.id) {
+                                    let subject = notify_subject(&ended_session, &project_info)
+                                    nm.on_session_ended(subject, surface)
+                                }
+                            }
+                        }
+                        Ok(false) => {
+                            // A close from another path (UI, reaper) already
+                            // ran the transition on this row. `active_session_count`
+                            // decremented there; nothing left to emit.
+                        }
+                        Err(e) => {
+                            eprintln("[pane_tracker] end_session failed for {}: {e}", session.id)
+                        }
+                    }
+                }
+            }
+        }
+        ended_this_tick
+    }
+}

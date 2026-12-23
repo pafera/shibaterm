@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!-- For the CLIs hosted inside a pane, not for this app's own code, which
+       opens neither device. macOS attributes a child process's capture request
+       to the responsible app, so a transcription or vision tool run in a
+       terminal here is denied before it can prompt unless ShibaTerm itself
+       holds these. Each one also requires its prompt string in Info.plist
+       (NSMicrophoneUsageDescription, NSCameraUsageDescription); a key present
+       here without its string there is a launch-time crash, not a silent
+       denial. -->
+  <key>com.apple.security.device.audio-input</key>
+  <true/>
+  <key>com.apple.security.device.camera</key>
+  <true/>
+  <!-- Required by WKWebView's JavaScript JIT, which writes machine code at
+       runtime and then executes it. Both keys, not one: the hardened runtime
+       refuses the writable-executable mapping without allow-jit and refuses to
+       execute unsigned pages without allow-unsigned-executable-memory.
+       Removing either presents as a window that opens and renders nothing. -->
+  <key>com.apple.security.cs.allow-jit</key>
+  <true/>
+  <key>com.apple.security.cs.allow-unsigned-executable-memory</key>
+  <true/>
+  <!-- `com.apple.security.cs.disable-library-validation` is deliberately absent.
+       It permits loading libraries signed by another team, or unsigned. The
+       app has no dylibs, helpers signed by others or runtime plugins. Do not
+       add the key without a specific library that needs it. -->
+</dict>
+</plist>

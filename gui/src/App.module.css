@@ -1,0 +1,71 @@
+/*
+ * App shell layout: the vertical stack, the sidebar rail and its drag handle,
+ * and the content area that anchors the overlays.
+ */
+
+.app {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  background: var(--chrome-bg-main);
+  color: var(--ui-text-primary);
+}
+
+/* Suppress text selection for the duration of a sidebar drag, so the gesture
+   doesn't select the UI it passes over. */
+.app[data-dragging='true'] {
+  user-select: none;
+}
+
+.body {
+  display: flex;
+  flex: 1;
+  overflow: hidden;
+  position: relative;
+}
+
+.sidebarRail {
+  flex-shrink: 0;
+}
+
+/* Peeking: the collapsed sidebar floats over the content rather than pushing
+   it aside, so revealing it does not resize every terminal. */
+.sidebarRailPeeking {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  z-index: 10;
+}
+
+.dragHandle {
+  width: 4px;
+  cursor: col-resize;
+  background: var(--chrome-border);
+  flex-shrink: 0;
+}
+
+.dragHandlePeeking {
+  composes: dragHandle;
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  flex-shrink: 1;
+  z-index: 11;
+}
+
+/* position:relative anchors the Overview overlay (absolute, inset 0) so it
+   covers just the content area — leaving the terminals below mounted and
+   untouched. */
+.content {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  position: relative;
+}
+
+.panes {
+  flex: 1;
+  position: relative;
+}

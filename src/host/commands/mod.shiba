@@ -1,0 +1,4 @@
+//! IPC command handlers, one module, as prose — shiba auto-discovers
+//! `pkg::host::commands::<stem>`.
+//!
+//! Layering: `host`, above `app`.

@@ -1,0 +1,7 @@
+# Ceilings for scripts/budgets.sh.
+[ceilings]
+binary_bytes = 10485760       # 10 MiB per binary
+version_wall_ms = 25          # min-of-20 --version
+version_rss_bytes = 16777216  # 16 MiB
+help_wall_ms = 25             # min-of-20 shibaterm-cli --help
+pty_mib_per_s_min = 9.0       # --full only: 100 MiB through /bin/cat on a PTY

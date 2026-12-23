@@ -1,0 +1,36 @@
+//! `shibaterm-mcp`, the MCP server: a `[[bin]]` over `pkg::mcp`. Logic lives in
+//! `pkg::mcp`, never here, so it stays testable.
+//!
+//! `Stdin` is used directly under `BufReader`.
+use std::env
+use std::io
+use std::io::{BufReader, Write}
+use std::process
+
+use pkg::mcp::tools::Context
+use pkg::mcp::{EXIT_FAILED, READ_ONLY_ENV, read_only_requested, serve}
+
+fn main() {
+    let args: Vec<String> = env::args().into_iter().skip(1).collect()
+    let mut ctx = match Context::open() {
+        Ok(found) => found
+        Err(e) => {
+            eprintln("shibaterm-mcp: {e}")
+            process::exit(EXIT_FAILED)
+        }
+    }
+    // A read-only server answers only the read tools. Set before
+    // `serve`, so no request can race the decision.
+    let env_ro = env::var(READ_ONLY_ENV).ok()
+    if read_only_requested(&args, env_ro.as_deref()) {
+        ctx.set_read_only(true)
+    }
+    let mut input = BufReader::new(io::stdin())
+    let mut out = io::stdout().lock()
+    let mut err = io::stderr().lock()
+    let code = serve(&mut input, &mut out, &mut err, &ctx)
+    if out.flush().is_err() {
+        process::exit(EXIT_FAILED)
+    }
+    process::exit(code)
+}

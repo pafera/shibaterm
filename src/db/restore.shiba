@@ -1,0 +1,430 @@
+//! Re-insertion of rows held in the undo trash — the counterpart to
+//! `delete_session`/`delete_project`, putting captured rows back byte-for-byte
+//! with PKs intact, since open tabs and transcript filenames key off the
+//! session id.
+use pkg::base::types::{Project, Session, SupportingTerminal}
+use pkg::db::schema::query_all
+use pkg::db::schema::{Database, chrono_rfc3339}
+use pkg::db::sessions::{SESSION_COLUMNS, session_values}
+
+fn tv(v: &str) -> sqlite::Value {
+    sqlite::Value::Text(v.to_string())
+}
+
+fn iv(v: i64) -> sqlite::Value {
+    sqlite::Value::Integer(v)
+}
+
+fn nv(v: &Option<String>) -> sqlite::Value {
+    match v {
+        Some(s) => sqlite::Value::Text(s.clone())
+        None => sqlite::Value::Null
+    }
+}
+
+/// One `session_model_usage` row: (session_id, model, input, output, cached,
+/// cache_write, cache_write_1h).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionModelUsageRow {
+    pub session_id: i64
+    pub model: String
+    pub input: i64
+    pub output: i64
+    pub cached: i64
+    pub cache_write: i64
+    pub cache_write_1h: i64
+}
+
+/// One `session_events` row: (id, session_id, kind, detail, at).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionEventRow {
+    pub id: i64
+    pub session_id: i64
+    pub kind: String
+    pub detail: Option<String>
+    pub at: String
+}
+
+/// One `session_usage_samples` row: (session_id, bucket_start, model,
+/// tokens, input, output, cached, cache_write, cache_write_1h).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsageSampleRow {
+    pub session_id: i64
+    pub bucket_start: i64
+    pub model: String
+    pub tokens: i64
+    pub input: i64
+    pub output: i64
+    pub cached: i64
+    pub cache_write: i64
+    pub cache_write_1h: i64
+}
+
+/// One `response_usage` row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResponseRow {
+    pub message_id: String
+    pub session_id: i64
+    pub ts: Option<i64>
+    pub model: Option<String>
+    pub input: i64
+    pub output: i64
+    pub cached: i64
+    pub cache_write: i64
+    pub cache_write_1h: i64
+}
+
+/// The per-session ledger rows an `ON DELETE CASCADE` takes with it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SessionLedgers {
+    pub model_usage: Vec<SessionModelUsageRow>
+    pub events: Vec<SessionEventRow>
+    pub usage_samples: Vec<UsageSampleRow>
+    pub responses: Vec<ResponseRow>
+    /// (id, title_is_user_set, reported_cost_cents): columns `Session` lacks.
+    pub extras: Vec<(i64, i64, i64)>
+}
+
+/// Everything a single undo has to put back, in FK-safe order.
+#[derive(Debug, Clone, Default)]
+pub struct RestoreSet {
+    pub projects: Vec<Project>
+    pub favorites: Vec<i64>
+    pub sessions: Vec<Session>
+    pub terminals: Vec<SupportingTerminal>
+    pub ledgers: SessionLedgers
+}
+
+impl Database {
+    /// Read the ledger rows belonging to `session_ids`, for the trash to hold
+    /// through the undo window. Called before the delete; after it there is
+    /// nothing left to read.
+    pub fn capture_session_ledgers(&self, session_ids: &[i64]) -> Result<
+        SessionLedgers,
+        sqlite::Error,
+    > {
+        let mut out = SessionLedgers::default()
+        if session_ids.is_empty() {
+            return Ok(out)
+        }
+        let conn = self.conn()?
+        for id in session_ids.iter() {
+            let mut model_usage = query_all(
+                &conn,
+                "SELECT session_id, model, input, output, cached, cache_write, cache_write_1h
+                   FROM session_model_usage WHERE session_id = ?1",
+                &[iv(*id)],
+                fn(r) {
+                    Ok(
+                        SessionModelUsageRow {
+                            session_id: r.i64(0),
+                            model: r.text_lossy(1),
+                            input: r.i64(2),
+                            output: r.i64(3),
+                            cached: r.i64(4),
+                            cache_write: r.i64(5),
+                            cache_write_1h: r.i64(6),
+                        },
+                    )
+                },
+            )?
+            out.model_usage.append(&mut model_usage)
+            let mut events = query_all(
+                &conn,
+                "SELECT id, session_id, kind, detail, at
+                   FROM session_events WHERE session_id = ?1",
+                &[iv(*id)],
+                fn(r) {
+                    Ok(
+                        SessionEventRow {
+                            id: r.i64(0),
+                            session_id: r.i64(1),
+                            kind: r.text_lossy(2),
+                            detail: if r.is_null(3) {
+                                None
+                            } else {
+                                Some(r.text_lossy(3))
+                            },
+                            at: r.text_lossy(4),
+                        },
+                    )
+                },
+            )?
+            out.events.append(&mut events)
+            let mut usage_samples = query_all(
+                &conn,
+                "SELECT session_id, bucket_start, model, tokens, input, output, cached, cache_write, cache_write_1h
+                   FROM session_usage_samples WHERE session_id = ?1",
+                &[iv(*id)],
+                fn(r) {
+                    Ok(
+                        UsageSampleRow {
+                            session_id: r.i64(0),
+                            bucket_start: r.i64(1),
+                            model: r.text_lossy(2),
+                            tokens: r.i64(3),
+                            input: r.i64(4),
+                            output: r.i64(5),
+                            cached: r.i64(6),
+                            cache_write: r.i64(7),
+                            cache_write_1h: r.i64(8),
+                        },
+                    )
+                },
+            )?
+            out.usage_samples.append(&mut usage_samples)
+            let mut responses = query_all(
+                &conn,
+                "SELECT message_id, session_id, ts, model,
+                        input, output, cached, cache_write, cache_write_1h
+                   FROM response_usage WHERE session_id = ?1",
+                &[iv(*id)],
+                fn(r) {
+                    Ok(
+                        ResponseRow {
+                            message_id: r.text_lossy(0),
+                            session_id: r.i64(1),
+                            ts: if r.is_null(2) {
+                                None
+                            } else {
+                                Some(r.i64(2))
+                            },
+                            model: if r.is_null(3) {
+                                None
+                            } else {
+                                Some(r.text_lossy(3))
+                            },
+                            input: r.i64(4),
+                            output: r.i64(5),
+                            cached: r.i64(6),
+                            cache_write: r.i64(7),
+                            cache_write_1h: r.i64(8),
+                        },
+                    )
+                },
+            )?
+            out.responses.append(&mut responses)
+            let extras: Result<Vec<(i64, i64, i64)>, sqlite::Error> = conn.query_map_rows(
+                "SELECT id, title_is_user_set, reported_cost_cents FROM sessions WHERE id = ?1",
+                &[iv(*id)],
+                fn(r) { Ok((r.i64(0), r.i64(1), r.i64(2))) },
+            ).into_iter().collect()
+            out.extras.append(&mut extras?)
+        }
+        self.pool.put(conn)
+        Ok(out)
+    }
+    /// Re-insert a trashed delete inside one transaction. `INSERT OR IGNORE`
+    /// throughout: an undo racing a rediscovery scan must not fail the whole
+    /// restore over a row that's already back.
+    pub fn restore_deleted(&self, set: &RestoreSet) -> Result<(), sqlite::Error> {
+        let projects = set.projects.clone()
+        let favorites = set.favorites.clone()
+        let sessions = set.sessions.clone()
+        let terminals = set.terminals.clone()
+        let ledgers = set.ledgers.clone()
+        self.with_tx(
+            fn(tx) -> Result<(), sqlite::Error> {
+                for p in projects.iter() {
+                    let transcripts = match p.transcripts_enabled {
+                        Some(v) => iv(
+                            if v {
+                                1
+                            } else {
+                                0
+                            },
+                        )
+                        None => sqlite::Value::Null
+                    }
+                    let notifications = match &p.notifications_mode {
+                        Some(m) => tv(m.as_str())
+                        None => sqlite::Value::Null
+                    }
+                    tx.execute(
+                        "INSERT OR IGNORE INTO projects
+                            (id, name, path, bg_color, terminal_theme, discovered, auto_accept,
+                             transcripts_enabled, notifications_mode, created_at, updated_at, workspace, archived)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
+                             COALESCE(?10, datetime('now')), COALESCE(?11, datetime('now')),
+                             ?12, ?13)",
+                        &[
+                            iv(p.id),
+                            tv(&p.name),
+                            tv(&p.path),
+                            nv(&p.bg_color),
+                            nv(&p.terminal_theme),
+                            iv(
+                                if p.discovered {
+                                    1
+                                } else {
+                                    0
+                                },
+                            ),
+                            iv(
+                                if p.auto_accept {
+                                    1
+                                } else {
+                                    0
+                                },
+                            ),
+                            transcripts,
+                            notifications,
+                            nv(&p.created_at),
+                            nv(&p.updated_at),
+                            nv(&p.workspace),
+                            iv(
+                                if p.archived {
+                                    1
+                                } else {
+                                    0
+                                },
+                            ),
+                        ],
+                    )?
+                }
+                for project_id in favorites.iter() {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO project_favorites (project_id) VALUES (?1)",
+                        &[iv(*project_id)],
+                    )?
+                }
+                // Column list and values both derived from `SESSION_COLUMNS`,
+                // so a column added to the table is restored without a
+                // second edit here.
+                let placeholders = {
+                    let mut parts: Vec<String> = Vec::new()
+                    let mut i = 1usize
+                    for _segment in SESSION_COLUMNS.split(',') {
+                        parts.push(format("?{i}"))
+                        i += 1
+                    }
+                    parts.join(", ")
+                }
+                let insert_session = format(
+                    "INSERT OR IGNORE INTO sessions ({SESSION_COLUMNS}) VALUES ({placeholders})",
+                )
+                for s in sessions.iter() {
+                    // A fork can precede its parent; link once every row exists.
+                    let mut unlinked = s.clone()
+                    unlinked.parent_session_id = None
+                    tx.execute(&insert_session, &session_values(&unlinked))?
+                    // Undo must lift delete_session's blocklist entry, or the
+                    // restored row is shadowed by its own tombstone.
+                    if let Some(eid) = &s.external_id {
+                        tx.execute(
+                            "DELETE FROM deleted_external_ids WHERE external_id = ?1",
+                            &[tv(eid)],
+                        )?
+                    }
+                }
+                for s in sessions.iter() {
+                    if let Some(parent) = s.parent_session_id {
+                        tx.execute(
+                            "UPDATE sessions SET parent_session_id = ?1 WHERE id = ?2
+                                AND EXISTS (SELECT 1 FROM sessions WHERE id = ?1)",
+                            &[iv(parent), iv(s.id)],
+                        )?
+                    }
+                }
+                // Ledgers after the sessions they hang off, or the FK refuses them.
+                for row in ledgers.model_usage.iter() {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO session_model_usage
+                            (session_id, model, input, output, cached, cache_write, cache_write_1h)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                        &[
+                            iv(row.session_id),
+                            tv(&row.model),
+                            iv(row.input),
+                            iv(row.output),
+                            iv(row.cached),
+                            iv(row.cache_write),
+                            iv(row.cache_write_1h),
+                        ],
+                    )?
+                }
+                for row in ledgers.events.iter() {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO session_events (id, session_id, kind, detail, at)
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                        &[
+                            iv(row.id),
+                            iv(row.session_id),
+                            tv(&row.kind),
+                            nv(&row.detail),
+                            tv(&row.at),
+                        ],
+                    )?
+                }
+                for row in ledgers.usage_samples.iter() {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO session_usage_samples
+                            (session_id, bucket_start, model, tokens, input, output, cached, cache_write, cache_write_1h)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                        &[
+                            iv(row.session_id),
+                            iv(row.bucket_start),
+                            tv(&row.model),
+                            iv(row.tokens),
+                            iv(row.input),
+                            iv(row.output),
+                            iv(row.cached),
+                            iv(row.cache_write),
+                            iv(row.cache_write_1h),
+                        ],
+                    )?
+                }
+                for r in ledgers.responses.iter() {
+                    let ts = match r.ts {
+                        Some(v) => iv(v)
+                        None => sqlite::Value::Null
+                    }
+                    tx.execute(
+                        "INSERT OR IGNORE INTO response_usage
+                            (message_id, session_id, ts, model,
+                             input, output, cached, cache_write, cache_write_1h)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                        &[
+                            tv(&r.message_id),
+                            iv(r.session_id),
+                            ts,
+                            nv(&r.model),
+                            iv(r.input),
+                            iv(r.output),
+                            iv(r.cached),
+                            iv(r.cache_write),
+                            iv(r.cache_write_1h),
+                        ],
+                    )?
+                }
+                for (id, user_title, cents) in ledgers.extras.iter() {
+                    tx.execute(
+                        "UPDATE sessions SET title_is_user_set = ?2, reported_cost_cents = ?3 WHERE id = ?1",
+                        &[iv(*id), iv(*user_title), iv(*cents)],
+                    )?
+                }
+                for t in terminals.iter() {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO supporting_terminals
+                            (id, session_id, tmux_window, label, created_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                        &[
+                            iv(t.id),
+                            iv(t.session_id),
+                            tv(&t.pty_key),
+                            tv(&t.label),
+                            tv(&chrono_rfc3339(&t.created_at)),
+                        ],
+                    )?
+                }
+                Ok(())
+            },
+        )?
+        // supporting_terminals rows changed; same reason delete_session bumps it.
+        self.bump_supporting_terminals_generation()
+        // `usage_daily` is derived from the samples, and a restore writes
+        // samples directly, so the rollup has to be rebuilt.
+        self.rebuild_usage_daily()?
+        Ok(())
+    }
+}

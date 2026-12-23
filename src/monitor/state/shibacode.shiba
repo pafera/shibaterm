@@ -1,0 +1,323 @@
+//! shibacode session-document parser + `StateSource`.
+//!
+//! Modeled after `PiSource`, with one structural difference: shibacode
+//! writes a snapshot document and appends each later turn to a sibling
+//! `.journal`, so a poll reads both (`discovery::shibacode::load_session`)
+//! and only the turns past the last-seen count are new.
+//!
+//! Session location and loading delegate to `discovery::shibacode` and
+//! `monitor::conversation`, so the watcher and importer cannot disagree.
+use std::fs
+use std::json
+use std::path::PathBuf
+use std::time::{SystemTime, UNIX_EPOCH}
+
+use pkg::base::types::{TokenTotals, Tool}
+use pkg::discovery::shibacode::{load_session, resume_path}
+use pkg::monitor::conversation::find_conversation_file
+use pkg::monitor::state::BackoffState
+use pkg::monitor::state_watcher::{open_cwd_probe_gate, CwdProbeGate, StateSource, ToolState}
+use pkg::monitor::usage::UsageSample
+
+/// Classify one shibacode turn by its `turn_end_reason`.
+///
+/// A turn only lands in `turns[]` once its round-trip loop stops, so every
+/// value here already names *some* kind of stop; only `"completed"` is a
+/// clean end-of-turn the tool is now waiting on the user for. The other
+/// reasons (`error`, `interrupted`, `max_tool_calls`) still classify as
+/// Active, so an aborted turn doesn't read as "waiting for you" in the
+/// sidebar. A turn with no `turn_end_reason` at all (pre-migration schema)
+/// yields no signal rather than a guessed one.
+pub fn classify_shibacode_turn(turn: &json::Value) -> Option<ToolState> {
+    match turn.get("turn_end_reason").and_then(fn(v) { v.as_str() }) {
+        Some("completed") => Some(ToolState::Waiting)
+        Some(_) => Some(ToolState::Active)
+        None => None
+    }
+}
+
+/// Read `key` as `i64`, tolerating the float encoding some writers use,
+/// and distinguishing an absent field (`None`) from one present at `0`.
+fn field_i64(turn: &json::Value, key: &str) -> Option<i64> {
+    turn.get(key).and_then(
+        fn(v) { v.as_i64().or_else(fn() { v.as_f64().map(fn(f) { f as i64 }) }) },
+    )
+}
+
+/// Token usage from one shibacode turn.
+///
+/// `prompt_tokens` is the combined figure (fresh + cache hit), like
+/// Codex's `total_token_usage` — fresh input is the difference. The
+/// schema names no cache-*write* figure, so that bucket stays zero.
+/// Neither `prompt_tokens` nor `completion_tokens` present means this
+/// turn reports no usage at all — `None`, never a zero-token sample, so
+/// an unmeasured turn can't be mistaken for one that measured nothing.
+pub fn shibacode_turn_usage(turn: &json::Value) -> Option<UsageSample> {
+    let prompt = field_i64(turn, "prompt_tokens")
+    let completion = field_i64(turn, "completion_tokens")
+    if prompt.is_none() && completion.is_none() {
+        return None
+    }
+    let cache_hit = field_i64(turn, "prompt_cache_hit_tokens").unwrap_or(0).max(0)
+    let prompt = prompt.unwrap_or(0).max(0)
+    let tokens = TokenTotals {
+        input: (prompt - cache_hit).max(0),
+        output: completion.unwrap_or(0).max(0),
+        cached: cache_hit,
+        cache_write_1h: 0,
+        cache_write: 0,
+    }
+    let model = turn.get("model").and_then(fn(v) { v.as_str() }).and_then(
+        fn(s) {
+            if s.is_empty() {
+                None
+            } else {
+                Some(s.to_string())
+            }
+        },
+    )
+    let sample = UsageSample {
+        tokens,
+        model,
+        subagent: TokenTotals::default(),
+        by_model: Default::default(),
+    }
+    if sample.is_empty() {
+        None
+    } else {
+        Some(sample)
+    }
+}
+
+/// The cost one shibacode turn reports for itself, in integer cents, or
+/// `None` when this turn's schema predates the field.
+///
+/// Taken as-is: `cost_cents` is already money, not a token count to run
+/// through `config::pricing`'s rate table — doing both would double it.
+pub fn shibacode_turn_cost_cents(turn: &json::Value) -> Option<i64> {
+    field_i64(turn, "cost_cents")
+}
+
+fn strip_shibacode_prefix(external_id: &str) -> Option<String> {
+    if external_id.starts_with("shibacode::") {
+        Some(external_id[11..].to_string())
+    } else {
+        None
+    }
+}
+
+pub struct ShibacodeSource {
+    cwd: String
+    /// External id (`shibacode::<uuid>` or, when discovery couldn't parse
+    /// a header, `shibacode::<path>`) stripped to what `locate` needs.
+    bound_id: Option<String>
+    path: Option<PathBuf>
+    backoff: BackoffState
+    poll_count: u32
+    last_mtime: Option<SystemTime>
+    /// Turns already folded into state/usage/cost. `None` until the file
+    /// has been read once — that seed read establishes the baseline and
+    /// emits nothing, the same "first poll seeks to EOF" rule the
+    /// tail-based sources follow, so a session already underway when this
+    /// source attaches doesn't retroactively bank its history.
+    turns_seen: Option<usize>
+    pending_usage: Option<UsageSample>
+    pending_cost_cents: Option<i64>
+    /// Whether `locate`'s cwd fallback may answer. See `CwdProbeGate`.
+    cwd_probe: CwdProbeGate
+    /// When this session was first seen; a file last written more than
+    /// `MTIME_SLACK` before it belongs to an earlier conversation.
+    not_before: Option<SystemTime>
+}
+
+impl ShibacodeSource {
+    pub fn new(cwd: String, external_id: Option<String>) -> Self {
+        ShibacodeSource {
+            cwd,
+            bound_id: external_id.and_then(fn(id) { strip_shibacode_prefix(&id) }),
+            path: None,
+            backoff: BackoffState::new(),
+            poll_count: 0,
+            last_mtime: None,
+            turns_seen: None,
+            pending_usage: None,
+            pending_cost_cents: None,
+            cwd_probe: open_cwd_probe_gate(),
+            not_before: None,
+        }
+    }
+    pub fn new_with_path(cwd: String, path: PathBuf) -> Self {
+        let mut s = ShibacodeSource::new(cwd, None)
+        s.path = Some(path)
+        s
+    }
+    /// Find the shibacode session file bound to `bound_id`, or the newest
+    /// one for `cwd`.
+    fn locate(&self) -> Option<PathBuf> {
+        if let Some(id) = &self.bound_id {
+            // `discovery::shibacode::scan` falls back to a path-keyed id
+            // when a session's header failed to parse; everything else is
+            // a session uuid resolved through the `.json.meta` sidecar scan.
+            if id.contains('/') {
+                let p = PathBuf::from(id)
+                if p.is_file() {
+                    return Some(p)
+                }
+                return None
+            }
+            return resume_path(id)
+        }
+        find_conversation_file(&Tool::ShibaCode, &self.cwd, self.not_before)
+    }
+    fn cwd_probe_allowed(&self) -> bool {
+        self.cwd_probe.load()
+    }
+    /// Forget the tracked position so the next poll reseeds from scratch —
+    /// called when `path` changes to a different file.
+    fn rearm(&mut self) {
+        self.last_mtime = None
+        self.turns_seen = None
+    }
+}
+
+impl StateSource for ShibacodeSource {
+    fn set_cwd_probe_gate(&mut self, gate: CwdProbeGate) {
+        self.cwd_probe = gate
+    }
+    fn set_external_id(&mut self, external_id: &str) {
+        let Some(id) = strip_shibacode_prefix(external_id) else {
+            return
+        }
+        if self.bound_id.as_deref() == Some(id.as_str()) {
+            return
+        }
+        self.bound_id = Some(id)
+        self.path = None
+        self.rearm()
+        self.backoff.reset()
+    }
+    fn set_session_start(&mut self, first_seen: Option<SystemTime>) {
+        if self.not_before == first_seen {
+            return
+        }
+        self.not_before = first_seen
+        // Same reasoning as `CodexSource::set_session_start`: re-resolve an
+        // unbound path under the new cutoff, never a bound one.
+        if self.bound_id.is_none() {
+            self.path = None
+            self.rearm()
+            self.backoff.reset()
+        }
+    }
+    fn diagnosis(&self) -> &'static str {
+        if self.path.is_some() {
+            "following its session document"
+        } else if self.bound_id.is_some() {
+            "the session document this row names is not on disk yet"
+        } else if !self.cwd_probe_allowed() {
+            "cwd probe paused: another live session shares this directory"
+        } else {
+            "waiting for its session document to appear"
+        }
+    }
+    fn try_find(&mut self) -> bool {
+        if self.path.is_some() {
+            return true
+        }
+        if !self.backoff.should_attempt() {
+            return false
+        }
+        if self.bound_id.is_none() && !self.cwd_probe_allowed() {
+            // Nothing was attempted, so no `record_miss`. See `CwdProbeGate`.
+            return false
+        }
+        if let Some(p) = self.locate() {
+            self.path = Some(p)
+            self.backoff.reset()
+            return true
+        }
+        self.backoff.record_miss()
+        false
+    }
+    fn poll_state(&mut self) -> Option<ToolState> {
+        self.poll_count = self.poll_count.wrapping_add(1)
+        if self.poll_count % 30 == 0 && self.bound_id.is_none() && self.cwd_probe_allowed() {
+            if let Some(p) = self.locate() {
+                let changed = match &self.path {
+                    Some(cur) => cur != &p
+                    None => true
+                }
+                if changed {
+                    self.path = Some(p)
+                    self.rearm()
+                }
+            }
+        }
+        let path = self.path.clone()?
+        let mtime_of = fn(p: &PathBuf) -> Option<SystemTime> {
+            match fs::metadata(p) {
+                Ok(m) => Some(m.modified())
+                Err(_) => None
+            }
+        }
+        let doc_mtime = mtime_of(&path)?
+        let journal_path = path.with_extension("journal")
+        let journal_mtime = mtime_of(&journal_path).unwrap_or(UNIX_EPOCH)
+        let mtime = if doc_mtime >= journal_mtime {
+            doc_mtime
+        } else {
+            journal_mtime
+        }
+        if self.turns_seen.is_some() && self.last_mtime == Some(mtime) {
+            return None
+        }
+        // The tool rewrites this file on every turn, so a read racing that
+        // write can land mid-write. `last_mtime`/`turns_seen` only advance
+        // on a successful parse — a torn read is retried whole on the next
+        // poll rather than wedging the source on a bad baseline forever.
+        let turns = load_session(&path)?.turns
+        let Some(seen) = self.turns_seen else {
+            self.turns_seen = Some(turns.len())
+            self.last_mtime = Some(mtime)
+            return None
+        }
+        // A shorter array than last time is a rewritten/reset document,
+        // not turns disappearing one at a time; replay from the start
+        // rather than slicing with an out-of-bounds beginning.
+        let start = if seen <= turns.len() {
+            seen
+        } else {
+            0
+        }
+        let mut last_state: Option<ToolState> = None
+        for i in start..turns.len() {
+            let turn = &turns[i]
+            if let Some(s) = classify_shibacode_turn(turn) {
+                last_state = Some(s)
+            }
+            if let Some(sample) = shibacode_turn_usage(turn) {
+                if self.pending_usage.is_none() {
+                    self.pending_usage = Some(UsageSample::default())
+                }
+                if let Some(u) = &mut self.pending_usage {
+                    u.merge(sample)
+                }
+            }
+            if let Some(cents) = shibacode_turn_cost_cents(turn) {
+                match self.pending_cost_cents {
+                    Some(cur) => self.pending_cost_cents = Some(cur.saturating_add(cents))
+                    None => self.pending_cost_cents = Some(cents)
+                }
+            }
+        }
+        self.turns_seen = Some(turns.len())
+        self.last_mtime = Some(mtime)
+        last_state
+    }
+    fn take_usage(&mut self) -> Option<UsageSample> {
+        self.pending_usage.take()
+    }
+    fn take_reported_cost_cents(&mut self) -> Option<i64> {
+        self.pending_cost_cents.take()
+    }
+}

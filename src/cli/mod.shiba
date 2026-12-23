@@ -1,0 +1,840 @@
+//! `shibaterm` — the read-only companion CLI.
+//!
+//! Every operation already existed as a function the desktop app calls:
+//! `ls` is `list_recent_session_labels` + `get_sessions_by_ids`; `resume`
+//! is `resume::resume_command_for`; `cost` is `digest_rollup` priced by
+//! `PricingConfig::estimate`; `transcript` is `TranscriptStore::read`.
+//!
+//! `open_existing` refuses to migrate or create, so a CLI built from a
+//! newer checkout can't rewrite the schema under a running app.
+//!
+//! `resume` prints the command instead of running it.
+//!
+//! stdout is data, stderr is commentary: tables, JSON, and transcripts go
+//! to stdout with nothing else mixed in; notices go to stderr.
+use std::collections::Map
+use std::fs
+use std::io
+use std::io::{Write}
+use std::path::{Path, PathBuf}
+use std::time::{DateTime, Duration, SystemTime}
+
+use pkg::base::paths::{data_root, database_path, ensure_private_dir, harden_file, log_dir, transcripts_dir}
+use pkg::base::types::Project
+use pkg::base::version::VERSION
+use pkg::cli::args
+use pkg::cli::args::{Command, DiagArgs, LsArgs, SearchArgs}
+use pkg::cli::diag
+use pkg::cli::hook
+use pkg::cli::render
+use pkg::cli::render::{CostRow, LsRow, SearchRow}
+use pkg::cli::roundtrip
+use pkg::config::loader::{Config, Osc52ClipboardPolicy}
+use pkg::db::schema::{Database, query_all}
+use pkg::db::sessions::SessionLabelFilters
+use pkg::monitor::ansi::strip_ansi
+use pkg::monitor::conversation_index::{ConversationIndex, FILE_NAME}
+use pkg::monitor::transcript::{Matcher, TranscriptStore, tail_at_line_boundary}
+use pkg::redact::redact::{compile_user_patterns, redact_with_report}
+use pkg::registry::claude_hooks::{HookStatus, SESSION_ENV, hook_command, read_settings, settings_path, status}
+use pkg::registry::resume::resume_command_for
+use pkg::registry::tool_registry::describe_spec
+
+/// Exit codes. `2` for a usage error, matching the convention most shells'
+/// builtins follow.
+pub const EXIT_OK: i32 = 0
+
+pub const EXIT_FAILED: i32 = 1
+
+pub const EXIT_USAGE: i32 = 2
+
+/// Entry point. `args` excludes the program name. Assumes stdout is not a
+/// real terminal, so `transcript`'s TTY-only control-byte pass never fires.
+pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    run_for_terminal(args, out, err, false)
+}
+
+/// [`run`], but told whether `out` is connected to a real terminal.
+pub fn run_for_terminal(
+    args: &[String],
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    stdout_is_tty: bool,
+) -> i32 {
+    let command = match args::parse(args) {
+        Ok(c) => c
+        Err(message) => {
+            let _ = err.write_all(format("shibaterm: {message}\n").as_bytes())
+            return EXIT_USAGE
+        }
+    }
+    match execute(command, out, err, stdout_is_tty) {
+        Ok(code) => code
+        Err(message) => {
+            let message = render::sanitise_line(&message)
+            let _ = err.write_all(format("shibaterm: {message}\n").as_bytes())
+            EXIT_FAILED
+        }
+    }
+}
+
+fn execute(
+    command: Command,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    stdout_is_tty: bool,
+) -> Result<i32, String> {
+    match command {
+        Command::Help => {
+            let _ = out.write_all(args::USAGE.as_bytes())
+            Ok(EXIT_OK)
+        }
+        Command::Hook => {
+            let env = std::env::var(SESSION_ENV).ok()
+            if let Some(text) = hook::drain_stdin(&mut io::stdin().lock()) {
+                hook::run(&text, env.as_deref(), open_hook_db)
+            }
+            Ok(EXIT_OK)
+        }
+        Command::Version => {
+            let _ = out.write_all(format("shibaterm {VERSION}\n").as_bytes())
+            Ok(EXIT_OK)
+        }
+        Command::Ls(a) => {
+            let db = open()?
+            let rows = ls_rows(&db, &a, now_utc())?
+            if rows.is_empty() && !a.quiet {
+                let _ = err.write_all(b"no sessions matched\n")
+            }
+            if a.json {
+                let _ = out.write_all(
+                    format(
+                        "{}\n",
+                        to_json_envelope(&render::JsonEnvelope::new(rows.clone()))?,
+                    ).as_bytes(),
+                )
+            } else if !rows.is_empty() {
+                let _ = out.write_all(render::ls_table(&rows).as_bytes())
+            }
+            Ok(
+                if a.quiet && rows.is_empty() {
+                    EXIT_FAILED
+                } else {
+                    EXIT_OK
+                },
+            )
+        }
+        Command::Resume { session_id, auto_accept } => {
+            let db = open()?
+            let override_: Option<bool> = if auto_accept {
+                Some(true)
+            } else {
+                None
+            }
+            let line = resume_command_for(&db, session_id, override_).map_err(
+                fn(e) { describe(session_id, e) },
+            )?
+            let _ = out.write_all(format("{line}\n").as_bytes())
+            Ok(EXIT_OK)
+        }
+        Command::Transcript { session_id, tail, raw } => {
+            // Installs the user's redaction patterns.
+            let _ = Config::load()
+            transcript_cmd(session_id, tail, raw, stdout_is_tty, out, err)
+        }
+        Command::Search(a) => {
+            let _ = Config::load()
+            let db = open()?
+            let rows = search_rows(&db, &a, now_utc())?
+            if a.json {
+                let _ = out.write_all(
+                    format(
+                        "{}\n",
+                        to_json_envelope(&render::JsonEnvelope::new(rows.clone()))?,
+                    ).as_bytes(),
+                )
+            } else if rows.is_empty() {
+                let _ = err.write_all(
+                    format("no session transcript contains {}\n", debug_str(&a.query)).as_bytes(),
+                )
+            } else {
+                let _ = out.write_all(render::search_results(&rows).as_bytes())
+            }
+            Ok(EXIT_OK)
+        }
+        Command::Touched { path } => touched(&path, out, err)
+        Command::Cost { since, json } => {
+            let db = open()?
+            let (rows, window) = cost_rows(&db, since, now_utc())?
+            if json {
+                let env = render::JsonEnvelope::since(
+                    rows.clone(),
+                    pkg::db::schema::chrono_rfc3339(&window),
+                )
+                let _ = out.write_all(format("{}\n", to_json_envelope(&env)?).as_bytes())
+            } else {
+                let _ = err.write_all(
+                    format("since {} UTC\n", window.format("%Y-%m-%d %H:%M")).as_bytes(),
+                )
+                let _ = out.write_all(render::cost_table(&rows).as_bytes())
+            }
+            Ok(EXIT_OK)
+        }
+        Command::Doctor { perms, json: json_flag } => doctor(perms, json_flag, out, err)
+        Command::Diag(a) => diag_command(&a, out, err)
+    }
+}
+
+fn touched(path: &str, out: &mut dyn Write, err: &mut dyn Write) -> Result<i32, String> {
+    let db = open()?
+    let file = transcripts_dir().map_err(fn(e) { format("{e}") })?.join(FILE_NAME)
+    if !file.exists() {
+        return Err("no conversation index yet; open the app once to build it".to_string())
+    }
+    let index = ConversationIndex::open(&file).map_err(fn(e) { e.message.clone() })?
+    let ids = index.session_ids_touching(path, 50).map_err(fn(e) { e.message.clone() })?
+    if ids.is_empty() {
+        let _ = err.write_all(b"no sessions matched\n")
+    }
+    let labels = db.session_labels_for(&ids).map_err(fn(e) { e.message.clone() })?
+    for id in ids.iter() {
+        for l in labels.iter() {
+            if l.id == *id {
+                let line = format(
+                    "{}  {}  {}  {}  {}",
+                    l.id,
+                    l.started_at.format("%Y-%m-%d"),
+                    l.tool,
+                    l.project_name,
+                    l.title.clone().unwrap_or_default(),
+                )
+                let _ = out.write_all(format("{}\n", render::sanitise_line(&line)).as_bytes())
+            }
+        }
+    }
+    Ok(EXIT_OK)
+}
+
+/// `shibaterm diag` — the PTY output-path health of the app's live sessions.
+fn diag_command(a: &DiagArgs, out: &mut dyn Write, err: &mut dyn Write) -> Result<i32, String> {
+    let path = diag::snapshot_path().map_err(fn(e) { format("{e}") })?
+    let text = match fs::read_to_string(&path) {
+        Ok(t) => t
+        Err(e) => {
+            if e.kind() == io::ErrorKind::NotFound {
+                let _ = err.write_all(
+                    format(
+                        "shibaterm: no PTY health snapshot at {} — is the app running?\n",
+                        path.display(),
+                    ).as_bytes(),
+                )
+                return Ok(EXIT_FAILED)
+            }
+            return Err(format("could not read {}: {e}", path.display()))
+        }
+    }
+    let snapshot: diag::PtyHealthSnapshot = std::json::from_str(&text).map_err(
+        fn(e) { format("could not parse {}: {e}", path.display()) },
+    )?
+    if a.json {
+        let _ = out.write_all(format("{}\n", to_json_string(&snapshot)).as_bytes())
+    } else {
+        let _ = out.write_all(diag::render_report(&snapshot, a.frozen_after).as_bytes())
+    }
+    Ok(EXIT_OK)
+}
+
+fn open() -> Result<Database, String> {
+    let path = database_path().map_err(fn(e) { format("{e}") })?
+    Database::open_existing(path.as_path()).map_err(fn(e) { e.message.clone() })
+}
+
+fn open_hook_db() -> Result<Database, String> {
+    open()
+}
+
+fn now_utc() -> DateTime {
+    DateTime::from_system_time_utc(SystemTime::now())
+}
+
+/// `std::time::Duration` → a `DateTime` offset, saturating: a duration past
+/// what a `DateTime` can hold clamps to "everything" instead of failing.
+/// Registration: `args::parse_duration` already caps `--since` at 200 years, so
+/// this cap is reachable only by direct callers.
+pub fn chrono_duration(d: Duration) -> Duration {
+    // chrono::Duration::MAX's whole seconds: i64::MAX milliseconds.
+    let cap = Duration::from_secs(9_223_372_036_854_775)
+    if d > cap {
+        cap
+    } else {
+        d
+    }
+}
+
+fn minus_secs(now: &DateTime, d: Duration) -> DateTime {
+    let secs = chrono_duration(d).as_secs().min(i64::MAX as u64) as i64
+    let start = now.unix_seconds().saturating_sub(secs)
+    DateTime::from_unix(start, now.nanosecond())
+}
+
+fn to_json_string<T>(value: &T) -> String where T: std::json::Serialize {
+    std::json::to_string_pretty(value)
+}
+
+fn to_json_envelope<T>(value: &T) -> Result<String, String> where T: std::json::Serialize {
+    Ok(std::json::to_string_pretty(value))
+}
+
+/// The result of one `doctor` run, split by what it answers.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct DoctorReport {
+    /// Everything that loosens a shipped default.
+    pub posture: Vec<String>
+    /// Whether the install is healthy.
+    pub health: Vec<String>
+    /// File modes, and what `--perms` did about them.
+    pub permissions: Vec<String>
+}
+
+/// `shibaterm doctor` — security posture, install health, and (with
+/// `--perms`) file modes. A run without `--perms` never touches the
+/// filesystem.
+fn doctor(perms: bool, json_flag: bool, out: &mut dyn Write, err: &mut dyn Write) -> Result<
+    i32,
+    String,
+> {
+    let config = match Config::load() {
+        Ok(c) => c
+        Err(e) => {
+            let _ = err.write_all(
+                format("shibaterm: could not read config ({e}); reporting defaults\n").as_bytes(),
+            )
+            Config::default()
+        }
+    }
+    let db = open().ok()
+    let mut report = build_doctor_report(&config, db.as_ref(), perms)
+    let mut backup_ok = true
+    if let Some(db_ref) = &db {
+        let rt = roundtrip::check(db_ref, &config)
+        backup_ok = rt.ok
+        for line in rt.lines.iter() {
+            report.health.push(line.clone())
+        }
+    }
+    if json_flag {
+        let _ = out.write_all(format("{}\n", to_json_string(&report)).as_bytes())
+    } else {
+        let _ = out.write_all(b"Security posture (what loosens the defaults):\n")
+        for line in report.posture.iter() {
+            let _ = out.write_all(format("  {line}\n").as_bytes())
+        }
+        let _ = out.write_all(b"\nHealth:\n")
+        for line in report.health.iter() {
+            let _ = out.write_all(format("  {line}\n").as_bytes())
+        }
+        let _ = out.write_all(b"\nFile modes:\n")
+        for line in report.permissions.iter() {
+            let _ = out.write_all(format("  {line}\n").as_bytes())
+        }
+    }
+    Ok(
+        if backup_ok {
+            EXIT_OK
+        } else {
+            EXIT_FAILED
+        },
+    )
+}
+
+/// Build the report from a config and an optional database.
+pub fn build_doctor_report(
+    config: &Config,
+    db: Option<&Database>,
+    fix_perms: bool,
+) -> DoctorReport {
+    let mut report = DoctorReport {
+        posture: Vec::new(),
+        health: Vec::new(),
+        permissions: Vec::new(),
+    }
+    let tp = &config.terminal_permissions
+    let osc52 = match tp.osc52_clipboard {
+        Osc52ClipboardPolicy::Off => "off (dropped)"
+        Osc52ClipboardPolicy::Ask => "ask (default)"
+        Osc52ClipboardPolicy::Allow => "allow (no confirmation)"
+    }
+    report.posture.push(format("OSC 52 clipboard writes: {osc52}"))
+    let links = if tp.osc8_links_enabled {
+        "enabled"
+    } else {
+        "disabled"
+    }
+    report.posture.push(format("terminal link clicks: {links}"))
+    if tp.allow_file_links {
+        report.posture.push("file:// links: opened on click".to_string())
+    }
+    for spec in config.ai_tools.iter() {
+        report.posture.push(format("declared launch command: {}", describe_spec(spec)))
+    }
+    for host in config.remote_hosts.iter() {
+        report.posture.push(format("remote host “{}” ({})", host.nickname, host.host))
+    }
+    let (_, problems) = compile_user_patterns(config.redaction_patterns())
+    for problem in problems {
+        report.health.push(problem)
+    }
+    match db {
+        Some(db_ref) => {
+            match db_ref.list_projects() {
+                Ok(projects) => {
+                    for p in projects.iter() {
+                        if p.auto_accept {
+                            report.posture.push(
+                                format("auto-accept armed: {} ({})", p.name, p.path),
+                            )
+                        }
+                    }
+                    report.health.push(format("database: opened, {} project(s)", projects.len()))
+                }
+                Err(e) => report.health.push(format("database: read failed ({e})"))
+            }
+            report.health.push(format("database integrity: {}", quick_check(db_ref)))
+            let recent = recent_model_names(db_ref, 30)
+            let mut stale: Vec<String> = Vec::new()
+            for m in recent.iter() {
+                if config.pricing.resolved_generation_is_stale(m) {
+                    stale.push(m.clone())
+                }
+            }
+            if stale.is_empty() {
+                report.health.push("price table: no stale recent model".to_string())
+            } else {
+                for m in stale.iter() {
+                    report.health.push(
+                        format("price table stale for {m} (resolved to an older row)"),
+                    )
+                }
+            }
+            let warnings = config.pricing.unpriced_recent_model_warnings(&recent)
+            for w in warnings.iter() {
+                report.health.push(w.clone())
+            }
+        }
+        None => {
+            report.health.push("database: not found — start the app once to create it".to_string())
+        }
+    }
+    if let Some(path) = settings_path() {
+        match read_settings(path.as_path()) {
+            Ok(settings) => {
+                let status = status(&settings, &hook_command("shibaterm-cli"))
+                let label = match status {
+                    HookStatus::Installed => "installed"
+                    HookStatus::Outdated => "outdated"
+                    HookStatus::NotInstalled => "not installed"
+                }
+                report.health.push(format("claude hooks: {label}"))
+            }
+            Err(e) => report.health.push(format("claude hooks: unreadable ({e})"))
+        }
+    }
+    // Modes last: the only part that can change anything, and only with
+    // `--perms`.
+    if let Ok(root) = data_root() {
+        inspect_mode("data dir", &root, true, fix_perms, &mut report.permissions)
+    }
+    if let Ok(dir) = transcripts_dir() {
+        inspect_mode("transcripts", &dir, true, fix_perms, &mut report.permissions)
+    }
+    if let Ok(dir) = log_dir() {
+        inspect_mode("logs", &dir, true, fix_perms, &mut report.permissions)
+    }
+    if let Some(path) = settings_path() {
+        inspect_mode("claude settings.json", &path, false, fix_perms, &mut report.permissions)
+    }
+    report
+}
+
+/// Report — and with `fix`, repair — one path's owner-only mode.
+pub fn inspect_mode(label: &str, path: Path, is_dir: bool, fix: bool, lines: &mut Vec<String>) {
+    let meta = match fs::metadata(path) {
+        Ok(m) => m
+        Err(e) => {
+            if e.kind() == io::ErrorKind::NotFound {
+                lines.push(format("{label}: absent ({})", path.display()))
+            } else {
+                lines.push(format("{label}: unreadable ({e})"))
+            }
+            return
+        }
+    }
+    let before = meta.permissions().mode() & 0o777
+    let want: u32 = if is_dir {
+        0o700
+    } else {
+        0o600
+    }
+    if before == want {
+        lines.push(format("{label}: {before:03o} (ok)"))
+    } else if fix {
+        let result = if is_dir {
+            ensure_private_dir(path)
+        } else {
+            harden_file(path)
+        }
+        match result {
+            Ok(()) => lines.push(format("{label}: {before:03o} → {want:03o} (fixed)"))
+            Err(e) => lines.push(format("{label}: {before:03o} → repair failed ({e})"))
+        }
+    } else {
+        lines.push(
+            format("{label}: {before:03o} (should be {want:03o}; run `shibaterm doctor --perms`)"),
+        )
+    }
+}
+
+/// `PRAGMA quick_check`, as one line.
+fn quick_check(db: &Database) -> String {
+    let conn = match db.conn() {
+        Ok(c) => c
+        Err(e) => return format("check failed ({e})")
+    }
+    let rows = query_all(&conn, "PRAGMA quick_check(3)", &[], fn(r) { r.text(0) })
+    db.pool.put(conn)
+    match rows {
+        Ok(found) => found.join("; ")
+        Err(e) => format("check failed ({e})")
+    }
+}
+
+/// Distinct models seen in recorded usage over the last `days`.
+fn recent_model_names(db: &Database, days: i64) -> Vec<String> {
+    let now = now_utc()
+    let since = minus_days(&now, days)
+    let mut seen: Vec<String> = Vec::new()
+    if let Ok(rollups) = db.digest_rollup(&since, &now) {
+        for rollup in rollups.iter() {
+            for bucket in rollup.by_model.iter() {
+                if let Some(name) = &bucket.model {
+                    if !seen.contains(name) {
+                        seen.push(name.clone())
+                    }
+                }
+            }
+        }
+    }
+    seen
+}
+
+fn minus_days(now: &DateTime, days: i64) -> DateTime {
+    let secs = days.saturating_mul(86_400)
+    DateTime::from_unix(now.unix_seconds().saturating_sub(secs), now.nanosecond())
+}
+
+/// A `get_session` miss reads as a bare "not found"; name the id and where to
+/// find a real one.
+fn describe(session_id: i64, e: pkg::base::error::ShibatermError) -> String {
+    match e {
+        pkg::base::error::ShibatermError::Database { .. } => {
+            format("no session {session_id} — try `shibaterm ls`")
+        }
+        other => format("{other}")
+    }
+}
+
+fn debug_str(s: &str) -> String {
+    let mut out = String::from("\"")
+    for c in s.chars() {
+        if c == '"' {
+            out.push_str("\\\"")
+        } else if c == '\\' {
+            out.push_str("\\\\")
+        } else if c == '\'' {
+            out.push(c)
+        } else {
+            for escaped in c.escape_debug() {
+                out.push(escaped)
+            }
+        }
+    }
+    out.push('"')
+    out
+}
+
+/// The `search` hits, newest first. Narrow candidates with `ls`'s filters,
+/// intersect with sessions that have a transcript on disk, hand the rest to
+/// `TranscriptStore::search_with`. Snippets are redacted by default.
+pub fn search_rows(db: &Database, a: &SearchArgs, now: DateTime) -> Result<Vec<SearchRow>, String> {
+    let projects = db.list_projects().map_err(fn(e) { format("{}", e.message) })?
+    let project_id: Option<i64> = match &a.project {
+        Some(needle) => Some(resolve_project(&projects, needle)?)
+        None => None
+    }
+    let mut paths: Map<i64, String> = Map::new()
+    for p in projects.iter() {
+        paths.insert(p.id, p.path.clone())
+    }
+    let matcher = Matcher::compile(&a.query, a.regex, a.case_sensitive)?
+    let mut filters = SessionLabelFilters::default()
+    filters.project_id = project_id
+    filters.tool = a.tool.clone()
+    match a.since {
+        Some(d) => filters.since = Some(minus_secs(&now, d))
+        None => filters.since = None
+    }
+    filters.tag = a.tag.clone()
+    let labels = db.list_recent_session_labels(args::SEARCH_CANDIDATE_LIMIT, &filters).map_err(
+        fn(e) { format("{}", e.message) },
+    )?
+    let dir = transcripts_dir().map_err(fn(e) { format("{e}") })?
+    let store = TranscriptStore::new(dir)
+    let with_transcripts = store.session_ids_with_transcripts()
+    let mut candidates: Vec<i64> = Vec::new()
+    let mut labels_by_id: Map<i64, usize> = Map::new()
+    for (idx, l) in labels.iter().enumerate() {
+        labels_by_id.insert(l.id, idx)
+        if with_transcripts.contains(&l.id) {
+            candidates.push(l.id)
+        }
+    }
+    let hits = store.search_with(&matcher, &candidates, a.limit as usize)
+    let mut ids: Vec<i64> = Vec::new()
+    for h in hits.iter() {
+        ids.push(h.session_id)
+    }
+    let sessions = db.get_sessions_by_ids(&ids).map_err(fn(e) { format("{}", e.message) })?
+    let mut out: Vec<SearchRow> = Vec::new()
+    for hit in hits.into_iter() {
+        let Some(i) = labels_by_id.get(&hit.session_id) else {
+            continue
+        }
+        let idx = *i
+        let label = &labels[idx]
+        let session = sessions.get(&hit.session_id)
+        let label_text = match &label.title {
+            Some(t) => t.clone()
+            None => match session {
+                Some(s) => s.cwd.clone()
+                None => String::new()
+            }
+        }
+        let mut snippets = Vec::new()
+        for s in hit.snippets.iter() {
+            snippets.push(
+                pkg::monitor::transcript::TranscriptSnippet {
+                    line: s.line,
+                    text: pkg::redact::redact::redact_secrets(&s.text),
+                },
+            )
+        }
+        out.push(
+            SearchRow {
+                id: hit.session_id,
+                tool: pkg::base::types::Tool::from(label.tool.as_str()).as_str().to_string(),
+                project: label.project_name.clone(),
+                path: paths.get(&label.project_id).cloned().unwrap_or_default(),
+                label: label_text,
+                match_count: hit.match_count,
+                snippets,
+            },
+        )
+    }
+    Ok(out)
+}
+
+/// The `ls` rows, newest first.
+pub fn ls_rows(db: &Database, a: &LsArgs, now: DateTime) -> Result<Vec<LsRow>, String> {
+    let projects = db.list_projects().map_err(fn(e) { format("{}", e.message) })?
+    let project_id: Option<i64> = match &a.project {
+        Some(needle) => Some(resolve_project(&projects, needle)?)
+        None => None
+    }
+    let mut paths: Map<i64, String> = Map::new()
+    for p in projects.iter() {
+        paths.insert(p.id, p.path.clone())
+    }
+    let mut filters = SessionLabelFilters::default()
+    filters.project_id = project_id
+    filters.tool = a.tool.clone()
+    match a.since {
+        Some(d) => filters.since = Some(minus_secs(&now, d))
+        None => filters.since = None
+    }
+    filters.tag = a.tag.clone()
+    filters.failed_only = a.failed
+    filters.status = a.status.clone()
+    let labels = db.list_recent_session_labels(a.limit, &filters).map_err(
+        fn(e) { format("{}", e.message) },
+    )?
+    let mut ids: Vec<i64> = Vec::new()
+    for l in labels.iter() {
+        ids.push(l.id)
+    }
+    let sessions = db.get_sessions_by_ids(&ids).map_err(fn(e) { format("{}", e.message) })?
+    let mut out: Vec<LsRow> = Vec::new()
+    for label in labels.iter() {
+        let session = sessions.get(&label.id)
+        let last_active: DateTime = match session {
+            Some(s) => match s.ended_at {
+                Some(t) => t
+                None => label.started_at.clone()
+            }
+            None => label.started_at.clone()
+        }
+        let status = match session {
+            Some(s) => s.status.as_str().to_string()
+            None => "?".to_string()
+        }
+        let label_text = match &label.title {
+            Some(t) => t.clone()
+            None => match session {
+                Some(s) => s.cwd.clone()
+                None => String::new()
+            }
+        }
+        out.push(
+            LsRow {
+                id: label.id,
+                status,
+                tool: pkg::base::types::Tool::from(label.tool.as_str()).as_str().to_string(),
+                project: label.project_name.clone(),
+                path: paths.get(&label.project_id).cloned().unwrap_or_default(),
+                label: label_text,
+                age_secs: now.unix_seconds().saturating_sub(last_active.unix_seconds()),
+            },
+        )
+    }
+    Ok(out)
+}
+
+/// The one project whose name or path contains `needle`, case-insensitively.
+/// Ambiguous match errors listing the candidates.
+pub fn resolve_project(projects: &[Project], needle: &str) -> Result<i64, String> {
+    let needle = needle.to_lowercase()
+    let mut hits: Vec<&Project> = Vec::new()
+    for p in projects.iter() {
+        if p.name.to_lowercase().contains(&needle) || p.path.to_lowercase().contains(&needle) {
+            hits.push(p)
+        }
+    }
+    if hits.is_empty() {
+        return Err(format("no project matches {}", debug_str(&needle)))
+    }
+    if hits.len() == 1 {
+        return Ok(hits[0].id)
+    }
+    // An exact name match wins outright.
+    for p in hits.iter() {
+        if p.name.to_lowercase() == needle {
+            return Ok(p.id)
+        }
+    }
+    let names: Vec<String> = hits.iter().map(fn(p) { p.name.clone() }).collect()
+    Err(format("{} matches {} projects: {}", debug_str(&needle), hits.len(), names.join(", ")))
+}
+
+/// The `cost` rows and the window's start.
+pub fn cost_rows(db: &Database, since: Duration, now: DateTime) -> Result<
+    (Vec<CostRow>, DateTime),
+    String,
+> {
+    let start = minus_secs(&now, since)
+    // A config that won't parse isn't a reason to refuse a cost report.
+    let pricing = match Config::load() {
+        Ok(config) => config.pricing
+        Err(e) => {
+            eprintln("shibaterm: could not read config ({e}); using default prices")
+            Config::default().pricing
+        }
+    }
+    let rollups = db.digest_rollup(&start, &now).map_err(fn(e) { format("{}", e.message) })?
+    let mut rows: Vec<CostRow> = Vec::new()
+    for r in rollups.into_iter() {
+        let cost = pricing.estimate(&r.by_model)
+        rows.push(
+            CostRow {
+                project: r.name.clone(),
+                path: r.path.clone(),
+                sessions: r.sessions,
+                tokens: r.usage.total(),
+                usd: cost.usd,
+                unpriced_sessions: cost.unpriced_sessions,
+            },
+        )
+    }
+    Ok((rows, start))
+}
+
+/// Print one session's recorded output.
+fn transcript_cmd(
+    session_id: i64,
+    tail: Option<usize>,
+    raw: bool,
+    stdout_is_tty: bool,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<i32, String> {
+    let dir = TranscriptStore::default_dir().map_err(fn(e) { format("{e}") })?
+    let store = TranscriptStore::new(dir)
+    // `--raw` never redacts, so its tail can be taken from the stored text
+    // directly. The redacted path reads the *whole* transcript first.
+    let text_result = match (raw, tail) {
+        (true, Some(bytes)) => store.tail(session_id, bytes)
+        _ => store.read(session_id)
+    }
+    let text = text_result.map_err(
+        fn(e) { format("could not read transcript for session {session_id}: {e}") },
+    )?
+    let Some(text) = text else {
+        let _ = err.write_all(
+            format(
+                "shibaterm: no transcript for session {session_id} — recording may have been off, or it may have been purged\n",
+            ).as_bytes(),
+        )
+        return Ok(EXIT_FAILED)
+    }
+    let text = if raw {
+        text
+    } else {
+        redacted_tail(&text, tail, err)
+    }
+    let text = sanitize_for_terminal(text, stdout_is_tty)
+    let _ = out.write_all(text.as_bytes())
+    Ok(EXIT_OK)
+}
+
+/// Redact `text`, report what was removed on `err`, and cut the *redacted*
+/// result to its last `tail` bytes (at a line boundary).
+pub fn redacted_tail(text: &str, tail: Option<usize>, err: &mut dyn Write) -> String {
+    let (redacted, report) = redact_with_report(text)
+    if report.redacted > 0 {
+        let _ = err.write_all(
+            format(
+                "shibaterm: redacted {} secret-looking value(s); pass --raw for the verbatim text\n",
+                report.redacted,
+            ).as_bytes(),
+        )
+    }
+    if report.suspected > 0 {
+        let _ = err.write_all(
+            format(
+                "shibaterm: {} more value(s) look credential-shaped and were left in place\n",
+                report.suspected,
+            ).as_bytes(),
+        )
+    }
+    match tail {
+        Some(bytes) => tail_at_line_boundary(&redacted, bytes)
+        None => redacted
+    }
+}
+
+/// Pass `text` through `strip_ansi` when writing into a real terminal.
+pub fn sanitize_for_terminal(text: String, stdout_is_tty: bool) -> String {
+    if stdout_is_tty {
+        strip_ansi(&text)
+    } else {
+        text
+    }
+}

@@ -1,0 +1,131 @@
+//! Publishes a PTY health snapshot for `shibaterm diag`.
+//!
+//! The output-path counters live in this process's memory, out of reach of
+//! the CLI's own process, so the app writes them where `diag` can read them.
+//! Periodic, not on demand: a separate process cannot ask the app to sample,
+//! and a few-second cadence is small enough to catch a pane going quiet
+//! before the user reaches for the logs.
+//!
+//! The loop runs on a detached `std::thread` (process exit ends it). The loop
+//! here samples first, then sleeps `SAMPLE_INTERVAL_SECS`, with missed ticks
+//! coalescing by construction (`Delay` semantics).
+use std::collections::{Map, Set}
+use std::fs
+use std::io
+use std::json
+use std::sync::Arc
+use std::thread
+use std::time::{Duration, Instant, SystemTime}
+
+use pkg::app::state::AppState
+use pkg::base::lock_ext::MutexExt
+use pkg::cli::diag::{PtyHealthSession, PtyHealthSnapshot, snapshot_path}
+
+/// How often the snapshot is refreshed, in seconds.
+pub const SAMPLE_INTERVAL_SECS: u64 = 5
+
+/// Per-session `(bytes_read at last change, when it changed)`.
+pub type IdleTracker = Map<i64, (u64, Instant)>
+
+/// Start the periodic snapshot loop on its own thread.
+pub fn spawn(state: Arc<AppState>) {
+    let _ = thread::spawn(
+        move fn() {
+            // Per-session `(bytes_read at last change, when it changed)`. Kept
+            // here, not in the snapshot: an idle age needs the previous sample,
+            // and only the app holds one.
+            let mut last_change: IdleTracker = Map::new()
+            loop {
+                let snapshot = sample(&state, &mut last_change)
+                // Forget sessions that are gone, so a reused id cannot inherit
+                // an idle age it never had.
+                let mut live: Set<i64> = Set::new()
+                for s in snapshot.sessions.iter() {
+                    let _ = live.insert(s.session_id)
+                }
+                last_change.retain(fn(id, _v) { live.contains(id) })
+                if let Err(e) = write_snapshot(&snapshot) {
+                    eprintln("[pty_health] writing the snapshot failed: {e}")
+                }
+                thread::sleep(Duration::from_secs(SAMPLE_INTERVAL_SECS))
+            }
+        },
+    )
+}
+
+/// Build one snapshot from the app's live sessions and the idle tracker.
+pub fn sample(state: &AppState, last_change: &mut IdleTracker) -> PtyHealthSnapshot {
+    let ids: Vec<i64> = {
+        let guard = state.monitor.session_activity.lock_ignore_poison()
+        let mut out: Vec<i64> = Vec::new()
+        for id in guard.keys() {
+            out.push(*id)
+        }
+        out
+    }
+    let mut labels: Map<i64, String> = Map::new()
+    if let Ok(found) = state.storage.db.get_sessions_by_ids(&ids) {
+        for (id, s) in found.iter() {
+            let label = match &s.title {
+                Some(t) => t.clone()
+                None => s.cwd.clone()
+            }
+            let _ = labels.insert(*id, label)
+        }
+    }
+    let now = Instant::now()
+    let mut sessions: Vec<PtyHealthSession> = Vec::new()
+    for id in ids.iter() {
+        let Some(d) = state.terminals.pty.diagnostics(*id) else {
+            continue
+        }
+        let idle = idle_secs(last_change, *id, d.bytes_read, now)
+        let label = match labels.get(id) {
+            Some(s) => s.clone()
+            None => String::new()
+        }
+        sessions.push(
+            PtyHealthSession {
+                session_id: *id,
+                label,
+                bytes_read: d.bytes_read,
+                bytes_emitted: d.bytes_emitted,
+                bytes_dropped: d.bytes_dropped,
+                drops: d.drops,
+                resyncs: d.resyncs,
+                outstanding_credit: d.outstanding_credit,
+                credit_limit: d.credit_limit,
+                held_bytes: d.held_bytes,
+                held_limit: d.held_limit,
+                resync_pending: d.resync_pending,
+                idle_secs: Some(idle),
+            },
+        )
+    }
+    PtyHealthSnapshot { generated_at_ms: now_ms_signed(), sessions }
+}
+
+/// Seconds since `bytes_read` last grew, updating `tracked`. Zero on the first
+/// sighting of a session and on every change.
+pub fn idle_secs(tracked: &mut IdleTracker, session_id: i64, bytes_read: u64, now: Instant) -> u64 {
+    match tracked.get(&session_id) {
+        Some((last, at)) if *last == bytes_read => now.duration_since(*at).as_secs()
+        _ => {
+            let _ = tracked.insert(session_id, (bytes_read, now))
+            0
+        }
+    }
+}
+
+/// Write the snapshot as pretty JSON to `diag::snapshot_path()`.
+pub fn write_snapshot(snapshot: &PtyHealthSnapshot) -> Result<(), io::Error> {
+    let path = snapshot_path()?
+    let text = json::to_string_pretty(snapshot)
+    fs::write(path, text)
+}
+
+fn now_ms_signed() -> i64 {
+    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(
+        fn(d) { i64::saturating_from(d.as_millis_u64()) },
+    ).unwrap_or(0)
+}

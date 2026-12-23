@@ -1,0 +1,126 @@
+//! Tests for `pricing.shiba`.
+use std::collections::Map
+
+use pkg::base::types::{ModelUsage, TokenTotals}
+use pkg::config::pricing::{ModelPrice, PricingConfig}
+use pkg::host::commands::pricing::{partition_models, reprice_window_logic, unpriced_models}
+
+fn usage(model: Option<&str>, sessions: i64, input: i64) -> ModelUsage {
+    ModelUsage {
+        model: match model {
+            Some(m) => Some(m.to_string())
+            None => None
+        },
+        sessions,
+        usage: TokenTotals {
+            input,
+            output: 0,
+            cached: 0,
+            cache_write_1h: 0,
+            cache_write: 0,
+        },
+    }
+}
+
+#[test]
+fn a_stale_generation_is_listed_separately_from_an_unpriced_model() {
+    let mut models: Map<String, ModelPrice> = Map::new()
+    let _ = models.insert("claude-opus-4".to_string(), ModelPrice::per_million(15.0, 75.0))
+    let pricing = PricingConfig {
+        models,
+        billing_mode: PricingConfig::default().billing_mode,
+        monthly_fee_usd: None,
+    }
+    let (unpriced, stale) = partition_models(
+        vec![
+            usage(Some("claude-opus-4-5-20251101"), 2, 100),
+            usage(Some("some-new-model"), 1, 100),
+        ],
+        &pricing,
+    )
+    assert_eq(unpriced, vec!["some-new-model".to_string()])
+    assert_eq(stale, vec!["claude-opus-4-5-20251101".to_string()])
+}
+
+#[test]
+fn a_priced_family_is_not_listed() {
+    let pricing = PricingConfig::default()
+    assert(
+        unpriced_models(vec![usage(Some("claude-opus-5"), 3, 100)], &pricing).is_empty(),
+        "assertion failed: unpriced_models(vec![usage(Some(\\\"claude-opus-5\\\"), 3, 100)], &pricing).is_empty()",
+    )
+}
+
+#[test]
+fn an_unknown_model_is_listed_verbatim() {
+    let pricing = PricingConfig::default()
+    assert_eq(
+        unpriced_models(vec![usage(Some("some-new-model-1"), 1, 100)], &pricing),
+        vec!["some-new-model-1".to_string()],
+    )
+}
+
+/// No model name means no key to write, so it's skipped.
+#[test]
+fn a_session_with_no_model_id_is_skipped() {
+    let pricing = PricingConfig::default()
+    assert(
+        unpriced_models(vec![usage(None, 5, 100)], &pricing).is_empty(),
+        "assertion failed: unpriced_models(vec![usage(None, 5, 100)], &pricing).is_empty()",
+    )
+}
+
+/// Unmeasured is not unpriced — the distinction `CostEstimate` is built on.
+#[test]
+fn a_session_that_recorded_no_tokens_is_skipped() {
+    let pricing = PricingConfig::default()
+    assert(
+        unpriced_models(vec![usage(Some("mystery"), 5, 0)], &pricing).is_empty(),
+        "assertion failed: unpriced_models(vec![usage(Some(\\\"mystery\\\"), 5, 0)], &pricing).is_empty()",
+    )
+}
+
+/// `list_priced_models`'s body, extracted for testing without an `AppState`.
+#[test]
+fn priced_models_list_is_sorted_and_covers_a_known_family() {
+    let pricing = PricingConfig::default()
+    let mut models: Vec<String> = Vec::new()
+    for k in pricing.models.keys() {
+        models.push(k.clone())
+    }
+    models.sort()
+    assert(models.windows(2).all(fn(w) { w[0] <= w[1] }), "list is sorted")
+    assert(models.contains(&"claude-opus-4".to_string()))
+}
+
+/// `reprice_window`'s body is a direct call into `reprice_ledger`; this
+/// pins the unpriced-target contract at the command boundary too.
+#[test]
+fn reprice_window_logic_returns_none_for_an_unpriced_target() {
+    let pricing = PricingConfig::default()
+    let ledger = vec![usage(Some("claude-opus-4"), 1, 1_000_000)]
+    assert(
+        reprice_window_logic(&pricing, &ledger, "nobody-has-heard-of-this").is_none(),
+        "assertion failed: reprice_window_logic(&pricing, &ledger, \\\"nobody-has-heard-of-this\\\").is_none()",
+    )
+    assert(
+        reprice_window_logic(&pricing, &ledger, "claude-haiku-4").is_some(),
+        "assertion failed: reprice_window_logic(&pricing, &ledger, \\\"claude-haiku-4\\\").is_some()",
+    )
+}
+
+/// The whole point of the write path: after it, the model is priced.
+#[test]
+fn writing_a_row_closes_the_gap_it_was_listed_for() {
+    let mut pricing = PricingConfig::default()
+    assert(
+        pricing.price_for("some-new-model-1").is_none(),
+        "assertion failed: pricing.price_for(\\\"some-new-model-1\\\").is_none()",
+    )
+    let _ = pricing.models.insert("some-new-model".to_string(), ModelPrice::per_million(1.0, 2.0))
+    assert_eq(pricing.price_for("some-new-model-1").unwrap().output, 2.0)
+    assert(
+        unpriced_models(vec![usage(Some("some-new-model-1"), 1, 100)], &pricing).is_empty(),
+        "assertion failed: unpriced_models(vec![usage(Some(\\\"some-new-model-1\\\"), 1, 100)], &pricing).is_empty()",
+    )
+}

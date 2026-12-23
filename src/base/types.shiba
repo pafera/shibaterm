@@ -1,0 +1,709 @@
+//! Core data types shared across layers.
+use std::time::DateTime
+
+/// How much a project is allowed to notify about, overriding `[notifications]`.
+/// `None` (the `Option` being absent) means inherit the global setting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[json(rename_all = "kebab-case")]
+pub enum NotificationMode {
+    All
+    FinishOnly
+    Mute
+}
+
+impl NotificationMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            NotificationMode::All => "all"
+            NotificationMode::FinishOnly => "finish-only"
+            NotificationMode::Mute => "mute"
+        }
+    }
+    /// Parse a stored value; `None` for anything unrecognised.
+    pub fn parse(s: &str) -> Option<NotificationMode> {
+        match s {
+            "all" => Some(NotificationMode::All)
+            "finish-only" => Some(NotificationMode::FinishOnly)
+            "mute" => Some(NotificationMode::Mute)
+            _ => None
+        }
+    }
+}
+
+/// Lifecycle state of a session. Wire format is a plain lowercase string;
+/// unrecognised values are carried verbatim in `Unknown`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SessionStatus {
+    Active
+    WaitingForInput
+    Ended
+    Crashed
+    Unknown(String)
+}
+
+impl SessionStatus {
+    /// Canonical wire/DB form (`active`, `waiting`, `ended`, `crashed`, or verbatim).
+    pub fn as_str(&self) -> &str {
+        match self {
+            SessionStatus::Active => "active"
+            SessionStatus::WaitingForInput => "waiting"
+            SessionStatus::Ended => "ended"
+            SessionStatus::Crashed => "crashed"
+            SessionStatus::Unknown(s) => s.as_str()
+        }
+    }
+    /// True for the four states this build understands.
+    pub fn is_known(&self) -> bool {
+        match self {
+            SessionStatus::Unknown(_) => false
+            _ => true
+        }
+    }
+}
+
+impl From<&str> for SessionStatus {
+    fn from(s: &str) -> Self {
+        match s {
+            "active" => SessionStatus::Active
+            "waiting" => SessionStatus::WaitingForInput
+            "ended" => SessionStatus::Ended
+            "crashed" => SessionStatus::Crashed
+            other => SessionStatus::Unknown(other.to_string())
+        }
+    }
+}
+
+impl std::fmt::Display for SessionStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::json::Serialize for SessionStatus {
+    fn to_json(&self) -> std::json::Value {
+        std::json::Value::text(self.as_str())
+    }
+}
+
+impl std::json::Deserialize for SessionStatus {
+    fn from_json(value: &std::json::Value) -> Result<Self, std::json::JsonError> {
+        match value.as_str() {
+            Some(s) => Ok(SessionStatus::from(s))
+            None => Err(std::json::JsonError::of("expected a string"))
+        }
+    }
+}
+
+/// Type-safe representation of an AI-coding tool. Wire format is a plain
+/// string (the canonical short id); legacy spellings parse back to their
+/// canonical variant, unknown spellings round-trip via `Custom`.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum Tool {
+    ClaudeCode
+    Codex
+    Copilot
+    OpenCode
+    Pi
+    ShibaCode
+    Shell
+    Custom(String)
+}
+
+impl Tool {
+    /// Canonical short-id form (`claude-code`, `codex`, ..., or verbatim for `Custom`).
+    pub fn as_str(&self) -> &str {
+        match self {
+            Tool::ClaudeCode => "claude-code"
+            Tool::Codex => "codex"
+            Tool::Copilot => "copilot"
+            Tool::OpenCode => "opencode"
+            Tool::Pi => "pi"
+            Tool::ShibaCode => "shibacode"
+            Tool::Shell => "shell"
+            Tool::Custom(s) => s.as_str()
+        }
+    }
+    /// The TEXT-column form.
+    pub fn to_sql(&self) -> String {
+        self.as_str().to_string()
+    }
+    /// Read a TEXT column value: legacy spellings normalise to their canonical
+    /// variant.
+    pub fn from_sql(s: &str) -> Tool {
+        Tool::from(s)
+    }
+}
+
+impl std::fmt::Display for Tool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) {
+        f.write_str(self.as_str())
+    }
+}
+
+impl From<&str> for Tool {
+    /// Case-insensitive parse accepting every historical spelling; anything
+    /// else falls through to `Custom(input)`.
+    fn from(s: &str) -> Self {
+        match s.to_lowercase().as_str() {
+            "claude" | "claude code" | "claude-code" | "claude_code" => Tool::ClaudeCode
+            "opencode" => Tool::OpenCode
+            "copilot" | "github copilot" | "github-copilot" | "github_copilot" => Tool::Copilot
+            "codex" | "openai codex" | "openai-codex" | "openai_codex" => Tool::Codex
+            "pi" => Tool::Pi
+            "shibacode" => Tool::ShibaCode
+            "shell" => Tool::Shell
+            _ => Tool::Custom(s.to_string())
+        }
+    }
+}
+
+impl From<String> for Tool {
+    fn from(s: String) -> Self {
+        Tool::from(s.as_str())
+    }
+}
+
+impl std::json::Serialize for Tool {
+    fn to_json(&self) -> std::json::Value {
+        std::json::Value::text(self.as_str())
+    }
+}
+
+impl std::json::Deserialize for Tool {
+    fn from_json(value: &std::json::Value) -> Result<Self, std::json::JsonError> {
+        match value.as_str() {
+            Some(s) => Ok(Tool::from(s))
+            None => Err(std::json::JsonError::of("expected a string"))
+        }
+    }
+}
+
+/// What the user has currently selected in the tree.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Selection {
+    Project(i64)
+    Session(i64, i64)
+    Pane(i64, i64, u32)
+    None
+}
+
+/// Which view/mode is active.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ActiveView {
+    Tree
+    ColorPicker(i64)
+    Search
+    ActiveSessionsPanel
+}
+
+/// `chrono`'s `Serialize` calls `write_rfc3339(.., SecondsFormat::AutoSi,
+/// true)`; that last `true` is `use_z`, and `OffsetFormat::format` writes `Z`
+/// whenever the offset is zero — so a UTC timestamp never spells `+00:00` on
+/// the wire.
+pub mod datetime_json {
+    use std::json::{JsonError, Value}
+    use std::time::DateTime
+
+    pub fn to_json(d: &DateTime) -> Value {
+        Value::text(&format_utc(d))
+    }
+
+    pub fn from_json(v: &Value) -> Result<DateTime, JsonError> {
+        match v.as_str() {
+            Some(s) => match DateTime::parse_rfc3339(s) {
+                Ok(d) => Ok(d.to_utc())
+                Err(_) => Err(JsonError::of("invalid RFC 3339 timestamp"))
+            }
+            None => Err(JsonError::of("expected an RFC 3339 timestamp string"))
+        }
+    }
+
+    pub fn format_utc(d: &DateTime) -> String {
+        let u = d.clone().to_utc()
+        // `DateTime::from_unix` stores the nanosecond field verbatim, so a
+        // caller can hand us one that overflows the second. chrono normalizes
+        // at construction and rejects `nsecs >= 1e9` outright (except on a
+        // leap second), so carrying here keeps the emitted RFC 3339 valid
+        // instead of printing a 10-digit fraction.
+        let mut seconds = u.unix_seconds()
+        let mut nanos = u.nanosecond()
+        if nanos >= 1_000_000_000 {
+            seconds += (nanos / 1_000_000_000) as i64
+            nanos %= 1_000_000_000
+        }
+        let mut out = DateTime::from_unix(seconds, nanos).format("%Y-%m-%dT%H:%M:%S")
+        if nanos != 0 {
+            if nanos % 1000000 == 0 {
+                out.push_str(&format(".{:03}", nanos / 1000000))
+            } else if nanos % 1000 == 0 {
+                out.push_str(&format(".{:06}", nanos / 1000))
+            } else {
+                out.push_str(&format(".{nanos:09}"))
+            }
+        }
+        out.push('Z')
+        out
+    }
+}
+
+/// `Option<DateTime>` codec for `#[json(with = ..)]` fields.
+pub mod opt_datetime_json {
+    use std::json::{JsonError, Value}
+    use std::time::DateTime
+
+    pub fn to_json(d: &Option<DateTime>) -> Value {
+        match d {
+            Some(x) => Value::text(&pkg::base::types::datetime_json::format_utc(x))
+            None => Value::Null
+        }
+    }
+
+    pub fn from_json(v: &Value) -> Result<Option<DateTime>, JsonError> {
+        if v.is_null() {
+            return Ok(None)
+        }
+        match pkg::base::types::datetime_json::from_json(v) {
+            Ok(d) => Ok(Some(d))
+            Err(e) => Err(e)
+        }
+    }
+}
+
+/// Token counts accumulated over a session's lifetime, split by billing bucket.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenTotals {
+    #[json(default)]
+    pub input: i64
+    #[json(default)]
+    pub output: i64
+    #[json(default)]
+    pub cached: i64
+    #[json(default)]
+    pub cache_write: i64
+    #[json(default)]
+    pub cache_write_1h: i64
+}
+
+impl TokenTotals {
+    /// Nothing has been recorded (distinct from "cost nothing").
+    pub fn is_empty(&self) -> bool {
+        self.input == 0 && self.output == 0 && self.cached == 0 && self.cache_write == 0 &&
+            self.cache_write_1h == 0
+    }
+    /// Sum of all buckets, saturating.
+    pub fn total(&self) -> i64 {
+        self.input.saturating_add(self.output).saturating_add(self.cached).saturating_add(
+            self.cache_write,
+        ).saturating_add(self.cache_write_1h)
+    }
+    /// Fold `other` into `self`, saturating per bucket.
+    pub fn add(&mut self, other: TokenTotals) {
+        self.input = self.input.saturating_add(other.input)
+        self.output = self.output.saturating_add(other.output)
+        self.cached = self.cached.saturating_add(other.cached)
+        self.cache_write = self.cache_write.saturating_add(other.cache_write)
+        self.cache_write_1h = self.cache_write_1h.saturating_add(other.cache_write_1h)
+    }
+    /// `cached / (cached + input)`; `None` when both buckets are zero.
+    pub fn cache_hit_rate(&self) -> Option<f64> {
+        let denom = self.cached.saturating_add(self.input)
+        if denom == 0 {
+            None
+        } else {
+            Some(self.cached as f64 / denom as f64)
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Project {
+    pub id: i64
+    pub name: String
+    pub path: String
+    #[json(default)]
+    pub bg_color: Option<String>
+    #[json(default)]
+    pub terminal_theme: Option<String>
+    pub discovered: bool
+    pub auto_accept: bool
+    #[json(default)]
+    pub transcripts_enabled: Option<bool>
+    #[json(default)]
+    pub notifications_mode: Option<NotificationMode>
+    #[json(default)]
+    pub created_at: Option<String>
+    #[json(default)]
+    pub updated_at: Option<String>
+    #[json(default)]
+    pub workspace: Option<String>
+    #[json(default)]
+    pub archived: bool
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Session {
+    pub id: i64
+    pub project_id: i64
+    pub tool: Tool
+    #[json(default)]
+    pub pane_id: Option<u32>
+    #[json(default)]
+    pub pid: Option<u32>
+    pub cwd: String
+    #[json(default)]
+    pub bg_color: Option<String>
+    #[json(with = "datetime_json")]
+    pub started_at: DateTime
+    #[json(with = "opt_datetime_json", default)]
+    pub ended_at: Option<DateTime>
+    pub status: SessionStatus
+    #[json(default)]
+    pub external_id: Option<String>
+    #[json(default)]
+    pub title: Option<String>
+    #[json(default)]
+    pub exit_code: Option<i32>
+    #[json(default)]
+    pub tab_position: Option<i32>
+    #[json(default)]
+    pub auto_accept: bool
+    #[json(default)]
+    pub input_tokens: i64
+    #[json(default)]
+    pub output_tokens: i64
+    #[json(default)]
+    pub cached_tokens: i64
+    #[json(default)]
+    pub cache_write_tokens: i64
+    #[json(default)]
+    pub subagent_tokens: i64
+    #[json(default)]
+    pub model: Option<String>
+    #[json(default)]
+    pub git_branch: Option<String>
+    #[json(default)]
+    pub git_head_start: Option<String>
+    #[json(default)]
+    pub parent_session_id: Option<i64>
+    #[json(default)]
+    pub remote_host: Option<String>
+    #[json(default)]
+    pub fan_out_group: Option<String>
+    #[json(default)]
+    pub tags: Option<String>
+    #[json(default)]
+    pub transcript_missing: bool
+    #[json(default)]
+    pub pending_approval: Option<String>
+}
+
+impl Session {
+    /// The flat token columns as a `TokenTotals` (`cache_write_1h` is 0 here;
+    /// the 1-hour split lives in the per-model ledger).
+    pub fn usage(&self) -> TokenTotals {
+        TokenTotals {
+            input: self.input_tokens,
+            output: self.output_tokens,
+            cached: self.cached_tokens,
+            cache_write: self.cache_write_tokens,
+            cache_write_1h: 0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SupportingTerminal {
+    pub id: i64
+    pub session_id: i64
+    #[json(alias = "tmux_window")]
+    pub pty_key: String
+    pub label: String
+    #[json(with = "datetime_json")]
+    pub created_at: DateTime
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PaneInfo {
+    pub pane_id: u32
+    pub tab_id: u32
+    pub window_id: u32
+    pub cwd: String
+    pub title: String
+    pub is_active: bool
+    #[json(default)]
+    pub shell_pid: Option<u32>
+}
+
+/// Field-wise equality for `DateTime` values (shiba's `DateTime` has no `PartialEq`).
+pub fn datetime_eq(a: &DateTime, b: &DateTime) -> bool {
+    let x = a.clone().to_utc()
+    let y = b.clone().to_utc()
+    x.unix_seconds() == y.unix_seconds() && x.nanosecond() == y.nanosecond()
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RecentProjectEntry {
+    pub project: Project
+    pub latest_session: Session
+    #[json(with = "datetime_json")]
+    pub last_active_at: DateTime
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SessionLabel {
+    pub id: i64
+    pub project_id: i64
+    pub project_name: String
+    pub tool: String
+    #[json(default)]
+    pub title: Option<String>
+    #[json(with = "datetime_json")]
+    pub started_at: DateTime
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ToolUsage {
+    pub tool: String
+    pub sessions: i64
+    #[json(default)]
+    pub avg_duration_secs: Option<i64>
+    #[json(default)]
+    pub usage: TokenTotals
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ModelUsage {
+    #[json(default)]
+    pub model: Option<String>
+    pub sessions: i64
+    pub usage: TokenTotals
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RepricedEstimate {
+    pub current_usd: f64
+    pub reprice_usd: f64
+    pub delta_usd: f64
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UsageBucket {
+    pub bucket_start: i64
+    #[json(default)]
+    pub model: Option<String>
+    pub usage: TokenTotals
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ToolCapabilities {
+    pub id: String
+    pub display_name: String
+    pub available: bool
+    pub builtin: bool
+    pub can_resume: bool
+    pub can_fork: bool
+    pub has_auto_accept: bool
+    pub authoritative_state: bool
+    pub tracks_usage: bool
+    pub auto_titles: bool
+    pub discoverable: bool
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionEvent {
+    pub kind: String
+    #[json(default)]
+    pub detail: Option<String>
+    pub at: String
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WeekActivity {
+    pub week_start: String
+    pub sessions: i64
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DayActivity {
+    pub day: String
+    pub sessions: i64
+    #[json(default)]
+    pub usage: TokenTotals
+    #[json(default)]
+    pub crashed: i64
+    #[json(default)]
+    pub cache_hit_rate: Option<f64>
+    #[json(default)]
+    pub cache_savings_usd: Option<f64>
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ProjectWeekUsage {
+    pub project_id: i64
+    pub name: String
+    pub week_start: String
+    pub sessions: i64
+    #[json(default)]
+    pub usage: TokenTotals
+    #[json(default)]
+    pub cost: CostEstimate
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ModelSpend {
+    #[json(default)]
+    pub model: Option<String>
+    pub sessions: i64
+    #[json(default)]
+    pub usage: TokenTotals
+    #[json(default)]
+    pub cost: CostEstimate
+    #[json(default)]
+    pub cache_hit_rate: Option<f64>
+    #[json(default)]
+    pub cache_savings_usd: Option<f64>
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BranchSpend {
+    pub branch: String
+    pub sessions: i64
+    pub usage: TokenTotals
+    #[json(default)]
+    pub by_model: Vec<ModelUsage>
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BranchCost {
+    pub branch: String
+    pub sessions: i64
+    #[json(default)]
+    pub usage: TokenTotals
+    #[json(default)]
+    pub cost: CostEstimate
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ProjectOutcome {
+    pub project_id: i64
+    pub name: String
+    pub sessions: i64
+    pub commits: i64
+    pub changed_lines: i64
+    pub files_truncated: bool
+    #[json(default)]
+    pub usage: TokenTotals
+    #[json(default)]
+    pub cost: CostEstimate
+    #[json(default)]
+    pub usd_per_commit: Option<f64>
+    #[json(default)]
+    pub tokens_per_changed_line: Option<f64>
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PricedUsageBucket {
+    pub bucket_start: i64
+    pub spend: ModelSpend
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct FirstResponse {
+    pub samples: i64
+    #[json(default)]
+    pub median_secs: Option<i64>
+    #[json(default)]
+    pub p90_secs: Option<i64>
+    pub unmeasured_sessions: i64
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct FailureCounts {
+    pub ok: i64
+    pub failed: i64
+    pub unmeasured: i64
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct FailureBreakdown {
+    pub overall: FailureCounts
+    pub auto_accept: FailureCounts
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ActivityTrends {
+    #[json(with = "datetime_json")]
+    pub since: DateTime
+    #[json(with = "datetime_json")]
+    pub until: DateTime
+    pub by_day: Vec<DayActivity>
+    pub by_project_week: Vec<ProjectWeekUsage>
+    pub by_model: Vec<ModelSpend>
+    pub by_branch: Vec<BranchCost>
+    pub by_project_outcome: Vec<ProjectOutcome>
+    pub first_response: FirstResponse
+    pub by_state: Vec<StateDuration>
+    pub by_agent_tool: Vec<AgentToolCalls>
+    pub failures: FailureBreakdown
+    pub sessions: i64
+    pub usage: TokenTotals
+    pub cost: CostEstimate
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateDuration {
+    pub state: String
+    pub seconds: i64
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentToolCalls {
+    pub name: String
+    pub calls: i64
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SessionMetrics {
+    pub total: i64
+    pub live: i64
+    pub ended: i64
+    pub crashed: i64
+    #[json(default)]
+    pub avg_duration_secs: Option<i64>
+    pub total_duration_secs: i64
+    pub by_tool: Vec<ToolUsage>
+    pub by_week: Vec<WeekActivity>
+    #[json(default)]
+    pub usage: TokenTotals
+    #[json(default)]
+    pub cost: CostEstimate
+}
+
+/// What the pricing table could and could not account for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CostEstimate {
+    #[json(default)]
+    pub usd: f64
+    #[json(default)]
+    pub unpriced_sessions: i64
+    #[json(default)]
+    pub unmeasured_sessions: i64
+    #[json(default)]
+    pub long_context_sessions: i64
+    #[json(default)]
+    pub stale_priced_sessions: i64
+}
+
+/// Payload of the `session_reaped` event.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct SessionReaped {
+    pub session_id: i64
+    pub idle_mins: u64
+}
+
+/// Payload of the `session_title_updated` event.
+#[derive(Clone, Debug, Serialize)]
+pub struct SessionTitleUpdated {
+    pub session_id: i64
+    pub title: Option<String>
+}

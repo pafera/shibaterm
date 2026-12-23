@@ -1,0 +1,48 @@
+//! Number, size and duration formatting for text a person reads.
+//!
+//! Lives here (not in any caller) so the digest, the budget checker and the
+//! transcript notice can't drift into formatting the same quantity differently.
+/// `1234567` → `1,234,567`. Thousands separators only, always a comma —
+/// locale-aware grouping is deliberately not attempted, for consistency with
+/// every other number this app prints. Negative numbers keep their sign
+/// outside the grouping.
+pub fn group_digits(n: i64) -> String {
+    let digits = n.unsigned_abs().to_string()
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3 + 1)
+    if n < 0 {
+        out.push('-')
+    }
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',')
+        }
+        out.push(c)
+    }
+    out
+}
+
+/// `n` bytes as the largest unit that leaves a number below 1024, one decimal.
+/// `512` stays bytes rather than reading as `0.5 KB`.
+pub fn human_bytes(n: u64) -> String {
+    const UNITS: [(&str, u64); 3] = [("GB", 1024 * 1024 * 1024), ("MB", 1024 * 1024), ("KB", 1024)]
+    for (unit, scale) in UNITS {
+        if n >= scale {
+            return format("{:.1} {unit}", n as f64 / scale as f64)
+        }
+    }
+    format("{n} bytes")
+}
+
+/// A duration read at a glance: `4h 12m`, `12m`, `—` for nothing. Minutes,
+/// never seconds — the exact second count is not what the digest is about.
+pub fn format_duration(secs: i64) -> String {
+    if secs <= 0 {
+        return "—".to_string()
+    }
+    let mins = secs / 60
+    if mins < 60 {
+        format("{}m", mins.max(1))
+    } else {
+        format("{}h {}m", mins / 60, mins % 60)
+    }
+}

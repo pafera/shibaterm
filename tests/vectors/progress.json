@@ -1,0 +1,81 @@
+{
+  "family": "progress",
+  "count": 15,
+  "cases": [
+    {
+      "name": "counter",
+      "input": "· Spelunking… (15s · ↓ 473 tokens)",
+      "output": "· Spelunking… (15s · ↓ 473 tokens)"
+    },
+    {
+      "name": "label",
+      "input": "✳ Synthesizing…",
+      "output": "✳ Synthesizing…"
+    },
+    {
+      "name": "thinking-paren",
+      "input": "(2s · thinking with high effort)",
+      "output": "(2s · thinking with high effort)"
+    },
+    {
+      "name": "waiting-agents",
+      "input": "✻ Waiting for 2 background agents to finish",
+      "output": "✻ Waiting for 2 background agents to finish"
+    },
+    {
+      "name": "esc-interrupt",
+      "input": "✶ Working… esc to interrupt",
+      "output": "✶ Working…"
+    },
+    {
+      "name": "finished-turn",
+      "input": "⏺ Tests pass (12s).",
+      "output": "⏺ Tests pass (12s)."
+    },
+    {
+      "name": "plain-prose",
+      "input": "just some output\nmore output",
+      "output": null
+    },
+    {
+      "name": "multi-last-wins",
+      "input": "✳ First…\n✳ Second… (3s · ↓ 10 tokens)\n✳ Third…",
+      "output": "✳ Second… (3s · ↓ 10 tokens)"
+    },
+    {
+      "name": "osc-polluted",
+      "input": "\u001b]0;title\u0007✳ Synthesizing…",
+      "output": "✳ Synthesizing…"
+    },
+    {
+      "name": "empty",
+      "input": "",
+      "output": null
+    },
+    {
+      "name": "fragment",
+      "input": "✽Sl",
+      "output": null
+    },
+    {
+      "name": "shells-1",
+      "input": "1 shell still running",
+      "output": "1 shell still running"
+    },
+    {
+      "name": "shells-3",
+      "input": "✻ 3 shells still running · keep going",
+      "output": "3 shells still running"
+    },
+    {
+      "name": "shells-none",
+      "input": "nothing running",
+      "output": null
+    },
+    {
+      "name": "shells-prose",
+      "input": "the note says 2 shells still running here",
+      "output": null
+    }
+  ]
+}

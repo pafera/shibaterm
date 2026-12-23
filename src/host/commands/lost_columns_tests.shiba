@@ -1,0 +1,69 @@
+use std::env
+use std::fs
+use std::json
+use std::sync::Arc
+
+use pkg::app::state::AppState
+use pkg::backup::build_envelope
+use pkg::config::loader::Config
+use pkg::db::schema::Database
+use pkg::host::commands::backup::import_settings
+use pkg::host::commands::projects::delete_project
+use pkg::host::commands::sessions::{delete_session, undo_delete}
+
+fn state_in(home: &fs::TempDir) -> AppState {
+    let db = Arc::new(Database::open_in_memory().unwrap())
+    AppState::new_with_db(db, home.path().join("transcripts"))
+}
+
+fn sql(db: &Database, text: &str) {
+    let conn = db.conn().unwrap()
+    conn.exec(text).unwrap()
+    db.pool.put(conn)
+}
+
+fn scalar(db: &Database, text: &str) -> i64 {
+    let conn = db.conn().unwrap()
+    let n = conn.query_row(text, &[], fn(r) { Ok(r.i64(0)) }).unwrap()
+    db.pool.put(conn)
+    n
+}
+
+const KEPT: &str = "SELECT COUNT(*) FROM sessions WHERE title_is_user_set=1 AND reported_cost_cents=1234"
+
+fn seeded(db: &Database) -> (i64, i64) {
+    let p = db.upsert_project("p", "/code/p", None, false).unwrap()
+    let s = db.create_session(p, "shibacode", None, None, "/code/p").unwrap()
+    sql(db, "UPDATE sessions SET title='mine', title_is_user_set=1, reported_cost_cents=1234")
+    (p, s)
+}
+
+#[test]
+fn undo_keeps_user_title_and_reported_cost() {
+    let home = fs::TempDir::new().unwrap()
+    let _g = env::scoped_var("HOME", home.path().to_string_lossy().as_str())
+    let state = state_in(&home)
+    let db = &state.storage.db
+    let (p, s) = seeded(db)
+    let token = delete_session(&state, s).unwrap()
+    undo_delete(&state, token).unwrap()
+    assert_eq(scalar(db, KEPT), 1)
+    let token = delete_project(&state, p).unwrap()
+    undo_delete(&state, token).unwrap()
+    assert_eq(scalar(db, KEPT), 1)
+}
+
+#[test]
+fn backup_keeps_user_title_and_reported_cost() {
+    let home = fs::TempDir::new().unwrap()
+    let _g = env::scoped_var("HOME", home.path().to_string_lossy().as_str())
+    let state = state_in(&home)
+    let db = &state.storage.db
+    let source = Database::open_in_memory().unwrap()
+    seeded(&source)
+    let text = json::to_string(&build_envelope(&source, &Config::default(), false).unwrap())
+    for mode in ["merge", "replace"] {
+        import_settings(&state, text.clone(), mode.to_string()).unwrap()
+        assert_eq(scalar(db, KEPT), 1)
+    }
+}

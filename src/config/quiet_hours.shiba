@@ -1,0 +1,27 @@
+//! Quiet-hours parsing and window arithmetic for `NotificationsConfig`.
+/// Minutes since midnight for one `HH:MM` quiet-hours bound, or `None` when
+/// the string is not a real clock time. Rejects out-of-range hour/minute
+/// (e.g. "25:00", "9:70") rather than letting a bare `parse()` accept them:
+/// `config.toml` is hand-edited and hot-reloaded, so a typo would silently
+/// produce a window that never matches, or one that inverts into
+/// always-suppressing.
+pub fn parse_quiet_hour(s: &str) -> Option<u32> {
+    let (h, m) = s.split_once(':')?
+    let h = h.parse::<u32>().ok()?
+    let m = m.parse::<u32>().ok()?
+    if h > 23 || m > 59 {
+        return None
+    }
+    Some(h * 60 + m)
+}
+
+/// Is `current_mins` inside the half-open quiet window `[start, end)`? A
+/// start later than the end is an overnight range (22:00–08:00) and wraps
+/// through midnight.
+pub fn in_quiet_window(current_mins: u32, start: u32, end: u32) -> bool {
+    if start <= end {
+        current_mins >= start && current_mins < end
+    } else {
+        current_mins >= start || current_mins < end
+    }
+}

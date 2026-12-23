@@ -1,0 +1,489 @@
+/*
+ * The shared modal shell — scrim, panel, section labels, and the standard
+ * Cancel/confirm action pair.
+ *
+ * One stylesheet for all three modals because they were three verbatim copies
+ * of the same object with slightly different padding, which is exactly the
+ * drift a stylesheet layer is for.
+ */
+
+.scrim {
+  position: fixed;
+  inset: 0;
+  background: #00000088;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 100;
+}
+
+/* Used where the panel is positioned rather than centred (AutoAcceptConfirm),
+   so the scrim is a plain backdrop. */
+.backdrop {
+  position: fixed;
+  inset: 0;
+  background: #00000080;
+  z-index: 199;
+}
+
+.panel {
+  background: var(--chrome-bg-surface);
+  border: 1px solid var(--chrome-border);
+  border-radius: 8px;
+  padding: 20px;
+  min-width: 360px;
+}
+
+.title {
+  color: var(--ui-text-muted);
+  font-size: var(--fs-12);
+  margin-bottom: 16px;
+}
+
+.field {
+  margin-bottom: 14px;
+}
+
+.fieldWide {
+  margin-bottom: 16px;
+}
+
+.fieldLabel {
+  color: var(--ui-text-dim);
+  font-size: var(--fs-10);
+  text-transform: uppercase;
+  margin-bottom: 6px;
+}
+
+.fieldLabelWide {
+  composes: fieldLabel;
+  margin-bottom: 8px;
+}
+
+.inputRow {
+  display: flex;
+  gap: 6px;
+}
+
+.input {
+  flex: 1;
+  width: 100%;
+  background: var(--ui-control-surface);
+  border: 1px solid var(--chrome-border);
+  border-radius: 4px;
+  padding: 5px 8px;
+  color: var(--ui-text-primary);
+  font-size: var(--fs-12);
+  outline: none;
+}
+
+.secondaryButton {
+  background: var(--ui-control-surface);
+  border: 1px solid var(--chrome-border);
+  border-radius: 4px;
+  padding: 5px 10px;
+  color: var(--ui-text-muted);
+  font-size: var(--fs-12);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.secondaryButton:hover {
+  background: var(--ui-hover-bg);
+  color: var(--ui-hover-text);
+}
+
+/* --- Chip picker ------------------------------------------------------- */
+
+/* The worktree opt-in. `width: 100%` on the branch input below it, because
+   `.input` is `flex: 1` and this row is not a flex container. */
+.checkboxRow {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--ui-text-secondary);
+  font-size: var(--fs-12);
+  cursor: pointer;
+  margin-bottom: 7px;
+}
+
+.checkboxRow input {
+  accent-color: var(--ui-accent-primary);
+  margin: 0;
+}
+
+.chips {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.chip {
+  background: var(--ui-control-surface);
+  border: 1px solid var(--chrome-border);
+  border-radius: 4px;
+  padding: 4px 10px;
+  color: var(--ui-text-dim);
+  font-size: var(--fs-12);
+  cursor: pointer;
+}
+
+.chip[aria-pressed='true'] {
+  background: var(--ui-accent-selected);
+  border-color: var(--ui-accent-selected);
+  color: var(--ui-accent-selected-contrast);
+}
+
+/* Dimmed rather than disabled: the user may have just installed the binary and
+   the cached check is stale, so the click still works. */
+.chip[data-unavailable='true'] {
+  opacity: 0.5;
+}
+
+.chipNote {
+  margin-left: 6px;
+  font-size: var(--fs-10);
+  opacity: 0.85;
+}
+
+/*
+ * The selected tool's capability gaps. Subdued rather than warning-coloured:
+ * these are trade-offs the user is choosing, not errors — a red line under a
+ * perfectly good tool would read as "do not pick this".
+ */
+.chipCaveat {
+  margin: 8px 0 0;
+  font-size: var(--fs-11);
+  line-height: 1.45;
+  opacity: 0.7;
+}
+
+/* --- Messages and actions ---------------------------------------------- */
+
+.error {
+  color: var(--ui-status-error);
+  font-size: var(--fs-11);
+  margin-bottom: 12px;
+}
+
+.actions {
+  display: flex;
+  gap: 8px;
+  justify-content: flex-end;
+}
+
+.cancelButton {
+  background: transparent;
+  border: 1px solid var(--chrome-border);
+  border-radius: 4px;
+  padding: 5px 14px;
+  color: var(--ui-text-dim);
+  font-size: var(--fs-12);
+  cursor: pointer;
+}
+
+.cancelButton:hover {
+  color: var(--ui-hover-text);
+  background: var(--ui-hover-bg);
+}
+
+.primaryButton {
+  background: var(--ui-accent-selected);
+  border: 1px solid var(--ui-accent-selected);
+  border-radius: 4px;
+  padding: 5px 14px;
+  color: var(--ui-accent-selected-contrast);
+  font-size: var(--fs-12);
+  cursor: pointer;
+}
+
+.primaryButton:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
+/* --- Anchored confirm dialog ------------------------------------------- */
+
+/*
+ * A confirmation that appears at a fixed height rather than dead centre, so it
+ * does not obscure the row it is asking about.
+ */
+.anchoredPanel {
+  position: fixed;
+  top: 22vh;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 420px;
+  background: var(--chrome-bg-surface);
+  border: 1px solid var(--chrome-border);
+  border-radius: 6px;
+  z-index: 200;
+  box-shadow: 0 8px 32px #00000080;
+  display: flex;
+  flex-direction: column;
+}
+
+.anchoredHeader {
+  padding: 10px 14px 8px;
+  border-bottom: 1px solid var(--chrome-border);
+}
+
+.anchoredTitle {
+  color: var(--ui-text-primary);
+  font-size: var(--fs-12);
+  font-weight: 600;
+}
+
+.anchoredBody {
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  font-size: var(--fs-11);
+  color: var(--ui-text-secondary);
+  line-height: 1.5;
+}
+
+.anchoredFooter {
+  padding: 8px 14px;
+  border-top: 1px solid var(--chrome-border);
+  display: flex;
+  gap: 8px;
+  justify-content: flex-end;
+}
+
+.code {
+  background: var(--ui-code-bg);
+  color: var(--ui-code-text);
+  padding: 1px 4px;
+  border-radius: 3px;
+  font-family: var(--ui-mono);
+}
+
+.caution {
+  background: var(--ui-control-surface);
+  border-left: 3px solid var(--ui-status-warning);
+  padding: 8px 10px;
+  border-radius: 4px;
+  font-size: var(--fs-10);
+  color: var(--ui-text-muted);
+}
+
+.smallButton {
+  background: var(--ui-control-surface);
+  color: var(--ui-text-muted);
+  border: none;
+  border-radius: 3px;
+  padding: 6px 14px;
+  font-size: var(--fs-11);
+  cursor: pointer;
+}
+
+.smallButton:hover {
+  background: var(--ui-hover-bg);
+  color: var(--ui-hover-text);
+}
+
+.dangerButton {
+  composes: smallButton;
+  background: var(--ui-status-error);
+  color: #ffffff;
+}
+
+/* --- Import confirmation ----------------------------------------------- */
+
+.importPanel {
+  composes: anchoredPanel;
+  top: 20vh;
+}
+
+.anchoredHeaderSplit {
+  composes: anchoredHeader;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.headerClose {
+  font-size: var(--fs-16);
+  line-height: 1;
+  padding: 0 5px;
+  border: none;
+  border-radius: 3px;
+  background: none;
+  color: var(--ui-text-dim);
+  cursor: pointer;
+}
+
+.headerClose:hover:not(:disabled) {
+  color: var(--ui-hover-text);
+  background: var(--ui-hover-bg);
+}
+
+.headerClose:disabled {
+  cursor: wait;
+}
+
+.importBody {
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.importMeta {
+  color: var(--ui-text-dim);
+  font-size: var(--fs-10);
+}
+
+.counts {
+  display: grid;
+  grid-template-columns: auto auto;
+  gap: 4px 12px;
+  font-size: var(--fs-11);
+  background: var(--ui-control-surface);
+  padding: 8px 10px;
+  border-radius: 4px;
+  color: var(--ui-text-secondary);
+}
+
+.modeChoices {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.modeLabel {
+  color: var(--ui-text-secondary);
+  font-size: var(--fs-11);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  padding: 4px 0;
+}
+
+/* The directories an import would make resumable. Capped in height rather than
+   by row count alone: a backup with dozens of projects must not push the mode
+   radios and the confirm button off-screen. */
+.importPaths {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.importPathsLabel {
+  color: var(--ui-text-dim);
+  font-size: var(--fs-10);
+}
+
+.importPathList {
+  margin: 0;
+  padding: 8px 10px;
+  list-style: none;
+  max-height: 8.5rem;
+  overflow-y: auto;
+  font-family: var(--ui-mono);
+  font-size: var(--fs-10);
+  line-height: 1.6;
+  color: var(--ui-text-secondary);
+  background: var(--ui-control-surface);
+  border-radius: 4px;
+  overflow-wrap: anywhere;
+}
+
+.modeHint {
+  color: var(--ui-text-dim);
+  margin-left: 6px;
+  font-size: var(--fs-10);
+}
+
+.destructive {
+  color: var(--ui-status-error);
+}
+
+.destructiveWarning {
+  background: var(--ui-status-error);
+  color: #ffffff;
+  padding: 8px 10px;
+  border-radius: 4px;
+  font-size: var(--fs-10);
+  line-height: 1.4;
+}
+
+.errorSmall {
+  color: var(--ui-status-error);
+  font-size: var(--fs-10);
+}
+
+.errorMedium {
+  color: var(--ui-status-error);
+  font-size: var(--fs-11);
+}
+
+/* Busy applies to every control at once, so it is set on the footer. */
+.anchoredFooter[data-busy='true'] button,
+.headerClose:disabled {
+  cursor: wait;
+  opacity: 0.6;
+}
+
+.primarySmallButton {
+  composes: smallButton;
+  background: var(--ui-accent-primary);
+  color: var(--ui-accent-primary-contrast);
+}
+
+/* --- Recent configurations --------------------------------------------- */
+
+/* A chip carrying two controls (use, forget), so the outer element is a
+   container and the inner button holds the label — a nested button is invalid,
+   which is why `.chip` itself cannot be reused here. */
+.presetChip {
+  display: inline-flex;
+  align-items: stretch;
+  max-width: 100%;
+  border: 1px solid var(--chrome-border);
+  border-radius: 4px;
+  background: var(--ui-control-surface);
+  overflow: hidden;
+}
+
+.presetChipBody {
+  min-width: 0;
+  max-width: 420px;
+  border: none;
+  background: none;
+  padding: 4px 4px 4px 10px;
+  color: var(--ui-text-dim);
+  font: inherit;
+  font-size: var(--fs-12);
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+
+.presetChipBody:hover {
+  color: var(--ui-hover-text);
+  background: var(--ui-hover-bg);
+}
+
+.presetChipForget {
+  flex-shrink: 0;
+  border: none;
+  border-left: 1px solid var(--chrome-border);
+  background: none;
+  padding: 0 7px;
+  color: var(--ui-text-dim);
+  font: inherit;
+  font-size: var(--fs-12);
+  line-height: 1;
+  cursor: pointer;
+}
+
+.presetChipForget:hover {
+  color: var(--ui-danger-text);
+  background: var(--ui-hover-bg);
+}

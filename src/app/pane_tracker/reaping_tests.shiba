@@ -1,0 +1,286 @@
+//! Tests for `reaping.shiba`.
+use std::sync::atomic::AtomicBool
+use std::sync::{Arc, Mutex, RwLock}
+use std::time::{Duration, Instant}
+
+use pkg::app::pane_tracker::core::{FocusedSessionMap, PaneTracker}
+use pkg::app::pane_tracker::core_tests::{ReapRecorder, ScriptedSource, insert_watcher, make_in_memory_db_with_active_session, run_tick, watcher_present}
+use pkg::base::types::SessionStatus
+use pkg::config::dormancy::DormancyConfig
+use pkg::config::loader::Config
+use pkg::db::schema::Database
+use pkg::monitor::state_watcher::{StateWatcher, ToolState}
+use pkg::pty::capture::OutputCapture
+
+/// A tracker whose session has been waiting for `waited_mins`, with a
+/// watcher that keeps reporting Waiting so the tick does not clear the
+/// stamp. Backdating makes an hours-long idle testable in a millisecond.
+fn tracker_waiting_for(
+    db: &Arc<Database>,
+    sid: i64,
+    config: Arc<RwLock<Config>>,
+    waited_mins: u64,
+) -> PaneTracker {
+    let mut tracker = PaneTracker::new(db.clone(), config)
+    insert_watcher(
+        &tracker,
+        sid,
+        StateWatcher::with_source(
+            Box::new(
+                ScriptedSource {
+                    script: vec![Some(ToolState::Waiting), Some(ToolState::Waiting)],
+                    idx: 0,
+                },
+            ),
+        ),
+    )
+    let _ = tracker.waiting_since.insert(
+        sid,
+        Instant::now() - Duration::from_secs(waited_mins * 60),
+    )
+    // Unattended for as long as waiting: these cases test the session's own
+    // clock. The attention half has its own tests.
+    let _ = tracker.unattended_since.insert(
+        sid,
+        Instant::now() - Duration::from_secs(waited_mins * 60),
+    )
+    tracker
+}
+
+fn dormancy_config(mins: Option<u64>) -> Arc<RwLock<Config>> {
+    Arc::new(
+        RwLock::new(
+            Config {
+                dormancy: DormancyConfig { end_idle_sessions_after_mins: mins },
+                ..Config::default()
+            },
+        ),
+    )
+}
+
+/// A focus map as the renderer would write it: one window, showing
+/// `on_screen`.
+fn focus_map(on_screen: &[i64]) -> FocusedSessionMap {
+    let mut m: std::collections::Map<String, Vec<i64>> = std::collections::Map::new()
+    let _ = m.insert("main".to_string(), on_screen.to_vec())
+    Arc::new(Mutex::new(m))
+}
+
+#[test]
+fn an_idle_session_is_ended_and_reported_as_reaped() {
+    let (db, sid) = make_in_memory_db_with_active_session("claude", "/tmp")
+    let mut tracker = tracker_waiting_for(&db, sid, dormancy_config(Some(1)), 2)
+    let emitter = ReapRecorder::new()
+    run_tick(&mut tracker, &emitter)
+    assert_eq(emitter.reaped_ids(), vec![sid])
+    assert_eq(
+        db.get_session(sid).unwrap().status,
+        SessionStatus::Ended,
+        "a reaped row is `ended`, never `crashed` — the app ended it, and the status constraint needs no new value",
+    )
+    assert_eq(
+        emitter.reaped.lock()[0].1,
+        2,
+        "the panel shows this number, so it has to be the real idle time",
+    )
+}
+
+#[test]
+fn a_pane_on_screen_is_never_reaped() {
+    let (db, sid) = make_in_memory_db_with_active_session("claude", "/tmp")
+    let mut tracker = tracker_waiting_for(&db, sid, dormancy_config(Some(1)), 2).with_app_frontmost(
+        Arc::new(AtomicBool::new(true)),
+    ).with_focused_sessions(focus_map(&[sid]))
+    let emitter = ReapRecorder::new()
+    run_tick(&mut tracker, &emitter)
+    assert(emitter.reaped_ids().is_empty(), "assertion failed: emitter.reaped_ids().is_empty()")
+    assert_eq(db.get_session(sid).unwrap().status, SessionStatus::WaitingForInput)
+}
+
+#[test]
+fn an_idle_pane_is_reaped_while_the_user_works_in_another_one() {
+    let (db, idle) = make_in_memory_db_with_active_session("claude", "/tmp")
+    let watched = db.create_session(1, "claude", None, None, "/tmp").unwrap()
+    let mut tracker = tracker_waiting_for(
+        &db,
+        idle,
+        dormancy_config(Some(1)),
+        2,
+    ).with_focused_sessions(focus_map(&[watched]))
+    let emitter = ReapRecorder::new()
+    run_tick(&mut tracker, &emitter)
+    assert_eq(emitter.reaped_ids(), vec![idle])
+    assert_eq(db.get_session(watched).unwrap().status, SessionStatus::WaitingForInput)
+}
+
+#[test]
+fn one_windows_blur_does_not_erase_anothers_focus() {
+    let (db, sid) = make_in_memory_db_with_active_session("claude", "/tmp")
+    let mut tracker = tracker_waiting_for(&db, sid, dormancy_config(Some(1)), 2)
+    // Two windows report: main shows nothing, shiba-1 still shows the pane.
+    let mut m: std::collections::Map<String, Vec<i64>> = std::collections::Map::new()
+    let _ = m.insert("main".to_string(), Vec::new())
+    let _ = m.insert("shiba-1".to_string(), vec![sid])
+    tracker = tracker.with_focused_sessions(Arc::new(Mutex::new(m)))
+    let emitter = ReapRecorder::new()
+    run_tick(&mut tracker, &emitter)
+    assert(
+        emitter.reaped_ids().is_empty(),
+        &format("a second window still has this pane on screen"),
+    )
+}
+
+#[test]
+fn a_pane_just_clicked_away_from_survives_the_switch() {
+    let (db, sid) = make_in_memory_db_with_active_session("claude", "/tmp")
+    let mut tracker = tracker_waiting_for(&db, sid, dormancy_config(Some(1)), 2)
+    // The pane was on screen until this tick: no focus entry at all, and a
+    // fresh unattended stamp begins now — the switch itself must not reap.
+    tracker.unattended_since.remove(&sid)
+    let emitter = ReapRecorder::new()
+    run_tick(&mut tracker, &emitter)
+    assert(
+        emitter.reaped_ids().is_empty(),
+        &format("a switch away must not reap what was on screen a moment ago"),
+    )
+    assert_eq(db.get_session(sid).unwrap().status, SessionStatus::WaitingForInput)
+}
+
+#[test]
+fn returning_to_a_pane_restarts_its_clock() {
+    let (db, sid) = make_in_memory_db_with_active_session("claude", "/tmp")
+    let mut tracker = tracker_waiting_for(&db, sid, dormancy_config(Some(1)), 2)
+    let emitter = ReapRecorder::new()
+    // First tick with the pane focused: never reaped, clock dropped.
+    tracker = tracker.with_focused_sessions(focus_map(&[sid]))
+    run_tick(&mut tracker, &emitter)
+    assert(emitter.reaped_ids().is_empty(), "assertion failed: emitter.reaped_ids().is_empty()")
+    assert(
+        !tracker.unattended_since.contains_key(&sid),
+        "assertion failed: !tracker.unattended_since.contains_key(&sid)",
+    )
+    // Walk away: a fresh clock starts; the long wait alone must not reap.
+    tracker.focused_sessions = Some(focus_map(&[]))
+    run_tick(&mut tracker, &emitter)
+    assert(emitter.reaped_ids().is_empty(), "assertion failed: emitter.reaped_ids().is_empty()")
+}
+
+#[test]
+fn disabling_reaping_clears_the_attention_clocks() {
+    let (db, sid) = make_in_memory_db_with_active_session("claude", "/tmp")
+    let mut tracker = tracker_waiting_for(&db, sid, dormancy_config(None), 2)
+    let emitter = ReapRecorder::new()
+    run_tick(&mut tracker, &emitter)
+    assert(emitter.reaped_ids().is_empty(), "assertion failed: emitter.reaped_ids().is_empty()")
+    assert(
+        tracker.unattended_since.is_empty(),
+        &format("a stale stamp would reap on the first tick after re-enabling"),
+    )
+}
+
+#[test]
+fn a_shell_is_never_reaped() {
+    let (db, sid) = make_in_memory_db_with_active_session("shell", "/tmp")
+    let mut tracker = tracker_waiting_for(&db, sid, dormancy_config(Some(1)), 2)
+    let emitter = ReapRecorder::new()
+    run_tick(&mut tracker, &emitter)
+    assert(emitter.reaped_ids().is_empty(), "assertion failed: emitter.reaped_ids().is_empty()")
+}
+
+#[test]
+fn no_threshold_configured_reaps_nothing() {
+    let (db, sid) = make_in_memory_db_with_active_session("claude", "/tmp")
+    let mut tracker = tracker_waiting_for(&db, sid, dormancy_config(None), 2)
+    let emitter = ReapRecorder::new()
+    run_tick(&mut tracker, &emitter)
+    assert(emitter.reaped_ids().is_empty(), "assertion failed: emitter.reaped_ids().is_empty()")
+}
+
+#[test]
+fn a_wait_shorter_than_the_threshold_is_left_alone() {
+    let (db, sid) = make_in_memory_db_with_active_session("claude", "/tmp")
+    let mut tracker = tracker_waiting_for(&db, sid, dormancy_config(Some(1)), 0)
+    let emitter = ReapRecorder::new()
+    run_tick(&mut tracker, &emitter)
+    assert(emitter.reaped_ids().is_empty(), "assertion failed: emitter.reaped_ids().is_empty()")
+}
+
+#[test]
+fn a_session_whose_source_goes_quiet_loses_its_idle_age() {
+    let (db, sid) = make_in_memory_db_with_active_session("claude", "/tmp")
+    let mut tracker = PaneTracker::new(db.clone(), dormancy_config(Some(1)))
+    insert_watcher(
+        &tracker,
+        sid,
+        StateWatcher::with_source(Box::new(ScriptedSource { script: vec![None], idx: 0 })),
+    )
+    let _ = tracker.waiting_since.insert(sid, Instant::now() - Duration::from_secs(120))
+    let emitter = ReapRecorder::new()
+    run_tick(&mut tracker, &emitter)
+    assert(emitter.reaped_ids().is_empty(), "assertion failed: emitter.reaped_ids().is_empty()")
+    assert(
+        !tracker.waiting_since.contains_key(&sid),
+        &format("the stamp is dropped, so a later Waiting starts the clock again"),
+    )
+}
+
+#[test]
+fn a_reaped_session_takes_its_watchers_with_it() {
+    let (db, sid) = make_in_memory_db_with_active_session("claude", "/tmp")
+    let mut tracker = tracker_waiting_for(&db, sid, dormancy_config(Some(1)), 2)
+    let emitter = ReapRecorder::new()
+    run_tick(&mut tracker, &emitter)
+    assert(!watcher_present(&tracker, sid), "assertion failed: !watcher_present(&tracker, sid)")
+}
+
+#[test]
+fn background_agent_work_never_ages_toward_a_reap() {
+    let (db, sid) = make_in_memory_db_with_active_session("claude", "/tmp")
+    let capture = Arc::new(OutputCapture::new())
+    capture.push(
+        sid,
+        b"Running tool...\n\xe2\x9c\xb3 Waiting for 2 background agents to finish... (esc to interrupt)\n",
+    )
+    let mut tracker = PaneTracker::new(db.clone(), dormancy_config(Some(1))).with_output_capture(
+        capture,
+    )
+    insert_watcher(
+        &tracker,
+        sid,
+        StateWatcher::with_source(
+            Box::new(
+                ScriptedSource {
+                    script: vec![
+                        Some(ToolState::Active),
+                        Some(ToolState::Waiting),
+                        // No further transition: standing state stays Waiting while sub-agents run.
+                        None,
+                        None,
+                    ],
+                    idx: 0,
+                },
+            ),
+        ),
+    )
+    let emitter = ReapRecorder::new()
+    for _ in 0..4 {
+        run_tick(&mut tracker, &emitter)
+    }
+    assert(
+        !tracker.waiting_since.contains_key(&sid),
+        &format("a session running background sub-agents must accrue no idle age"),
+    )
+    assert(emitter.reaped_ids().is_empty(), "assertion failed: emitter.reaped_ids().is_empty()")
+}
+
+#[test]
+fn a_night_asleep_does_not_count_as_idle() {
+    let (db, sid) = make_in_memory_db_with_active_session("claude", "/tmp")
+    // Six minutes on the clock, of which the machine slept five. (Short: a
+    // stamp cannot predate boot.)
+    let mut tracker = tracker_waiting_for(&db, sid, dormancy_config(Some(3)), 6)
+    tracker.apply_notification_sleep_wake_gap(Duration::from_secs(5 * 60))
+    let emitter = ReapRecorder::new()
+    run_tick(&mut tracker, &emitter)
+    assert(emitter.reaped_ids().is_empty(), "reaped for sleeping")
+}

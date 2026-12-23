@@ -1,0 +1,304 @@
+//! Tests for `storage.shiba`.
+use std::time::DateTime
+
+use pkg::db::schema::Database
+use pkg::db::storage::sql_id_list
+use pkg::db::test_support::{create_session_fixture_for_tests, setup}
+
+fn now_secs() -> i64 {
+    DateTime::from_system_time_utc(std::time::SystemTime::now()).unix_seconds()
+}
+
+fn cutoff_days(n: i64) -> DateTime {
+    DateTime::from_unix(now_secs() - n * 86400, 0)
+}
+
+fn exec(db: &Database, sql: &str, params: &[sqlite::Value]) {
+    let conn = db.conn().unwrap()
+    conn.execute(sql, params).unwrap()
+    db.pool.put(conn)
+}
+
+fn exists(db: &Database, id: i64) -> bool {
+    let conn = db.conn().unwrap()
+    let n = conn.query_row(
+        "SELECT COUNT(*) FROM sessions WHERE id = ?1",
+        &[sqlite::Value::Integer(id)],
+        fn(r) { Ok(r.i64(0)) },
+    ).unwrap()
+    db.pool.put(conn)
+    n > 0
+}
+
+fn count_where(db: &Database, sql: &str, params: &[sqlite::Value]) -> i64 {
+    let conn = db.conn().unwrap()
+    let n = conn.query_row(sql, params, fn(r) { Ok(r.i64(0)) }).unwrap()
+    db.pool.put(conn)
+    n
+}
+
+/// Backdate a session so the purge predicate, which reads
+/// `COALESCE(ended_at, started_at)`, sees it as old.
+fn backdate(db: &Database, session_id: i64, days_ago: i64) {
+    exec(
+        db,
+        "UPDATE sessions
+             SET started_at = datetime('now', ?2), ended_at = datetime('now', ?2)
+             WHERE id = ?1",
+        &[sqlite::Value::Integer(session_id), sqlite::Value::Text(format("-{days_ago} days"))],
+    )
+}
+
+fn ended(db: &Database, project_id: i64, days_ago: i64) -> i64 {
+    let id = create_session_fixture_for_tests(
+        db,
+        project_id,
+        "claude-code",
+        None,
+        None,
+        "/code/testproj",
+    ).unwrap()
+    // `end_session(id, Some(0))`: only an active/waiting row ends.
+    exec(
+        db,
+        "UPDATE sessions
+             SET status = 'ended',
+                 ended_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+                 exit_code = 0,
+                 pending_approval = NULL
+             WHERE id = ?1 AND status IN ('active', 'waiting')",
+        &[sqlite::Value::Integer(id)],
+    )
+    backdate(db, id, days_ago)
+    id
+}
+
+#[test]
+fn purge_takes_sessions_older_than_the_cutoff_and_leaves_the_rest() {
+    let (db, proj) = setup().unwrap()
+    let old = ended(&db, proj, 100)
+    let recent = ended(&db, proj, 5)
+    let cutoff = cutoff_days(30)
+    assert_eq(db.purgeable_session_ids(&cutoff).unwrap(), vec![old])
+    assert_eq(db.purge_sessions_before(&cutoff).unwrap(), vec![old])
+    assert(!exists(&db, old), &format("purged session still readable"))
+    assert(exists(&db, recent), &format("recent session was purged"))
+}
+
+#[test]
+fn purge_never_takes_a_live_session_however_old() {
+    let (db, proj) = setup().unwrap()
+    let live = create_session_fixture_for_tests(
+        &db,
+        proj,
+        "claude-code",
+        None,
+        None,
+        "/code/testproj",
+    ).unwrap()
+    backdate(&db, live, 400)
+    // `set_session_status(live, &SessionStatus::WaitingForInput)`
+    exec(
+        &db,
+        "UPDATE sessions SET status = 'waiting' WHERE id = ?1",
+        &[sqlite::Value::Integer(live)],
+    )
+    let cutoff = cutoff_days(30)
+    assert(
+        db.purgeable_session_ids(&cutoff).unwrap().is_empty(),
+        "assertion failed: db.purgeable_session_ids(&cutoff).unwrap().is_empty()",
+    )
+    assert(
+        db.purge_sessions_before(&cutoff).unwrap().is_empty(),
+        "assertion failed: db.purge_sessions_before(&cutoff).unwrap().is_empty()",
+    )
+    assert(exists(&db, live), "assertion failed: exists(&db, live)")
+}
+
+#[test]
+fn purge_never_takes_a_session_with_an_open_tab() {
+    let (db, proj) = setup().unwrap()
+    let open = ended(&db, proj, 400)
+    // `update_tab_positions(&[(open, 0)])`
+    exec(&db, "UPDATE sessions SET tab_position = 0 WHERE id = ?1", &[sqlite::Value::Integer(open)])
+    let cutoff = cutoff_days(30)
+    assert(
+        db.purgeable_session_ids(&cutoff).unwrap().is_empty(),
+        "assertion failed: db.purgeable_session_ids(&cutoff).unwrap().is_empty()",
+    )
+    assert(exists(&db, open), "assertion failed: exists(&db, open)")
+}
+
+#[test]
+fn purge_ages_a_session_by_when_it_ended_not_when_it_started() {
+    let (db, proj) = setup().unwrap()
+    let id = ended(&db, proj, 400)
+    exec(
+        &db,
+        "UPDATE sessions SET ended_at = datetime('now','-1 days') WHERE id = ?1",
+        &[sqlite::Value::Integer(id)],
+    )
+    let cutoff = cutoff_days(30)
+    assert(
+        db.purgeable_session_ids(&cutoff).unwrap().is_empty(),
+        &format("aged by started_at rather than ended_at"),
+    )
+}
+
+#[test]
+fn purge_blocklists_external_ids_so_discovery_cannot_resurrect_them() {
+    let (db, proj) = setup().unwrap()
+    let id = create_session_fixture_for_tests(
+        &db,
+        proj,
+        "claude-code",
+        None,
+        None,
+        "/code/testproj",
+    ).unwrap()
+    exec(
+        &db,
+        "UPDATE sessions SET external_id = 'ext-42' WHERE id = ?1",
+        &[sqlite::Value::Integer(id)],
+    )
+    exec(
+        &db,
+        "UPDATE sessions
+             SET status = 'ended', exit_code = 0, pending_approval = NULL
+             WHERE id = ?1 AND status IN ('active', 'waiting')",
+        &[sqlite::Value::Integer(id)],
+    )
+    backdate(&db, id, 100)
+    db.purge_sessions_before(&cutoff_days(30)).unwrap()
+    let blocked = count_where(
+        &db,
+        "SELECT COUNT(*) FROM deleted_external_ids WHERE external_id = 'ext-42'",
+        &[],
+    )
+    assert_eq(blocked, 1, "purged external_id was not blocklisted")
+}
+
+#[test]
+fn purge_cascades_to_the_children_a_single_delete_would_have_taken() {
+    let (db, proj) = setup().unwrap()
+    let id = ended(&db, proj, 100)
+    // `insert_supporting_terminal(id, "w0", "shell")`
+    exec(
+        &db,
+        "INSERT INTO supporting_terminals (session_id, tmux_window, label) VALUES (?1, 'w0', 'shell')",
+        &[sqlite::Value::Integer(id)],
+    )
+    db.purge_sessions_before(&cutoff_days(30)).unwrap()
+    let orphans = count_where(
+        &db,
+        "SELECT COUNT(*) FROM supporting_terminals WHERE session_id = ?1",
+        &[sqlite::Value::Integer(id)],
+    )
+    assert_eq(orphans, 0, "supporting terminals outlived their session")
+}
+
+/// One row that cannot be deleted must cost only its own session. The bulk
+/// delete runs in a single transaction, so without the fallback a single
+/// blocked row would abort the whole sweep and free nothing.
+#[test]
+fn one_undeletable_session_does_not_abort_the_sweep() {
+    let (db, proj) = setup().unwrap()
+    let blocked = ended(&db, proj, 100)
+    let mut rest: Vec<i64> = Vec::new()
+    for i in 0..3 {
+        rest.push(ended(&db, proj, 101 + i))
+    }
+    {
+        let conn = db.conn().unwrap()
+        conn.exec(
+            "CREATE TABLE legacy_child (
+                     session_id INTEGER NOT NULL REFERENCES sessions(id)
+                 );",
+        ).unwrap()
+        conn.execute(
+            "INSERT INTO legacy_child (session_id) VALUES (?1)",
+            &[sqlite::Value::Integer(blocked)],
+        ).unwrap()
+        db.pool.put(conn)
+    }
+    let mut purged = db.purge_sessions_before(&cutoff_days(30)).expect(
+        "a blocked row is not an error for the sweep",
+    )
+    purged.sort()
+    let mut expected = rest.clone()
+    expected.sort_unstable()
+    assert_eq(purged, expected, "every deletable session must still go")
+    let survivors = count_where(
+        &db,
+        "SELECT COUNT(*) FROM sessions WHERE id = ?1",
+        &[sqlite::Value::Integer(blocked)],
+    )
+    assert_eq(survivors, 1, "the blocked session stays, and only it")
+}
+
+#[test]
+fn purging_nothing_is_not_an_error() {
+    let (db, proj) = setup().unwrap()
+    ended(&db, proj, 1)
+    assert(
+        db.purge_sessions_before(&cutoff_days(30)).unwrap().is_empty(),
+        "assertion failed: db.purge_sessions_before(&cutoff_days(30)).unwrap().is_empty()",
+    )
+}
+
+/// Must emit only digits, signs and commas — the whole reason the purge
+/// can interpolate ids instead of binding them.
+#[test]
+fn sql_id_list_emits_only_integers_and_commas() {
+    assert_eq(sql_id_list(&[]), "")
+    assert_eq(sql_id_list(&[7]), "7")
+    assert_eq(sql_id_list(&[1, 2, 3]), "1,2,3")
+    assert_eq(sql_id_list(&[-1, i64::MIN, i64::MAX]), "-1,-9223372036854775808,9223372036854775807")
+    assert(
+        sql_id_list(&[1, -2, 3]).chars().all(fn(c) { c.is_ascii_digit() || c == ',' || c == '-' }),
+        &format("an id list may contain nothing that could terminate a SQL literal"),
+    )
+}
+
+/// Other purge tests select a single id, the one shape that can't catch
+/// a malformed join.
+#[test]
+fn purge_deletes_every_id_in_a_multi_element_list() {
+    let (db, proj) = setup().unwrap()
+    let mut old: Vec<i64> = Vec::new()
+    for i in 0..4 {
+        old.push(ended(&db, proj, 100 + i))
+    }
+    let recent = ended(&db, proj, 1)
+    let cutoff = cutoff_days(30)
+    let mut purged = db.purge_sessions_before(&cutoff).unwrap()
+    purged.sort_unstable()
+    let mut expected = old.clone()
+    expected.sort_unstable()
+    assert_eq(purged, expected)
+    for id in old.iter() {
+        assert(!exists(&db, *id), &format("session {id} survived"))
+    }
+    assert(exists(&db, recent), "assertion failed: exists(&db, recent)")
+}
+
+#[test]
+fn storage_counts_report_the_tables_and_the_oldest_session() {
+    let (db, proj) = setup().unwrap()
+    ended(&db, proj, 100)
+    ended(&db, proj, 5)
+    let (sessions, projects, oldest) = db.storage_counts().unwrap()
+    assert_eq(sessions, 2)
+    assert_eq(projects, 1)
+    let oldest = oldest.expect("two sessions exist, so one is oldest")
+    let age = now_secs() - oldest.unix_seconds()
+    assert_eq(age / 86400, 100)
+}
+
+#[test]
+fn storage_counts_report_no_oldest_when_there_are_no_sessions() {
+    let (db, _proj) = setup().unwrap()
+    let (sessions, projects, oldest) = db.storage_counts().unwrap()
+    assert_eq((sessions, projects), (0, 1))
+    assert(oldest.is_none(), "assertion failed: oldest.is_none()")
+}

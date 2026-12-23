@@ -1,0 +1,238 @@
+//! Shiba's equivalent is `std::fs::set_modified` with a `SystemTime::now() +
+//! Duration` stamp. Every fixture is a real file under a `TempDir`.
+use std::fs
+use std::io::Write
+use std::path::PathBuf
+use std::time::{Duration, SystemTime}
+
+use pkg::base::limits::MAX_POLL_BYTES
+use pkg::monitor::jsonl_tail::{JsonlTailFollower, PARTIAL_LINE_LIMIT}
+
+/// Bump mtime forward so the fast-path reliably sees a change on
+/// low-resolution filesystems.
+fn bump_mtime_forward(path: &PathBuf, secs: u64) {
+    let t = SystemTime::now().checked_add(Duration::from_secs(secs)).unwrap()
+    fs::set_modified(path, t).unwrap()
+}
+
+fn append_bytes(path: &PathBuf, bytes: &[u8]) {
+    let mut file = fs::OpenOptions::new().append(true).open(path).unwrap()
+    file.write_all(bytes).unwrap()
+}
+
+#[test]
+fn a_line_is_kept_or_dropped_at_the_same_size_however_it_arrives() {
+    assert_eq(PARTIAL_LINE_LIMIT, MAX_POLL_BYTES as usize)
+}
+
+#[test]
+fn first_poll_seeks_to_eof_yields_nothing() {
+    let tmp = fs::TempDir::new().unwrap()
+    let path = tmp.path().join("log.jsonl")
+    fs::write(&path, "{\"pre\":\"existing\"}\n").unwrap()
+    let mut f = JsonlTailFollower::new()
+    assert(f.poll(&path).is_empty(), &format("pre-existing bytes must not be yielded"))
+}
+
+#[test]
+fn incremental_append_yields_only_new_lines() {
+    let tmp = fs::TempDir::new().unwrap()
+    let path = tmp.path().join("log.jsonl")
+    fs::write(&path, "line-a\n").unwrap()
+    let mut f = JsonlTailFollower::new()
+    assert(f.poll(&path).is_empty(), "assertion failed: f.poll(&path).is_empty()")
+    bump_mtime_forward(&path, 2)
+    append_bytes(&path, b"line-b\nline-c\n")
+    assert_eq(f.poll(&path), vec!["line-b".to_string(), "line-c".to_string()])
+    assert(f.poll(&path).is_empty(), "assertion failed: f.poll(&path).is_empty()")
+}
+
+#[test]
+fn truncation_resets_offset() {
+    let tmp = fs::TempDir::new().unwrap()
+    let path = tmp.path().join("log.jsonl")
+    fs::write(&path, "").unwrap()
+    let mut f = JsonlTailFollower::new()
+    assert(f.poll(&path).is_empty(), "assertion failed: f.poll(&path).is_empty()")
+    bump_mtime_forward(&path, 2)
+    append_bytes(&path, b"one\n")
+    assert_eq(f.poll(&path), vec!["one".to_string()])
+    fs::write(&path, "").unwrap()
+    bump_mtime_forward(&path, 4)
+    assert(f.poll(&path).is_empty(), &format("empty after truncation"))
+    bump_mtime_forward(&path, 6)
+    append_bytes(&path, b"two\n")
+    assert_eq(f.poll(&path), vec!["two".to_string()])
+}
+
+#[test]
+fn partial_trailing_line_is_buffered_until_newline() {
+    let tmp = fs::TempDir::new().unwrap()
+    let path = tmp.path().join("log.jsonl")
+    fs::write(&path, "").unwrap()
+    let mut f = JsonlTailFollower::new()
+    assert(f.poll(&path).is_empty(), "assertion failed: f.poll(&path).is_empty()")
+    bump_mtime_forward(&path, 2)
+    append_bytes(&path, b"{\"partial\":")
+    assert(f.poll(&path).is_empty(), &format("a line without a trailing newline is held back"))
+    bump_mtime_forward(&path, 4)
+    append_bytes(&path, b"true}\n")
+    assert_eq(f.poll(&path), vec!["{\"partial\":true}".to_string()])
+}
+
+#[test]
+fn rearm_reseeks_to_eof() {
+    let tmp = fs::TempDir::new().unwrap()
+    let path = tmp.path().join("log.jsonl")
+    fs::write(&path, "old\n").unwrap()
+    let mut f = JsonlTailFollower::new()
+    assert(f.poll(&path).is_empty(), "assertion failed: f.poll(&path).is_empty()")
+    bump_mtime_forward(&path, 2)
+    append_bytes(&path, b"new1\n")
+    assert_eq(f.poll(&path), vec!["new1".to_string()])
+    f.rearm()
+    bump_mtime_forward(&path, 4)
+    append_bytes(&path, b"new2\n")
+    assert(f.poll(&path).is_empty(), &format("post-rearm first poll seeks to EOF"))
+    bump_mtime_forward(&path, 6)
+    append_bytes(&path, b"new3\n")
+    assert_eq(f.poll(&path), vec!["new3".to_string()])
+}
+
+#[test]
+fn invalid_utf8_line_is_skipped_but_consumed() {
+    let tmp = fs::TempDir::new().unwrap()
+    let path = tmp.path().join("log.jsonl")
+    fs::write(&path, "").unwrap()
+    let mut f = JsonlTailFollower::new()
+    assert(f.poll(&path).is_empty(), "assertion failed: f.poll(&path).is_empty()")
+    bump_mtime_forward(&path, 2)
+    append_bytes(&path, &[0xff, 0xfe, b'\n'])
+    append_bytes(&path, b"valid\n")
+    assert_eq(f.poll(&path), vec!["valid".to_string()])
+}
+
+#[test]
+fn trailing_carriage_return_is_trimmed() {
+    let tmp = fs::TempDir::new().unwrap()
+    let path = tmp.path().join("log.jsonl")
+    fs::write(&path, "").unwrap()
+    let mut f = JsonlTailFollower::new()
+    assert(f.poll(&path).is_empty(), "assertion failed: f.poll(&path).is_empty()")
+    bump_mtime_forward(&path, 2)
+    append_bytes(&path, b"crlf\r\n")
+    assert_eq(f.poll(&path), vec!["crlf".to_string()])
+}
+
+#[test]
+fn a_large_append_is_read_across_polls_without_waiting_for_a_new_write() {
+    let tmp = fs::TempDir::new().unwrap()
+    let path = tmp.path().join("log.jsonl")
+    fs::write(&path, "").unwrap()
+    let mut f = JsonlTailFollower::new()
+    assert(f.poll(&path).is_empty(), "assertion failed: f.poll(&path).is_empty()")
+    bump_mtime_forward(&path, 2)
+    let line = "z".repeat(64 * 1024)
+    let total = MAX_POLL_BYTES as usize / (line.len() + 1) + 2
+    let mut burst = String::new()
+    for _ in 0..total {
+        burst.push_str(&line)
+        burst.push('\n')
+    }
+    fs::write(&path, &burst).unwrap()
+    let first = f.poll(&path).len()
+    assert(
+        first > 0 && first < total,
+        &format(&format("one poll must read some but not all of a {total}-line burst; got {first}")),
+    )
+    let second = f.poll(&path).len()
+    assert_eq(first + second, total)
+    assert(f.poll(&path).is_empty(), &format("caught up once drained"))
+}
+
+#[test]
+fn an_oversized_line_is_abandoned_and_the_next_line_still_parses() {
+    let tmp = fs::TempDir::new().unwrap()
+    let path = tmp.path().join("log.jsonl")
+    fs::write(&path, "").unwrap()
+    let mut f = JsonlTailFollower::new()
+    assert(f.poll(&path).is_empty(), "assertion failed: f.poll(&path).is_empty()")
+    bump_mtime_forward(&path, 2)
+    let huge = "y".repeat(PARTIAL_LINE_LIMIT + 1)
+    fs::write(&path, &huge).unwrap()
+    assert(f.poll(&path).is_empty(), &format("an unterminated line yields nothing"))
+    bump_mtime_forward(&path, 3)
+    assert(f.poll(&path).is_empty(), &format("still nothing once it is past the cap"))
+    assert(f.partial_line.is_empty(), &format("and is dropped rather than held"))
+    bump_mtime_forward(&path, 4)
+    append_bytes(&path, b"-still-the-huge-line\n")
+    append_bytes(&path, b"recovered\n")
+    assert_eq(f.poll(&path), vec!["recovered".to_string()])
+}
+
+#[test]
+fn unchanged_file_returns_nothing_and_keeps_cached_mtime() {
+    let tmp = fs::TempDir::new().unwrap()
+    let path = tmp.path().join("log.jsonl")
+    fs::write(&path, "").unwrap()
+    let mut f = JsonlTailFollower::new()
+    assert(f.poll(&path).is_empty(), "assertion failed: f.poll(&path).is_empty()")
+    bump_mtime_forward(&path, 2)
+    append_bytes(&path, b"y\n")
+    assert_eq(f.poll(&path), vec!["y".to_string()])
+    let cached = f.last_seen_mtime()
+    assert(cached.is_some(), &format("mtime must be cached after a successful poll"))
+    assert(f.poll(&path).is_empty(), "assertion failed: f.poll(&path).is_empty()")
+    assert_eq(f.last_seen_mtime(), cached)
+}
+
+#[test]
+fn jsonl_tail_poll_sequence_vector_matches_the_oracle() {
+    // The expected per-poll outputs come from tests/vectors/jsonl_tail.json.
+    let text = fs::read_to_string("tests/vectors/jsonl_tail.json").unwrap()
+    let root: std::json::Value = std::json::from_str(&text).unwrap()
+    let cases = root.get("cases").unwrap().as_array().unwrap()
+    assert(cases.len() > 0, "no jsonl_tail vectors loaded")
+    assert_eq(cases.len() as i64, root.get_i64("count").unwrap())
+    let want_polls = cases[0].get("polls").unwrap().as_array().unwrap()
+    let tmp = fs::TempDir::new().unwrap()
+    let path = tmp.path().join("log.jsonl")
+    fs::write(&path, "seed1\nseed2\n").unwrap()
+    let mut f = JsonlTailFollower::new()
+    let mut got_polls: Vec<Vec<String>> = Vec::new()
+    got_polls.push(f.poll(&path))
+    got_polls.push(f.poll(&path))
+    fs::write(&path, "seed1\nseed2\npartial").unwrap()
+    bump_mtime_forward(&path, 10)
+    got_polls.push(f.poll(&path))
+    fs::write(&path, "seed1\nseed2\npartial-done\nnext\n").unwrap()
+    bump_mtime_forward(&path, 20)
+    got_polls.push(f.poll(&path))
+    fs::write(&path, "truncated\n").unwrap()
+    bump_mtime_forward(&path, 30)
+    got_polls.push(f.poll(&path))
+    f.rearm()
+    got_polls.push(f.poll(&path))
+    fs::write(&path, "truncated\nagain\n").unwrap()
+    bump_mtime_forward(&path, 40)
+    got_polls.push(f.poll(&path))
+    f.rearm_from_start()
+    bump_mtime_forward(&path, 50)
+    got_polls.push(f.poll(&path))
+    assert_eq(got_polls.len(), want_polls.len())
+    let mut mismatches = 0
+    for (i, want_poll) in want_polls.iter().enumerate() {
+        let want_arr = want_poll.as_array().unwrap()
+        let mut want: Vec<String> = Vec::new()
+        for w in want_arr.iter() {
+            want.push(w.as_str().unwrap().to_string())
+        }
+        if got_polls[i] != want {
+            mismatches += 1
+            if mismatches <= 5 {
+                println("poll {i}: got {:?} want {want:?}", got_polls[i])
+            }
+        }
+    }
+    assert(mismatches == 0, &format("jsonl_tail vectors: {mismatches} mismatches"))
+}

@@ -1,0 +1,81 @@
+use std::env
+use std::fs
+use std::json
+use std::sync::Arc
+
+use pkg::app::state::AppState
+use pkg::backup::build_envelope
+use pkg::config::loader::Config
+use pkg::db::schema::Database
+use pkg::host::commands::backup::import_settings
+
+fn state_in(home: &fs::TempDir) -> AppState {
+    let db = Arc::new(Database::open_in_memory().unwrap())
+    AppState::new_with_db(db, home.path().join("transcripts"))
+}
+
+fn sql(db: &Database, text: &str) {
+    let conn = db.conn().unwrap()
+    conn.exec(text).unwrap()
+    db.pool.put(conn)
+}
+
+fn scalar(db: &Database, text: &str) -> i64 {
+    let conn = db.conn().unwrap()
+    let n = conn.query_row(text, &[], fn(r) { Ok(r.i64(0)) }).unwrap()
+    db.pool.put(conn)
+    n
+}
+
+fn seeded(state: &AppState) -> i64 {
+    let db = &state.storage.db
+    let p = db.upsert_project("local", "/code/local", None, false).unwrap()
+    let s = db.create_session(p, "claude-code", None, None, "/code/local").unwrap()
+    state.storage.transcripts.record(s, b"KEEP ME\n")
+    s
+}
+
+fn export(db: &Database) -> String {
+    json::to_string(&build_envelope(db, &Config::default(), false).unwrap())
+}
+
+#[test]
+fn replace_keeps_the_transcript_of_a_session_in_the_backup() {
+    let home = fs::TempDir::new().unwrap()
+    let _g = env::scoped_var("HOME", home.path().to_string_lossy().as_str())
+    let state = state_in(&home)
+    let s = seeded(&state)
+    let text = export(&state.storage.db)
+    sql(&state.storage.db, "UPDATE sessions SET external_id='bound-after-the-backup'")
+    import_settings(&state, text, "replace".to_string()).unwrap()
+    assert(state.storage.transcripts.read(s).unwrap().unwrap_or_default().contains("KEEP ME"))
+}
+
+#[test]
+fn replace_drops_the_transcript_of_a_different_session_under_the_same_id() {
+    let home = fs::TempDir::new().unwrap()
+    let _g = env::scoped_var("HOME", home.path().to_string_lossy().as_str())
+    let state = state_in(&home)
+    let s = seeded(&state)
+    let other = Database::open_in_memory().unwrap()
+    let p = other.upsert_project("remote", "/code/remote", None, false).unwrap()
+    assert_eq(other.create_session(p, "codex", None, None, "/code/remote").unwrap(), s)
+    import_settings(&state, export(&other), "replace".to_string()).unwrap()
+    assert_eq(state.storage.transcripts.read(s).unwrap(), None)
+    assert(!fs::exists(&state.storage.transcripts.path_for(s)))
+}
+
+#[test]
+fn a_failed_replace_keeps_every_transcript() {
+    let home = fs::TempDir::new().unwrap()
+    let _g = env::scoped_var("HOME", home.path().to_string_lossy().as_str())
+    let state = state_in(&home)
+    let s = seeded(&state)
+    let other = Database::open_in_memory().unwrap()
+    sql(
+        &other,
+        "PRAGMA foreign_keys=OFF; INSERT INTO sessions (project_id, tool, cwd, started_at, status) VALUES (999, 'codex', '/code/x', '2026-01-01T00:00:00Z', 'ended'); PRAGMA foreign_keys=ON",
+    )
+    assert(import_settings(&state, export(&other), "replace".to_string()).is_err())
+    assert(state.storage.transcripts.read(s).unwrap().unwrap_or_default().contains("KEEP ME"))
+}

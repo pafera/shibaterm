@@ -1,0 +1,252 @@
+//! Live progress-line extraction from a session's terminal output.
+//!
+//! AI coding TUIs (Claude Code, Codex, Copilot, ...) pin a one-line status
+//! "spinner" at the bottom of the terminal while the model is working, e.g.:
+//!
+//! ```text
+//! ✳ Synthesizing…                       (thinking phase, no counter yet)
+//! · Spelunking… (15s · ↓ 473 tokens)    (streaming phase, label + live counter)
+//! ```
+//!
+//! Pulled from the **rendered** bottom rows of the session's emulated screen
+//! rather than the raw byte tail. The byte-level defenses below (OSC
+//! stripping, `\r` splitting, glyph-space reinsertion) are
+//! belt-and-suspenders so the function still works if handed a raw tail.
+//!
+//! The text is ephemeral — meaningless once the turn ends — so it's never
+//! persisted.
+use std::sync::OnceLock
+
+use regex::Regex
+
+/// Max characters of the emitted progress line. Matches the title cap so a
+/// pathological line can't bloat an event payload or the sidebar row.
+pub const PROGRESS_LEN_LIMIT: usize = 200
+
+/// Leading glyphs Claude Code cycles through for its status spinner, plus a few
+/// neighbours other tools use. `·` (U+00B7) is included because it leads the
+/// label line (`· Spelunking…`) — but note it *also* appears as an inner
+/// separator inside the counter, so it is only treated as a spinner marker when
+/// it leads a line (see `is_label_line`).
+///
+/// `⏺` and `•` are deliberately absent: both also lead a finished-turn line
+/// (Claude's `⏺ Tests pass (12s).`, Codex's `• Want me to also update the
+/// docs…`), so treating them as spinner markers reads a completed message as a
+/// live one.
+pub const SPINNER_GLYPHS: &[char] = &[
+    '·', '✻', '✶', '✢', '✳', '✦', '✽', '✺', '❋', '✱', '*', '◐', '◓', '◑', '◒',
+]
+
+/// Pull the freshest progress/spinner line out of an ANSI-stripped terminal
+/// `tail`, or `None` when none is recognizable.
+///
+/// The buffer is append-only and the TUI redraws in place, so one logical
+/// status line appears many times across `'\n'`/`'\r'`-separated segments.
+/// Prefers the **counter** form over a bare **label**, and within each form
+/// takes the **last** (freshest) match. Callers gate on the session being
+/// Active so a stale match doesn't resurface after the turn ends.
+pub fn extract_progress_line(tail: &str) -> Option<String> {
+    // OSC title sequences (`\x1b]0;…\x07`) are not CSI, so the shared capture
+    // strip leaves them in. Remove them first or they pollute the matched line.
+    let cleaned_tail = osc_re().replace_all(tail, "")
+    let mut counter: Option<String> = None
+    let mut label: Option<String> = None
+    for segment in cleaned_tail.split(['\n', '\r']) {
+        let seg = segment.trim()
+        if seg.is_empty() {
+            continue
+        }
+        if is_counter_line(seg) {
+            counter = Some(seg.to_string())
+        } else if is_label_line(seg) || is_waiting_line(seg) {
+            label = Some(seg.to_string())
+        }
+    }
+    match counter.or(label) {
+        Some(line) => Some(clean_progress_line(&line))
+        None => None
+    }
+}
+
+/// The footer Claude Code shows after a turn ends while a shell it launched
+/// keeps running (`1 shell still running`), or `None`. Only the phrase is
+/// returned; the rest of the footer (mode hints) is noise in a sidebar row.
+///
+/// Must lead its line (after any glyphs) or follow a `·` separator, so an
+/// assistant sentence mentioning the phrase doesn't match.
+pub fn extract_background_shells(tail: &str) -> Option<String> {
+    let lines: Vec<&str> = tail.lines().collect()
+    let mut idx = lines.len()
+    while idx > 0 {
+        idx -= 1
+        if let Some(caps) = shells_re().captures(lines[idx].trim()) {
+            let p_idx = shells_re().group_index("p").unwrap()
+            if let Some(p) = caps.group(p_idx, lines[idx].trim()) {
+                return Some(p.to_lowercase())
+            }
+        }
+    }
+    None
+}
+
+fn shells_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new()
+    let _ = &RE
+    // Shiba's test runner forks per test (statics reset), so compiling per call
+    // is observably identical and avoids a `&'static` that outlives its lock.
+    // The leaked slot below keeps the one-compile-per-process shape in
+    // production.
+    SHELLS_RE.get_or_init(
+        fn() {
+            Regex::new(
+                "(?i)(?:^[^\\p{L}\\p{N}]*|·\\s*)(?P<p>\\d+ shells? still running)\\b",
+            ).expect("valid shells regex")
+        },
+    )
+}
+
+static SHELLS_RE: OnceLock<Regex> = OnceLock::new()
+
+/// A status line carrying a live elapsed-time marker, redrawn as a unit each
+/// second (so it survives a tick snapshot where the char-by-char label often
+/// doesn't):
+///
+/// ```text
+/// (2s · thinking with high effort)      thinking phase, no tokens yet
+/// · Spelunking… (15s · ↓ 473 tokens)    streaming phase
+/// ```
+///
+/// Primary key: a **parenthesized** elapsed timer `(\d+s` — specific enough
+/// that "Finished in 12s" doesn't match. Also accepts the legacy "esc to
+/// interrupt" hint.
+///
+/// A bare (unparenthesized) timer beside a token count used to also qualify,
+/// to cover other tools/older versions — but a finished-turn summary like
+/// `⎿ Done (3 tool uses · 12.1k tokens · 45s)` carries both without ever being
+/// live, so that fallback is gone.
+fn is_counter_line(line: &str) -> bool {
+    let lower = line.to_lowercase()
+    if lower.contains("esc to interrupt") {
+        return true
+    }
+    paren_timer_re().is_match(&lower)
+}
+
+/// The bare "thinking" spinner before any counter appears: a spinner glyph
+/// then a complete word ending in `…` (e.g. `✳ Synthesizing…`). The trailing
+/// `…` plus a ≥4-letter run distinguishes a finished label from a mid-redraw
+/// fragment like `✽Sl` or `✻n…`.
+fn is_label_line(line: &str) -> bool {
+    let mut chars = line.chars()
+    let Some(first) = chars.next() else {
+        return false
+    }
+    if !SPINNER_GLYPHS.contains(&first) {
+        return false
+    }
+    // Must end with the ellipsis the spinner label always carries.
+    let Some(body) = line.strip_suffix('…') else {
+        return false
+    }
+    // The word immediately before the `…` must be a real (≥4 char) alphabetic
+    // run — a partial redraw never accumulates that much before the ellipsis.
+    let mut trailing_alpha: usize = 0
+    for c in body.chars().rev() {
+        if c.is_alphabetic() {
+            trailing_alpha += 1
+        } else {
+            break
+        }
+    }
+    trailing_alpha >= 4
+}
+
+/// The spinner Claude Code pins while a finished turn is held open by work it
+/// launched: `✻ Waiting for 2 background agents to finish`. Carries neither
+/// the `…` a label ends on nor a timer/token counter, so the other two forms
+/// both miss it. Anchoring "waiting" right after the spinner glyph keeps this
+/// from matching prose.
+fn is_waiting_line(line: &str) -> bool {
+    let mut chars = line.chars()
+    let Some(first) = chars.next() else {
+        return false
+    }
+    if !SPINNER_GLYPHS.contains(&first) {
+        return false
+    }
+    let rest: String = chars.collect()
+    let rest = rest.trim_start().to_lowercase()
+    rest.starts_with("waiting for") || rest.starts_with("waiting on")
+}
+
+/// Tidy a matched line for sidebar display: drop the volatile "esc to interrupt"
+/// affordance, ensure a space after the leading spinner glyph (Claude glues them
+/// — `·Spelunking…` → `· Spelunking…`), collapse ragged whitespace, and cap
+/// length.
+fn clean_progress_line(line: &str) -> String {
+    let stripped = esc_hint_re().replace(line, "")
+    let collapsed = whitespace_re().replace_all(stripped.trim(), " ")
+    let spaced = glyph_space_re().replace(&collapsed, "$g $rest")
+    if spaced.chars().count() > PROGRESS_LEN_LIMIT {
+        let mut truncated: String = spaced.chars().take(PROGRESS_LEN_LIMIT).collect()
+        truncated.push('…')
+        truncated
+    } else {
+        spaced
+    }
+}
+
+/// `(\d+s` or `(\d+m \d+s` — a *parenthesized* elapsed timer, Claude Code's
+/// spinner marker (`(2s · …)`, `(15s · …)`, `(39m 45s · …)` past the first
+/// minute). The leading paren is what makes it specific enough to stand alone
+/// without matching prose like "Finished in 12s".
+fn paren_timer_re() -> &'static Regex {
+    PAREN_TIMER_RE.get_or_init(
+        fn() { Regex::new("\\(\\s*(?:\\d+m\\s*)?\\d+s\\b").expect("valid paren-timer regex") },
+    )
+}
+
+static PAREN_TIMER_RE: OnceLock<Regex> = OnceLock::new()
+
+/// OSC sequence: `ESC ] … (BEL | ESC \)`. Claude uses the BEL terminator; the
+/// ST (`ESC \`) form is matched too for completeness. `[^\x07\x1b]*` keeps the
+/// match from swallowing across a following escape if a terminator is missing.
+fn osc_re() -> &'static Regex {
+    OSC_RE.get_or_init(
+        fn() { Regex::new("\\x1b\\][^\\x07\\x1b]*(?:\\x07|\\x1b\\\\)").expect("valid OSC regex") },
+    )
+}
+
+static OSC_RE: OnceLock<Regex> = OnceLock::new()
+
+/// Matches the trailing interrupt hint and the separator/`press` lead-in before
+/// it: `[· ]press? esc to interrupt`. Case-insensitive.
+fn esc_hint_re() -> &'static Regex {
+    ESC_HINT_RE.get_or_init(
+        fn() {
+            Regex::new("(?i)\\s*[·•]?\\s*(press\\s+)?esc to interrupt\\s*").expect(
+                "valid esc-hint regex",
+            )
+        },
+    )
+}
+
+static ESC_HINT_RE: OnceLock<Regex> = OnceLock::new()
+
+fn whitespace_re() -> &'static Regex {
+    WHITESPACE_RE.get_or_init(fn() { Regex::new("\\s+").expect("valid whitespace regex") })
+}
+
+static WHITESPACE_RE: OnceLock<Regex> = OnceLock::new()
+
+/// A leading spinner glyph immediately followed (no space) by a non-space — used
+/// to re-insert the space Claude omits between the glyph and the label.
+fn glyph_space_re() -> &'static Regex {
+    GLYPH_SPACE_RE.get_or_init(
+        fn() {
+            Regex::new("^(?P<g>[·•✻✶✢✳✦✽✺❋✱*⏺◐◓◑◒])(?P<rest>\\S)").expect("valid glyph-space regex")
+        },
+    )
+}
+
+static GLYPH_SPACE_RE: OnceLock<Regex> = OnceLock::new()

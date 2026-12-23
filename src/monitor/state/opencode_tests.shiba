@@ -1,0 +1,306 @@
+//! Tests for `opencode.shiba`.
+use std::fs
+use std::path::PathBuf
+
+use pkg::monitor::state::opencode::{classify_opencode_message_data, OpencodeSource}
+use pkg::monitor::state_watcher::{open_cwd_probe_gate, StateSource, ToolState}
+
+fn make_opencode_test_db(path: &PathBuf) {
+    let conn = sqlite::Connection::open(&path.to_string_lossy(), sqlite::Flags::create()).unwrap()
+    conn.exec(
+        "CREATE TABLE session (id TEXT PRIMARY KEY, project_id TEXT NOT NULL DEFAULT '', slug TEXT NOT NULL DEFAULT '', directory TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', version TEXT NOT NULL DEFAULT '', time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL DEFAULT 0); CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL);",
+    ).unwrap()
+}
+
+fn insert_opencode_session(path: &PathBuf, session_id: &str, directory: &str, time_created: i64) {
+    let conn = sqlite::Connection::open(&path.to_string_lossy(), sqlite::Flags::create()).unwrap()
+    let _changed = conn.execute(
+        "INSERT INTO session (id, directory, time_created) VALUES (?1, ?2, ?3)",
+        &[
+            sqlite::Value::Text(session_id.to_string()),
+            sqlite::Value::Text(directory.to_string()),
+            sqlite::Value::Integer(time_created),
+        ],
+    ).unwrap()
+}
+
+fn insert_opencode_message(path: &PathBuf, id: &str, session_id: &str, time: i64, data: &str) {
+    let conn = sqlite::Connection::open(&path.to_string_lossy(), sqlite::Flags::create()).unwrap()
+    let _changed = conn.execute(
+        "INSERT INTO message (id, session_id, time_created, time_updated, data) VALUES (?1, ?2, ?3, ?3, ?4)",
+        &[
+            sqlite::Value::Text(id.to_string()),
+            sqlite::Value::Text(session_id.to_string()),
+            sqlite::Value::Integer(time),
+            sqlite::Value::Text(data.to_string()),
+        ],
+    ).unwrap()
+}
+
+/// A test DB whose `session` table carries `parent_id`, so a subagent can
+/// be a child of the session under test.
+fn make_opencode_test_db_with_children(path: &PathBuf) {
+    let conn = sqlite::Connection::open(&path.to_string_lossy(), sqlite::Flags::create()).unwrap()
+    conn.exec(
+        "CREATE TABLE session (id TEXT PRIMARY KEY, project_id TEXT NOT NULL DEFAULT '', slug TEXT NOT NULL DEFAULT '', directory TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', version TEXT NOT NULL DEFAULT '', parent_id TEXT, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL DEFAULT 0); CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL);",
+    ).unwrap()
+}
+
+fn insert_opencode_session_with_parent(
+    path: &PathBuf,
+    session_id: &str,
+    directory: &str,
+    parent_id: Option<&str>,
+    time_created: i64,
+) {
+    let conn = sqlite::Connection::open(&path.to_string_lossy(), sqlite::Flags::create()).unwrap()
+    let pv: sqlite::Value = match parent_id {
+        Some(p) => sqlite::Value::Text(p.to_string())
+        None => sqlite::Value::Null
+    }
+    let _changed = conn.execute(
+        "INSERT INTO session (id, directory, parent_id, time_created) VALUES (?1, ?2, ?3, ?4)",
+        &[
+            sqlite::Value::Text(session_id.to_string()),
+            sqlite::Value::Text(directory.to_string()),
+            pv,
+            sqlite::Value::Integer(time_created),
+        ],
+    ).unwrap()
+}
+
+fn test_db_path(tmp: &fs::TempDir) -> PathBuf {
+    tmp.path().join("opencode.db")
+}
+
+#[test]
+fn opencode_source_emits_waiting_on_assistant_finish() {
+    let tmp = fs::TempDir::new().unwrap()
+    let db = test_db_path(&tmp)
+    fs::write(&db, "").unwrap()
+    make_opencode_test_db(&db)
+    insert_opencode_session(&db, "ses1", "/my/cwd", 100)
+    insert_opencode_message(&db, "m1", "ses1", 101, r#"{"role":"user","content":"q"}"#)
+    insert_opencode_message(&db, "m2", "ses1", 102, r#"{"role":"assistant","finish":"stop"}"#)
+    let mut src = OpencodeSource::new_with_db("/my/cwd".to_string(), db.clone())
+    assert(src.try_find(), &format("try_find"))
+    // First poll: pre-existing assistant.finish row must not flip Waiting.
+    assert_eq(src.poll_state(), None)
+    insert_opencode_message(&db, "m3", "ses1", 103, r#"{"role":"assistant","finish":"stop"}"#)
+    assert_eq(src.poll_state(), Some(ToolState::Waiting))
+}
+
+/// An unbound OpenCode session matches on `directory`, so two of them in
+/// one project would both adopt the newest row there. Closed, the lookup
+/// must find nothing rather than the sibling's session.
+#[test]
+fn a_closed_gate_drops_the_directory_match_for_an_unbound_session() {
+    let tmp = fs::TempDir::new().unwrap()
+    let db = test_db_path(&tmp)
+    fs::write(&db, "").unwrap()
+    make_opencode_test_db(&db)
+    insert_opencode_session(&db, "ses1", "/my/cwd", 100)
+    let mut src = OpencodeSource::new_with_db("/my/cwd".to_string(), db.clone())
+    let gate = open_cwd_probe_gate()
+    let gate2 = gate.clone()
+    src.set_cwd_probe_gate(gate)
+    gate2.store(false)
+    assert(!src.try_find(), &format("a closed gate must not match on directory"))
+    gate2.store(true)
+    assert(src.try_find(), &format("reopening the gate restores the match"))
+}
+
+#[test]
+fn opencode_source_first_poll_ignores_pre_existing_finish() {
+    // Regression: a fresh session must not emit Waiting on tick 1 from a
+    // prior session's finish row.
+    let tmp = fs::TempDir::new().unwrap()
+    let db = test_db_path(&tmp)
+    fs::write(&db, "").unwrap()
+    make_opencode_test_db(&db)
+    insert_opencode_session(&db, "ses1", "/my/cwd", 100)
+    insert_opencode_message(&db, "m1", "ses1", 101, r#"{"role":"assistant","finish":"stop"}"#)
+    let mut src = OpencodeSource::new_with_db("/my/cwd".to_string(), db.clone())
+    assert(src.try_find(), &format("try_find"))
+    assert_eq(src.poll_state(), None)
+    insert_opencode_message(&db, "m2", "ses1", 102, r#"{"role":"user","content":"new"}"#)
+    assert_eq(src.poll_state(), Some(ToolState::Active))
+}
+
+#[test]
+fn opencode_source_caches_connection_across_polls() {
+    // Connection opened once and reused, not reopened every poll.
+    let tmp = fs::TempDir::new().unwrap()
+    let db = test_db_path(&tmp)
+    fs::write(&db, "").unwrap()
+    make_opencode_test_db(&db)
+    insert_opencode_session(&db, "ses1", "/my/cwd", 100)
+    insert_opencode_message(&db, "m1", "ses1", 101, r#"{"role":"user","content":"q"}"#)
+    let mut src = OpencodeSource::new_with_db("/my/cwd".to_string(), db.clone())
+    assert(src.conn.is_none(), &format("no connection before first use"))
+    assert(src.try_find(), &format("try_find"))
+    assert(src.conn.is_some(), &format("try_find opens and caches the connection"))
+    let _ = src.poll_state()
+    let _ = src.poll_state()
+    assert(src.conn.is_some(), &format("connection is reused across polls, not dropped"))
+    // New message via a separate writer connection must be visible
+    // through the cached read-only connection.
+    insert_opencode_message(&db, "m2", "ses1", 102, r#"{"role":"assistant","finish":"stop"}"#)
+    assert_eq(src.poll_state(), Some(ToolState::Waiting))
+}
+
+#[test]
+fn opencode_source_returns_none_when_message_unchanged() {
+    let tmp = fs::TempDir::new().unwrap()
+    let db = test_db_path(&tmp)
+    fs::write(&db, "").unwrap()
+    make_opencode_test_db(&db)
+    insert_opencode_session(&db, "ses1", "/my/cwd", 100)
+    insert_opencode_message(&db, "m1", "ses1", 101, r#"{"role":"user","content":"q"}"#)
+    let mut src = OpencodeSource::new_with_db("/my/cwd".to_string(), db.clone())
+    assert(src.try_find(), &format("try_find"))
+    let _ = src.poll_state()
+    assert_eq(src.poll_state(), None)
+}
+
+#[test]
+fn opencode_source_returns_false_from_try_find_when_no_session_for_cwd() {
+    let tmp = fs::TempDir::new().unwrap()
+    let db = test_db_path(&tmp)
+    fs::write(&db, "").unwrap()
+    make_opencode_test_db(&db)
+    insert_opencode_session(&db, "ses1", "/other/cwd", 100)
+    let mut src = OpencodeSource::new_with_db("/my/cwd".to_string(), db.clone())
+    assert(!src.try_find(), &format("no matching session means try_find returns false"))
+}
+
+#[test]
+fn opencode_user_role_is_active() {
+    let data = r#"{"role":"user","content":"q"}"#
+    assert_eq(classify_opencode_message_data(data), Some(ToolState::Active))
+}
+
+#[test]
+fn opencode_assistant_with_finish_stop_is_waiting() {
+    let data = r#"{"role":"assistant","finish":"stop","modelID":"gpt-5"}"#
+    assert_eq(classify_opencode_message_data(data), Some(ToolState::Waiting))
+}
+
+#[test]
+fn opencode_assistant_without_finish_is_active() {
+    let data = r#"{"role":"assistant","modelID":"gpt-5"}"#
+    assert_eq(classify_opencode_message_data(data), Some(ToolState::Active))
+}
+
+#[test]
+fn opencode_assistant_with_null_finish_is_active() {
+    let data = r#"{"role":"assistant","finish":null}"#
+    assert_eq(classify_opencode_message_data(data), Some(ToolState::Active))
+}
+
+#[test]
+fn opencode_aborted_message_is_waiting() {
+    let data = r#"{"role":"assistant","time":{"created":1772994924374,"completed":1772994945606},"error":{"name":"MessageAbortedError","data":{"message":"The operation was aborted."}},"modelID":"m"}"#
+    assert_eq(classify_opencode_message_data(data), Some(ToolState::Waiting))
+}
+
+#[test]
+fn opencode_tool_calls_finish_is_active() {
+    let data = r#"{"role":"assistant","finish":"tool-calls","modelID":"m"}"#
+    assert_eq(classify_opencode_message_data(data), Some(ToolState::Active))
+}
+
+#[test]
+fn opencode_malformed_json_is_skipped() {
+    assert_eq(classify_opencode_message_data("x"), None)
+}
+
+/// Regression: a tool-calling turn writes several assistant messages
+/// within a single poll tick; each must be summed, not just the newest.
+#[test]
+fn multiple_assistant_messages_in_one_tick_are_all_counted() {
+    let tmp = fs::TempDir::new().unwrap()
+    let db = test_db_path(&tmp)
+    fs::write(&db, "").unwrap()
+    make_opencode_test_db(&db)
+    insert_opencode_session(&db, "ses1", "/my/cwd", 100)
+    insert_opencode_message(&db, "m1", "ses1", 101, r#"{"role":"user","content":"q"}"#)
+    let mut src = OpencodeSource::new_with_db("/my/cwd".to_string(), db.clone())
+    assert(src.try_find(), &format("try_find"))
+    assert_eq(src.poll_state(), None)
+    insert_opencode_message(
+        &db,
+        "m2",
+        "ses1",
+        102,
+        r#"{"role":"assistant","tokens":{"input":500,"output":100},"modelID":"m","time":{"created":102}}"#,
+    )
+    insert_opencode_message(
+        &db,
+        "m3",
+        "ses1",
+        103,
+        r#"{"role":"assistant","finish":"stop","tokens":{"input":500,"output":100},"modelID":"m","time":{"created":103}}"#,
+    )
+    let _ = src.poll_state()
+    let usage = src.take_usage().unwrap()
+    assert_eq(usage.tokens.input, 1000)
+    assert_eq(usage.tokens.output, 200)
+}
+
+/// Regression: the periodic every-30-poll session-rotation check must
+/// not discard usage from a session that hasn't actually rotated.
+#[test]
+fn a_still_live_session_is_not_reseeded_every_thirty_polls() {
+    let tmp = fs::TempDir::new().unwrap()
+    let db = test_db_path(&tmp)
+    fs::write(&db, "").unwrap()
+    make_opencode_test_db(&db)
+    insert_opencode_session(&db, "ses1", "/my/cwd", 100)
+    insert_opencode_message(&db, "m1", "ses1", 101, r#"{"role":"user","content":"q"}"#)
+    let mut src = OpencodeSource::new_with_db("/my/cwd".to_string(), db.clone())
+    assert(src.try_find(), &format("try_find"))
+    assert_eq(src.poll_state(), None)
+    for i in 0..28 {
+        assert_eq(src.poll_state(), None)
+    }
+    insert_opencode_message(
+        &db,
+        "m2",
+        "ses1",
+        102,
+        r#"{"role":"assistant","finish":"stop","tokens":{"input":600,"output":0},"modelID":"m","time":{"created":102}}"#,
+    )
+    assert_eq(src.poll_state(), Some(ToolState::Waiting))
+    let usage = src.take_usage().unwrap()
+    assert_eq(usage.tokens.input, 600)
+}
+
+/// A subagent runs as its own `session` row with `parent_id` set; its
+/// tokens are the parent's spend. The live source must read the child's
+/// messages under the parent.
+#[test]
+fn a_child_sessions_tokens_are_billed_to_the_live_parent() {
+    let tmp = fs::TempDir::new().unwrap()
+    let db = test_db_path(&tmp)
+    fs::write(&db, "").unwrap()
+    make_opencode_test_db_with_children(&db)
+    insert_opencode_session_with_parent(&db, "ses_p", "/my/cwd", None, 100)
+    insert_opencode_session_with_parent(&db, "ses_c", "/my/cwd", Some("ses_p"), 101)
+    insert_opencode_message(&db, "m1", "ses_p", 100, r#"{"role":"user","content":"q"}"#)
+    let mut src = OpencodeSource::new_with_db("/my/cwd".to_string(), db.clone())
+    src.set_external_id("opencode::ses_p")
+    assert(src.try_find(), &format("try_find"))
+    assert_eq(src.poll_state(), None)
+    insert_opencode_message(
+        &db,
+        "m2",
+        "ses_c",
+        200,
+        r#"{"role":"assistant","tokens":{"input":500,"output":50},"modelID":"m","time":{"created":200}}"#,
+    )
+    let _ = src.poll_state()
+    let usage = src.take_usage().unwrap()
+    assert_eq(usage.tokens.input, 500)
+    assert_eq(usage.tokens.output, 50)
+}

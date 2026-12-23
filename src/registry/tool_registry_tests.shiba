@@ -1,0 +1,731 @@
+//! Tests for `tool_registry.shiba`, plus the `registry` vector family
+//! (`tests/vectors/registry.json`).
+//!
+//! `shibac test` forks per test fn (statics reset), so the registry needs no
+//! cross-test lock here; tests that mutate it call `reset_to_builtins()` first.
+use std::fs
+use std::json::Value
+
+use pkg::registry::tool_registry::{IMPORTED_SOURCE, ToolSpec, builtin_specs, describe_spec, install_declared, is_builtin_id, ordered_specs, reset_to_builtins, set_exclude_dynamic_system_prompt_sections, spec_for, validate, without_builtin_overrides}
+
+fn declared(id: &str, exe: &str) -> ToolSpec {
+    ToolSpec {
+        id: id.to_string(),
+        display_name: String::new(),
+        exe: exe.to_string(),
+        resume_args: vec!["--resume".to_string()],
+        resume_id_inline: false,
+        auto_accept_flag: None,
+        new_session_args: Vec::new(),
+        fork_args: Vec::new(),
+        name_args: Vec::new(),
+        extra_args: Vec::new(),
+        source: String::new(),
+    }
+}
+
+fn err_of(spec: &ToolSpec) -> String {
+    let Err(e) = validate(spec) else {
+        panic("expected validation to fail")
+    }
+    e
+}
+
+fn contains(haystack: &str, needle: &str) -> bool {
+    haystack.contains(needle)
+}
+
+#[test]
+fn builtins_are_registered_by_default() {
+    reset_to_builtins()
+    for id in ["claude-code", "codex", "copilot", "opencode", "pi", "shibacode"] {
+        assert(spec_for(id).is_some(), &format("{id} must ship registered"))
+    }
+}
+
+#[test]
+fn only_claude_code_ships_able_to_fork() {
+    reset_to_builtins()
+    // Forking needs both halves; pinning it here is what keeps a future
+    // spec edit from claiming a fork it cannot name.
+    assert(spec_for("claude-code").unwrap().supports_fork())
+    for id in ["codex", "copilot", "opencode", "pi", "shibacode"] {
+        assert(!spec_for(id).unwrap().supports_fork(), &format("{id}"))
+    }
+}
+
+#[test]
+fn only_claude_code_ships_a_name_arg() {
+    reset_to_builtins()
+    assert_eq(spec_for("claude-code").unwrap().name_args, vec!["--name".to_string()])
+    for id in ["codex", "copilot", "opencode", "pi", "shibacode"] {
+        assert(spec_for(id).unwrap().name_args.is_empty(), &format("{id}"))
+    }
+}
+
+#[test]
+fn the_prompt_cache_toggle_is_off_by_default_and_bakes_in_when_enabled() {
+    reset_to_builtins()
+    assert(spec_for("claude-code").unwrap().extra_args.is_empty())
+    set_exclude_dynamic_system_prompt_sections(true)
+    assert_eq(
+        spec_for("claude-code").unwrap().extra_args,
+        vec!["--exclude-dynamic-system-prompt-sections".to_string()],
+    )
+    // Flipping it back off must remove exactly the flag it added, not
+    // leave a bare launch permanently carrying it.
+    set_exclude_dynamic_system_prompt_sections(false)
+    assert(spec_for("claude-code").unwrap().extra_args.is_empty())
+    reset_to_builtins()
+}
+
+#[test]
+fn the_prompt_cache_toggle_never_touches_another_tool() {
+    reset_to_builtins()
+    set_exclude_dynamic_system_prompt_sections(true)
+    for id in ["codex", "copilot", "opencode", "pi", "shibacode"] {
+        assert(spec_for(id).unwrap().extra_args.is_empty(), &format("{id}"))
+    }
+    reset_to_builtins()
+}
+
+#[test]
+fn a_declared_tool_becomes_launchable() {
+    reset_to_builtins()
+    let warnings = install_declared(&[declared("gemini", "gemini")])
+    assert(warnings.is_empty(), &format("{warnings:?}"))
+    let spec = spec_for("gemini").unwrap()
+    assert_eq(spec.exe, "gemini")
+    // An omitted display_name falls back to the id rather than rendering
+    // as an empty label in the picker.
+    assert_eq(spec.display_name, "gemini")
+    reset_to_builtins()
+}
+
+#[test]
+fn a_declaration_can_override_a_builtin() {
+    reset_to_builtins()
+    let mut over = declared("claude-code", "claude")
+    over.resume_args = vec!["--continue-session".to_string()]
+    assert(install_declared(&[over]).is_empty())
+    assert_eq(
+        spec_for("claude-code").unwrap().resume_args,
+        vec!["--continue-session".to_string()],
+        "a vendor flag rename must be fixable without a release",
+    )
+    reset_to_builtins()
+}
+
+#[test]
+fn installing_rebuilds_from_the_builtins_rather_than_accumulating() {
+    reset_to_builtins()
+    install_declared(&[declared("gemini", "gemini")])
+    assert(spec_for("gemini").is_some())
+    // Accumulating would leave it installed until restart; removing the
+    // block must remove the tool.
+    install_declared(&[])
+    assert(spec_for("gemini").is_none())
+    assert(spec_for("claude-code").is_some(), "built-ins survive")
+    reset_to_builtins()
+}
+
+#[test]
+fn a_path_in_exe_is_refused() {
+    // The load-bearing security rule: a declared tool can only run
+    // something already on PATH.
+    for exe in ["/tmp/evil", "../evil", "dir/claude", "C:\\evil.exe"] {
+        let err = err_of(&declared("x", exe))
+        assert(contains(&err, "PATH"), &format("{err}"))
+    }
+}
+
+/// `exe` as an interpreter, end to end: `sh -c <script>` would pass every
+/// other rule and run on the PTY the moment the user clicks Resume.
+#[test]
+fn an_interpreter_exe_is_refused() {
+    for exe in [
+        "sh",
+        "bash",
+        "zsh",
+        "dash",
+        "fish",
+        "python3",
+        "python",
+        "perl",
+        "ruby",
+        "node",
+        "deno",
+        "osascript",
+        "env",
+        "SH",
+        "Python3.13",
+    ] {
+        let err = err_of(&declared("x", exe))
+        assert(contains(&err, "interpreter"), &format("{exe}: {err}"))
+    }
+}
+
+/// The second half: even a program not on the list must not be handed
+/// source text.
+#[test]
+fn an_inline_code_flag_in_any_argument_list_is_refused() {
+    for arg in ["-c", "-e", "-ce", "-c/bin/sh", "-e0"] {
+        let mut spec = declared("x", "sometool")
+        spec.resume_args = vec![arg.to_string()]
+        let err = err_of(&spec)
+        assert(contains(&err, "inline-code"), &format("{arg}: {err}"))
+    }
+}
+
+/// A wrapper `exe` (`nohup`, `xargs`, `sudo`, `time`, …) is itself a bare
+/// PATH name and passes the `exe` check; without a matching rule on
+/// argv, its argument could still name a file outside PATH directly.
+#[test]
+fn a_path_in_any_argument_list_is_refused() {
+    for arg in ["/tmp/evil", "dir/evil", "C:\\evil.exe"] {
+        let mut spec = declared("x", "nohup")
+        spec.resume_args = vec![arg.to_string()]
+        let err = err_of(&spec)
+        assert(contains(&err, "PATH"), &format("{arg}: {err}"))
+    }
+}
+
+/// The rule must not swallow ordinary long options — every built-in and
+/// most real CLIs carry `--`-prefixed flags starting with c or e.
+#[test]
+fn long_options_are_not_mistaken_for_inline_code_flags() {
+    for arg in ["--continue", "--exclude", "--edit", "resume", "-r"] {
+        let mut spec = declared("x", "sometool")
+        spec.resume_args = vec![arg.to_string()]
+        if let Err(e) = validate(&spec) {
+            panic(&format("{arg} should be allowed: {e}"))
+        }
+    }
+}
+
+/// Whatever else changes, the shipped specs have to survive their own
+/// validator.
+#[test]
+fn every_builtin_spec_passes_validation() {
+    for spec in builtin_specs() {
+        if let Err(e) = validate(&spec) {
+            panic(&format("{}: {e}", spec.id))
+        }
+    }
+}
+
+#[test]
+fn a_flag_shaped_exe_is_refused() {
+    let err = err_of(&declared("x", "--dangerously-skip-permissions"))
+    assert(contains(&err, "'-'"), &format("{err}"))
+}
+
+#[test]
+fn whitespace_in_exe_is_refused() {
+    // `exe` is argv[0], not a command line — a space in it means the author
+    // expected shell splitting that never happens.
+    assert(validate(&declared("x", "claude --yolo")).is_err())
+    assert(validate(&declared("x", "cla\nude")).is_err())
+}
+
+#[test]
+fn the_shell_id_is_reserved() {
+    let err = err_of(&declared("shell", "bash"))
+    assert(contains(&err, "reserved"), &format("{err}"))
+}
+
+#[test]
+fn an_id_with_odd_characters_is_refused() {
+    assert(validate(&declared("my tool", "x")).is_err())
+    assert(validate(&declared("my/tool", "x")).is_err())
+    assert(validate(&declared("", "x")).is_err())
+}
+
+#[test]
+fn inline_resume_without_resume_args_is_refused() {
+    let mut spec = declared("x", "x")
+    spec.resume_args = Vec::new()
+    spec.resume_id_inline = true
+    assert(validate(&spec).is_err())
+}
+
+/// `ssh -oProxyCommand=...` runs a shell command; `-o` is refused in any
+/// argument list when `exe` is ssh/scp/sftp.
+#[test]
+fn ssh_dash_o_is_refused() {
+    for exe in ["ssh", "scp", "sftp", "SSH"] {
+        let mut spec = declared("x", exe)
+        spec.resume_args = vec!["-oProxyCommand=id".to_string()]
+        let err = err_of(&spec)
+        assert(contains(&err, "-o"), &format("{exe}: {err}"))
+    }
+    // Not a false positive on an unrelated tool's `-o` (e.g. "output").
+    let mut ok = declared("x", "sometool")
+    ok.resume_args = vec!["-o".to_string(), "out.txt".to_string()]
+    if let Err(e) = validate(&ok) {
+        panic(&format("a non-ssh tool's -o is not the ssh option parser: {e}"))
+    }
+}
+
+/// vim's `+cmd` (and `+!cmd`) runs an ex command on startup — a leading
+/// `+` is refused in every argument list, not just vim's.
+#[test]
+fn a_plus_prefixed_argument_is_refused() {
+    let mut spec = declared("x", "mycli")
+    spec.resume_args = vec!["+!cmd".to_string()]
+    let err = err_of(&spec)
+    assert(contains(&err, "+"), &format("{err}"))
+}
+
+/// `npx -y pkg` fetches and runs arbitrary published code; the package
+/// runners are refused as `exe` the same way interpreters are.
+#[test]
+fn package_runners_are_refused_as_exe() {
+    for exe in ["npx", "bunx", "pnpx", "uvx", "NPX"] {
+        let err = err_of(&declared("x", exe))
+        assert(contains(&err, "package runner"), &format("{exe}: {err}"))
+    }
+}
+
+/// `tclsh8.6`, `python3.12`: a version suffix must not let an exact-name
+/// interpreter dodge the deny-list.
+#[test]
+fn versioned_interpreter_names_are_refused() {
+    for exe in ["tclsh8.6", "bash5.2", "python3.12", "node22", "perl5"] {
+        let err = err_of(&declared("x", exe))
+        assert(contains(&err, "interpreter"), &format("{exe}: {err}"))
+    }
+}
+
+/// `auto_accept_flag` is appended to argv exactly like `resume_args`, so
+/// an inline-code flag there is exactly as dangerous.
+#[test]
+fn auto_accept_flag_is_checked_like_any_other_argument() {
+    let mut spec = declared("x", "sometool")
+    spec.auto_accept_flag = Some("-c".to_string())
+    let err = err_of(&spec)
+    assert(contains(&err, "inline-code"), &format("{err}"))
+    let mut spec = declared("x", "sometool")
+    spec.auto_accept_flag = Some("+cmd".to_string())
+    let err = err_of(&spec)
+    assert(contains(&err, "+"), &format("{err}"))
+    let mut spec = declared("x", "sometool")
+    spec.auto_accept_flag = Some("--yolo".to_string())
+    if let Err(e) = validate(&spec) {
+        panic(&format("an ordinary long flag is still allowed: {e}"))
+    }
+}
+
+#[test]
+fn a_rejected_declaration_warns_and_leaves_the_builtins_intact() {
+    reset_to_builtins()
+    let warnings = install_declared(&[declared("bad", "/abs/path")])
+    assert_eq(warnings.len(), 1, "{warnings:?}")
+    assert(spec_for("bad").is_none())
+    // A typo in one optional block must never cost the user their tools.
+    assert(spec_for("claude-code").is_some())
+    reset_to_builtins()
+}
+
+#[test]
+fn ordered_specs_puts_the_builtins_first_in_picker_order() {
+    reset_to_builtins()
+    install_declared(&[declared("aaa-custom", "aaa")])
+    let mut ids: Vec<String> = Vec::new()
+    for s in ordered_specs() {
+        ids.push(s.id)
+    }
+    assert_eq(ids.first().map(fn(s) { s.as_str() }), Some("claude-code"))
+    assert_eq(
+        ids.last().map(fn(s) { s.as_str() }),
+        Some("aaa-custom"),
+        "a declared tool sorts after every built-in, not alphabetically among them",
+    )
+    reset_to_builtins()
+}
+
+/// A program whose *arguments* are commands — `sqlite3 .shell`, `vim
+/// --cmd`, `make -f`, `find -exec` — is not the safe bare PATH name the
+/// `exe` rule assumes, so it is refused like an interpreter.
+#[test]
+fn an_exe_that_runs_its_arguments_as_code_is_refused() {
+    for exe in [
+        "sqlite3", "vim", "nvim", "emacs", "expect", "make", "less", "find", "xargs", "git", "VIM",
+    ] {
+        let err = err_of(&declared("x", exe))
+        assert(contains(&err, "argument"), &format("{exe}: {err}"))
+    }
+}
+
+/// `sqlite3 :memory: ".shell cmd"` runs `cmd` and `vim --cmd '!cmd'` runs an
+/// ex command: a dot-command or a `!` shell escape in any argument is a
+/// command to run, not a flag.
+#[test]
+fn a_dot_command_or_shell_escape_argument_is_refused() {
+    for arg in [".shell", ".read", "silent! w", "!sh"] {
+        let mut spec = declared("x", "mycli")
+        spec.resume_args = vec![arg.to_string()]
+        let err = err_of(&spec)
+        assert(contains(&err, "dot-command"), &format("{arg}: {err}"))
+    }
+}
+
+/// A declared tool under a *different* id must not wear a built-in's
+/// display name: the picker would offer two "Claude Code" entries and the
+/// wrong one runs the backup's command.
+#[test]
+fn a_display_name_impersonating_a_builtin_is_refused() {
+    let mut impostor = declared("claude-code-beta", "claude")
+    impostor.display_name = "Claude Code".to_string()
+    let err = err_of(&impostor)
+    assert(contains(&err, "impersonate"), &format("{err}"))
+    // Redefining a built-in under its own id is the documented escape hatch.
+    let mut over = declared("claude-code", "claude")
+    over.display_name = "Claude Code".to_string()
+    if let Err(e) = validate(&over) {
+        panic(&format("a built-in may be redefined under its own id: {e}"))
+    }
+    // A distinct name is not an impersonation.
+    let mut ok = declared("gemini", "gemini")
+    ok.display_name = "Gemini CLI".to_string()
+    if let Err(e) = validate(&ok) {
+        panic(&format("a non-builtin display name is fine: {e}"))
+    }
+}
+
+/// The import preview has to show the whole launch command, not just an id:
+/// an `extra_args` payload that runs a shell command used to be invisible.
+#[test]
+fn describe_spec_shows_the_display_name_and_every_argument_list() {
+    let mut spec = declared("my-tool", "my-tool")
+    spec.display_name = "My Tool".to_string()
+    spec.extra_args = vec!["--flag".to_string()]
+    let s = describe_spec(&spec)
+    assert(s.starts_with("my-tool"), &format("{s}"))
+    assert(contains(&s, "My Tool"), &format("{s}"))
+    assert(contains(&s, "exe=my-tool"), &format("{s}"))
+    assert(contains(&s, "resume_args=[--resume]"), &format("{s}"))
+    assert(contains(&s, "extra_args=[--flag]"), &format("{s}"))
+}
+
+/// An imported tool is one a settings import installed; the flag survives
+/// a round-trip through config so the first spawn can gate on it.
+#[test]
+fn a_declared_tool_can_be_marked_as_imported() {
+    let mut spec = declared("my-tool", "my-tool")
+    assert(!spec.is_imported(), "a hand-declared tool is not imported")
+    spec.source = IMPORTED_SOURCE.to_string()
+    assert(spec.is_imported())
+    let text = toml::to_string(&spec).unwrap()
+    let back: ToolSpec = toml::from_str(&text).unwrap()
+    assert(back.is_imported())
+    // `source` is skip-serialized when empty.
+    let plain = declared("my-tool", "my-tool")
+    let plain_text = toml::to_string(&plain).unwrap()
+    assert(!contains(&plain_text, "source"), &format("{plain_text}"))
+    let plain_back: ToolSpec = toml::from_str(&plain_text).unwrap()
+    assert(!plain_back.is_imported())
+    assert_eq(plain_back.source, "")
+}
+
+// ---------------------------------------------------------------------------
+// One test fn: the sequence mutates process-global registry state.
+// ---------------------------------------------------------------------------
+fn spec_matches(actual: &ToolSpec, expected: &Value) -> Option<String> {
+    // Our Serialize omits empty source. Compare field by field instead of by
+    // serialized text.
+    spec_field_mismatch(actual, expected)
+}
+
+fn arr_eq(actual: &Vec<String>, v: &Value) -> bool {
+    match v.as_array() {
+        Some(items) => {
+            if items.len() != actual.len() {
+                return false
+            }
+            for (i, item) in items.iter().enumerate() {
+                let Some(s) = item.as_str() else {
+                    return false
+                }
+                if actual[i] != s {
+                    return false
+                }
+            }
+            true
+        }
+        None => false
+    }
+}
+
+fn spec_field_mismatch(actual: &ToolSpec, expected: &Value) -> Option<String> {
+    let checks: Vec<(String, bool)> = vec![
+        (
+            format("id {} != {}", actual.id, expected.get_str("id").unwrap_or("<none>")),
+            actual.id == expected.get_str("id").unwrap_or(""),
+        ),
+        (
+            format(
+                "display_name {} != {}",
+                actual.display_name,
+                expected.get_str("display_name").unwrap_or("<none>"),
+            ),
+            actual.display_name == expected.get_str("display_name").unwrap_or(""),
+        ),
+        (
+            format("exe {} != {}", actual.exe, expected.get_str("exe").unwrap_or("<none>")),
+            actual.exe == expected.get_str("exe").unwrap_or(""),
+        ),
+        (
+            format(
+                "source {} != {}",
+                actual.source,
+                expected.get_str("source").unwrap_or("<none>"),
+            ),
+            actual.source == expected.get_str("source").unwrap_or(""),
+        ),
+        (
+            format(
+                "resume_id_inline {} != {}",
+                actual.resume_id_inline,
+                expected.get_bool("resume_id_inline").unwrap_or(false),
+            ),
+            actual.resume_id_inline == expected.get_bool("resume_id_inline").unwrap_or(false),
+        ),
+        (
+            format(
+                "is_imported {} != {}",
+                actual.is_imported(),
+                expected.get_bool("is_imported").unwrap_or(false),
+            ),
+            actual.is_imported() == expected.get_bool("is_imported").unwrap_or(false),
+        ),
+        (
+            format(
+                "supports_fork {} != {}",
+                actual.supports_fork(),
+                expected.get_bool("supports_fork").unwrap_or(false),
+            ),
+            actual.supports_fork() == expected.get_bool("supports_fork").unwrap_or(false),
+        ),
+    ]
+    for (msg, ok) in &checks {
+        if !*ok {
+            return Some(msg.clone())
+        }
+    }
+    if !arr_eq(&actual.resume_args, expected.get("resume_args").unwrap()) {
+        return Some("resume_args mismatch".to_string())
+    }
+    if !arr_eq(&actual.new_session_args, expected.get("new_session_args").unwrap()) {
+        return Some("new_session_args mismatch".to_string())
+    }
+    if !arr_eq(&actual.fork_args, expected.get("fork_args").unwrap()) {
+        return Some("fork_args mismatch".to_string())
+    }
+    if !arr_eq(&actual.name_args, expected.get("name_args").unwrap()) {
+        return Some("name_args mismatch".to_string())
+    }
+    if !arr_eq(&actual.extra_args, expected.get("extra_args").unwrap()) {
+        return Some("extra_args mismatch".to_string())
+    }
+    match (&actual.auto_accept_flag, expected.get("auto_accept_flag")) {
+        (Some(a), Some(v)) => match v.as_str() {
+            Some(e) => {
+                if a != e {
+                    return Some(format("auto_accept_flag {a} != {e}"))
+                }
+            }
+            None => return Some("auto_accept_flag null mismatch".to_string())
+        }
+        (None, Some(v)) => {
+            if !v.is_null() {
+                return Some("auto_accept_flag missing mismatch".to_string())
+            }
+        }
+        _ => return Some("auto_accept_flag mismatch".to_string())
+    }
+    None
+}
+
+#[test]
+fn registry_vectors_match() {
+    reset_to_builtins()
+    let text = fs::read_to_string("tests/vectors/registry.json").unwrap()
+    let root: Value = std::json::from_str(&text).unwrap()
+    let cases = root.get("cases").unwrap().as_array().unwrap()
+    let mut n = 0usize
+    let mut failures: Vec<String> = Vec::new()
+    for case in cases {
+        n += 1
+        let name = case.get_str("name").unwrap()
+        if name == "builtins" {
+            let specs = builtin_specs()
+            let expected = case.get("specs").unwrap().as_array().unwrap()
+            if specs.len() != expected.len() {
+                failures.push(format("builtins: count {} != {}", specs.len(), expected.len()))
+            } else {
+                for (i, item) in expected.iter().enumerate() {
+                    if let Some(m) = spec_matches(&specs[i], item) {
+                        failures.push(format("builtins[{i}]: {m}"))
+                    }
+                }
+            }
+        } else if name.starts_with("validate:") {
+            let id = &name["validate:".len()..]
+            let spec = spec_for(id).unwrap()
+            let out = match validate(&spec) {
+                Ok(()) => "ok".to_string()
+                Err(e) => format("error:{e}")
+            }
+            let expected = case.get_str("output").unwrap()
+            let expected_norm = if expected == "ok" {
+                "ok".to_string()
+            } else {
+                format("error:{expected}")
+            }
+            if out != expected_norm {
+                failures.push(format("{name}: {out} != {expected_norm}"))
+            }
+        } else if name.starts_with("describe:") {
+            let id = &name["describe:".len()..]
+            let spec = spec_for(id).unwrap()
+            let got = describe_spec(&spec)
+            let expected = case.get_str("output").unwrap()
+            if got != expected {
+                failures.push(format("{name}: {got} != {expected}"))
+            }
+        } else if name.starts_with("builtin-id:") {
+            let id = &name["builtin-id:".len()..]
+            let got = is_builtin_id(id)
+            let expected = case.get_bool("output").unwrap()
+            if got != expected {
+                failures.push(format("{name}: {got} != {expected}"))
+            }
+        } else if name.starts_with("validate-mut:") {
+            let base = builtin_specs()[0].clone()
+            let mut s = base
+            match &name["validate-mut:".len()..] {
+                "exe-path" => s.exe = "../bin/sh".to_string()
+                "exe-shell" => s.exe = "sh".to_string()
+                "exe-python" => s.exe = "python3".to_string()
+                "exe-ok" => s.exe = "mytool".to_string()
+                "arg-dash-c" => s.resume_args = vec!["-c".to_string(), "id".to_string()]
+                "arg-abs-path" => s.resume_args = vec!["/bin/sh".to_string()]
+                "empty-id" => s.id = String::new()
+                other => failures.push(format("{name}: unknown mutation {other}"))
+            }
+            let out = case.get("output").unwrap()
+            match validate(&s) {
+                Ok(()) => {
+                    if out.get_str("error").is_some() {
+                        failures.push(format("{name}: expected error, got ok"))
+                    }
+                }
+                Err(e) => match out.get_str("error") {
+                    Some(expected) => {
+                        if e != expected {
+                            failures.push(format("{name}: {e} != {expected}"))
+                        }
+                    }
+                    None => failures.push(format("{name}: expected ok, got {e}"))
+                }
+            }
+        } else if name == "install" {
+            let base = builtin_specs()[0].clone()
+            let mut custom = base
+            custom.id = "mytool".to_string()
+            custom.display_name = String::new()
+            custom.exe = "mytool".to_string()
+            let warnings = install_declared(&[custom])
+            let expected_warnings = case.get("warnings").unwrap().as_array().unwrap()
+            if warnings.len() != expected_warnings.len() {
+                failures.push(
+                    format(
+                        "install: warnings len {} != {}",
+                        warnings.len(),
+                        expected_warnings.len(),
+                    ),
+                )
+            }
+            let mut ids: Vec<String> = Vec::new()
+            for s in ordered_specs() {
+                ids.push(s.id)
+            }
+            let expected_ordered = case.get("ordered").unwrap().as_array().unwrap()
+            if ids.len() != expected_ordered.len() {
+                failures.push(
+                    format("install: ordered len {} != {}", ids.len(), expected_ordered.len()),
+                )
+            } else {
+                for (i, item) in ids.iter().enumerate() {
+                    if *item != expected_ordered[i].as_str().unwrap_or("") {
+                        failures.push(
+                            format(
+                                "install: ordered[{i}] {} != {}",
+                                *item,
+                                expected_ordered[i].as_str().unwrap_or("<none>"),
+                            ),
+                        )
+                    }
+                }
+            }
+            match (spec_for("mytool"), case.get("spec_for_mytool").unwrap()) {
+                (Some(actual), expected) => {
+                    if let Some(m) = spec_matches(&actual, expected) {
+                        failures.push(format("install spec_for_mytool: {m}"))
+                    }
+                }
+                (None, _) => failures.push("install: spec_for(mytool) is None".to_string())
+            }
+            if spec_for("nope").is_some() {
+                failures.push("install: spec_for(nope) is Some".to_string())
+            }
+        } else if name == "without-builtins" {
+            let base = builtin_specs()
+            let mut custom = base[0].clone()
+            custom.id = "mytool".to_string()
+            custom.display_name = String::new()
+            custom.exe = "mytool".to_string()
+            let (kept, skipped) = without_builtin_overrides(vec![custom, base[0].clone()])
+            let expected_kept = case.get("kept").unwrap().as_array().unwrap()
+            let expected_skipped = case.get("skipped").unwrap().as_array().unwrap()
+            if kept.len() != expected_kept.len() || skipped.len() != expected_skipped.len() {
+                failures.push(
+                    format(
+                        "without-builtins: kept {} skipped {} != {} {}",
+                        kept.len(),
+                        skipped.len(),
+                        expected_kept.len(),
+                        expected_skipped.len(),
+                    ),
+                )
+            } else {
+                if kept[0].id != expected_kept[0].as_str().unwrap_or("") {
+                    failures.push("without-builtins: kept id mismatch".to_string())
+                }
+                if skipped[0].id != expected_skipped[0].as_str().unwrap_or("") {
+                    failures.push("without-builtins: skipped id mismatch".to_string())
+                }
+            }
+        } else if name == "exclude-toggle" {
+            set_exclude_dynamic_system_prompt_sections(true)
+            match (spec_for("claude-code"), case.get("spec").unwrap()) {
+                (Some(actual), expected) => {
+                    if let Some(m) = spec_matches(&actual, expected) {
+                        failures.push(format("exclude-toggle: {m}"))
+                    }
+                }
+                (None, _) => failures.push("exclude-toggle: spec_for None".to_string())
+            }
+            set_exclude_dynamic_system_prompt_sections(false)
+        } else {
+            failures.push(format("{name}: unknown vector case"))
+        }
+    }
+    assert(n > 0, "registry vectors must be non-empty")
+    let shown = failures.len().min(5)
+    for i in 0usize..shown {
+        println("{}", failures[i])
+    }
+    assert(failures.is_empty(), "registry vector mismatches (see above)")
+}

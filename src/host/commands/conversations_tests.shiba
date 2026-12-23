@@ -1,0 +1,85 @@
+//! Tests for `conversations.shiba`. The `label` fn is `pub` here so these drive
+//! it.
+use std::sync::Arc
+
+use pkg::db::schema::Database
+use pkg::host::commands::conversations::label
+use pkg::monitor::conversation_index::{ConversationIndex, TurnQuery}
+use pkg::monitor::conversation_turns::{Turn, TurnRole}
+
+/// A hit whose session has been deleted is dropped, not shown blank —
+/// a race with a delete; the orphan sweep clears it on the next start.
+#[test]
+fn a_hit_for_a_deleted_session_is_dropped_not_rendered_blank() {
+    let db = Arc::new(Database::open_in_memory().unwrap())
+    let project = db.upsert_project("proj", "/tmp/proj", None, false).unwrap()
+    let live = db.create_session(project, "claude-code", None, None, "/tmp/proj").unwrap()
+    let index = ConversationIndex::open_in_memory().unwrap()
+    for session_id in [live, live + 9_999] {
+        index.append(
+            session_id,
+            0,
+            &[
+                Turn {
+                    role: TurnRole::User,
+                    tool_name: None,
+                    file_path: None,
+                    body: "find the watchdog".to_string(),
+                },
+            ],
+            10,
+            "/tmp/fixture.jsonl",
+        ).unwrap()
+    }
+    let hits = index.search(
+        &TurnQuery {
+            needle: "watchdog".to_string(),
+            ..TurnQuery::default()
+        },
+        10,
+    ).unwrap()
+    assert_eq(hits.len(), 2, "both are in the index")
+    let labelled = label(&db, hits).unwrap()
+    assert_eq(labelled.len(), 1, "only the session that still exists")
+    assert_eq(labelled[0].session_id, live)
+    assert_eq(labelled[0].project_name, "proj")
+}
+
+#[test]
+fn labels_carry_the_project_and_tool_a_result_row_needs() {
+    let db = Arc::new(Database::open_in_memory().unwrap())
+    let project = db.upsert_project("shiba", "/code/shiba", None, false).unwrap()
+    let sid = db.create_session(project, "codex", None, None, "/code/shiba").unwrap()
+    db.set_session_title(sid, "fix the reaper").unwrap()
+    let index = ConversationIndex::open_in_memory().unwrap()
+    index.append(
+        sid,
+        3,
+        &[
+            Turn {
+                role: TurnRole::Tool,
+                tool_name: Some("Edit".to_string()),
+                file_path: Some("/code/shiba/src/git.rs".to_string()),
+                body: "Edit /code/shiba/src/git.rs".to_string(),
+            },
+        ],
+        10,
+        "/tmp/fixture.jsonl",
+    ).unwrap()
+    let hits = index.search(
+        &TurnQuery {
+            file: Some("git.rs".to_string()),
+            ..TurnQuery::default()
+        },
+        10,
+    ).unwrap()
+    let labelled = label(&db, hits).unwrap()
+    assert_eq(labelled.len(), 1)
+    let hit = &labelled[0]
+    assert_eq(hit.project_name, "shiba")
+    assert_eq(hit.tool, "codex")
+    assert_eq(hit.title.as_deref(), Some("fix the reaper"))
+    assert_eq(hit.role, "tool")
+    assert_eq(hit.tool_name.as_deref(), Some("Edit"))
+    assert_eq(hit.seq, 3, "the turn's position is carried through")
+}

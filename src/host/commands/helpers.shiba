@@ -1,0 +1,640 @@
+//! Internal helpers shared by sibling command modules. Plain `pub` fns
+//! that the other `host::commands::*` modules call.
+//!
+//! `offload` runs the body inline; the host owns threading. See its doc.
+//! `allowed_backup_dirs` is Downloads, Documents, Desktop and
+//! `~/Library/Application Support/shibaterm`.
+use std::collections::Map
+use std::fs
+use std::io
+use std::io::Write
+use std::path::{Component, Path, PathBuf}
+use std::sync::Arc
+use std::sync::atomic::AtomicI64
+use std::time::{Duration, SystemTime}
+
+use pkg::app::state::{AppState, ConfigState}
+use pkg::base::error::{ShibatermError, from_sqlite_error}
+use pkg::base::lock_ext::RwLockExt
+use pkg::base::paths::resolved_home
+use pkg::base::types::{Session, SessionStatus, SupportingTerminal}
+use pkg::config::loader::Config
+use pkg::pty::capture::OutputCapture
+use pkg::pty::manager::{PtyManager, SpawnOptions}
+
+/// Run `work` against the state and return its result.
+pub fn offload<T, F>(state: &AppState, work: F) -> Result<
+    T,
+    ShibatermError,
+> where F: FnOnce(&AppState) -> Result<T, ShibatermError> {
+    work(state)
+}
+
+pub use pkg::base::limits::MAX_CLIPBOARD_IMAGE_DIM
+
+pub fn db_error(e: sqlite::Error) -> ShibatermError {
+    if e.code == 101 {
+        return from_sqlite_error("Query returned no rows".to_string())
+    }
+    from_sqlite_error(e.message)
+}
+
+fn io_error(path: Path, e: &io::Error) -> ShibatermError {
+    ShibatermError::Io {
+        path: Some(path.display().to_string()),
+        message: format("{e}"),
+    }
+}
+
+/// Refuse a PTY spawn once `terminals.max_live` are already running. Every
+/// spawning command calls this first, so the ceiling is one decision, not
+/// one per entry point. See `TerminalsConfig` for what a PTY actually costs.
+///
+/// Idempotent callers (`resume_*`) must run their has-session check *before*
+/// this one: re-attaching to an existing PTY adds nothing to the count and
+/// must not be refused at the ceiling.
+///
+/// A fail-fast only, ahead of DB writes: the binding check is the one
+/// `PtyManager::spawn` makes with [`spawn_options`], which also counts spawns
+/// still in flight.
+pub fn check_terminal_limit(state: &AppState) -> Result<(), ShibatermError> {
+    let limit = state.config.current.read_ignore_poison().terminals.max_live
+    let live = state.terminals.pty.session_count()
+    if live >= limit {
+        return Err(ShibatermError::TerminalLimitReached { live, limit })
+    }
+    Ok(())
+}
+
+/// Spawn settings carrying the configured `terminals.max_live`.
+pub fn spawn_options(state: &AppState, permissive_opencode: bool) -> SpawnOptions {
+    SpawnOptions {
+        permissive_opencode,
+        max_live: state.config.current.read_ignore_poison().terminals.max_live,
+    }
+}
+
+/// The standard user directories a settings backup may be written to or read
+/// from: Downloads, Documents, Desktop, ShibaTerm's own config dir. Only
+/// existing directories, each canonicalized so containment checks compare
+/// resolved (symlink-free) paths on both sides.
+fn allowed_backup_dirs() -> Vec<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new()
+    if let Some(home) = resolved_home() {
+        candidates.push(home.join("Downloads"))
+        candidates.push(home.join("Documents"))
+        candidates.push(home.join("Desktop"))
+        candidates.push(home.join("Library").join("Application Support").join("shibaterm"))
+    }
+    // Survivors are the real resolved roots containment is tested against.
+    let mut allowed: Vec<PathBuf> = Vec::new()
+    for d in candidates {
+        if let Ok(canon) = fs::canonicalize(&d) {
+            allowed.push(canon)
+        }
+    }
+    allowed
+}
+
+/// True if `canon` (an already-canonicalized path) lives inside one of the
+/// canonicalized `allowed` roots.
+fn is_under_allowed(canon: Path, allowed: &[PathBuf]) -> bool {
+    for root in allowed {
+        if canon.starts_with(root) {
+            return true
+        }
+    }
+    false
+}
+
+/// True if `resolved` is the app's own `config.toml`.
+///
+/// The write allowlist includes `<config_dir>/shibaterm` with `.toml` allowed,
+/// which together would let a settings export overwrite the config the app
+/// reads at launch — `[[ai_tools]]` there accepts a bare-PATH `exe` (`sh`,
+/// `python3`, `osascript`) with unconstrained `resume_args`, so this would be
+/// persistent code execution surviving restart.
+///
+/// Matched on file *name*, not equality with `Config::config_path()`: that
+/// path needs a home directory to resolve, and a machine without one must
+/// still refuse the write. Cost: an export can't be named `config.toml`
+/// anywhere in the allowlist either.
+fn is_app_config_path(resolved: Path) -> bool {
+    // Case-insensitive: macOS/Windows filesystems are case-preserving but
+    // case-insensitive, so `Config.toml` names the same file as `config.toml`.
+    match resolved.file_name() {
+        Some(n) => n.eq_ignore_ascii_case("config.toml")
+        None => false
+    }
+}
+
+fn reject_path(reason: String) -> ShibatermError {
+    ShibatermError::PathRejected { reason }
+}
+
+/// Validate a frontend-supplied settings-backup path. These commands exist
+/// only to export/import a settings blob to a user-chosen file, so the
+/// permitted surface is deliberately narrow — NOT all of `$HOME`.
+///
+/// Defense-in-depth on top of the CSP: a future XSS in terminal output or an
+/// inline-style sink could still reach these commands, and scoping to all of
+/// `$HOME` would make them an arbitrary read/write primitive over SSH keys,
+/// shell rc files, and every other app's data. Instead we require:
+///
+/// 1. No `..` segments (blocks pre-canonicalization traversal tricks).
+/// 2. A `.json` or `.toml` extension (backups are one of those two).
+/// 3. Containment — after canonicalization — inside a small allowlist of
+///    standard user dirs (Downloads / Documents / Desktop) or ShibaTerm's own
+///    config dir. Canonicalizing before the containment check defeats symlink
+///    escape: a symlink pointing outside the allowlist resolves to its real
+///    location and fails the `starts_with` test.
+/// 4. Regular-file targets only (never a directory or a symlink to elsewhere).
+///
+/// Returns the fully *resolved* (canonicalized) path so callers act on the real
+/// location, not the caller-supplied string. `for_write` relaxes the
+/// existence requirement: a write target need not exist yet (its parent is
+/// canonicalized instead), whereas a read target must already be a regular file.
+pub fn validate_backup_path(path: &str, for_write: bool) -> Result<PathBuf, ShibatermError> {
+    validate_user_file_path(path, for_write, &BACKUP_FILE)
+}
+
+/// One kind of file the app writes on a user's behalf: its allowed
+/// extensions and the noun every rejection message names it by. Paired here
+/// so a rejection can't read "backup path must have a .md extension".
+pub struct UserFileKind {
+    /// Subject of every rejection message, e.g. "transcript export path".
+    /// Phrased as a noun phrase reading correctly followed by "must …".
+    pub subject: &'static str
+    pub allowed_extensions: &'static [&'static str]
+}
+
+/// A settings backup: JSON or TOML.
+pub const BACKUP_FILE: UserFileKind = UserFileKind {
+    subject: "backup path",
+    allowed_extensions: &["json", "toml"],
+}
+
+/// A session transcript export. Markdown by default; `.txt` accepted since
+/// saving a terminal log as plain text doesn't break the Markdown header.
+pub const TRANSCRIPT_EXPORT_FILE: UserFileKind = UserFileKind {
+    subject: "transcript export path",
+    allowed_extensions: &["md", "txt"],
+}
+
+/// A digest report. Same extensions as a transcript export, same reason —
+/// its own constant so a rejection names the file actually being saved.
+pub const DIGEST_EXPORT_FILE: UserFileKind = UserFileKind {
+    subject: "digest export path",
+    allowed_extensions: &["md", "txt"],
+}
+
+/// A trends report. Own constant so a rejection names the file actually
+/// being saved.
+pub const TRENDS_EXPORT_FILE: UserFileKind = UserFileKind {
+    subject: "trends export path",
+    allowed_extensions: &["md", "txt"],
+}
+
+/// The Trends/Digest CSV/JSON data export (per-model, per-project tokens and
+/// cost) — the frontend serializes it, this only names the extensions it
+/// may be saved as.
+pub const DATA_EXPORT_FILE: UserFileKind = UserFileKind {
+    subject: "data export path",
+    allowed_extensions: &["csv", "json"],
+}
+
+/// The per-session response-ledger cost report. CSV only: it is a table of
+/// exact counts, meant for a spreadsheet rather than to be read in place.
+pub const LEDGER_EXPORT_FILE: UserFileKind = UserFileKind {
+    subject: "response ledger export path",
+    allowed_extensions: &["csv"],
+}
+
+/// The general form of [`validate_backup_path`], parameterised on the kind
+/// of file being written. Only the extension allowlist and error noun vary
+/// between file kinds; everything else (no `..`, containment inside the
+/// resolved standard directories, regular-file targets only) is identical
+/// and lives here once.
+pub fn validate_user_file_path(path: &str, for_write: bool, kind: &UserFileKind) -> Result<
+    PathBuf,
+    ShibatermError,
+> {
+    let subject = kind.subject
+    let p = Path::new(path)
+    // Step 1: reject `..` segments before any canonicalization happens.
+    // `Path::components` yields a `ParentDir` for each `..`, regardless of how
+    // the path is written ("a/../b", "/a/../b", "..", "../foo" all hit).
+    for comp in p.components() {
+        if let Component::ParentDir = comp {
+            return Err(reject_path(format("{subject} must not contain `..` segments")))
+        }
+    }
+    // Step 2: require one of the caller's extensions.
+    let ext_ok = match p.extension() {
+        Some(e) => {
+            let mut ok = false
+            for allowed in kind.allowed_extensions {
+                if e.eq_ignore_ascii_case(*allowed) {
+                    ok = true
+                }
+            }
+            ok
+        }
+        None => false
+    }
+    if !ext_ok {
+        let mut parts: Vec<String> = Vec::new()
+        for e in kind.allowed_extensions {
+            parts.push(format(".{e}"))
+        }
+        let list = parts.join(" or ")
+        return Err(reject_path(format("file must have a {list} extension")))
+    }
+    let Some(n) = p.file_name() else {
+        return Err(reject_path(format("{subject} must name a file")))
+    }
+    let file_name = n.to_string()
+    // Step 3: build the allowlist of resolved permitted roots.
+    let allowed = allowed_backup_dirs()
+    if allowed.is_empty() {
+        return Err(
+            reject_path(
+                "could not determine a permitted directory (Downloads, Documents, Desktop, or the ShibaTerm config dir)".to_string(),
+            ),
+        )
+    }
+    if for_write {
+        // Target may not exist yet, so canonicalize its parent instead —
+        // resolves a symlinked directory to its real location before
+        // containment is tested, so it can't smuggle the write out. Then
+        // re-attach the (symlink-free) file name.
+        let Some(par) = p.parent() else {
+            return Err(reject_path(format("{subject} must be inside a permitted directory")))
+        }
+        let buf = par.to_path_buf()
+        if buf.is_empty() {
+            return Err(reject_path(format("{subject} must be inside a permitted directory")))
+        }
+        let parent = buf
+        let parent_canon = match fs::canonicalize(&parent) {
+            Ok(c) => c
+            Err(e) => {
+                return Err(reject_path(format("cannot resolve {}: {e}", parent.display())))
+            }
+        }
+        if !is_under_allowed(&parent_canon, &allowed) {
+            return Err(
+                reject_path(
+                    format(
+                        "{subject} must be under Downloads, Documents, Desktop, or the ShibaTerm config dir",
+                    ),
+                ),
+            )
+        }
+        let mut resolved = parent_canon.join(&file_name)
+        // If a file already exists at the target, follow it (could be a
+        // symlink) and require the real target still be a regular file
+        // inside the allowlist, or overwriting it could escape the allowed dirs.
+        if resolved.exists() {
+            let real = match fs::canonicalize(&resolved) {
+                Ok(r) => r
+                Err(e) => {
+                    return Err(reject_path(format("cannot resolve {}: {e}", resolved.display())))
+                }
+            }
+            if !is_under_allowed(&real, &allowed) {
+                return Err(
+                    reject_path(
+                        format("{subject} resolves (via symlink) outside the permitted directories"),
+                    ),
+                )
+            }
+            if !real.is_file() {
+                return Err(reject_path(format("{subject} must be a regular file")))
+            }
+            resolved = real
+        }
+        if is_app_config_path(&resolved) {
+            return Err(reject_path(format("{subject} must not be ShibaTerm's own config.toml")))
+        }
+        Ok(resolved)
+    } else {
+        // Read path: file must already exist. Canonicalize the whole path
+        // and require the real target be a regular file inside the allowlist.
+        let real = match fs::canonicalize(p) {
+            Ok(r) => r
+            Err(e) => return Err(reject_path(format("cannot resolve {}: {e}", p.display())))
+        }
+        if !is_under_allowed(&real, &allowed) {
+            return Err(
+                reject_path(
+                    format(
+                        "{subject} must be under Downloads, Documents, Desktop, or the ShibaTerm config dir",
+                    ),
+                ),
+            )
+        }
+        if !real.is_file() {
+            return Err(reject_path(format("{subject} must be a regular file")))
+        }
+        Ok(real)
+    }
+}
+
+/// Validate a frontend-supplied *directory* the app is about to write into.
+///
+/// The file validator can't serve here (requires an extension and a
+/// regular-file target), but the rule stays identical: no `..`, canonicalize
+/// before testing containment, require the result under
+/// Downloads/Documents/Desktop/the config dir.
+///
+/// The directory must already exist — no "resolve the parent and re-attach"
+/// case, since a caller always creates its own subdirectory under the
+/// returned path rather than `create_dir_all`-ing toward the user's string.
+pub fn validate_user_dir_path(path: &str) -> Result<PathBuf, ShibatermError> {
+    let p = Path::new(path)
+    for comp in p.components() {
+        if let Component::ParentDir = comp {
+            return Err(reject_path("export directory must not contain `..` segments".to_string()))
+        }
+    }
+    let allowed = allowed_backup_dirs()
+    if allowed.is_empty() {
+        return Err(
+            reject_path(
+                "could not determine a permitted directory (Downloads, Documents, Desktop, or the ShibaTerm config dir)".to_string(),
+            ),
+        )
+    }
+    let real = match fs::canonicalize(p) {
+        Ok(r) => r
+        Err(e) => {
+            return Err(reject_path(format("cannot resolve {}: {e}", p.display())))
+        }
+    }
+    if !is_under_allowed(&real, &allowed) {
+        return Err(
+            reject_path(
+                "export directory must be under Downloads, Documents, Desktop, or the ShibaTerm config dir".to_string(),
+            ),
+        )
+    }
+    if !real.is_dir() {
+        return Err(reject_path("export directory must be a directory".to_string()))
+    }
+    Ok(real)
+}
+
+/// Write `contents` to a path already returned by [`validate_user_file_path`]
+/// with `for_write`, without reopening the TOCTOU window between validation
+/// and write.
+///
+/// Validation can't speak for the target itself: between the check and the
+/// write, anything with write access to the shared Downloads folder can drop
+/// a symlink at that file name, and plain `fs::write` follows it. Two opens
+/// close that:
+///
+/// - **`create_new`** (`O_CREAT|O_EXCL`) for the common case: refuses to
+///   follow a symlink, fails `AlreadyExists` if anything's at the path.
+///   Same rule `save_clipboard_image` follows for the shared temp dir.
+/// - **Re-validate, then `O_NOFOLLOW`** when something's genuinely there
+///   (the user picking an existing file). Re-validation re-asserts
+///   containment on what's there *now*; `O_NOFOLLOW` fails rather than
+///   follow a link that appears after.
+///
+/// No `create_dir_all`: validation canonicalizes the parent, which requires
+/// it to already exist.
+pub fn write_validated_user_file(validated: Path, contents: &str, kind: &UserFileKind) -> Result<
+    (),
+    ShibatermError,
+> {
+    // These land in a shared folder (Downloads/Documents/Desktop) and can
+    // hold a whole settings/transcript history; the default umask (0644)
+    // would leave that readable by every other account on the machine.
+    const OWNER_ONLY_MODE: u32 = 0o600
+    let mut create_opts = fs::OpenOptions::new()
+    create_opts.write(true).create_new(true).mode(OWNER_ONLY_MODE)
+    match create_opts.open(validated) {
+        Ok(mut file) => {
+            return match file.write_all(contents.as_bytes()) {
+                Ok(()) => Ok(())
+                Err(e) => Err(io_error(validated, &e))
+            }
+        }
+        Err(e) => {
+            if e.kind() != io::ErrorKind::AlreadyExists {
+                return Err(io_error(validated, &e))
+            }
+        }
+    }
+    // Shiba paths are string-backed, so this cannot fail — see the module
+    // header.
+    let path_str = validated.display().to_string()
+    let rechecked = validate_user_file_path(&path_str, true, kind)?
+    let mut opts = fs::OpenOptions::new()
+    opts.write(true).truncate(true).nofollow(true)
+    let mut file = match opts.open(&rechecked) {
+        Ok(f) => f
+        Err(e) => return Err(io_error(&rechecked, &e))
+    }
+    // `mode` on `OpenOptions` only governs a file `O_CREAT` actually creates;
+    // this open never sets that flag, since the file already exists — narrow
+    // it explicitly in case it was sitting there wider than owner-only.
+    if let Err(e) = fs::set_permissions(&rechecked, fs::Permissions::from_mode(OWNER_ONLY_MODE)) {
+        return Err(io_error(&rechecked, &e))
+    }
+    match file.write_all(contents.as_bytes()) {
+        Ok(()) => Ok(())
+        Err(e) => Err(io_error(&rechecked, &e))
+    }
+}
+
+/// Sweep `paste-*.png`/`.jpg` files older than 24 hours from the clipboard temp
+/// dir. Best-effort: per-file errors ignored, goal is stopping unbounded
+/// growth, not strict GC. Called once per `save_clipboard_image` so cleanup
+/// cadence matches the file-adding rate.
+pub fn cleanup_old_clipboard_pastes(dir: Path) {
+    let Some(cutoff) = SystemTime::now().checked_sub(Duration::from_secs(24 * 60 * 60)) else {
+        return
+        // Clock far enough in the past to underflow.
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return
+    }
+    for entry in entries {
+        let Ok(entry) = entry else {
+            continue
+        }
+        let path = entry.path()
+        // Only our own paste files; never touch unrelated content in the temp dir.
+        let Some(name) = path.file_name() else {
+            continue
+        }
+        if !(name.starts_with("paste-") && (name.ends_with(".png") || name.ends_with(".jpg"))) {
+            continue
+        }
+        let Ok(m) = entry.metadata() else {
+            continue
+        }
+        let modified = m.modified()
+        if modified < cutoff {
+            // Ignore the result: may already be removed by a parallel call.
+            let _ = fs::remove_file(&path)
+        }
+    }
+}
+
+/// Close PTY sessions and free capture buffers for a main session and all its
+/// supporting terminals. Called by both `close_session` and `delete_session`
+/// so the teardown path is identical in both cases.
+pub fn teardown_session_ptys(
+    pty: &PtyManager,
+    capture: &Arc<OutputCapture>,
+    session_id: i64,
+    terminals: &[SupportingTerminal],
+) {
+    for t in terminals {
+        pty.close(-t.id)
+        capture.remove(-t.id)
+    }
+    pty.close(session_id)
+    capture.remove(session_id)
+}
+
+/// Tear down PTYs and capture buffers for every session in a project,
+/// grouping supporting terminals by session id. Split from `delete_project`
+/// so the loop-side bookkeeping is unit-testable without an app state
+/// harness — FS cleanup and DB delete stay in the IPC entry point.
+///
+/// Takes the rows rather than fetching them: `delete_project` needs the same
+/// two lists for its undo snapshot, and a project's whole history isn't a
+/// query to run twice.
+pub fn teardown_project_ptys(
+    pty: &PtyManager,
+    capture: &Arc<OutputCapture>,
+    active_session_count: &Arc<AtomicI64>,
+    sessions: &[Session],
+    all_terminals: &[SupportingTerminal],
+) {
+    let mut by_session: Map<i64, Vec<SupportingTerminal>> = Map::new()
+    for t in all_terminals {
+        match by_session.get_mut(&t.session_id) {
+            Some(list) => list.push(t.clone())
+            None => {
+                let _ = by_session.insert(t.session_id, vec![t.clone()])
+            }
+        }
+    }
+    for session in sessions {
+        let terminals = by_session.remove(&session.id).unwrap_or_default()
+        teardown_session_ptys(pty, capture, session.id, &terminals)
+    }
+    let mut n_active: i64 = 0
+    for s in sessions {
+        if let SessionStatus::Active | SessionStatus::WaitingForInput = s.status {
+            n_active += 1
+        }
+    }
+    if n_active > 0 {
+        active_session_count.fetch_sub(n_active)
+    }
+}
+
+/// Validate a CSS hex color: `#RGB` or `#RRGGBB`, case-insensitive. Used by
+/// `update_project_color` to keep malformed strings out of the DB.
+pub fn is_valid_hex_color(s: &str) -> bool {
+    let bytes = s.as_bytes()
+    if bytes.is_empty() || bytes[0] != b'#' {
+        return false
+    }
+    let hex = bytes.slice(1, bytes.len())
+    if hex.len() != 3 && hex.len() != 6 {
+        return false
+    }
+    for b in hex {
+        if !b.is_ascii_hexdigit() {
+            return false
+        }
+    }
+    true
+}
+
+/// Read `config.toml` back before a section save, moving it aside if it
+/// cannot be read.
+///
+/// A missing file is not an error — `load_from` answers with defaults — so
+/// anything that does error is a file we could not parse, and the values in
+/// it are the user's. Renaming it is what makes the save safe; a save that
+/// cannot even manage the rename refuses, because the alternative is
+/// overwriting the only copy.
+pub fn reload_or_quarantine(path: Path, fallback: &Config) -> Result<Config, ShibatermError> {
+    match Config::load_from(path) {
+        Ok(c) => Ok(c)
+        Err(e) => {
+            let moved = match Config::quarantine_corrupt(path) {
+                Ok(m) => m
+                Err(io) => {
+                    return Err(
+                        ShibatermError::Config { message: format(
+                            "config.toml is unreadable ({e}) and could not be moved aside ({io}); refusing to overwrite it",
+                        ) },
+                    )
+                }
+            }
+            eprintln(
+                "[config] {} was unreadable ({e}); moved to {}",
+                path.display(),
+                moved.display(),
+            )
+            Ok(fallback.clone())
+        }
+    }
+}
+
+/// Shared "load → mutate one section → save → swap in-memory" plumbing for
+/// save_appearance/save_notifications/save_sidebar and siblings, identical
+/// except for the mutated section, which moves into a closure.
+///
+/// The on-disk reload before save prevents one IPC from clobbering external
+/// edits or a concurrent IPC's writes to other sections. The in-memory swap
+/// happens last so a save_to failure leaves it in sync with disk.
+///
+/// **An unreadable file is moved aside, never written over.** The reload used
+/// to fall back to the in-memory copy on any error, which meant one typo in
+/// `config.toml` plus any save — `save_sidebar` fires on a 300 ms debounce
+/// while dragging the divider — replaced the user's file with whatever was in
+/// memory, and if the app had *started* against the broken file that was
+/// `Config::default()`. The broken file is now preserved under a timestamped
+/// name first, and a save that cannot manage even that refuses rather than
+/// destroying the only copy.
+///
+/// The whole load → mutate → save → swap runs under a single held `config`
+/// write lock, or two concurrent section saves (`save_appearance` racing
+/// `save_notifications`) could each reload before the other's write lands
+/// and clobber each other's section. Config saves are rare and small, so the
+/// extra lock hold is worth a race-free, atomic-per-call update; it also
+/// guarantees `state.config.current` ends exactly equal to what's on disk.
+///
+/// `&ConfigState`, not `&AppState`: this touches the config lock and
+/// nothing else, so the signature stops the next edit from reaching for the
+/// database while holding it.
+pub fn save_config_section<F>(config: &ConfigState, mutate: F) -> Result<
+    (),
+    ShibatermError,
+> where F: FnOnce(&mut Config) {
+    let path = Config::config_path().map_err(
+        fn(e) { ShibatermError::Config { message: format("{e}") } },
+    )?
+    // Held for the whole critical section so no other section save can
+    // interleave. See doc comment above.
+    let mut guard = config.current.write_ignore_poison()
+    // Reload from disk under the lock. See `reload_or_quarantine`. The fallback
+    // is cloned out of the guard: it is only read on the quarantine path, and
+    // config saves are rare.
+    let fallback: Config = guard.clone()
+    let mut fresh = reload_or_quarantine(&path, &fallback)?
+    mutate(&mut fresh)
+    fresh.save_to(&path).map_err(fn(e) { ShibatermError::Config { message: format("{e}") } })?
+    *guard = fresh
+    Ok(())
+}

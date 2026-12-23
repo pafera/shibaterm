@@ -1,0 +1,197 @@
+//! Tests for `progress.shiba` plus the `progress` oracle-vector consumer
+//! (extract_progress_line and extract_background_shells cases).
+use pkg::monitor::progress::{PROGRESS_LEN_LIMIT, SPINNER_GLYPHS, extract_background_shells, extract_progress_line}
+
+#[test]
+fn extracts_background_shells_from_footer() {
+    let cases = vec![
+        ("> \n  ⏵⏵ accept edits on · 1 shell still running", "1 shell still running"),
+        ("  3 shells still running · ↓ to view", "3 shells still running"),
+        ("✻ 2 Shells Still Running", "2 shells still running"),
+    ]
+    for (tail, want) in cases {
+        assert_eq(extract_background_shells(tail).as_deref(), Some(want))
+    }
+}
+
+#[test]
+fn background_shells_ignores_prose_and_other_output() {
+    assert_eq(extract_background_shells("Note that 1 shell still running may hold the port."), None)
+    assert_eq(extract_background_shells("· Spelunking… (15s · ↓473 tokens)"), None)
+    assert_eq(extract_background_shells(""), None)
+}
+
+#[test]
+fn extracts_streaming_counter_line_real_format() {
+    let tail = "·Spelunking… (15s · ↓473 tokens)\u{1b}]0;✳ Write a poem about the sea\u{7}"
+    assert_eq(extract_progress_line(tail).as_deref(), Some("· Spelunking… (15s · ↓473 tokens)"))
+}
+
+#[test]
+fn extracts_thinking_label_before_counter_appears() {
+    let tail = "some earlier output\r✳Synthesizing…\r"
+    assert_eq(extract_progress_line(tail).as_deref(), Some("✳ Synthesizing…"))
+}
+
+#[test]
+fn extracts_thinking_phase_parenthesized_timer() {
+    let tail = "✳Synthesizing…\r(2s · thinking with high effort)\r"
+    assert_eq(extract_progress_line(tail).as_deref(), Some("(2s · thinking with high effort)"))
+}
+
+#[test]
+fn parenthesized_timer_does_not_match_prose() {
+    assert_eq(extract_progress_line("Build finished in 12s\n"), None)
+}
+
+#[test]
+fn prefers_counter_over_bare_label_when_both_present() {
+    let tail = "·Spelunking… (15s · ↓473 tokens)\r✳Synthesizing…\r"
+    assert_eq(extract_progress_line(tail).as_deref(), Some("· Spelunking… (15s · ↓473 tokens)"))
+}
+
+#[test]
+fn strips_osc_title_pollution() {
+    let tail = "· Working… (3s · 9 tokens)\u{1b}]0;⠂ Do the thing\u{7}"
+    let out = extract_progress_line(tail).unwrap()
+    assert(!out.contains('\u{1b}'), "no ESC bytes")
+    assert(!out.contains("Do the thing"), "no title text")
+    assert_eq(out, "· Working… (3s · 9 tokens)")
+}
+
+#[test]
+fn extracts_background_agent_wait_without_ellipsis_or_counter() {
+    let tail = "some earlier output\r✻ Waiting for 2 background agents to finish\r"
+    assert_eq(
+        extract_progress_line(tail).as_deref(),
+        Some("✻ Waiting for 2 background agents to finish"),
+    )
+}
+
+#[test]
+fn extracts_background_wait_variants() {
+    let cases = vec![
+        "✻ Waiting for 1 background agent to finish",
+        "✻ Waiting for 1 background agent and 2 dynamic workflows to finish",
+        "✻Waiting on 3 background tasks…",
+    ]
+    for line in cases {
+        assert(
+            extract_progress_line(&format("\r{line}\r")).is_some(),
+            &format("{line:?} must be recognized"),
+        )
+    }
+}
+
+#[test]
+fn a_counter_still_outranks_the_background_wait_line() {
+    let tail = "· Spelunking… (15s · ↓473 tokens)\r✻ Waiting for 2 background agents to finish\r"
+    assert_eq(extract_progress_line(tail).as_deref(), Some("· Spelunking… (15s · ↓473 tokens)"))
+}
+
+#[test]
+fn rejects_midredraw_label_fragments() {
+    let frags = vec!["✽Sl", "✻n…", "✢Sp", "✳e…", "·oo"]
+    for frag in frags {
+        assert_eq(extract_progress_line(&format("\r{frag}\r")), None)
+    }
+}
+
+#[test]
+fn still_accepts_legacy_esc_to_interrupt_form() {
+    let tail = "▸ Thinking (5s · 42 tokens · Press Esc to interrupt)\n"
+    assert_eq(extract_progress_line(tail).as_deref(), Some("▸ Thinking (5s · 42 tokens)"))
+}
+
+#[test]
+fn matches_paren_timer_counter_without_glyph() {
+    let tail = "Cogitating (8s · ↑ 1.2k tokens)\n"
+    assert_eq(extract_progress_line(tail).as_deref(), Some("Cogitating (8s · ↑ 1.2k tokens)"))
+}
+
+#[test]
+fn rejects_finished_turn_tool_summary_as_a_counter() {
+    assert_eq(extract_progress_line("⎿ Done (3 tool uses · 12.1k tokens · 45s)\n"), None)
+}
+
+#[test]
+fn rejects_finished_turn_label_as_a_live_spinner() {
+    assert_eq(
+        extract_progress_line("⏺ Tests pass (12s).\n"),
+        Some("⏺ Tests pass (12s).".to_string()),
+    )
+    assert_eq(extract_progress_line("• Want me to also update the docs…\n"), None)
+}
+
+#[test]
+fn takes_the_last_counter_frame() {
+    let tail = "·Spelunking… (14s · ↓500 tokens)\r·Spelunking… (16s · ↓582 tokens)\r"
+    assert_eq(extract_progress_line(tail).as_deref(), Some("· Spelunking… (16s · ↓582 tokens)"))
+}
+
+#[test]
+fn returns_none_for_ordinary_terminal_output() {
+    let tail = "$ cargo build\n   Compiling shibaterm v0.1.0\n    Finished in 12s\n$ "
+    assert_eq(extract_progress_line(tail), None)
+}
+
+#[test]
+fn returns_none_for_empty_tail() {
+    assert_eq(extract_progress_line(""), None)
+    assert_eq(extract_progress_line("   \n  \r  "), None)
+}
+
+#[test]
+fn caps_pathologically_long_line() {
+    let long_label = "x".repeat(500)
+    let tail = format("· {long_label} (1s · 5 tokens)\n")
+    let out = extract_progress_line(&tail).unwrap()
+    assert_eq(out.chars().count(), PROGRESS_LEN_LIMIT + 1)
+    assert(out.ends_with('…'), &format("capped line ends with ellipsis"))
+}
+
+#[test]
+fn collapses_ragged_whitespace_from_redraw() {
+    let tail = "·    Spelunking…    (16s  ·  582 tokens)\n"
+    assert_eq(extract_progress_line(tail).as_deref(), Some("· Spelunking… (16s · 582 tokens)"))
+}
+
+#[test]
+fn spinner_glyphs_table_matches_rust() {
+    // The 15-entry table, copied exactly.
+    assert_eq(SPINNER_GLYPHS.len(), 15)
+    assert_eq(SPINNER_GLYPHS[0], '·')
+    assert_eq(SPINNER_GLYPHS[10], '*')
+    assert_eq(SPINNER_GLYPHS[14], '◒')
+}
+
+#[test]
+fn progress_vectors_match_the_oracle() {
+    let text = std::fs::read_to_string("tests/vectors/progress.json").unwrap()
+    let root: std::json::Value = std::json::from_str(&text).unwrap()
+    let cases = root.get("cases").unwrap().as_array().unwrap()
+    assert(cases.len() > 0, "no progress vectors loaded")
+    assert_eq(cases.len() as i64, root.get_i64("count").unwrap())
+    let mut mismatches = 0
+    for case in cases.iter() {
+        let name = case.get_str("name").unwrap()
+        let input = case.get_str("input").unwrap()
+        let want_v = case.get("output").unwrap()
+        let want: Option<String> = match want_v.as_str() {
+            Some(s) => Some(s.to_string())
+            None => None
+        }
+        let got = if name.starts_with("shells-") {
+            extract_background_shells(input)
+        } else {
+            extract_progress_line(input)
+        }
+        if got != want {
+            mismatches += 1
+            if mismatches <= 5 {
+                println("{name}: got {got:?} want {want:?}")
+            }
+        }
+    }
+    assert(mismatches == 0, &format("progress vectors: {mismatches} mismatches"))
+}

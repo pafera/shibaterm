@@ -1,0 +1,260 @@
+//! Tests for `conversation.shiba`. The rest use `TempDir`s and explicit mtimes
+//! via `std::fs::set_modified`.
+use std::env
+use std::fs
+use std::path::PathBuf
+use std::time::{Duration, SystemTime}
+
+use pkg::base::source_scan::strip_comments
+use pkg::base::types::Tool
+use pkg::monitor::conversation::{MTIME_SLACK, ReadMode, can_follow_conversation, conversation_file_from_external_id, cutoff_for, find_conversation_file, last_prompt_in_str, prompt_from_document, read_mode}
+
+#[test]
+fn every_tool_has_a_decided_arm() {
+    // Runtime half of the exhaustive match: every entry point is total
+    // and never panics, including for an undeclared `Custom` id.
+    let tools = [
+        Tool::ClaudeCode,
+        Tool::Codex,
+        Tool::Copilot,
+        Tool::OpenCode,
+        Tool::Pi,
+        Tool::ShibaCode,
+        Tool::Shell,
+        Tool::Custom("gemini".to_string()),
+    ]
+    for tool in tools.iter() {
+        let _ = find_conversation_file(tool, "", None)
+        let _ = last_prompt_in_str("", tool)
+        let _ = read_mode(tool)
+        let _ = can_follow_conversation(tool)
+    }
+}
+
+#[test]
+fn a_custom_tool_never_borrows_another_tools_parser() {
+    // Under substring matching each of these would route to Claude Code's
+    // or Codex's parser and report that tool's prompt as this session's title.
+    let claude_line = "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"the wrong title\"}}"
+    for id in ["claudette-cli", "my-claude-wrapper", "codex-ish", "CLAUDE_FLOW"] {
+        let tool = Tool::from(id)
+        assert(
+            match tool {
+                Tool::Custom(_) => true
+                _ => false
+            },
+            &format("{id} must parse as Custom, not as a built-in"),
+        )
+        assert_eq(
+            last_prompt_in_str(claude_line, &tool),
+            None,
+            "{id} must not inherit another tool's prompt parser",
+        )
+        assert_eq(find_conversation_file(&tool, "/tmp", None), None)
+    }
+}
+
+#[test]
+fn the_canonical_spellings_still_route_to_their_own_parser() {
+    // Every spelling `Tool::from` accepts must reach its own parser.
+    let claude_line = "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"go\"}}"
+    for spelling in ["claude", "claude-code", "Claude Code", "claude_code"] {
+        assert_eq(
+            last_prompt_in_str(claude_line, &Tool::from(spelling)).as_deref(),
+            Some("go"),
+            "{spelling}",
+        )
+    }
+    let codex_line = "{\"role\":\"user\",\"content\":\"build it\"}"
+    for spelling in ["codex", "OpenAI Codex", "openai-codex"] {
+        assert_eq(
+            last_prompt_in_str(codex_line, &Tool::from(spelling)).as_deref(),
+            Some("build it"),
+            "{spelling}",
+        )
+    }
+}
+
+#[test]
+fn pi_prompts_are_now_read_by_the_live_path() {
+    let line = "{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"implement the new feature\"}]}}"
+    assert_eq(last_prompt_in_str(line, &Tool::Pi).as_deref(), Some("implement the new feature"))
+}
+
+#[test]
+fn shibacode_is_read_as_a_whole_document_not_a_tail() {
+    assert_eq(read_mode(&Tool::ShibaCode), ReadMode::WholeDocument)
+    assert_eq(read_mode(&Tool::ClaudeCode), ReadMode::Tail)
+    // Tail entry point must decline it rather than half-parse it.
+    assert_eq(last_prompt_in_str("{\"x\":1}", &Tool::ShibaCode), None)
+}
+
+#[test]
+fn shibacode_document_extraction_reads_the_last_user_message() {
+    let dir = fs::TempDir::new().unwrap()
+    let path = dir.path().join("s.json")
+    fs::write(
+        &path,
+        "{\"cwd\":\"/p\",\"messages\":[{\"role\":\"user\",\"content\":\"first\"},{\"role\":\"assistant\",\"content\":\"ok\"},{\"role\":\"user\",\"content\":\"second\"}]}",
+    ).unwrap()
+    assert_eq(prompt_from_document(&Tool::ShibaCode, &path).as_deref(), Some("second"))
+    // Other tools decline the document path.
+    assert_eq(prompt_from_document(&Tool::ClaudeCode, &path), None)
+}
+
+#[test]
+fn newest_matching_file_prefers_the_most_recently_written() {
+    let home = PathBuf::from("tests/data/home")
+    let _guard = env::scoped_var("HOME", home.to_string_lossy().as_str())
+    let found = find_conversation_file(&Tool::Pi, "/oracle/work", None)
+    assert(found.is_some(), &format("pi fixture must resolve: {found:?}"))
+    let name = found.unwrap().file_name().unwrap().to_string()
+    assert_eq(name, "2026-01-01_33333333-4444-5555-6666-777777777777.jsonl")
+}
+
+#[test]
+fn newest_matching_file_drops_files_written_before_the_cutoff() {
+    let dir = fs::TempDir::new().unwrap()
+    let proj = dir.path().join(".pi").join("agent").join("sessions").join("-work")
+    fs::create_dir_all(&proj).unwrap()
+    let file = proj.join("s.jsonl")
+    fs::write(
+        &file,
+        "{\"type\":\"session\",\"id\":\"s1\",\"cwd\":\"/work\",\"timestamp\":\"2026-01-01T00:00:00Z\"}\n{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}\n",
+    ).unwrap()
+    let _guard = env::scoped_var("HOME", dir.path().to_string_lossy().as_str())
+    let now = SystemTime::now()
+    let an_hour_ago = now - Duration::from_secs(3600)
+    fs::set_modified(&file, an_hour_ago).unwrap()
+    assert_eq(
+        find_conversation_file(&Tool::Pi, "/work", Some(now)),
+        None,
+        "every candidate predates the session",
+    )
+    // The slack admits a file written moments before the session.
+    let just_now = now - Duration::from_secs(1)
+    fs::set_modified(&file, just_now).unwrap()
+    let found = find_conversation_file(&Tool::Pi, "/work", Some(now))
+    assert(found.is_some(), &format("within-slack file must be admitted: {found:?}"))
+    assert_eq(found.unwrap(), file)
+}
+
+/// A half-written file is normal, not an error; skip to the next candidate
+/// rather than letting it hide every older session.
+#[test]
+fn newest_matching_file_skips_files_it_cannot_parse() {
+    let dir = fs::TempDir::new().unwrap()
+    let proj = dir.path().join(".pi").join("agent").join("sessions").join("-work")
+    fs::create_dir_all(&proj).unwrap()
+    fs::write(proj.join("a.jsonl"), "{\"type\":\"message\",\"message\":{}}\n").unwrap()
+    fs::write(proj.join("b.jsonl"), "not json\n").unwrap()
+    let _guard = env::scoped_var("HOME", dir.path().to_string_lossy().as_str())
+    assert(
+        find_conversation_file(&Tool::Pi, "/work", None).is_none(),
+        &format("no candidate parses, so there is no answer"),
+    )
+}
+
+fn walk_source_files(dir: &PathBuf, out: &mut Vec<(String, String)>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return
+    }
+    for entry in entries {
+        let Ok(entry) = entry else {
+            continue
+        }
+        let path = entry.path()
+        if path.is_dir() {
+            walk_source_files(&path, out)
+        } else if path.extension() == Some("shiba") {
+            if let Ok(source) = fs::read_to_string(&path) {
+                // Non-test half only: a test may legitimately assert on
+                // fixture content containing a tool word.
+                let production = match source.find("#[test]") {
+                    Some(i) => source[..i].to_string()
+                    None => source
+                }
+                let code: String = strip_comments(&production).into_iter().collect()
+                out.push((path.display().to_string(), code))
+            }
+        }
+    }
+}
+
+/// Guards the canonicalisation invariant against being reintroduced.
+///
+/// Comments are stripped (via `base::source_scan::strip_comments`), so prose
+/// documenting the removed pattern does not trip it.
+#[test]
+fn no_module_dispatches_on_a_tool_name_substring() {
+    let mut files: Vec<(String, String)> = Vec::new()
+    walk_source_files(&PathBuf::from("src/monitor"), &mut files)
+    walk_source_files(&PathBuf::from("src/discovery"), &mut files)
+    assert(
+        files.len() > 5,
+        &format(
+            "collected only {} files — the walker is broken, so a green result here would mean nothing",
+            files.len(),
+        ),
+    )
+    let tool_words = ["claude", "codex", "copilot", "opencode", "shibacode", "pi"]
+    let mut offenders: Vec<String> = Vec::new()
+    for (path, source) in files.iter() {
+        for word in tool_words.iter() {
+            for probe in [
+                format("contains(\"{word}\")"),
+                format("starts_with(\"{word}\")"),
+                format("ends_with(\"{word}\")"),
+            ] {
+                if source.contains(&probe) {
+                    offenders.push(format("{path}: {probe}"))
+                }
+            }
+        }
+    }
+    assert(
+        offenders.is_empty(),
+        &format(
+            "tool routing must be an exhaustive `match` on `types::Tool`, never a substring test on a raw name — a user-declared `[[ai_tools]]` id that merely contains a built-in's name would inherit that tool's parser. Route the value through `Tool::from` and match on it (see `monitor::conversation`). Offenders: {offenders:?}",
+        ),
+    )
+    // The slack constant and cutoff helper are part of the public surface
+    // the Codex probe shares; pin them here so the guard test also covers
+    // the cutoff arithmetic the file-walk tests rely on.
+    assert_eq(MTIME_SLACK, Duration::from_secs(5))
+    let t = SystemTime::now()
+    assert_eq(cutoff_for(Some(t)), Some(t - MTIME_SLACK))
+    assert_eq(cutoff_for(None), None)
+}
+
+#[test]
+fn home_fixture_probes_resolve() {
+    let home = PathBuf::from("tests/data/home")
+    let _guard = env::scoped_var("HOME", home.to_string_lossy().as_str())
+    let claude = find_conversation_file(&Tool::ClaudeCode, "/oracle/work", None)
+    assert(claude.is_some(), &format("claude fixture must resolve: {claude:?}"))
+    assert_eq(claude.unwrap().file_name().unwrap(), "11111111-2222-3333-4444-555555555555.jsonl")
+    let by_id = conversation_file_from_external_id(
+        &Tool::ClaudeCode,
+        "claude-code::-oracle-work::11111111-2222-3333-4444-555555555555",
+    )
+    assert(by_id.is_some(), "assertion failed: by_id.is_some()")
+    let shiba = find_conversation_file(&Tool::ShibaCode, "/oracle/work", None)
+    assert(shiba.is_some(), &format("shibacode fixture must resolve: {shiba:?}"))
+    // The document arm reads the fixture's last user message.
+    let _ = can_follow_conversation(&Tool::ShibaCode)
+    let from_doc = prompt_from_document(&Tool::ShibaCode, &shiba.unwrap())
+    assert(from_doc.is_some(), &format("fixture document must yield a title"))
+}
+
+#[test]
+fn a_shibacode_external_id_resolves_to_its_session_file() {
+    let home = PathBuf::from("tests/data/home")
+    let _guard = env::scoped_var("HOME", home.to_string_lossy().as_str())
+    let path = conversation_file_from_external_id(
+        &Tool::ShibaCode,
+        "shibacode::55555555-6666-7777-8888-999999999999",
+    )
+    assert(path.is_some(), "assertion failed: path.is_some()")
+    assert_eq(path.unwrap().file_name().unwrap(), "55555555-6666-7777-8888-999999999999.json")
+}

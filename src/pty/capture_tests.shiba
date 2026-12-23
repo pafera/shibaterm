@@ -1,0 +1,607 @@
+//! The fixtures come from `tests/data/monitor-fixtures/`).
+use std::fs
+use std::json
+use std::sync::{Arc, Mutex}
+use std::time::{Duration, Instant}
+
+use vt::Parser
+
+use pkg::base::limits::BUFFER_MAX_BYTES
+use pkg::base::lock_ext::MutexExt
+use pkg::monitor::progress::extract_progress_line
+use pkg::monitor::transcript::TranscriptStore
+use pkg::pty::capture::{OutputCapture, SCREEN_IDLE_EVICT, SessionCapture}
+
+/// Feed a recorded fixture through the emulator (resize, then push) and
+/// return the rendered bottom region. Fixtures are real prefixes of live
+/// `claude`/`codex` sessions, sliced mid-turn so the spinner is on screen.
+fn render_fixture(bytes: &[u8]) -> String {
+    let cap = OutputCapture::new()
+    // Push first so the shard exists; `resize_screen` is a no-op without one.
+    // The parser is built by `resize_screen` with a replay of the ring.
+    cap.push(1, bytes)
+    cap.resize_screen(1, 40, 120)  // matches the 40x120 capture window
+    cap.screen_tail(1, 8).expect("screen should have content")
+}
+
+/// `VecDeque::drain` does not release capacity, so a burst that briefly ran
+/// past the cap left the ring holding twice its documented size for the
+/// process lifetime. Steady-state capacity after such a burst must be within
+/// a small factor of the cap.
+#[test]
+fn ring_capacity_settles_at_the_documented_cap_after_a_burst() {
+    let cap = OutputCapture::new()
+    // Push 4× the cap in one shot to force capacity to grow well past it, then
+    // let the drain+shrink return capacity to the cap.
+    let big = vec![b'x'; BUFFER_MAX_BYTES * 4]
+    cap.push(1, big.as_slice())
+    let capacity = cap.ring_capacity(1).expect("session ring was created by push")
+    // Std `Vec::shrink_to(BUFFER_MAX_BYTES)` sets the capacity field to
+    // exactly the cap when len == cap (the allocator's rounding does not
+    // leak into `capacity()`); the pre-fix ring held ~2x the cap.
+    assert_eq(capacity, BUFFER_MAX_BYTES)
+}
+
+/// The bug this guards: shrinking back to the cap after every over-cap append
+/// forces a grow-then-shrink reallocation (a full copy of the ring) on every
+/// single append once a session is at steady state. Once capacity has settled,
+/// repeated small appends must not move it.
+#[test]
+fn steady_state_appends_do_not_reallocate_the_ring() {
+    let cap = OutputCapture::new()
+    // Reach the cap once — may grow capacity a bounded amount.
+    cap.push(1, vec![b'x'; BUFFER_MAX_BYTES].as_slice())
+    cap.push(1, b"tip over the cap")
+    let settled = cap.ring_capacity(1).expect("ring exists")
+    // Many further small appends at steady state must not change capacity —
+    // that would mean each one reallocated.
+    for i in 0..50 {
+        cap.push(1, b"more output past the cap")
+        assert_eq(cap.ring_capacity(1), Some(settled))
+    }
+}
+
+/// An emulator nobody reads must stop processing bytes: one read used to buy a
+/// parser that then parsed everything that session ever emitted.
+#[test]
+fn an_unread_screen_is_dropped_so_the_reader_thread_stops_paying_for_it() {
+    let mut cap = SessionCapture::new()
+    cap.push(b"hello")
+    assert(cap.screen.is_none(), "nothing has asked for a grid yet")
+    {
+        let _parser = cap.ensure_screen(24, 80)
+    }
+    assert(cap.screen.is_some(), "the read built a grid")
+    // Still being read: a push must not evict it.
+    cap.push(b" world")
+    assert(cap.screen.is_some(), "a freshly read screen survives a push")
+    // Nothing has read it for longer than the eviction window.
+    cap.screen_last_read = Some(Instant::now().checked_sub(SCREEN_IDLE_EVICT).unwrap())
+    cap.push(b"!")
+    assert(cap.screen.is_none(), "an unread screen must be dropped")
+    // And the ring still reconstructs it exactly.
+    let screen = cap.ensure_screen(24, 80)
+    let mut parts: Vec<String> = Vec::new()
+    let mut c: u16 = 0
+    while c < 80 {
+        if let Some(cell) = screen.screen().cell(0, c) {
+            parts.push(cell.contents())
+        }
+        c = c.saturating_add(1)
+    }
+    let rendered = parts.join("")
+    assert(rendered.starts_with("hello world!"), format("{rendered:?}"))
+}
+
+#[test]
+fn resize_screen_clamps_oversized_dimensions() {
+    let cap = OutputCapture::new()
+    cap.push(1, b"seed")
+    cap.resize_screen(1, u16::MAX, u16::MAX)  // creates the emulator entry
+    let size = cap.screen_size(1).expect("screen exists")
+    let rows = size.0
+    let cols = size.1
+    assert(
+        rows <= 1000 && cols <= 1000,
+        format("dimensions must be clamped to the cap, got {rows}x{cols}"),
+    )
+}
+
+/// `push` must not build a parser; a session nobody asks for a rendered screen
+/// should pay only the ring append.
+#[test]
+fn push_alone_does_not_allocate_an_emulator() {
+    let cap = OutputCapture::new()
+    cap.push(1, b"plain shell output\r\n")
+    assert(!cap.has_screen(1), "push must not create an emulator")
+}
+
+/// Deferring emulator creation must cost no screen content: a late emulator
+/// replays the ring onto the same grid an eager one would have, including
+/// in-place `\r` redraws.
+#[test]
+fn late_emulator_replays_the_ring_to_the_same_screen() {
+    // Eager: geometry known before output, so every byte is processed live.
+    let eager = OutputCapture::new()
+    eager.resize_screen(1, 40, 120)
+    eager.push(1, b"\xc2\xb7 Working (1s)\r")
+    eager.push(1, b"\xc2\xb7 Working (9s)")
+    // Lazy: same bytes, no emulator until the progress poller first asks.
+    let lazy = OutputCapture::new()
+    lazy.push(1, b"\xc2\xb7 Working (1s)\r")
+    lazy.push(1, b"\xc2\xb7 Working (9s)")
+    assert(!lazy.has_screen(1), "still no emulator")
+    lazy.resize_screen(1, 40, 120)
+    let rendered = lazy.screen_tail(1, 8).expect("replayed screen has content")
+    assert_eq(rendered, eager.screen_tail(1, 8).unwrap())
+    assert(rendered.contains("Working (9s)"), format("got {rendered:?}"))
+}
+
+/// The reattach contract: a replay fed to a blank terminal must land on the
+/// same screen the session shows. Asserted via a second emulator (stand-in
+/// for `xterm.js`) rather than matching escape codes.
+#[test]
+fn a_replay_reproduces_the_screen_on_a_blank_terminal() {
+    let live = OutputCapture::new()
+    live.resize_screen(1, 24, 80)
+    // In-place redraws prove the replay comes from the rendered grid, not raw
+    // bytes.
+    live.push(1, b"first line\r\n")
+    live.push(1, b"\xc2\xb7 Working (1s)\r")
+    live.push(1, b"\xc2\xb7 Working (9s)")
+    let replay = live.screen_replay(1, 24, 80).expect("session has a screen")
+    let reattached = OutputCapture::new()
+    reattached.resize_screen(2, 24, 80)
+    reattached.push(2, replay.as_slice())
+    assert_eq(
+        reattached.screen_tail(2, 8).expect("replayed content"),
+        live.screen_tail(1, 8).unwrap(),
+    )
+}
+
+/// The replay opens with a clear, so "nothing to show" must come back as
+/// `None`, not a screenful of blank — else a reattaching pane wipes whatever
+/// it already had.
+#[test]
+fn a_blank_or_unknown_session_has_no_replay() {
+    let cap = OutputCapture::new()
+    assert(cap.screen_replay(42, 24, 80).is_none(), "never captured")
+    assert(!cap.has_screen(1), "an unknown session must not allocate a grid")
+    cap.push(1, b"\x1b[2J")  // bytes captured, nothing visible
+    assert(cap.screen_replay(1, 24, 80).is_none(), "renders blank")
+}
+
+/// A pane can resize while its session is dead, so the replay grid is the
+/// caller's, not whatever the emulator last held.
+#[test]
+fn a_replay_is_laid_out_for_the_callers_grid() {
+    let cap = OutputCapture::new()
+    cap.resize_screen(1, 24, 80)
+    cap.push(1, b"hello")
+    assert(cap.screen_replay(1, 50, 200).is_some(), "a replay is produced")
+    assert_eq(cap.screen_size(1), Some((50, 200)))
+}
+
+#[test]
+fn screen_tail_on_an_untouched_session_allocates_nothing() {
+    let cap = OutputCapture::new()
+    assert(cap.screen_tail(42, 8).is_none(), "nothing captured")
+    assert(!cap.has_screen(1), "an unknown session must not allocate a grid")
+}
+
+/// A `resize_pty` for a session that never captured output — no PTY yet, or
+/// one already torn down — must not allocate a `rows * cols` cell grid nothing
+/// will render.
+#[test]
+fn resize_no_pty_is_noop() {
+    let cap = OutputCapture::new()
+    cap.resize_screen(42, 40, 120)
+    assert_eq(cap.session_count(), 0)
+    assert(!cap.has_session(42), "no shard for an unknown session")
+    assert(!cap.has_screen(42), "no grid for an unknown session")
+}
+
+#[test]
+fn reconstructs_claude_spinner_from_real_capture() {
+    // Claude draws the label char-by-char with `\r`; raw bytes never contain
+    // "Spelunking" contiguously. The emulator reassembles it, restoring the
+    // word space that cursor positioning otherwise drops.
+    let bytes = fs::read("tests/data/monitor-fixtures/claude_streaming.bin").unwrap()
+    let region = render_fixture(bytes.as_slice())
+    assert(region.contains("✽ Spelunking…"), format("space restored + reassembled: {region:?}"))
+    let line = extract_progress_line(&region).unwrap()
+    assert(line.contains("Spelunking…"), format("label: {line:?}"))
+    assert(line.contains("(4s"), format("timer: {line:?}"))
+    assert(line.contains("25 tokens"), format("token count: {line:?}"))
+}
+
+#[test]
+fn reconstructs_codex_spinner_from_real_capture() {
+    // Codex repaints via absolute cursor positioning, shredding "Working"
+    // across writes; the emulator reconstructs the whole status line.
+    let bytes = fs::read("tests/data/monitor-fixtures/codex_working.bin").unwrap()
+    let region = render_fixture(bytes.as_slice())
+    assert(region.contains("esc to interrupt"), format("raw status present: {region:?}"))
+    let line = extract_progress_line(&region).unwrap()
+    assert_eq(line, "• Booting MCP server: codex_apps (0s)")
+}
+
+#[test]
+fn screen_tail_tracks_in_place_redraw_and_clears_when_idle() {
+    let cap = OutputCapture::new()
+    // Spinner redrawn in place, then overwritten by an idle prompt on the same
+    // row: grid reflects only the latest paint.
+    cap.push(1, b"\xc2\xb7 Working (3s)\r")
+    assert(cap.screen_tail(1, 4).unwrap().contains("Working"), "spinner on screen")
+    cap.push(1, b"\x1b[2K\r> idle prompt")
+    let region = cap.screen_tail(1, 4).unwrap()
+    assert(!region.contains("Working"), format("stale spinner gone: {region:?}"))
+    assert(region.contains("idle prompt"), format("prompt present: {region:?}"))
+}
+
+#[test]
+fn remove_drops_emulator_too() {
+    let cap = OutputCapture::new()
+    cap.push(9, b"\xc2\xb7 Thinking (1s)")
+    assert(cap.screen_tail(9, 4).is_some(), "a screen renders")
+    cap.remove(9)
+    assert(cap.screen_tail(9, 4).is_none(), "the emulator went with the shard")
+}
+
+#[test]
+fn remove_persists_the_transcript_it_was_fed() {
+    let tmp = fs::TempDir::new().unwrap()
+    let store = Arc::new(TranscriptStore::new(tmp.path().join("transcripts")))
+    let cap = OutputCapture::new().with_transcripts(Arc::clone(&store))
+    cap.push(3, b"the thing the session did\n")
+    cap.remove(3)
+    let text = store.read(3).expect("read ok").expect("transcript written")
+    assert(text.contains("the thing the session did"), "transcript holds the output")
+}
+
+#[test]
+fn test_output_capture_new() {
+    let capture = OutputCapture::new()
+    assert_eq(capture.session_count(), 0)
+}
+
+#[test]
+fn buffer_tail_ansi_stripped_returns_none_when_no_buffer() {
+    let capture = OutputCapture::new()
+    assert(
+        capture.buffer_tail_ansi_stripped(42, 1024).is_none(),
+        "no buffer exists for an unknown session",
+    )
+}
+
+#[test]
+fn buffer_tail_ansi_stripped_returns_ansi_free_tail() {
+    let capture = OutputCapture::new()
+    capture.push(7, b"prompt:\x1b[32m$\x1b[0m ")
+    let tail = capture.buffer_tail_ansi_stripped(7, 1024).unwrap()
+    assert(tail.ends_with("$ "), format("tail should end with unstyled '$ ', got: {tail:?}"))
+    assert(!tail.contains('\x1b'), format("ANSI ESC must be stripped, got: {tail:?}"))
+}
+
+#[test]
+fn buffer_tail_ansi_stripped_honours_max_bytes_cap() {
+    let capture = OutputCapture::new()
+    capture.push(1, vec![b'a'; 10_000].as_slice())
+    let tail = capture.buffer_tail_ansi_stripped(1, 512).unwrap()
+    assert(tail.len() <= 512, format("tail bytes must not exceed max_bytes cap: {}", tail.len()))
+}
+
+#[test]
+fn push_appends_and_caps_at_buffer_max() {
+    let capture = OutputCapture::new()
+    // Push exactly BUFFER_MAX_BYTES, then push 1 more byte.
+    capture.push(1, vec![b'a'; BUFFER_MAX_BYTES].as_slice())
+    capture.push(1, b"b")
+    assert_eq(capture.buffer_len(1), Some(BUFFER_MAX_BYTES))
+    assert(
+        capture.buffer_text(1).expect("session has a buffer").ends_with('b'),
+        "last byte should be the newest",
+    )
+}
+
+#[test]
+fn remove_drops_buffer_entry() {
+    let capture = OutputCapture::new()
+    capture.push(5, b"hello")
+    capture.remove(5)
+    assert(capture.buffer_tail_ansi_stripped(5, 1024).is_none(), "the entry is gone")
+}
+
+#[test]
+fn remove_only_clears_targeted_session() {
+    let capture = OutputCapture::new()
+    capture.push(1, b"alpha")
+    capture.push(2, b"beta")
+    capture.remove(1)
+    assert(capture.buffer_tail_ansi_stripped(1, 1024).is_none(), "session 1 is gone")
+    assert_eq(capture.buffer_tail_ansi_stripped(2, 1024).as_deref(), Some("beta"))
+}
+
+#[test]
+fn push_drain_preserves_tail_when_capped() {
+    let capture = OutputCapture::new()
+    // Fill exactly to cap with 'a', then push a 16 KiB chunk of 'b' on top.
+    capture.push(1, vec![b'a'; BUFFER_MAX_BYTES].as_slice())
+    let chunk = vec![b'b'; 16 * 1024]
+    capture.push(1, chunk.as_slice())
+    assert_eq(capture.buffer_len(1), Some(BUFFER_MAX_BYTES))
+    // The newest 16 KiB of 'b' must be preserved at the tail.
+    let text = capture.buffer_text(1).expect("session has a buffer")
+    let buf = text.as_bytes()
+    let tail_len = chunk.len()
+    let start = buf.len() - tail_len
+    for i in 0..tail_len {
+        assert_eq(buf[start + i], b'b')
+    }
+    // The byte just before the tail should still be 'a' (older data).
+    assert_eq(buf[start - 1], b'a')
+}
+
+/// The property sharding exists for: two sessions can be inside `push` at
+/// once. Deadlock-or-timeout test, not a timing benchmark — session 1's shard
+/// is held for the whole test; a push to session 2 must still complete rather
+/// than time out.
+#[test]
+fn one_session_holding_its_shard_does_not_block_another() {
+    let capture = Arc::new(OutputCapture::new())
+    // Both sessions have emulators, so a push does real parse work.
+    capture.push(1, b"hello")
+    capture.push(2, b"hello")
+    capture.resize_screen(1, 24, 80)
+    capture.resize_screen(2, 24, 80)
+    // Hold session 1's shard for the whole test.
+    let held = capture.shard(1)
+    let _guard = held.lock_ignore_poison()
+    let other = Arc::clone(&capture)
+    let done = Arc::new(Mutex::new(false))
+    let flag = Arc::clone(&done)
+    let handle = std::thread::spawn(
+        move fn() {
+            other.push(2, b"\x1b[1mstyled\x1b[0m output")
+            let mut slot = flag.lock()
+            *slot = true
+        },
+    )
+    let deadline = Instant::now() + Duration::from_secs(5)
+    let mut finished = false
+    while !finished && Instant::now() < deadline {
+        {
+            let slot = done.lock()
+            finished = *slot
+        }
+        if !finished {
+            std::thread::sleep(Duration::from_millis(1))
+        }
+    }
+    assert(finished, "a push to session 2 must not wait on session 1's lock")
+    let _ = handle.join()
+}
+
+#[test]
+fn a_query_about_an_unknown_session_allocates_nothing() {
+    // `screen_tail` is polled once per session per tick; a miss creating a
+    // shard would leak one entry per poll for an unknown/ended session.
+    let capture = OutputCapture::new()
+    assert(capture.screen_tail(999, 5).is_none(), "no screen")
+    assert(capture.screen_replay(999, 24, 80).is_none(), "no replay")
+    assert(capture.buffer_tail_raw(999, 128).is_none(), "no buffer")
+    assert_eq(capture.session_count(), 0)
+}
+
+#[test]
+fn removing_a_session_drops_its_ring_and_its_emulator_together() {
+    // One value now, so this cannot be half-done.
+    let capture = OutputCapture::new()
+    capture.push(3, b"content")
+    capture.resize_screen(3, 24, 80)
+    assert(capture.has_screen(3), "a screen exists")
+    capture.remove(3)
+    assert(!capture.has_session(3), "the shard is gone")
+    assert(!capture.has_screen(3), "the screen is gone")
+    assert(capture.buffer_tail_raw(3, 128).is_none(), "the ring is gone")
+}
+
+#[test]
+fn the_emulator_is_still_built_only_when_something_asks_for_it() {
+    let capture = OutputCapture::new()
+    capture.push(4, b"lots of build output\n")
+    assert(!capture.has_screen(4), "pushing bytes must not allocate a cell grid")
+    assert(capture.screen_tail(4, 3).is_some(), "a screen renders")
+    assert(capture.has_screen(4), "asking for a render builds it")
+}
+
+#[test]
+fn a_lazily_built_emulator_still_sees_everything_pushed_before_it_existed() {
+    let capture = OutputCapture::new()
+    capture.push(5, b"earlier output")
+    let tail = capture.screen_tail(5, 5).expect("a screen renders")
+    assert(
+        tail.contains("earlier output"),
+        format("the replay must cover bytes pushed before the emulator existed: {tail:?}"),
+    )
+}
+
+/// Extra pin: the two test-facing poison helpers. Pins that the panicking
+/// holder marks the shard poisoned.
+#[test]
+fn poison_shard_for_test_marks_the_shard_poisoned() {
+    let cap = OutputCapture::new()
+    cap.push(1, b"hello")
+    assert(!cap.shard_is_poisoned(1), "a fresh shard is not poisoned")
+    assert(!cap.shard_is_poisoned(2), "an unknown session has no shard")
+    cap.poison_shard_for_test(1)
+    assert(cap.shard_is_poisoned(1), "the panicking holder poisoned the shard")
+}
+
+// ---- `vt` oracle-vector consumer -------------------------------------------
+fn pair2(value: &json::Value) -> (u16, u16) {
+    (
+        u16::saturating_from(value.at(0).unwrap().as_u64().unwrap()),
+        u16::saturating_from(value.at(1).unwrap().as_u64().unwrap()),
+    )
+}
+
+fn expect_str(got: &str, want: &str, name: &str, label: &str, failures: &mut Vec<String>) {
+    if got != want {
+        failures.push(format("{name}: {label}: got {got:?}, want {want:?}"))
+    }
+}
+
+fn expect_pair(
+    got: (u16, u16),
+    want: (u16, u16),
+    name: &str,
+    label: &str,
+    failures: &mut Vec<String>,
+) {
+    if got != want {
+        failures.push(format("{name}: {label}: got {got:?}, want {want:?}"))
+    }
+}
+
+fn expect_bool(got: bool, want: bool, name: &str, label: &str, failures: &mut Vec<String>) {
+    if got != want {
+        failures.push(format("{name}: {label}: got {got}, want {want}"))
+    }
+}
+
+fn check_stream(case: &json::Value, failures: &mut Vec<String>) {
+    let name = case.get_str("name").unwrap()
+    let rows = u16::saturating_from(case.get_u64("rows").unwrap())
+    let cols = u16::saturating_from(case.get_u64("cols").unwrap())
+    let bytes = case.get_str("bytes").unwrap().as_bytes().to_vec()
+    let mut parser = Parser::new(rows, cols, 0)
+    parser.process(bytes.as_slice())
+    let screen = parser.screen()
+    let got_contents = screen.contents()
+    expect_str(&got_contents, case.get_str("contents").unwrap(), name, "contents", failures)
+    expect_pair(
+        screen.cursor_position(),
+        pair2(case.get("cursor").unwrap()),
+        name,
+        "cursor",
+        failures,
+    )
+    expect_pair(screen.size(), pair2(case.get("size").unwrap()), name, "size", failures)
+    expect_bool(
+        screen.alternate_screen(),
+        case.get_bool("alternate").unwrap(),
+        name,
+        "alternate",
+        failures,
+    )
+    let want_rows = case.get_array("cells").unwrap()
+    let mut r: u16 = 0
+    for want_row_value in want_rows.iter() {
+        let want_row = want_row_value.as_array().unwrap()
+        let mut got_row: Vec<String> = Vec::new()
+        let mut c: u16 = 0
+        while c < cols {
+            got_row.push(
+                match screen.cell(r, c) {
+                    Some(cell) => cell.contents()
+                    None => String::new()
+                },
+            )
+            c = c.saturating_add(1)
+        }
+        let mut keep = got_row.len()
+        while keep > 0 && got_row[keep - 1].is_empty() {
+            keep -= 1
+        }
+        got_row.truncate(keep)
+        let mut want_cells: Vec<String> = Vec::new()
+        for cell_value in want_row.iter() {
+            want_cells.push(cell_value.as_str().unwrap().to_string())
+        }
+        if got_row != want_cells {
+            failures.push(format("{name}: cells row {r}: got {got_row:?}, want {want_cells:?}"))
+        }
+        r = r.saturating_add(1)
+    }
+}
+
+fn check_resize(case: &json::Value, failures: &mut Vec<String>) {
+    let name = case.get_str("name").unwrap()
+    let mut parser = Parser::new(24, 80, 0)
+    parser.process(b"resize me please\n")
+    parser.set_size(5, 20)
+    let screen = parser.screen()
+    let got_contents = screen.contents()
+    expect_str(&got_contents, case.get_str("contents").unwrap(), name, "contents", failures)
+    expect_pair(
+        screen.cursor_position(),
+        pair2(case.get("cursor").unwrap()),
+        name,
+        "cursor",
+        failures,
+    )
+    expect_pair(screen.size(), pair2(case.get("size").unwrap()), name, "size", failures)
+}
+
+fn check_fixture(case: &json::Value, failures: &mut Vec<String>) {
+    let name = case.get_str("name").unwrap()
+    let file = if name == "fixture:claude_streaming.bin" {
+        "claude_streaming.bin"
+    } else {
+        "codex_working.bin"
+    }
+    let bytes = fs::read(&format("tests/data/monitor-fixtures/{file}")).unwrap()
+    let want_len = usize::saturating_from(case.get_u64("byte_len").unwrap())
+    if bytes.len() != want_len {
+        failures.push(format("{name}: byte_len: got {}, want {want_len}", bytes.len()))
+    }
+    let mut parser = Parser::new(24, 80, 0)
+    parser.process(bytes.as_slice())
+    let screen = parser.screen()
+    let got_contents = screen.contents()
+    expect_str(&got_contents, case.get_str("contents").unwrap(), name, "contents", failures)
+    expect_pair(
+        screen.cursor_position(),
+        pair2(case.get("cursor").unwrap()),
+        name,
+        "cursor",
+        failures,
+    )
+    expect_bool(
+        screen.alternate_screen(),
+        case.get_bool("alternate").unwrap(),
+        name,
+        "alternate",
+        failures,
+    )
+}
+
+#[test]
+fn vt_vectors_match_oracle() {
+    let text = fs::read_to_string("tests/vectors/vt.json").unwrap()
+    let doc: json::Value = json::from_str(&text).unwrap()
+    let cases = doc.get("cases").unwrap().as_array().unwrap()
+    assert(cases.len() > 0, "no vt vectors loaded")
+    assert_eq(cases.len() as i64, doc.get_i64("count").unwrap())
+    let mut failures: Vec<String> = Vec::new()
+    for case in cases.iter() {
+        let name = case.get_str("name").unwrap()
+        if name == "resize" {
+            check_resize(case, &mut failures)
+        } else if name == "fixture:claude_streaming.bin" || name == "fixture:codex_working.bin" {
+            check_fixture(case, &mut failures)
+        } else {
+            check_stream(case, &mut failures)
+        }
+    }
+    println("vt cases {} failures {}", cases.len(), failures.len())
+    let mut shown = 0
+    for failure in failures.iter() {
+        if shown < 5 {
+            println("FAIL {failure}")
+            shown += 1
+        }
+    }
+    assert(failures.len() == 0, format("vt vectors differ: {} failures", failures.len()))
+}

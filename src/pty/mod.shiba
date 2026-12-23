@@ -1,0 +1,5 @@
+//! PTY sessions: spawn, output pump, routing and the capture ring.
+//!
+//! Modules: `manager`, `reader`, `routes`, `capture`.
+//!
+//! Layering: above `(backup, mcp, cli)`, below `app`.

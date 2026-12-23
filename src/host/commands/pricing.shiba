@@ -1,0 +1,318 @@
+//! Closing the price-table gap from inside the app.
+//!
+//! The price table can't stay correct in a binary — providers ship models on
+//! their own schedule — and an unpriced model reports tokens with no cost
+//! rather than a same-family guess, silently unable to cross a budget. Rather
+//! than fetch prices (a network dependency this app otherwise avoids; see
+//! `pkg::config::updates` for the one narrow exception), the app tells the user
+//! which model ids it has seen and cannot price, and writes the
+//! `[pricing.models]` block for them.
+//!
+//! [`reprice_window_logic`] is the pure body of `reprice_window`.
+use pkg::app::state::AppState
+use pkg::base::error::ShibatermError
+use pkg::base::lock_ext::RwLockExt
+use pkg::base::types::{ModelUsage, RepricedEstimate}
+use pkg::config::pricing::{ModelPrice, PricingConfig}
+use pkg::config::published_prices::{PublishedPricingCheck, check_against_published, parse_published_prices}
+use pkg::host::commands::helpers::{db_error, save_config_section}
+
+/// One model this install has spent tokens on but cannot price.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UnpricedModel {
+    /// The model id verbatim, as a `[pricing.models]` key must prefix-match
+    /// it — trimming to a family is how a user writes a key that matches nothing.
+    pub model: String
+    /// Sessions that ran on it, so the list can be ordered by what is actually
+    /// worth pricing.
+    pub sessions: i64
+    /// Tokens spent on it, likewise.
+    pub total_tokens: i64
+}
+
+/// The four rates a `[pricing.models]` row resolves to, with every derived
+/// default already applied.
+///
+/// Separate from `ModelPrice`: that records what the user's file states
+/// (cache rates optional, derivable), this records what the app actually
+/// *charges* (never absent). Sending the config shape to the panel instead
+/// would blank the cache column for every default-relying row — reading as
+/// zero, the one number it definitely isn't.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ResolvedPrice {
+    pub input: f64
+    pub output: f64
+    pub cached: f64
+    pub cache_write: f64
+}
+
+impl From<ModelPrice> for ResolvedPrice {
+    fn from(p: ModelPrice) -> Self {
+        ResolvedPrice {
+            input: p.input,
+            output: p.output,
+            cached: p.cached_rate(),
+            cache_write: p.cache_write_rate(),
+        }
+    }
+}
+
+/// A row the user has set, as opposed to one the build ships.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PriceOverride {
+    /// The `[pricing.models]` key, which matches model ids by prefix.
+    pub prefix: String
+    pub price: ResolvedPrice
+}
+
+/// What the price table is missing, and what the user has added to it.
+///
+/// One call, not two: the panel renders both together, and the second half
+/// exists because the first's action is otherwise a trap — a mistyped rate
+/// prices the model and drops it off the unpriced list with no way back but
+/// the config file.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PricingGaps {
+    /// Models with recorded usage and no matching price row, busiest first.
+    pub unpriced: Vec<UnpricedModel>
+    /// Models with recorded usage that *do* resolve, but to a price row older
+    /// than the id names — a newer generation priced at its predecessor's
+    /// rate. Same shape as `unpriced`; disjoint from it (a stale model has a
+    /// row). Busiest first.
+    pub stale: Vec<UnpricedModel>
+    /// Rows in `[pricing.models]` that differ from what this build ships.
+    pub overrides: Vec<PriceOverride>
+}
+
+pub fn unpriced_models(by_model: Vec<ModelUsage>, pricing: &PricingConfig) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new()
+    for b in by_model.iter() {
+        if b.usage.is_empty() {
+            continue
+        }
+        let Some(model) = &b.model else {
+            continue
+        }
+        if pricing.price_for(model).is_none() {
+            out.push(model.clone())
+        }
+    }
+    out
+}
+
+/// The partition `get_pricing_gaps` applies: unpriced and stale are disjoint.
+pub fn partition_models(by_model: Vec<ModelUsage>, pricing: &PricingConfig) -> (
+    Vec<String>,
+    Vec<String>,
+) {
+    let mut unpriced: Vec<String> = Vec::new()
+    let mut stale: Vec<String> = Vec::new()
+    for b in by_model.iter() {
+        if b.usage.is_empty() {
+            continue
+        }
+        let Some(model) = &b.model else {
+            continue
+        }
+        if pricing.price_for(model).is_none() {
+            unpriced.push(model.clone())
+        } else if pricing.resolved_generation_is_stale(model) {
+            // Priced, but at a row older than the id names — the user is told
+            // so their primary model isn't silently mispriced.
+            stale.push(model.clone())
+        }
+    }
+    (unpriced, stale)
+}
+
+/// Busiest first, then by id, so ties don't reshuffle between renders.
+fn sort_busiest(rows: &mut Vec<UnpricedModel>) {
+    rows.sort_by(
+        fn(a, b) {
+            if a.total_tokens != b.total_tokens {
+                if b.total_tokens > a.total_tokens {
+                    std::cmp::Ordering::Less
+                } else {
+                    std::cmp::Ordering::Greater
+                }
+            } else if a.model < b.model {
+                std::cmp::Ordering::Less
+            } else if a.model > b.model {
+                std::cmp::Ordering::Greater
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        },
+    )
+}
+
+/// Read the state of the price table.
+///
+/// Scoped to the whole install, not a project — "what's missing from my
+/// table" isn't per-project. Sessions with no recorded tokens are excluded;
+/// a session whose tool never named a model is skipped, since there's no
+/// key to write for it.
+///
+/// Wire args: none.
+pub fn get_pricing_gaps(state: &AppState) -> Result<PricingGaps, ShibatermError> {
+    let by_model = state.storage.db.session_usage_by_model(None).map_err(db_error)?
+    let pricing = state.config.current.read_ignore_poison().pricing.clone()
+    let mut unpriced: Vec<UnpricedModel> = Vec::new()
+    let mut stale: Vec<UnpricedModel> = Vec::new()
+    for bucket in by_model.iter() {
+        if bucket.usage.is_empty() {
+            continue
+        }
+        // No model name means no key to write for it, so it is skipped.
+        let Some(model) = &bucket.model else {
+            continue
+        }
+        let row = UnpricedModel {
+            sessions: bucket.sessions,
+            total_tokens: bucket.usage.input + bucket.usage.output + bucket.usage.cached,
+            model: model.clone(),
+        }
+        if pricing.price_for(model).is_none() {
+            unpriced.push(row)
+        } else if pricing.resolved_generation_is_stale(model) {
+            stale.push(row)
+        }
+    }
+    sort_busiest(&mut unpriced)
+    sort_busiest(&mut stale)
+    let mut overrides: Vec<PriceOverride> = Vec::new()
+    for (prefix, price) in pricing.overrides() {
+        overrides.push(PriceOverride { prefix, price: ResolvedPrice::from(price) })
+    }
+    Ok(PricingGaps { unpriced, stale, overrides })
+}
+
+/// Write one `[pricing.models."<prefix>"]` row.
+///
+/// Rates are USD per million tokens feeding a multiplication, so negative or
+/// non-finite values are refused — that's the wrong-with-confidence failure
+/// mode the unpriced state exists to avoid. Zero is allowed (flat-rate plans
+/// exist).
+///
+/// Key stored verbatim as a prefix; empty is refused since it would
+/// prefix-match every model id and silently price the entire table.
+///
+/// Wire args: `prefix`, `price`.
+pub fn set_model_price(state: &AppState, prefix: String, price: ModelPrice) -> Result<
+    (),
+    ShibatermError,
+> {
+    let prefix = prefix.trim().to_string()
+    if prefix.is_empty() {
+        return Err(
+            ShibatermError::Other { message: "a price needs a model id to apply to".to_string() },
+        )
+    }
+    // Validate what the row resolves to, not what it states: a derived
+    // rate hits the same multiplication, so a non-finite `input` would
+    // otherwise pass and produce a NaN cache rate downstream.
+    let resolved = ResolvedPrice::from(price)
+    let rates: Vec<(&str, f64)> = vec![
+        ("input", resolved.input),
+        ("output", resolved.output),
+        ("cached", resolved.cached),
+        ("cache write", resolved.cache_write),
+    ]
+    for (label, value) in rates.iter() {
+        if !value.is_finite() || *value < 0.0 {
+            return Err(
+                ShibatermError::Other { message: format(
+                    "{label} rate must be a number of dollars, zero or more",
+                ) },
+            )
+        }
+    }
+    save_config_section(
+        &state.config,
+        fn(c) {
+            // The panel does not edit the window, so a save must not drop it.
+            let mut row = price
+            if row.context_window.is_none() {
+                row.context_window = c.pricing.models.get(&prefix).and_then(
+                    fn(old) { old.context_window },
+                )
+            }
+            c.pricing.models.insert(prefix.clone(), row)
+        },
+    )
+}
+
+/// Every model id the price table can price, sorted — what a "reprice at…"
+/// picker offers, since offering an unpriced id would just answer `None`.
+///
+/// Wire args: none.
+pub fn list_priced_models(state: &AppState) -> Result<Vec<String>, ShibatermError> {
+    let pricing = state.config.current.read_ignore_poison().pricing.clone()
+    let mut models: Vec<String> = Vec::new()
+    for k in pricing.models.keys() {
+        models.push(k.clone())
+    }
+    models.sort()
+    Ok(models)
+}
+
+/// Compare this build's price table against the published rate card.
+///
+/// The GET happens in the renderer (`src/lib/pricingCheck.ts`), not here:
+/// the app links no TLS client of its own, and the CSP names the one origin the renderer may
+/// reach. What arrives is the page's markdown, and everything below is pure.
+///
+/// A page that no longer holds the table is an error, never an empty result —
+/// "no differences" would read as "your table is correct".
+///
+/// Wire args: `markdown`.
+pub fn check_pricing_against_published(state: &AppState, markdown: String) -> Result<
+    PublishedPricingCheck,
+    ShibatermError,
+> {
+    let published = parse_published_prices(&markdown)
+    if published.is_empty() {
+        return Err(
+            ShibatermError::Other { message: "the published page had no model pricing table — it may have moved".to_string() },
+        )
+    }
+    let pricing = state.config.current.read_ignore_poison().pricing.clone()
+    Ok(check_against_published(&pricing, &published))
+}
+
+/// What `by_model`'s token volume would have cost pooled at `target_model`'s
+/// rates. Pure repricing over caller-supplied data — no DB read — so the
+/// window a Trends panel already has loaded reprices without a second fetch:
+/// `reprice_window`'s body is a direct call into `reprice_ledger`; this pins
+/// the unpriced-target contract at the command boundary too.
+pub fn reprice_window_logic(
+    pricing: &PricingConfig,
+    by_model: &[ModelUsage],
+    target_model: &str,
+) -> Option<RepricedEstimate> {
+    pricing.reprice_ledger(by_model, target_model)
+}
+
+/// Wire args: `byModel`, `targetModel`.
+pub fn reprice_window(state: &AppState, by_model: Vec<ModelUsage>, target_model: String) -> Result<
+    Option<RepricedEstimate>,
+    ShibatermError,
+> {
+    let pricing = state.config.current.read_ignore_poison().pricing.clone()
+    Ok(reprice_window_logic(&pricing, &by_model, &target_model))
+}
+
+/// Remove a `[pricing.models]` row. Needed because the table ships with
+/// defaults that a negotiated-rate user must be able to replace or remove
+/// without hand-editing the file. Removing an absent row succeeds.
+///
+/// Wire args: `prefix`.
+pub fn clear_model_price(state: &AppState, prefix: String) -> Result<(), ShibatermError> {
+    let key = prefix.trim().to_string()
+    save_config_section(
+        &state.config,
+        fn(c) {
+            let _ = c.pricing.models.remove(key.as_str())
+        },
+    )
+}

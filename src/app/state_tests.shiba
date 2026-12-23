@@ -1,0 +1,72 @@
+//! Tests for `state.shiba`.
+//!
+//! `AppState::new_with_db` loads the real config, so every fixture scopes a
+//! throwaway `HOME` for the duration of construction — the app must never read
+//! the user's config from a unit test.
+use std::env
+use std::fs
+use std::sync::Arc
+
+use pkg::app::state::AppState
+use pkg::base::lock_ext::MutexExt
+use pkg::db::schema::Database
+
+/// Isolated `AppState` for tests: an in-memory DB and a throwaway
+/// transcript directory, never the user's real `sessions.db` or
+/// `transcripts/`. See `AppState::new_with_db`.
+fn test_state() -> (AppState, fs::TempDir) {
+    let home = fs::TempDir::new().unwrap()
+    let db = Arc::new(Database::open_in_memory().unwrap())
+    let tmp = fs::TempDir::new().unwrap()
+    let state = {
+        let _guard = env::scoped_var("HOME", home.path().to_string_lossy().as_str())
+        AppState::new_with_db(db, tmp.path().join("transcripts"))
+    }
+    // The TempDir rides along: dropping it would delete the directory out
+    // from under the store the caller is still holding.
+    (state, tmp)
+}
+
+#[test]
+fn app_state_exposes_active_session_counter_starting_at_zero() {
+    let (state, _transcripts_dir) = test_state()
+    assert_eq(state.monitor.active_session_count.load(), 0)
+}
+
+#[test]
+fn app_state_exposes_no_renderer_heartbeats_until_a_window_beats() {
+    // No entry must mean "never beaten" — watchdog applies its own grace,
+    // not a zero here.
+    let (state, _transcripts_dir) = test_state()
+    assert(state.windows.renderer_last_heartbeat.lock_ignore_poison().is_empty())
+}
+
+#[test]
+fn renderer_heartbeats_are_tracked_per_window() {
+    // With one shared stamp, a healthy window masks a dead sibling.
+    let (state, _transcripts_dir) = test_state()
+    {
+        let mut beats = state.windows.renderer_last_heartbeat.lock_ignore_poison()
+        let _ = beats.insert("main", 1_000)
+        let _ = beats.insert("shiba-1", 2_000)
+    }
+    let beats = state.windows.renderer_last_heartbeat.lock_ignore_poison()
+    assert_eq(beats.get("main"), Some(&1_000))
+    assert_eq(beats.get("shiba-1"), Some(&2_000))
+    assert_eq(beats.get("shiba-2"), None, "a window that never beat")
+}
+
+#[test]
+fn counter_increments_on_session_create_and_decrements_on_close() {
+    let (state, _transcripts_dir) = test_state()
+    let counter = state.monitor.active_session_count.clone()
+    // Create a project + session directly via the DB layer, then mirror
+    // the count change the IPC handlers would have performed.
+    let pid = state.storage.db.upsert_project("test", "/tmp/test", None, false).unwrap()
+    let sid = state.storage.db.create_session(pid, "shell", None, None, "/tmp/test").unwrap()
+    counter.fetch_add(1)
+    assert_eq(counter.load(), 1)
+    let _ = state.storage.db.end_session(sid, Some(0)).unwrap()
+    counter.fetch_sub(1)
+    assert_eq(counter.load(), 0)
+}

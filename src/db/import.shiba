@@ -1,0 +1,1003 @@
+//! Row creation from an outside source: the discovery scan's external sessions,
+//! and the backup restore's caller-supplied ids — both insert rows the app did
+//! not create, so both carry validation the ordinary create path doesn't need.
+//!
+//! Also hosts the `ResumeDb` impl over [`Database`], near the session reads it
+//! is built on.
+//!
+//! Renamed for the limits gate (no `MAX_*` outside `base/limits.shiba`).
+use std::collections::Map
+use std::time::{DateTime, SystemTime}
+
+use pkg::base::error::{ShibatermError, from_sqlite_error}
+use pkg::base::types::{Session, TokenTotals, Tool}
+use pkg::db::metrics::{usage_bucket_start, usage_day_label, usage_day_start}
+use pkg::db::schema::query_all
+use pkg::db::schema::{Database, chrono_rfc3339}
+use pkg::db::sessions::{ImportOutcome, status_str}
+use pkg::registry::resume::ResumeDb
+
+/// Longest `cwd` / project path discovery will store.
+pub const PATH_CHAR_LIMIT: usize = 4096
+
+/// How far ahead of the wall clock a transcript's own timestamp is believed.
+pub const CLOCK_SKEW_LIMIT_SECS: i64 = 24 * 60 * 60
+
+/// Ceiling an imported token counter is clamped to.
+pub const IMPORTED_TOKEN_LIMIT: i64 = 1_000_000_000
+
+/// Tables the import path keeps for itself, created on demand rather than
+/// declared in the schema.
+fn ensure_import_ledgers(conn: &sqlite::Connection) -> Result<(), sqlite::Error> {
+    conn.exec(
+        "CREATE TABLE IF NOT EXISTS session_external_aliases (
+             external_id TEXT PRIMARY KEY,
+             session_id  INTEGER NOT NULL
+         );",
+    )
+}
+
+/// One API response's usage, as a source read it out of a transcript.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResponseUsage {
+    pub id: String
+    pub totals: TokenTotals
+    /// The model the record named, or `None` where it named none.
+    pub model: Option<String>
+    /// The bucket the record's own timestamp falls in, or `None` where the
+    /// transcript carries no time for it.
+    pub bucket: Option<i64>
+}
+
+/// One `(bucket_start, model)` split entry of [`ImportedUsage::per_bucket`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BucketUsage {
+    pub bucket: i64
+    pub model: String
+    pub totals: TokenTotals
+}
+
+/// Token totals a discovery source read out of the transcript it was already
+/// opening, and the models that spent them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportedUsage {
+    pub totals: TokenTotals
+    pub per_model: Map<String, TokenTotals>
+    /// The same tokens split by `(bucket_start, model)`, when the source
+    /// could read a timestamp per record. Empty means the source has no
+    /// time axis to offer; `insert_external_session` then banks one sample
+    /// bucket at `ended_at`/`started_at` instead.
+    pub per_bucket: Vec<BucketUsage>
+}
+
+impl Default for ImportedUsage {
+    fn default() -> Self {
+        ImportedUsage {
+            totals: TokenTotals::default(),
+            per_model: Map::new(),
+            per_bucket: Vec::new(),
+        }
+    }
+}
+
+fn clamp_token(v: i64) -> i64 {
+    if v < 0 {
+        0
+    } else if v > IMPORTED_TOKEN_LIMIT {
+        IMPORTED_TOKEN_LIMIT
+    } else {
+        v
+    }
+}
+
+fn clamp_totals(t: TokenTotals) -> TokenTotals {
+    TokenTotals {
+        input: clamp_token(t.input),
+        output: clamp_token(t.output),
+        cached: clamp_token(t.cached),
+        cache_write: clamp_token(t.cache_write),
+        cache_write_1h: clamp_token(t.cache_write_1h),
+    }
+}
+
+impl ImportedUsage {
+    pub fn is_zero(&self) -> bool {
+        self.totals == TokenTotals::default()
+    }
+    /// This usage with every counter clamped into `[0, IMPORTED_TOKEN_LIMIT]`.
+    pub fn clamped(&self) -> ImportedUsage {
+        let mut per_model: Map<String, TokenTotals> = Map::new()
+        for (m, t) in self.per_model.iter() {
+            per_model.insert(m.clone(), clamp_totals(*t))
+        }
+        let mut per_bucket: Vec<BucketUsage> = Vec::new()
+        for b in self.per_bucket.iter() {
+            per_bucket.push(
+                BucketUsage {
+                    bucket: b.bucket,
+                    model: b.model.clone(),
+                    totals: clamp_totals(b.totals),
+                },
+            )
+        }
+        ImportedUsage {
+            totals: clamp_totals(self.totals),
+            per_model,
+            per_bucket,
+        }
+    }
+}
+
+/// One session a discovery source found on disk.
+#[derive(Debug, Clone)]
+pub struct ExternalSession {
+    pub project_path: String
+    pub project_name: String
+    /// Typed, so the canonical spelling is the only one that can reach the
+    /// `tool` column.
+    pub tool: Tool
+    pub cwd: String
+    pub started_at: DateTime
+    /// When it last had activity, where the transcript says. `None` leaves
+    /// the column NULL and the row reads as "ended, time unknown".
+    pub ended_at: Option<DateTime>
+    pub external_id: String
+    pub title: Option<String>
+    /// The model the session ran on, when its header names one. Written to
+    /// `sessions.model` where the column is still NULL; the per-model usage
+    /// rows come from `usage` itself.
+    pub model: Option<String>
+    /// Totals tallied from the same file the title came from. `None` means
+    /// the source does not parse usage, which is different from a measured
+    /// zero and leaves any existing counters alone.
+    pub usage: Option<ImportedUsage>
+    /// A cost the tool reported for itself, in integer cents, or `0` when the
+    /// source read none. Evidence, never the source of truth for billing.
+    pub reported_cost_cents: i64
+    /// Per-response usage the file carried, in the order it was written.
+    pub per_response: Vec<ResponseUsage>
+}
+
+impl ExternalSession {
+    /// The minimum a source must supply; the optional evidence is filled in
+    /// with the builder methods below.
+    pub fn new(
+        project_path: &str,
+        project_name: &str,
+        tool: Tool,
+        cwd: &str,
+        started_at: DateTime,
+        external_id: &str,
+    ) -> ExternalSession {
+        ExternalSession {
+            project_path: project_path.to_string(),
+            project_name: project_name.to_string(),
+            tool,
+            cwd: cwd.to_string(),
+            started_at,
+            ended_at: None,
+            external_id: external_id.to_string(),
+            title: None,
+            model: None,
+            usage: None,
+            reported_cost_cents: 0,
+            per_response: Vec::new(),
+        }
+    }
+    pub fn title(mut self, title: Option<&str>) -> ExternalSession {
+        self.title = match title {
+            Some(t) => Some(t.to_string())
+            None => None
+        }
+        self
+    }
+    pub fn model(mut self, model: Option<&str>) -> ExternalSession {
+        self.model = match model {
+            Some(m) => Some(m.to_string())
+            None => None
+        }
+        self
+    }
+    pub fn ended_at(mut self, ended_at: Option<DateTime>) -> ExternalSession {
+        self.ended_at = ended_at
+        self
+    }
+    pub fn usage(mut self, usage: Option<ImportedUsage>) -> ExternalSession {
+        self.usage = usage
+        self
+    }
+    pub fn reported_cost_cents(mut self, cents: i64) -> ExternalSession {
+        self.reported_cost_cents = cents
+        self
+    }
+    pub fn per_response(mut self, per_response: Vec<ResponseUsage>) -> ExternalSession {
+        self.per_response = per_response
+        self
+    }
+}
+
+/// A path fit to store as a project path or a session `cwd`, or `None` when
+/// the transcript's value cannot name a directory.
+pub fn sanitise_project_path(raw: &str) -> Option<String> {
+    if raw.chars().count() > PATH_CHAR_LIMIT {
+        return None
+    }
+    if raw.chars().any(fn(c) { c.is_control() }) {
+        return None
+    }
+    if !raw.starts_with('/') {
+        return None
+    }
+    // Split the raw string rather than asking `Path::components()`: that
+    // iterator drops `.` segments as it walks, so `/code/./x` reaches a
+    // `CurDir` test as `["code", "x"]` and the test can never fire.
+    if raw.split('/').any(fn(segment) { segment == "." || segment == ".." }) {
+        return None
+    }
+    let bytes = raw.as_bytes()
+    let mut end = bytes.len()
+    while end > 0 && bytes[end - 1] == b'/' {
+        end -= 1
+    }
+    let trimmed = &raw[..end]
+    if trimmed.is_empty() {
+        Some("/".to_string())
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn dt_after(a: &DateTime, b: &DateTime) -> bool {
+    let (sa, sb) = (a.unix_seconds(), b.unix_seconds())
+    sa > sb || (sa == sb && a.nanosecond() > b.nanosecond())
+}
+
+fn dt_ge(a: &DateTime, b: &DateTime) -> bool {
+    !dt_after(b, a)
+}
+
+/// A timestamp no further ahead of `now` than [`CLOCK_SKEW_LIMIT_SECS`].
+pub fn clamp_future(t: DateTime, now: DateTime) -> DateTime {
+    let ceiling_secs = now.unix_seconds().saturating_add(CLOCK_SKEW_LIMIT_SECS)
+    let after_ceiling = t.unix_seconds() > ceiling_secs ||
+        (t.unix_seconds() == ceiling_secs && t.nanosecond() > now.nanosecond())
+    if after_ceiling {
+        now
+    } else {
+        t
+    }
+}
+
+fn debug_str(s: &str) -> String {
+    let mut out = String::from("\"")
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\"")
+            '\\' => out.push_str("\\\\")
+            '\n' => out.push_str("\\n")
+            '\r' => out.push_str("\\r")
+            '\t' => out.push_str("\\t")
+            _ => {
+                for escaped in c.escape_debug() {
+                    out.push(escaped)
+                }
+            }
+        }
+    }
+    out.push('"')
+    out
+}
+
+fn tv(v: &str) -> sqlite::Value {
+    sqlite::Value::Text(v.to_string())
+}
+
+fn iv(v: i64) -> sqlite::Value {
+    sqlite::Value::Integer(v)
+}
+
+fn nv(v: &Option<String>) -> sqlite::Value {
+    match v {
+        Some(s) => sqlite::Value::Text(s.clone())
+        None => sqlite::Value::Null
+    }
+}
+
+fn optional_i64(conn: &sqlite::Connection, sql: &str, params: &[sqlite::Value]) -> Result<
+    Option<i64>,
+    sqlite::Error,
+> {
+    match conn.query_row(sql, params, fn(r) { Ok(r.i64(0)) }) {
+        Ok(v) => Ok(Some(v))
+        Err(e) => {
+            if e.code == 101 {
+                Ok(None)
+            } else {
+                Err(e)
+            }
+        }
+    }
+}
+
+/// The session and `usage_daily` days a direct sample write touched, so
+/// [`Database::insert_external_session`] can repair just those partitions once
+/// its transaction commits.
+#[derive(Default)]
+struct UsageResync {
+    session_id: Option<i64>
+    days: Vec<String>
+}
+
+impl UsageResync {
+    /// Record that `session_id` held samples in `day` — before or after the
+    /// write, since a partition that lost its last sample must be cleared too.
+    fn note(&mut self, session_id: i64, day: String) {
+        self.session_id = Some(session_id)
+        if !self.days.contains(&day) {
+            self.days.push(day)
+        }
+    }
+}
+
+/// Write an import's per-model split onto a session that has none.
+fn write_model_usage_tx(
+    tx: &sqlite::Connection,
+    session_id: i64,
+    per_model: &Map<String, TokenTotals>,
+) -> Result<(), sqlite::Error> {
+    for (model, totals) in per_model.iter() {
+        tx.execute(
+            "INSERT OR IGNORE INTO session_model_usage
+                     (session_id, model, input, output, cached, cache_write, cache_write_1h)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            &[
+                iv(session_id),
+                tv(model),
+                iv(totals.input),
+                iv(totals.output),
+                iv(totals.cached),
+                iv(totals.cache_write),
+                iv(totals.cache_write_1h),
+            ],
+        )?
+    }
+    Ok(())
+}
+
+/// Record `rs` as banked by `session_id`, so a later copy of the same
+/// transcript — or the live monitor — does not credit them again.
+fn claim_responses_tx(tx: &sqlite::Connection, session_id: i64, rs: &[ResponseUsage]) -> Result<
+    (),
+    sqlite::Error,
+> {
+    for r in rs.iter() {
+        let ts = match r.bucket {
+            Some(b) => iv(b)
+            None => sqlite::Value::Null
+        }
+        tx.execute(
+            "INSERT OR IGNORE INTO response_usage
+                     (message_id, session_id, ts, model,
+                      input, output, cached, cache_write, cache_write_1h)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            &[
+                tv(&r.id),
+                iv(session_id),
+                ts,
+                nv(&r.model),
+                iv(r.totals.input),
+                iv(r.totals.output),
+                iv(r.totals.cached),
+                iv(r.totals.cache_write),
+                iv(r.totals.cache_write_1h),
+            ],
+        )?
+    }
+    Ok(())
+}
+
+/// The part of `rs` this session owns: ids it already holds, plus ids
+/// nobody holds yet (returned to claim).
+fn owned_usage_tx(tx: &sqlite::Connection, session_id: Option<i64>, rs: &[ResponseUsage]) -> Result<
+    (ImportedUsage, Vec<ResponseUsage>),
+    sqlite::Error,
+> {
+    let mut usage = ImportedUsage::default()
+    let mut to_claim: Vec<ResponseUsage> = Vec::new()
+    for r in rs.iter() {
+        let owner = optional_i64(
+            tx,
+            "SELECT session_id FROM response_usage WHERE message_id = ?1",
+            &[tv(&r.id)],
+        )?
+        match owner {
+            Some(o) => {
+                if Some(o) != session_id {
+                    continue
+                }
+            }
+            None => to_claim.push(r.clone())
+        }
+        usage.totals.add(r.totals)
+        if let Some(m) = &r.model {
+            let cur = match usage.per_model.get(m) {
+                Some(t) => *t
+                None => TokenTotals::default()
+            }
+            let model_key = m.clone()
+            let mut next = cur
+            next.add(r.totals)
+            usage.per_model.insert(model_key, next)
+        }
+        if let Some(b) = r.bucket {
+            let model_name = match &r.model {
+                Some(m) => m.clone()
+                None => String::new()
+            }
+            let mut found = false
+            for entry in usage.per_bucket.iter_mut() {
+                if entry.bucket == b && entry.model == model_name {
+                    entry.totals.add(r.totals)
+                    found = true
+                }
+            }
+            if !found {
+                usage.per_bucket.push(
+                    BucketUsage {
+                        bucket: b,
+                        model: model_name,
+                        totals: r.totals,
+                    },
+                )
+            }
+        }
+    }
+    Ok((usage.clamped(), to_claim))
+}
+
+/// Write an import's time series onto a session that has none.
+fn write_usage_samples_tx(
+    tx: &sqlite::Connection,
+    session_id: i64,
+    usage: &ImportedUsage,
+    fallback_at: DateTime,
+    resync: &mut UsageResync,
+) -> Result<(), sqlite::Error> {
+    let mut rows: Vec<BucketUsage> = Vec::new()
+    if !usage.per_bucket.is_empty() {
+        for b in usage.per_bucket.iter() {
+            rows.push(b.clone())
+        }
+    } else {
+        let bucket = usage_bucket_start(fallback_at.unix_seconds())
+        if usage.per_model.is_empty() {
+            rows.push(
+                BucketUsage {
+                    bucket,
+                    model: String::new(),
+                    totals: usage.totals,
+                },
+            )
+        } else {
+            let mut attributed = TokenTotals::default()
+            for (model, totals) in usage.per_model.iter() {
+                attributed.add(*totals)
+                rows.push(
+                    BucketUsage {
+                        bucket,
+                        model: model.clone(),
+                        totals: *totals,
+                    },
+                )
+            }
+            let remainder = TokenTotals {
+                input: usage.totals.input.saturating_sub(attributed.input),
+                output: usage.totals.output.saturating_sub(attributed.output),
+                cached: usage.totals.cached.saturating_sub(attributed.cached),
+                cache_write: usage.totals.cache_write.saturating_sub(attributed.cache_write),
+                cache_write_1h: usage.totals.cache_write_1h.saturating_sub(
+                    attributed.cache_write_1h,
+                ),
+            }
+            if remainder.total() > 0 {
+                rows.push(
+                    BucketUsage {
+                        bucket,
+                        model: String::new(),
+                        totals: remainder,
+                    },
+                )
+            }
+        }
+    }
+    for row in rows.iter() {
+        if row.totals.total() == 0 {
+            continue
+        }
+        resync.note(session_id, usage_day_label(usage_day_start(row.bucket)))
+        // The increment is clamped to the same ceiling as the parse boundary.
+        tx.execute(
+            &format(
+                "INSERT INTO session_usage_samples
+                     (session_id, bucket_start, model, tokens, input, output, cached, cache_write, cache_write_1h)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(session_id, bucket_start, model) DO UPDATE SET
+                     tokens         = MIN(tokens         + excluded.tokens,         {IMPORTED_TOKEN_LIMIT}),
+                     input          = MIN(input          + excluded.input,          {IMPORTED_TOKEN_LIMIT}),
+                     output         = MIN(output         + excluded.output,         {IMPORTED_TOKEN_LIMIT}),
+                     cached         = MIN(cached         + excluded.cached,         {IMPORTED_TOKEN_LIMIT}),
+                     cache_write    = MIN(cache_write    + excluded.cache_write,    {IMPORTED_TOKEN_LIMIT}),
+                     cache_write_1h = MIN(cache_write_1h + excluded.cache_write_1h, {IMPORTED_TOKEN_LIMIT})",
+            ),
+            &[
+                iv(session_id),
+                iv(row.bucket),
+                tv(&row.model),
+                iv(row.totals.total()),
+                iv(row.totals.input),
+                iv(row.totals.output),
+                iv(row.totals.cached),
+                iv(row.totals.cache_write),
+                iv(row.totals.cache_write_1h),
+            ],
+        )?
+    }
+    Ok(())
+}
+
+/// Rewrite a discovered row's usage from a fuller re-read of its transcript,
+/// returning whether it wrote.
+fn replace_discovered_usage_tx(
+    tx: &sqlite::Connection,
+    session_id: i64,
+    usage: &ImportedUsage,
+    fallback_at: DateTime,
+    resync: &mut UsageResync,
+) -> Result<bool, sqlite::Error> {
+    let rows = query_all(
+        tx,
+        "SELECT input_tokens, output_tokens, cached_tokens, cache_write_tokens,
+                        (pane_id IS NOT NULL OR status IN ('active','waiting'))
+                   FROM sessions WHERE id = ?1",
+        &[iv(session_id)],
+        fn(r) { Ok((r.i64(0), r.i64(1), r.i64(2), r.i64(3), r.i64(4))) },
+    )?
+    if rows.is_empty() {
+        return Ok(false)
+    }
+    let (input, output, cached, cache_write, live_flag) = rows[0]
+    let live = live_flag != 0
+    let t = usage.totals
+    if live || t.input < input || t.output < output || t.cached < cached ||
+        t.cache_write < cache_write {
+        return Ok(false)
+    }
+    tx.execute(
+        "UPDATE sessions
+                SET input_tokens = ?2, output_tokens = ?3,
+                    cached_tokens = ?4, cache_write_tokens = ?5
+              WHERE id = ?1",
+        &[iv(session_id), iv(t.input), iv(t.output), iv(t.cached), iv(t.cache_write)],
+    )?
+    tx.execute("DELETE FROM session_model_usage WHERE session_id = ?1", &[iv(session_id)])?
+    write_model_usage_tx(tx, session_id, &usage.per_model)?
+    let old_days = query_all(
+        tx,
+        "SELECT DISTINCT date(bucket_start, 'unixepoch')
+                   FROM session_usage_samples WHERE session_id = ?1",
+        &[iv(session_id)],
+        fn(r) { Ok(r.text_lossy(0)) },
+    )?
+    for day in old_days.iter() {
+        resync.note(session_id, day.clone())
+    }
+    tx.execute("DELETE FROM session_usage_samples WHERE session_id = ?1", &[iv(session_id)])?
+    write_usage_samples_tx(tx, session_id, usage, fallback_at, resync)?
+    Ok(true)
+}
+
+/// Put an import's totals on a session that has never recorded any.
+fn backfill_untallied_usage_tx(
+    tx: &sqlite::Connection,
+    session_id: i64,
+    usage: &ImportedUsage,
+    fallback_at: DateTime,
+    resync: &mut UsageResync,
+) -> Result<bool, sqlite::Error> {
+    let changed = tx.execute(
+        "UPDATE sessions
+                SET input_tokens = ?2, output_tokens = ?3,
+                    cached_tokens = ?4, cache_write_tokens = ?5
+              WHERE id = ?1
+                AND input_tokens = 0 AND output_tokens = 0
+                AND cached_tokens = 0 AND cache_write_tokens = 0",
+        &[
+            iv(session_id),
+            iv(usage.totals.input),
+            iv(usage.totals.output),
+            iv(usage.totals.cached),
+            iv(usage.totals.cache_write),
+        ],
+    )?
+    if changed > 0 {
+        write_model_usage_tx(tx, session_id, &usage.per_model)?
+        write_usage_samples_tx(tx, session_id, usage, fallback_at, resync)?
+    }
+    Ok(changed > 0)
+}
+
+impl Database {
+    /// Import a session discovered from an external tool's storage.
+    pub fn insert_external_session(&self, s: ExternalSession) -> Result<
+        ImportOutcome,
+        sqlite::Error,
+    > {
+        // Skip throwaway benchmark workspaces before touching the DB.
+        if self.is_ignored_project_path(&s.project_path) {
+            return Ok(ImportOutcome::Filtered)
+        }
+        let project_path_opt = sanitise_project_path(&s.project_path)
+        let cwd_opt = sanitise_project_path(&s.cwd)
+        let (Some(p), Some(c)) = (project_path_opt, cwd_opt) else {
+            return Ok(ImportOutcome::Filtered)
+        }
+        let (project_path, cwd) = (p, c)
+        let now = DateTime::from_system_time_utc(SystemTime::now())
+        let started_at = clamp_future(s.started_at.clone(), now.clone())
+        let ended_at = match &s.ended_at {
+            Some(t) => {
+                let clamped = clamp_future(t.clone(), now.clone())
+                if dt_ge(&clamped, &started_at) {
+                    Some(clamped)
+                } else {
+                    None
+                }
+            }
+            None => None
+        }
+        // Clamp every counter before it can reach the database.
+        let imported_usage = match &s.usage {
+            Some(u) => Some(u.clamped())
+            None => None
+        }
+        // Every branch returns `Ok`, so `with_tx` commits all of them; the
+        // early-exit branches have written nothing, so that's a no-op. The
+        // closure hands back the resync note alongside the outcome so the
+        // rollup repair runs after the commit.
+        let outcome = self.with_tx(
+            fn(tx) -> Result<(ImportOutcome, Option<i64>, Vec<String>), sqlite::Error> {
+                let mut resync = UsageResync::default()
+                ensure_import_ledgers(tx)?
+                // An id this session (or a sibling) used to hold: refuse it
+                // rather than banking its tokens a second time.
+                let aliased: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM session_external_aliases a
+                      WHERE a.external_id = ?1
+                        AND EXISTS (SELECT 1 FROM sessions s WHERE s.id = a.session_id)",
+                    &[tv(&s.external_id)],
+                    fn(r) { Ok(r.i64(0)) },
+                )?
+                if aliased > 0 {
+                    return Ok((ImportOutcome::Blocked, resync.session_id, resync.days))
+                }
+                // Skip if the user previously deleted this session.
+                let is_blocked: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM deleted_external_ids WHERE external_id = ?1",
+                    &[tv(&s.external_id)],
+                    fn(r) { Ok(r.i64(0)) },
+                )?
+                if is_blocked > 0 {
+                    return Ok((ImportOutcome::Blocked, resync.session_id, resync.days))
+                }
+                let existing = optional_i64(
+                    tx,
+                    "SELECT id FROM sessions WHERE external_id = ?1",
+                    &[tv(&s.external_id)],
+                )?
+                let session_id = match existing {
+                    Some(sid) => sid
+                    None => -1
+                }
+                if session_id >= 0 {
+                    if let Some(t) = &s.title {
+                        tx.execute(
+                            "UPDATE sessions SET title = ?1 WHERE id = ?2 AND title IS NULL",
+                            &[tv(t), iv(session_id)],
+                        )?
+                    }
+                    if let Some(m) = &s.model {
+                        tx.execute(
+                            "UPDATE sessions SET model = ?1 WHERE id = ?2 AND model IS NULL",
+                            &[tv(m), iv(session_id)],
+                        )?
+                    }
+                    // Advances, never retreats.
+                    if let Some(end) = &ended_at {
+                        tx.execute(
+                            "UPDATE sessions SET ended_at = ?1
+                              WHERE id = ?2 AND status = 'ended'
+                                AND (ended_at IS NULL OR datetime(ended_at) < datetime(?1))",
+                            &[tv(&chrono_rfc3339(&end)), iv(session_id)],
+                        )?
+                    }
+                    // Backfilled only where the column is still zero.
+                    if s.reported_cost_cents != 0 {
+                        tx.execute(
+                            "UPDATE sessions SET reported_cost_cents = ?1
+                              WHERE id = ?2 AND reported_cost_cents = 0",
+                            &[iv(s.reported_cost_cents), iv(session_id)],
+                        )?
+                    }
+                    let full_present = match &imported_usage {
+                        Some(u) => !u.is_zero()
+                        None => false
+                    }
+                    if full_present {
+                        let full = match &imported_usage {
+                            Some(u) => u.clone()
+                            None => ImportedUsage::default()
+                        }
+                        // Only the responses this session owns are written.
+                        let (usage, to_claim) = if s.per_response.is_empty() {
+                            (full, Vec::new())
+                        } else {
+                            owned_usage_tx(tx, Some(session_id), &s.per_response)?
+                        }
+                        let at = match &ended_at {
+                            Some(e) => e.clone()
+                            None => started_at.clone()
+                        }
+                        // Claim only when the row was actually written.
+                        let wrote = !usage.is_zero() &&
+                            (replace_discovered_usage_tx(
+                                tx,
+                                session_id,
+                                &usage,
+                                at.clone(),
+                                &mut resync,
+                            )? ||
+                                backfill_untallied_usage_tx(
+                                    tx,
+                                    session_id,
+                                    &usage,
+                                    at,
+                                    &mut resync,
+                                )?)
+                        if wrote {
+                            claim_responses_tx(tx, session_id, &to_claim)?
+                        }
+                    }
+                    return Ok((ImportOutcome::AlreadyPresent, resync.session_id, resync.days))
+                }
+                tx.execute(
+                    "INSERT OR IGNORE INTO projects (name, path, discovered, created_at, updated_at)
+                     VALUES (?1, ?2, 0, datetime('now'), datetime('now'))",
+                    &[tv(&s.project_name), tv(&project_path)],
+                )?
+                let project_id_opt = optional_i64(
+                    tx,
+                    "SELECT id FROM projects WHERE path = ?1",
+                    &[tv(&project_path)],
+                )?
+                let Some(project_id) = project_id_opt else {
+                    // Reported as Failed, not silently dropped, so scan_all can
+                    // surface it to the user.
+                    let path_q = debug_str(&project_path)
+                    let name_q = debug_str(&s.project_name)
+                    return Ok(
+                        (
+                            ImportOutcome::Failed(
+                                format(
+                                    "project path {path_q} could not be created (name {name_q} is already taken by a different path)",
+                                ),
+                            ),
+                            resync.session_id,
+                            resync.days,
+                        ),
+                    )
+                }
+                // A resumed or forked transcript repeats an earlier
+                // conversation's responses under the same ids. Credit only
+                // the ids no earlier session claimed.
+                let (usage, newly_claimed) = if s.per_response.is_empty() {
+                    let base = match &imported_usage {
+                        Some(u) => u.clone()
+                        None => ImportedUsage::default()
+                    }
+                    (base, Vec::new())
+                } else {
+                    owned_usage_tx(tx, None, &s.per_response)?
+                }
+                let ended_text = match &ended_at {
+                    Some(d) => tv(&chrono_rfc3339(&d))
+                    None => sqlite::Value::Null
+                }
+                let changed = tx.execute(
+                    "INSERT OR IGNORE INTO sessions
+                         (project_id, tool, cwd, started_at, ended_at, status, external_id, title,
+                          input_tokens, output_tokens, cached_tokens, cache_write_tokens,
+                          reported_cost_cents, model)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 'ended', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                    &[
+                        iv(project_id),
+                        tv(s.tool.as_str()),
+                        tv(&cwd),
+                        tv(&chrono_rfc3339(&started_at)),
+                        ended_text,
+                        tv(&s.external_id),
+                        nv(&s.title),
+                        iv(usage.totals.input),
+                        iv(usage.totals.output),
+                        iv(usage.totals.cached),
+                        iv(usage.totals.cache_write),
+                        iv(s.reported_cost_cents),
+                        nv(&s.model),
+                    ],
+                )?
+                // Zero changes means a concurrent writer won the race.
+                if changed == 0 {
+                    return Ok((ImportOutcome::AlreadyPresent, resync.session_id, resync.days))
+                }
+                let new_session_id = tx.last_insert_rowid()
+                claim_responses_tx(tx, new_session_id, &newly_claimed)?
+                write_model_usage_tx(tx, new_session_id, &usage.per_model)?
+                let at = match &ended_at {
+                    Some(e) => e.clone()
+                    None => started_at.clone()
+                }
+                write_usage_samples_tx(tx, new_session_id, &usage, at, &mut resync)?
+                Ok((ImportOutcome::Imported, resync.session_id, resync.days))
+            },
+        )?
+        let (outcome_value, resync_session_id, resync_days) = outcome
+        // The rollup is a cache over the samples; partitions it touched are
+        // repaired once the transaction above has committed.
+        if let Some(session_id) = resync_session_id {
+            self.resync_usage_daily_days(session_id, resync_days)?
+        }
+        Ok(outcome_value)
+    }
+    /// Record that `session_id` used to own `external_id`.
+    pub fn record_session_external_alias(&self, external_id: &str, session_id: i64) -> Result<
+        (),
+        sqlite::Error,
+    > {
+        let ext = external_id.to_string()
+        self.with_tx(
+            fn(tx) -> Result<(), sqlite::Error> {
+                ensure_import_ledgers(tx)?
+                tx.execute(
+                    "INSERT INTO session_external_aliases (external_id, session_id)
+                     VALUES (?1, ?2)
+                     ON CONFLICT(external_id) DO UPDATE SET session_id = excluded.session_id",
+                    &[tv(&ext), iv(session_id)],
+                )?
+                Ok(())
+            },
+        )
+    }
+    /// Insert a fully-specified session (replace-mode import, preserving PKs
+    /// so `supporting_terminals.session_id` lands on the same rows).
+    ///
+    /// `parent_session_id` is deliberately not written: it FKs to
+    /// `sessions(id)` under `foreign_keys=ON`, so a fork inserted before its
+    /// parent would fail. Callers set it in a second pass once every row
+    /// exists.
+    pub fn insert_session_with_id(&self, s: &Session) -> Result<(), sqlite::Error> {
+        let conn = self.conn()?
+        let pane = match s.pane_id {
+            Some(v) => iv(v as i64)
+            None => sqlite::Value::Null
+        }
+        let pid = match s.pid {
+            Some(v) => iv(v as i64)
+            None => sqlite::Value::Null
+        }
+        let ended = match &s.ended_at {
+            Some(d) => tv(&chrono_rfc3339(&d))
+            None => sqlite::Value::Null
+        }
+        let exit_code = match s.exit_code {
+            Some(v) => iv(v as i64)
+            None => sqlite::Value::Null
+        }
+        let tab_position = match s.tab_position {
+            Some(v) => iv(v as i64)
+            None => sqlite::Value::Null
+        }
+        let result = conn.execute(
+            "INSERT OR IGNORE INTO sessions
+                (id, project_id, tool, pane_id, pid, cwd, bg_color,
+                 started_at, ended_at, status, external_id, title,
+                 exit_code, tab_position,
+                 input_tokens, output_tokens, cached_tokens, model,
+                 git_branch, git_head_start)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+                     ?15, ?16, ?17, ?18, ?19, ?20)",
+            &[
+                iv(s.id),
+                iv(s.project_id),
+                tv(s.tool.as_str()),
+                pane,
+                pid,
+                tv(&s.cwd),
+                nv(&s.bg_color),
+                tv(&chrono_rfc3339(&s.started_at)),
+                ended,
+                tv(status_str(&s.status)),
+                nv(&s.external_id),
+                nv(&s.title),
+                exit_code,
+                tab_position,
+                iv(s.input_tokens),
+                iv(s.output_tokens),
+                iv(s.cached_tokens),
+                nv(&s.model),
+                nv(&s.git_branch),
+                nv(&s.git_head_start),
+            ],
+        )
+        self.pool.put(conn)
+        result?
+        Ok(())
+    }
+    /// Insert a supporting terminal with caller-supplied id (replace-mode
+    /// import).
+    pub fn insert_supporting_terminal_with_id(
+        &self,
+        id: i64,
+        session_id: i64,
+        pty_key: &str,
+        label: &str,
+    ) -> Result<(), sqlite::Error> {
+        let conn = self.conn()?
+        let result = conn.execute(
+            "INSERT OR IGNORE INTO supporting_terminals
+                (id, session_id, tmux_window, label)
+             VALUES (?1, ?2, ?3, ?4)",
+            &[iv(id), iv(session_id), tv(pty_key), tv(label)],
+        )
+        self.pool.put(conn)
+        result?
+        self.bump_supporting_terminals_generation()
+        Ok(())
+    }
+}
+
+/// The real `ResumeDb` over sqlite: session/project reads plus the direct
+/// `title_is_user_set` flag read.
+impl ResumeDb for Database {
+    fn get_session(&self, id: i64) -> Result<Session, ShibatermError> {
+        match self.get_session(id) {
+            Ok(s) => Ok(s)
+            Err(e) => Err(from_sqlite_error(no_rows_message(e)))
+        }
+    }
+    fn get_project(&self, id: i64) -> Result<Option<pkg::base::types::Project>, ShibatermError> {
+        match self.get_project_by_id(id) {
+            Ok(p) => Ok(p)
+            Err(e) => Err(from_sqlite_error(e.message))
+        }
+    }
+    fn title_is_user_set(&self, id: i64) -> Result<bool, ShibatermError> {
+        let conn = self.conn().map_err(fn(e) { from_sqlite_error(e.message) })?
+        let found = conn.query_row(
+            "SELECT title_is_user_set FROM sessions WHERE id = ?1",
+            &[iv(id)],
+            fn(r) { Ok(r.i64(0)) },
+        )
+        self.pool.put(conn)
+        match found {
+            Ok(flag) => Ok(flag != 0)
+            Err(e) => Err(from_sqlite_error(no_rows_message(e)))
+        }
+    }
+}
+
+fn no_rows_message(e: sqlite::Error) -> String {
+    if e.code == 101 {
+        "Query returned no rows".to_string()
+    } else {
+        e.message
+    }
+}

@@ -1,0 +1,269 @@
+//! The pass that keeps the conversation index caught up with the tools' logs.
+//!
+//! Own task, not the monitor tick, for the same reason as transcript flush:
+//! work proportional to what's been said must stay off the path that
+//! surfaces "your AI is waiting for you".
+//!
+//! Reads the same files the state watchers read, but not the same bytes: a
+//! `StateSource` forgets its place on restart (correct for "what's happening
+//! now"); this pass keeps its cursor in the index itself, so it resumes and
+//! covers sessions older than the app's uptime.
+//!
+//! The pass loop and orphan sweep run on detached `std::thread`s. The
+//! interval's first tick is skipped by sleeping one pass interval first, and
+//! missed ticks coalesce by construction (`Delay` semantics). The
+//! capped read loops `read` until the cap or EOF: a
+//! file that shrank between stat and read yields its complete prefix, instead
+//! of failing the session.
+use std::collections::Set
+use std::io
+use std::io::{Read, Seek, SeekFrom}
+use std::path::PathBuf
+use std::sync::Arc
+use std::thread
+use std::time::Duration
+
+use pkg::app::state::AppState
+use pkg::base::types::Tool
+use pkg::db::schema::Database
+use pkg::monitor::conversation::{conversation_file_from_external_id, find_conversation_file}
+use pkg::monitor::conversation_index::ConversationIndex
+use pkg::monitor::conversation_turns::{Turn, turns_for}
+
+/// How often the pass runs, in seconds.
+///
+/// Slower than the monitor tick deliberately: nothing on screen waits on
+/// this. Fifteen seconds keeps a just-finished turn findable about as fast
+/// as anyone could switch to the palette and type.
+pub const PASS_INTERVAL_SECS: u64 = 15
+
+pub use pkg::base::limits::MAX_BYTES_PER_PASS
+
+/// One session's worth of work: where its log is, and what parses it.
+pub struct Target {
+    pub session_id: i64
+    pub tool: Tool
+    pub path: PathBuf
+}
+
+/// Start the periodic pass loop on its own thread.
+///
+/// No index means the second SQLite file couldn't be opened; the app runs
+/// without it. A pass that read every log and discarded it would be pure
+/// cost.
+pub fn spawn(state: Arc<AppState>) {
+    let db = state.storage.db.clone()
+    let Some(index) = state.storage.conversations.clone() else {
+        return
+    }
+    let _ = thread::spawn(
+        move fn() {
+            // The first pass wants the app to have finished starting.
+            thread::sleep(Duration::from_secs(PASS_INTERVAL_SECS))
+            loop {
+                let db = db.clone()
+                let index = index.clone()
+                // Worker thread: reads, parses and writes to SQLite, none of
+                // which belongs on the loop thread.
+                let worker = thread::spawn(move fn() { run_pass(&db, &index) })
+                if let Err(e) = worker.join() {
+                    eprintln("[conversation] index pass join failed: {}", e.message())
+                }
+                thread::sleep(Duration::from_secs(PASS_INTERVAL_SECS))
+            }
+        },
+    )
+}
+
+/// Index whatever has been appended to each session's conversation log.
+///
+/// Errors are reported and skipped per session, not fatal to the pass: a
+/// rotated file or deleted log must not stop other sessions from indexing.
+pub fn run_pass(db: &Database, index: &ConversationIndex) {
+    let targets = match collect_targets(db) {
+        Ok(targets) => targets
+        Err(e) => {
+            eprintln("[conversation] listing sessions to index failed: {e}")
+            return
+        }
+    }
+    for target in targets.iter() {
+        if let Err(e) = index_one(index, target) {
+            eprintln(
+                "[conversation] indexing session {} ({}) failed: {e}",
+                target.session_id,
+                target.path.display(),
+            )
+        }
+    }
+}
+
+/// Sessions worth reading this pass, with their log paths resolved.
+///
+/// Scoped to *live or recently active* sessions — an old session's log will
+/// never grow again, so re-stat'ing it forever is pure cost. Uses the same
+/// bound as `list_recent_session_labels`, so the two agree on "recent".
+///
+/// The row's `external_id` names the transcript, and it is what this resolves
+/// from. The cwd probe — "newest `.jsonl` in the session's directory" — is
+/// the fallback for a session not yet bound to one, and only that: every
+/// session in a project shares a directory, so resolving them all that way
+/// files the same conversation under each of their ids.
+pub fn collect_targets(db: &Database) -> Result<Vec<Target>, sqlite::Error> {
+    const RECENT_SESSIONS: u32 = 200
+    let mut out: Vec<Target> = Vec::new()
+    let rows = db.sessions_to_index(RECENT_SESSIONS)?
+    for row in rows.iter() {
+        // A remote session's log is on the far side of an ssh connection —
+        // no local file to read. Skipped, not reported: documented
+        // degradation. See `pkg::remote`.
+        if row.remote_host.is_some() {
+            continue
+        }
+        let tool = Tool::from(row.tool.as_str())
+        let bound = match &row.external_id {
+            Some(id) => conversation_file_from_external_id(&tool, id)
+            None => None
+        }
+        let probed = if row.external_id.is_none() {
+            find_conversation_file(&tool, &row.cwd, None)
+        } else {
+            None
+        }
+        let Some(path) = bound.or(probed) else {
+            continue
+        }
+        out.push(Target { session_id: row.session_id, tool, path })
+    }
+    Ok(out)
+}
+
+/// Longest line read whole.
+const LINE_LIMIT: usize = 64 * 1024 * 1024
+
+/// Read and index one session's appended lines.
+pub fn index_one(index: &ConversationIndex, target: &Target) -> Result<(), io::Error> {
+    let metadata = std::fs::metadata(&target.path)?
+    let file_len = metadata.len()
+    let mut cursor = index.cursor(target.session_id).map_err(
+        fn(e) { io::Error::other(&format("{e}")) },
+    )?
+    // An offset is only meaningful against the file it was taken in. A
+    // cursor naming a different file — or none, from before the file was
+    // recorded — would otherwise be applied to this one, splicing two
+    // conversations together under one session id.
+    let path_str = target.path.to_string_lossy()
+    let same_file = match &cursor.source_path {
+        Some(p) => p.as_str() == path_str.as_str()
+        None => false
+    }
+    if !same_file {
+        index.forget(target.session_id).map_err(fn(e) { io::Error::other(&format("{e}")) })?
+        cursor = Default::default()
+    }
+    // The file shrank, so our offsets point into a different document.
+    // Mixing old and new indexed turns under one id would produce a
+    // conversation that never happened.
+    if file_len < cursor.byte_offset {
+        index.forget(target.session_id).map_err(fn(e) { io::Error::other(&format("{e}")) })?
+        cursor = Default::default()
+    }
+    if file_len <= cursor.byte_offset {
+        return Ok(())
+    }
+    let mut file = std::fs::File::open(&target.path)?
+    file.seek(SeekFrom::Start(cursor.byte_offset))?
+    let to_read = (file_len - cursor.byte_offset).min(MAX_BYTES_PER_PASS)
+    let mut buf = vec![0u8; to_read as usize]
+    // Tolerate a short read: a file truncated between the stat above and this
+    // read indexes up to its last complete line instead of failing the session
+    // every pass.
+    let mut filled = 0usize
+    while filled < buf.len() {
+        match file.read(&mut buf[filled..]) {
+            Ok(0) => break
+            Ok(n) => filled += n
+            Err(e) => return Err(e)
+        }
+    }
+    buf.truncate(filled)
+    // A line longer than one pass: read on until it ends.
+    if !buf.contains(&b'\n') {
+        let mut chunk = vec![0u8; 65536]
+        while buf.len() < LINE_LIMIT {
+            let n = file.read(&mut chunk)?
+            if n == 0 {
+                break
+            }
+            buf.extend_from_slice(&chunk[..n])
+            if chunk[..n].contains(&b'\n') {
+                break
+            }
+        }
+    }
+    // Past the cap the line is skipped: its remainder fails to parse later.
+    let oversized = buf.len() >= LINE_LIMIT && !buf.contains(&b'\n')
+    // Stop at the last complete line: a partial trailing line is still being
+    // written, and the cursor must not advance past it or the rest is never
+    // read.
+    let mut complete: Option<usize> = None
+    let mut i = buf.len()
+    while i > 0 {
+        i -= 1
+        if buf[i] == b'\n' {
+            complete = Some(i + 1)
+            break
+        }
+    }
+    if oversized {
+        complete = Some(buf.len())
+    }
+    let Some(complete_len) = complete else {
+        // No newline in the read: either one huge line still being written,
+        // or a file with no line breaks — nothing complete to index.
+        return Ok(())
+    }
+    let text = String::from_utf8_lossy(&buf[..complete_len])
+    let mut turns: Vec<Turn> = Vec::new()
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue
+        }
+        turns.extend(turns_for(&target.tool, line).into_iter())
+    }
+    let next_offset = cursor.byte_offset + complete_len as u64
+    // Written even when `turns` is empty: the cursor must still advance past
+    // lines with nothing indexable, or every pass re-reads them forever.
+    index.append(target.session_id, cursor.next_seq, &turns, next_offset, &path_str).map_err(
+        fn(e) { io::Error::other(&format("{e}")) },
+    )?
+    Ok(())
+}
+
+/// Drop index entries for sessions the database no longer has.
+///
+/// Runs once at startup, mirroring the transcript store's orphan sweep:
+/// without it, a deleted session's turns stay searchable with hits pointing
+/// at a row nothing can open.
+pub fn spawn_orphan_sweep(state: Arc<AppState>) {
+    let db = state.storage.db.clone()
+    let Some(index) = state.storage.conversations.clone() else {
+        return
+    }
+    let _ = thread::spawn(
+        move fn() {
+            let worker = thread::spawn(
+                move fn() -> Result<usize, sqlite::Error> {
+                    let keep: Set<i64> = db.all_session_ids()?
+                    index.retain(&keep)?
+                    Ok(keep.len())
+                },
+            )
+            match worker.join() {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => eprintln("[conversation] orphan sweep failed: {e}")
+                Err(e) => eprintln("[conversation] orphan sweep join failed: {}", e.message())
+            }
+        },
+    )
+}

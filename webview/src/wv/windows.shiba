@@ -1,0 +1,616 @@
+//! Main-thread only, with one exception: `Out` is shared, because a window's
+//! callbacks fire on the main thread while the pump thread may be answering a
+//! command, and a reply line can exceed `PIPE_BUF`, so an unlocked write from
+//! two threads can interleave into a line neither side can parse. Every stdout
+//! line goes through `Out::line`, which holds a lock for the write.
+//!
+//! `Window` holds a raw AppKit pointer and may only be created, driven and
+//! freed on the main thread, so the table is an `Arc<Mutex<..>>` reached
+//! *from* dispatched closures -- never the other way round.
+use std::collections::Map
+use std::encoding::base64::Engine
+use std::sync::Arc
+use std::sync::Mutex
+
+use webview::App
+use webview::DropEvent
+use webview::Window
+use webview::clipboard::Clipboard
+use webview::dialog::OpenDialogSpec
+
+use pkg::wv::nav_guard::is_allowed_navigation
+use pkg::wv::protocol::Cmd
+use pkg::wv::protocol::RELOAD_NO_URL_ERR
+use pkg::wv::protocol::encode_blocked
+use pkg::wv::protocol::encode_close_requested
+use pkg::wv::protocol::encode_closed
+use pkg::wv::protocol::encode_drag
+use pkg::wv::protocol::encode_drop
+use pkg::wv::protocol::encode_reply_err
+use pkg::wv::protocol::encode_reply_ok
+use pkg::wv::state::Frames
+use pkg::wv::state::WindowState
+use pkg::wv::state::load
+use pkg::wv::state::restore
+use pkg::wv::state::save
+
+/// Every stdout line, under one lock.
+///
+/// Cloned into every closure that may write, so it has to be cheap to copy and
+/// safe to share: the `Arc` is the whole point, and a plain field would be a
+/// second, unlocked writer.
+#[derive(Clone)]
+pub struct Out { lock: Arc<Mutex<()>> }
+
+impl Out {
+    pub fn new() -> Out {
+        Out { lock: Arc::new(Mutex::new(())) }
+    }
+    /// Write one line, atomically with respect to every other writer in this
+    /// process.
+    ///
+    /// `try_write`, not `write`: `io::write` issues one syscall and discards
+    /// the byte count, so a line longer than the pipe's free space would be
+    /// truncated and the rest lost. `try_write` loops over short writes and
+    /// `EINTR`.
+    pub fn line(&self, text: &str) {
+        let _held = self.lock.lock()
+        let bytes = format("{text}\n")
+        let _ = std::io::try_write(1, bytes.as_bytes())
+    }
+}
+
+/// One live window and the URL it was last asked to load.
+pub struct Entry {
+    pub window: Window
+    /// The URL handed to `navigate`. `window.reload` re-navigates to it: the
+    /// package's `Window` has no reload (only `ChildView` does), so this is
+    /// the only handle on "reload" there is.
+    pub url: String
+}
+
+/// The live windows, by the host's label for them (`main`, `shiba-<n>`).
+///
+/// # Safety
+///
+/// The table is never *used* off the main thread: the pump thread only carries
+/// an `Arc` to it inside a `Dispatcher::dispatch` closure, and that closure
+/// runs on the main thread. The `Send` below is what lets the `Arc` cross that
+/// boundary at all -- `Window` holds a raw AppKit pointer and is correctly not
+/// `Send` on its own. Every access goes through `dispatch`, which is the same
+/// contract `webview::Dispatcher` states for itself.
+pub struct WindowTable { pub windows: Map<String, Entry> }
+
+unsafe impl Send for WindowTable {}
+
+impl WindowTable {
+    pub fn new() -> WindowTable {
+        WindowTable { windows: Map::new() }
+    }
+    pub fn len(&self) -> usize {
+        self.windows.len()
+    }
+}
+
+/// What a command needs besides itself.
+///
+/// Passed by value into dispatched closures because `&App` cannot cross a
+/// thread: `App::new` returns the same handle on a second call, so a closure
+/// re-fetches instead.
+pub struct HostCtx {
+    /// `--allow-origin`: the one origin every window may navigate to.
+    pub allow_origin: String
+    /// `--state`: where every window's frame is saved, under its label.
+    pub state_path: String
+    /// `--title`: the main window's title, and every secondary's.
+    pub title: String
+    /// `--width` / `--height`: the main window's size when no frame restores.
+    pub width: u32
+    pub height: u32
+    /// The screens, measured on the main thread once at startup, that a saved
+    /// frame must still overlap to be restored.
+    pub screens: Vec<(i32, i32, u32, u32)>
+}
+
+impl HostCtx {
+    /// A copy that can cross into the pump thread. Every field owns its data,
+    /// so this is a plain copy -- but it exists as a named call because the
+    /// *reason* is not obvious: the pump thread builds the closure and the
+    /// main thread runs it, so what crosses the boundary must hold no
+    /// reference into the window's callbacks.
+    pub fn copy_for_thread(&self) -> HostCtx {
+        HostCtx {
+            allow_origin: self.allow_origin.clone(),
+            state_path: self.state_path.clone(),
+            title: self.title.clone(),
+            width: self.width,
+            height: self.height,
+            screens: self.screens.clone(),
+        }
+    }
+}
+
+/// The saved frames, loaded once at startup and kept beside the windows.
+///
+/// `Arc<Mutex<..>>` for the same reason as the table: the frame-changed
+/// callbacks capture it, and a callback closure is `'static`, so it cannot
+/// borrow the table. Only the main thread ever locks it.
+pub type FramesShared = Arc<Mutex<Frames>>
+
+/// Load the frame file `path` names into the shared holder the callbacks and
+/// the executor both use.
+pub fn frames_at(path: &str) -> FramesShared {
+    Arc::new(Mutex::new(load(path)))
+}
+
+/// Persist `label`'s frame when it changed, and only then.
+fn record_frame(frames: &FramesShared, path: &str, label: &str, state: WindowState) {
+    let changed = {
+        let mut held = frames.lock()
+        held.put(label, state)
+    }
+    if changed {
+        let held = frames.lock()
+        let _ = save(path, &held)
+    }
+}
+
+/// Wire one window's callbacks. All of them fire on the main thread, so
+/// writing to `out` from inside one is a single locked line. Called by the
+/// bin for the main window and by `open_window` for secondaries, so every
+/// window behaves identically.
+pub fn wire_window(
+    window: &mut Window,
+    label: &str,
+    host: &HostCtx,
+    out: &Out,
+    frames: &FramesShared,
+) {
+    let origin = host.allow_origin.clone()
+    let nav_label = String::from(label)
+    let nav_out = out.clone()
+    window.on_navigation(
+        move fn(url) {
+            if is_allowed_navigation(url, &origin) {
+                return true
+            }
+            nav_out.line(&encode_blocked(&nav_label, url))
+            false
+        },
+    )
+    let popup_label = String::from(label)
+    let popup_out = out.clone()
+    window.on_new_window(
+        move fn(url) {
+            // A popup opens nothing; it is reported as blocked.
+            popup_out.line(&encode_blocked(&popup_label, url))
+        },
+    )
+    let drop_label = String::from(label)
+    let drop_out = out.clone()
+    window.on_drop(
+        move fn(event) {
+            match event {
+                DropEvent::Enter { paths, x, y } => {
+                    if !paths.is_empty() {
+                        drop_out.line(&encode_drag(&drop_label, "enter", x, y))
+                    }
+                }
+                DropEvent::Over { x, y } => drop_out.line(&encode_drag(&drop_label, "over", x, y))
+                DropEvent::Leave => drop_out.line(&encode_drag(&drop_label, "leave", 0, 0))
+                DropEvent::Drop { paths, x, y } => {
+                    drop_out.line(&encode_drop(&drop_label, &paths, x, y))
+                }
+            }
+        },
+    )
+    // Persist on every move, resize or zoom -- the hook receives the unzoomed
+    // rect plus the zoom flag, and fires once more with the final frame as the
+    // window closes. `record_frame` skips the rewrite when nothing changed,
+    // which is what a move+resize pair arriving together costs without it.
+    let frame_label = String::from(label)
+    let frame_path = host.state_path.clone()
+    let frame_holder = frames.clone()
+    window.on_frame_changed(
+        move fn(x, y, width, height, maximized) {
+            record_frame(
+                &frame_holder,
+                &frame_path,
+                &frame_label,
+                WindowState::new(x, y, width, height, maximized),
+            )
+        },
+    )
+    // The package exposes no `windowShouldClose:` hook: its only close callback
+    // is `windowWillClose:` (see the C source), which runs after the close is
+    // already decided. So a user close cannot be vetoed by the host, and
+    // `close_requested` is emitted here, immediately before `closed`, as a
+    // record of the request rather than a question. When the window closes
+    // because the host asked (`window.close`), the same pair is emitted: the
+    // hook cannot tell the two apart, and the host does not need it to.
+    //
+    // The window itself is removed from the table by the pump's `closed`
+    // handling in the bin, not here: this closure runs inside AppKit's close,
+    // and dropping the `Window` (which frees the C state and detaches these
+    // delegates) from inside it would free the box being called.
+    let close_label = String::from(label)
+    let close_out = out.clone()
+    window.on_close(
+        move fn() {
+            close_out.line(&encode_close_requested(&close_label))
+            close_out.line(&encode_closed(&close_label))
+        },
+    )
+}
+
+/// Create, frame-restore, wire and navigate one window, then put it in
+/// `table`. `restored` is the frame `state::restore` already judged against
+/// the screens, or `None` to use the default size at AppKit's placement.
+/// Used for secondaries (`window.open`); the bin creates the main window
+/// itself because it must navigate before the pump starts.
+pub fn open_window(
+    table: &mut WindowTable,
+    host: &HostCtx,
+    out: &Out,
+    frames: &FramesShared,
+    label: &str,
+    url: &str,
+    restored: Option<&WindowState>,
+) -> Result<(), String> {
+    let (width, height) = match restored {
+        Some(state) => (state.width, state.height)
+        None => (host.width, host.height)
+    }
+    // Re-fetch rather than borrow an `&App` captured before the pump thread
+    // existed: `App::new` hands back the same handle, and `Window::new` only
+    // reads it.
+    let app = App::new("ShibaTerm")?
+    let mut window = Window::new(&app, &host.title, width, height)?
+    if let Some(state) = restored {
+        window.set_frame(state.x, state.y, state.width, state.height)
+        if state.maximized {
+            window.set_maximized(true)
+        }
+    }
+    wire_window(&mut window, label, host, out, frames)
+    window.navigate(url)?
+    window.focus()
+    // The frame-changed hook reports the current frame as soon as it is set
+    // (and again after the restore above), so seeding this label costs one
+    // write when it is new and nothing when it merely matches the file.
+    if let Some(frame) = window.last_frame() {
+        let (x, y, w, h, maximized) = frame
+        record_frame(frames, &host.state_path, label, WindowState::new(x, y, w, h, maximized))
+    }
+    let _ = table.windows.insert(label.to_string(), Entry { window, url: String::from(url) })
+    Ok(())
+}
+
+/// Answer one command. Runs on the main thread; `Ok(keep_going)` is `false`
+/// only for `quit`, which the bin turns into the run loop's end.
+///
+/// A command naming a window that is not in the table answers
+/// `no such window: <label>` rather than failing the process: a host that
+/// raced a user close should get a sentence it can show, not a dead helper.
+/// (Only `window.open` carries an `id` among the window commands, so in
+/// practice that sentence goes to stderr.)
+fn no_such_window(label: &str) -> String {
+    format("no such window: {label}")
+}
+
+pub fn run(
+    table: &Arc<Mutex<WindowTable>>,
+    host: &HostCtx,
+    out: &Out,
+    frames: &FramesShared,
+    cmd: Cmd,
+) -> bool {
+    match cmd {
+        Cmd::Quit => false
+        Cmd::Focus { window } => {
+            let mut held = table.lock()
+            match held.windows.get_mut(&window) {
+                Some(entry) => {
+                    entry.window.focus()
+                }
+                None => {
+                    log_line(&format("focus: {}", no_such_window(&window)))
+                }
+            }
+            true
+        }
+        Cmd::WindowOpen { id, label, url } => {
+            let mut held = table.lock()
+            if held.windows.get(&label).is_some() {
+                out.line(&encode_reply_err(id, &format("window already exists: {label}")))
+                return true
+            }
+            let restored = {
+                let saved = frames.lock()
+                restore(saved.get(&label), &host.screens)
+            }
+            match open_window(&mut held, host, out, frames, &label, &url, restored.as_ref()) {
+                Ok(()) => out.line(&encode_reply_ok(id, std::json::Value::boolean(true)))
+                Err(e) => out.line(&encode_reply_err(id, &e))
+            }
+            true
+        }
+        Cmd::WindowClose { window } => {
+            // `Window::close` runs the close callbacks synchronously inside
+            // this call (AppKit closes on the main thread), so `close_requested`
+            // and `closed` are already on stdout when it returns. The `Entry`
+            // is dropped here, on the main thread, outside the callback: its
+            // `Drop` frees the C state, which is exactly what must not happen
+            // from inside `window_will_close`.
+            let removed = {
+                let mut held = table.lock()
+                held.windows.remove(&window)
+            }
+            match removed {
+                Some(entry) => entry.window.close()
+                None => log_line(&format("window.close: {}", no_such_window(&window)))
+            }
+            true
+        }
+        Cmd::WindowReload { window } => {
+            let mut held = table.lock()
+            match held.windows.get_mut(&window) {
+                Some(entry) => {
+                    if entry.url.is_empty() {
+                        log_line(&format("window.reload: {RELOAD_NO_URL_ERR}"))
+                    } else {
+                        // No `Window::reload` in the package: re-navigate to the
+                        // stored URL. That is a fresh load (history, scroll and
+                        // page state reset), which is what a frontend reload
+                        // wants, and the nav guard still applies to it.
+                        if let Err(e) = entry.window.navigate(&entry.url) {
+                            log_line(&format("window.reload: {e}"))
+                        }
+                    }
+                }
+                None => log_line(&format("window.reload: {}", no_such_window(&window)))
+            }
+            true
+        }
+        Cmd::WindowSetTitle { window, title } => {
+            let mut held = table.lock()
+            match held.windows.get_mut(&window) {
+                Some(entry) => {
+                    if let Err(e) = entry.window.set_title(&title) {
+                        log_line(&format("window.set_title ({window}): {e}"))
+                    }
+                }
+                None => log_line(&format("window.set_title: {}", no_such_window(&window)))
+            }
+            true
+        }
+        Cmd::DialogOpen { id, options } => {
+            let directory = options.get_bool("directory").unwrap_or(false)
+            let multiple = options.get_bool("multiple").unwrap_or(false)
+            let default_path = options.get_str("defaultPath").map(String::from)
+            let spec = OpenDialogSpec {
+                title: options.get_str("title").map(String::from),
+                directory: match &default_path {
+                    Some(p) if directory => Some(p.clone())
+                    Some(p) => Some(parent_of(p))
+                    None => None
+                },
+                can_choose_files: !directory,
+                can_choose_directories: directory,
+                // Multiple with a directory is allowed: pass as-is.
+                allows_multiple_selection: multiple,
+                file_extensions: flatten_extensions(&options),
+            }
+            match App::new("ShibaTerm") {
+                Ok(app) => match app.open_dialog(&spec) {
+                    Ok(Some(paths)) => {
+                        if multiple {
+                            let mut listed: Vec<std::json::Value> = Vec::new()
+                            for path in paths.iter() {
+                                listed.push(std::json::Value::text(path))
+                            }
+                            out.line(&encode_reply_ok(id, std::json::Value::array(listed)))
+                        } else {
+                            match paths.into_iter().next() {
+                                Some(first) => {
+                                    out.line(&encode_reply_ok(id, std::json::Value::text(&first)))
+                                }
+                                None => out.line(&encode_reply_ok(id, std::json::Value::Null))
+                            }
+                        }
+                    }
+                    Ok(None) => out.line(&encode_reply_ok(id, std::json::Value::Null))
+                    Err(e) => out.line(&encode_reply_err(id, &e))
+                }
+                Err(e) => out.line(&encode_reply_err(id, &e))
+            }
+            true
+        }
+        Cmd::DialogSave { id, options } => {
+            let default_path = options.get_str("defaultPath").map(String::from)
+            let directory = default_path.as_deref().map(parent_of)
+            let default_name = default_path.as_deref().map(basename_of)
+            match App::new("ShibaTerm") {
+                Ok(app) => match app.save_dialog(
+                    options.get_str("title").map(String::from),
+                    directory,
+                    default_name,
+                ) {
+                    Ok(Some(path)) => {
+                        out.line(&encode_reply_ok(id, std::json::Value::text(&path)))
+                    }
+                    Ok(None) => out.line(&encode_reply_ok(id, std::json::Value::Null))
+                    Err(e) => out.line(&encode_reply_err(id, &e))
+                }
+                Err(e) => out.line(&encode_reply_err(id, &e))
+            }
+            true
+        }
+        Cmd::DialogAlert { id, title, message, kind: _, buttons, default_index, decline } => {
+            // `kind` has no package counterpart: `message_dialog` takes no
+            // style, so the host's info/warning kind is dropped here.
+            if buttons.is_empty() {
+                out.line(&encode_reply_err(id, "dialog has no buttons"))
+                return true
+            }
+            let last = i64::saturating_from(buttons.len() - 1)
+            // An absent/out-of-range default (the host sends null when its
+            // enter-default names no button) makes the decline button the
+            // default, so Return can never press the destructive choice by
+            // falling through to button 0.
+            let mut clamped = if default_index < 0 || default_index > last {
+                0
+            } else {
+                default_index
+            }
+            if default_index < 0 || default_index > last {
+                for (i, b) in buttons.iter().enumerate() {
+                    if b.as_str() == decline.as_str() {
+                        clamped = i64::saturating_from(i)
+                    }
+                }
+            }
+            let decline_known = buttons.iter().any(fn(b) { b.as_str() == decline.as_str() })
+            match App::new("ShibaTerm") {
+                Ok(app) => match app.message_dialog(
+                    &title,
+                    &message,
+                    &buttons,
+                    usize::saturating_from(clamped),
+                ) {
+                    Ok(Some(label)) => {
+                        out.line(&encode_reply_ok(id, std::json::Value::text(&label)))
+                    }
+                    // Dismissed with no button: the host's decline label is
+                    // the safe answer; without one there is nothing to answer.
+                    Ok(None) => {
+                        if decline.is_empty() || !decline_known {
+                            out.line(&encode_reply_err(id, "dialog dismissed"))
+                        } else {
+                            out.line(&encode_reply_ok(id, std::json::Value::text(&decline)))
+                        }
+                    }
+                    Err(e) => out.line(&encode_reply_err(id, &e))
+                }
+                Err(e) => out.line(&encode_reply_err(id, &e))
+            }
+            true
+        }
+        Cmd::ClipboardReadImage { id } => {
+            match Clipboard::read_image_png() {
+                Ok(Some(bytes)) => {
+                    let mut payload = std::json::Object::new()
+                    let _ = payload.insert(
+                        "png".to_string(),
+                        std::json::Value::text(&Engine::Standard.encode(&bytes)),
+                    )
+                    out.line(&encode_reply_ok(id, std::json::Value::object(payload)))
+                }
+                Ok(None) => out.line(&encode_reply_err(id, "no image on the clipboard"))
+                Err(e) => out.line(&encode_reply_err(id, &e))
+            }
+            true
+        }
+        Cmd::Unknown { name, id } => {
+            match id {
+                Some(id) => out.line(&encode_reply_err(id, &format("unknown cmd: {name}")))
+                None => log_line(&format("ignored unknown cmd: {name}"))
+            }
+            true
+        }
+    }
+}
+
+/// The directory a path sits in: everything before its last `/`, `/` at
+/// the root, `.` when the path has no slash at all.
+fn parent_of(path: &str) -> String {
+    match path.rfind('/') {
+        Some(at) => {
+            if at == 0 {
+                "/".to_string()
+            } else {
+                path[..at].to_string()
+            }
+        }
+        None => ".".to_string()
+    }
+}
+
+/// A path's last component (the whole path when it has no slash).
+fn basename_of(path: &str) -> String {
+    String::from(path.rsplit('/').next().unwrap_or(path))
+}
+
+/// The `options` filters (`[{extensions: […]}]`, the frontend's shape) flattened
+/// to one extension list, a leading `.` stripped from each (the package
+/// wants them bare).
+fn flatten_extensions(options: &std::json::Value) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new()
+    if let Some(filters) = options.get_array("filters") {
+        for filter in filters.iter() {
+            if let Some(extensions) = filter.get_array("extensions") {
+                for ext in extensions.iter() {
+                    if let Some(text) = ext.as_str() {
+                        match text.strip_prefix('.') {
+                            Some(bare) => out.push(String::from(bare))
+                            None => out.push(String::from(text))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Persist every still-open window's last frame to `path`.
+///
+/// Called by the bin after the run loop ends (a host `quit`, or stdin EOF),
+/// when the windows are still live and `last_frame` still answers. A window
+/// the user closed already saved its final frame through the frame-changed
+/// hook inside `windowWillClose:`, before its close callbacks ran.
+pub fn save_open_frames(table: &Arc<Mutex<WindowTable>>, frames: &FramesShared, path: &str) {
+    let mut updates: Vec<(String, WindowState)> = Vec::new()
+    {
+        let held = table.lock()
+        for (label, entry) in held.windows.iter() {
+            if let Some((x, y, width, height, maximized)) = entry.window.last_frame() {
+                updates.push((label.clone(), WindowState::new(x, y, width, height, maximized)))
+            }
+        }
+    }
+    for (label, state) in updates.iter() {
+        record_frame(frames, path, label, state.clone())
+    }
+}
+
+/// Remove every window whose C state reports it closed.
+///
+/// A user close runs its callbacks inside AppKit's `windowWillClose:`, where
+/// dropping the `Window` would free the C state and the closure box being
+/// called. So the closed entry stays in the table until the next dispatched
+/// command runs -- on the main thread, outside the close -- and this sweep,
+/// which the pump runs before each command, takes it out there. It is a
+/// no-op for a live window (`last_frame` answers for one) and for an empty
+/// table. Returns how many were removed.
+pub fn sweep_closed(table: &Arc<Mutex<WindowTable>>) -> usize {
+    let mut held = table.lock()
+    let mut labels: Vec<String> = Vec::new()
+    for (label, entry) in held.windows.iter() {
+        if entry.window.last_frame().is_none() {
+            labels.push(label.clone())
+        }
+    }
+    let mut removed = 0
+    for label in labels.iter() {
+        let _ = held.windows.remove(label)
+        removed += 1
+    }
+    removed
+}
+
+/// Log to stderr. stdout is the protocol channel, so a log line there would
+/// be parsed as a helper event by the host.
+fn log_line(text: &str) {
+    let _ = std::io::try_write(2, format("shibaterm-webview: {text}\n").as_bytes())
+}

@@ -1,0 +1,115 @@
+//! `shibaterm-webview --url <url> --allow-origin http://127.0.0.1:<port>
+//! --state <data dir>/gui-window-state.json [--title ShibaTerm] [--width 1200]
+//! [--height 800]`. The three required flags are what the host always passes;
+//! the three optional ones default to the constants below.
+use std::fs
+use std::option::Option
+use std::string::String
+
+/// The main window's default title. Also the title every secondary window
+/// (`shiba-<n>`) is created with.
+pub const DEFAULT_TITLE: &str = "ShibaTerm"
+
+/// The default width, for the main window and for secondaries.
+pub const DEFAULT_WIDTH: u32 = 1200
+
+/// The default height.
+pub const DEFAULT_HEIGHT: u32 = 800
+
+/// What one helper process was asked to show.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct HelperArgs {
+    /// The page to load, token fragment and all.
+    pub url: String
+    /// The origin a main-frame navigation may return to.
+    pub allow_origin: String
+    /// Where the windows' frames are saved between runs.
+    pub state: String
+    pub title: String
+    pub width: u32
+    pub height: u32
+    /// Owner-only file holding the launch token. Empty when the host passed
+    /// none (tests/dev).
+    pub token_file: String
+}
+
+/// Parse `argv`, `argv[0]` being the program's own name.
+///
+/// A missing required flag, an unknown flag, a flag without its value and a
+/// zero or non-numeric size are all `Err`: the host always passes a complete
+/// command line, so anything else is a bug worth failing on rather than
+/// guessing at.
+pub fn parse(argv: &[String]) -> Result<HelperArgs, String> {
+    let mut url: Option<String> = None
+    let mut allow_origin: Option<String> = None
+    let mut state: Option<String> = None
+    let mut title = String::from(DEFAULT_TITLE)
+    let mut token_file = String::new()
+    let mut width = DEFAULT_WIDTH
+    let mut height = DEFAULT_HEIGHT
+    let mut at = 1
+    while at < argv.len() {
+        let flag = argv[at].as_str()
+        match flag {
+            "--url" | "--allow-origin" | "--state" | "--title" | "--width" | "--height" | "--token-file" => {
+                if at + 1 >= argv.len() {
+                    return Err(format("{flag} needs a value"))
+                }
+                let value = argv[at + 1].as_str()
+                match flag {
+                    "--url" => url = Some(String::from(value))
+                    "--allow-origin" => allow_origin = Some(String::from(value))
+                    "--state" => state = Some(String::from(value))
+                    "--title" => title = String::from(value)
+                    "--token-file" => token_file = String::from(value)
+                    "--width" => width = parse_size(flag, value)?
+                    _ => height = parse_size(flag, value)?
+                }
+                at += 2
+            }
+            other => return Err(format("unknown argument {other}"))
+        }
+    }
+    let Some(url) = url else {
+        return Err("--url is required".to_string())
+    }
+    let Some(allow_origin) = allow_origin else {
+        return Err("--allow-origin is required".to_string())
+    }
+    let Some(state) = state else {
+        return Err("--state is required".to_string())
+    }
+    Ok(HelperArgs { url, allow_origin, state, title, width, height, token_file })
+}
+
+/// The URL the main window navigates to: when a token file was given, read the
+/// token there and insert `#token=<t>&` into the bare fragment — the token
+/// never travels in argv. A token file was given but cannot be read: `Err`.
+pub fn navigate_url(args: &HelperArgs) -> Result<String, String> {
+    if args.token_file.is_empty() {
+        return Ok(args.url.clone())
+    }
+    let raw = fs::read_to_string(&args.token_file).map_err(
+        fn(e) { format("cannot read token file {}: {e}", args.token_file) },
+    )?
+    let token = raw.trim()
+    if token.is_empty() {
+        return Err(format("token file {} is empty", args.token_file))
+    }
+    match args.url.find("#") {
+        Some(at) => Ok(format("{}#token={token}&{}", &args.url[..at], &args.url[at + 1..]))
+        None => Ok(format("{}#token={token}", args.url))
+    }
+}
+
+/// A pixel count: a number, and not zero (a zero-size window is an AppKit
+/// error the caller should hear about as an argument error instead).
+fn parse_size(flag: &str, value: &str) -> Result<u32, String> {
+    let Ok(found) = value.parse::<u32>() else {
+        return Err(format("{flag} is not a number: {value}"))
+    }
+    if found == 0 {
+        return Err(format("{flag} must not be zero"))
+    }
+    Ok(found)
+}

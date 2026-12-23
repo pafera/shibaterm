@@ -1,0 +1,369 @@
+//! Tests for `conversation_index.shiba`.
+use std::collections::Set
+
+use pkg::monitor::conversation_index::{ConversationIndex, Cursor, TurnHit, TurnQuery, is_indexable}
+use pkg::monitor::conversation_turns::{Turn, TurnRole}
+
+fn turn(role: TurnRole, tool: Option<&str>, file: Option<&str>, body: &str) -> Turn {
+    Turn {
+        role,
+        tool_name: tool.map(fn(s) { s.to_string() }),
+        file_path: file.map(fn(s) { s.to_string() }),
+        body: body.to_string(),
+    }
+}
+
+fn index() -> ConversationIndex {
+    ConversationIndex::open_in_memory().unwrap()
+}
+
+fn bodies(hits: &Vec<TurnHit>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new()
+    for h in hits.iter() {
+        out.push(h.body.clone())
+    }
+    out
+}
+
+fn needle_query(needle: &str) -> TurnQuery {
+    TurnQuery {
+        needle: needle.to_string(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn a_locked_index_is_an_error_not_a_deletion() {
+    let tmp = std::fs::TempDir::new().unwrap()
+    let path = tmp.path().join("conversation-index.db")
+    let _ = ConversationIndex::open(&path).unwrap()
+    let other = sqlite::Connection::open(&path.to_string_lossy(), sqlite::Flags::create()).unwrap()
+    other.exec("PRAGMA user_version = 0; CREATE TABLE marker(x)").unwrap()
+    other.exec("BEGIN IMMEDIATE").unwrap()
+    assert(ConversationIndex::open(&path).is_err(), "locked must be an error")
+    other.exec("ROLLBACK").unwrap()
+    let check = sqlite::Connection::open(&path.to_string_lossy(), sqlite::Flags::create()).unwrap()
+    check.exec("SELECT * FROM marker").unwrap()
+}
+
+#[test]
+fn a_prompt_is_findable_by_a_phrase_inside_it() {
+    let idx = index()
+    idx.append(
+        1,
+        0,
+        &vec![turn(TurnRole::User, None, None, "fix the watchdog thread")],
+        120,
+        "/tmp/fixture.jsonl",
+    ).unwrap()
+    let hits = idx.search(&needle_query("watchdog"), 10).unwrap()
+    assert_eq(bodies(&hits), vec!["fix the watchdog thread".to_string()])
+    assert_eq(hits[0].session_id, 1)
+}
+
+#[test]
+fn a_file_filter_finds_the_session_that_edited_it() {
+    let idx = index()
+    idx.append(
+        7,
+        0,
+        &vec![
+            turn(
+                TurnRole::Tool,
+                Some("Edit"),
+                Some("/code/src/pty_manager.rs"),
+                "Edit /code/src/pty_manager.rs",
+            ),
+            turn(TurnRole::Tool, Some("Bash"), None, "Bash cargo test"),
+        ],
+        300,
+        "/tmp/fixture.jsonl",
+    ).unwrap()
+    let q = TurnQuery {
+        file: Some("pty_manager.rs".to_string()),
+        ..Default::default()
+    }
+    let hits = idx.search(&q, 10).unwrap()
+    assert_eq(hits.len(), 1)
+    assert_eq(hits[0].session_id, 7)
+    assert_eq(hits[0].tool_name.as_deref(), Some("Edit"))
+}
+
+#[test]
+fn a_role_filter_separates_what_was_asked_from_what_was_answered() {
+    let idx = index()
+    idx.append(
+        1,
+        0,
+        &vec![
+            turn(TurnRole::User, None, None, "explain the reaper"),
+            turn(TurnRole::Assistant, None, None, "the reaper ends idle sessions"),
+        ],
+        10,
+        "/tmp/fixture.jsonl",
+    ).unwrap()
+    let asked_q = TurnQuery {
+        needle: "reaper".to_string(),
+        role: Some(TurnRole::User),
+        ..Default::default()
+    }
+    let asked = idx.search(&asked_q, 10).unwrap()
+    assert_eq(bodies(&asked), vec!["explain the reaper".to_string()])
+}
+
+#[test]
+fn a_needle_full_of_fts_operators_is_searched_literally() {
+    let idx = index()
+    idx.append(
+        1,
+        0,
+        &vec![turn(TurnRole::Tool, Some("Bash"), None, "Bash git diff --no-ext-diff")],
+        10,
+        "/tmp/fixture.jsonl",
+    ).unwrap()
+    for needle in ["--no-ext-diff", "diff --no", "a OR b"] {
+        let hits = idx.search(&needle_query(needle), 10).unwrap()
+        if needle == "a OR b" {
+            assert(hits.is_empty(), &format("OR is literal, not an operator"))
+        } else {
+            assert_eq(hits.len(), 1, "{needle}")
+        }
+    }
+}
+
+#[test]
+fn a_long_session_does_not_hide_the_others() {
+    let idx = index()
+    let mut many = Vec::new()
+    for _ in 0..600 {
+        many.push(turn(TurnRole::Tool, Some("Edit"), Some("/c/a.rs"), "Edit /c/a.rs"))
+    }
+    idx.append(3, 0, &many, 1, "/tmp/a.jsonl").unwrap()
+    idx.append(
+        1,
+        0,
+        &vec![turn(TurnRole::Tool, Some("Edit"), Some("/c/A.rs"), "Edit")],
+        1,
+        "/tmp/b.jsonl",
+    ).unwrap()
+    assert_eq(idx.sessions_touching("a.rs", 8).unwrap(), vec![(3, 600), (1, 1)])
+    assert_eq(idx.sessions_touching("a.rs", 1).unwrap(), vec![(3, 600)])
+}
+
+#[test]
+fn a_quote_in_the_needle_does_not_end_the_phrase() {
+    let idx = index()
+    idx.append(
+        1,
+        0,
+        &vec![turn(TurnRole::User, None, None, "why is \"safe\" quoted")],
+        10,
+        "/tmp/fixture.jsonl",
+    ).unwrap()
+    let hits = idx.search(&needle_query("\"safe\""), 10).unwrap()
+    assert_eq(hits.len(), 1)
+}
+
+#[test]
+fn search_cannot_be_used_as_a_secret_oracle() {
+    let idx = index()
+    let secret = "sk-ant-api03-Zq7XbR2mN9kL4pV8wY1tC6hJ3fD5sA0e"
+    let body = format("export ANTHROPIC_API_KEY={secret}")
+    let batch = vec![turn(TurnRole::Tool, None, None, &body)]
+    idx.append(1, 0, &batch, 1, "/x.jsonl").unwrap()
+    let hits = idx.search(&needle_query("sk-ant-api03-zq7"), 10).unwrap()
+    assert(hits.is_empty(), &format("a secret prefix must not match"))
+    let hits = idx.search(&needle_query("ANTHROPIC_API_KEY"), 10).unwrap()
+    assert_eq(hits.len(), 1)
+    assert(!hits[0].body.contains("Zq7X"), &format("{}", hits[0].body))
+}
+
+#[test]
+fn appending_the_same_batch_twice_indexes_it_once() {
+    let idx = index()
+    let batch = vec![turn(TurnRole::User, None, None, "hello there")]
+    idx.append(1, 0, &batch, 50, "/tmp/fixture.jsonl").unwrap()
+    idx.append(1, 0, &batch, 50, "/tmp/fixture.jsonl").unwrap()
+    let hits = idx.search(&needle_query("hello"), 10).unwrap()
+    assert_eq(hits.len(), 1, "a replay must not duplicate: {hits:?}")
+}
+
+#[test]
+fn the_cursor_survives_and_advances() {
+    let idx = index()
+    assert_eq(idx.cursor(1).unwrap(), Cursor::default())
+    idx.append(
+        1,
+        0,
+        &vec![turn(TurnRole::User, None, None, "one")],
+        42,
+        "/tmp/fixture.jsonl",
+    ).unwrap()
+    assert_eq(
+        idx.cursor(1).unwrap(),
+        Cursor {
+            byte_offset: 42,
+            next_seq: 1,
+            source_path: Some("/tmp/fixture.jsonl".to_string()),
+        },
+    )
+}
+
+#[test]
+fn a_cursor_records_the_file_its_offset_counts_into() {
+    let idx = index()
+    idx.append(1, 0, &vec![turn(TurnRole::User, None, None, "one")], 42, "/a/one.jsonl").unwrap()
+    assert_eq(idx.cursor(1).unwrap().source_path.as_deref(), Some("/a/one.jsonl"))
+}
+
+#[test]
+fn forgetting_a_session_clears_its_turns_its_fts_rows_and_its_cursor() {
+    let idx = index()
+    idx.append(
+        1,
+        0,
+        &vec![turn(TurnRole::User, None, None, "before the rotation")],
+        99,
+        "/tmp/fixture.jsonl",
+    ).unwrap()
+    idx.forget(1).unwrap()
+    assert_eq(idx.cursor(1).unwrap(), Cursor::default())
+    assert(
+        idx.search(&needle_query("rotation"), 10).unwrap().is_empty(),
+        "assertion failed: idx.search(&needle_query(\\\"rotation\\\"), 10).unwrap().is_empty()",
+    )
+}
+
+#[test]
+fn retain_drops_only_the_sessions_that_are_gone() {
+    let idx = index()
+    for id in [1, 2, 3] {
+        idx.append(
+            id,
+            0,
+            &vec![turn(TurnRole::User, None, None, "shared needle text")],
+            10,
+            "/tmp/fixture.jsonl",
+        ).unwrap()
+    }
+    let mut keep: Set<i64> = Set::new()
+    keep.insert(2)
+    idx.retain(&keep).unwrap()
+    let hits = idx.search(&needle_query("shared needle"), 10).unwrap()
+    assert_eq(hits.len(), 1)
+    assert_eq(hits[0].session_id, 2)
+}
+
+#[test]
+fn an_unfiltered_query_returns_nothing() {
+    let idx = index()
+    idx.append(
+        1,
+        0,
+        &vec![turn(TurnRole::User, None, None, "anything")],
+        10,
+        "/tmp/fixture.jsonl",
+    ).unwrap()
+    assert(
+        idx.search(&TurnQuery::default(), 10).unwrap().is_empty(),
+        "assertion failed: idx.search(&TurnQuery::default(), 10).unwrap().is_empty()",
+    )
+    assert(
+        idx.search(&needle_query("an"), 10).unwrap().is_empty(),
+        "assertion failed: idx.search(&needle_query(\\\"an\\\"), 10).unwrap().is_empty()",
+    )
+}
+
+#[test]
+fn a_session_filter_scopes_the_search() {
+    let idx = index()
+    for id in [1, 2] {
+        idx.append(
+            id,
+            0,
+            &vec![turn(TurnRole::User, None, None, "same words here")],
+            10,
+            "/tmp/fixture.jsonl",
+        ).unwrap()
+    }
+    let mut sessions: Set<i64> = Set::new()
+    sessions.insert(2)
+    let q = TurnQuery {
+        needle: "same words".to_string(),
+        sessions: Some(sessions),
+        ..Default::default()
+    }
+    let hits = idx.search(&q, 10).unwrap()
+    assert_eq(hits.len(), 1)
+    assert_eq(hits[0].session_id, 2)
+}
+
+#[test]
+fn tool_names_are_listed_most_used_first() {
+    let idx = index()
+    idx.append(
+        1,
+        0,
+        &vec![
+            turn(TurnRole::Tool, Some("Edit"), None, "Edit a"),
+            turn(TurnRole::Tool, Some("Edit"), None, "Edit b"),
+            turn(TurnRole::Tool, Some("mcp__linear__issue"), None, "issue"),
+        ],
+        10,
+        "/tmp/fixture.jsonl",
+    ).unwrap()
+    let names = idx.tool_names(None, 10).unwrap()
+    assert_eq(names[0], ("Edit".to_string(), 2))
+    assert_eq(names[1].0, "mcp__linear__issue")
+}
+
+#[test]
+fn tool_names_can_be_scoped_to_one_session() {
+    let idx = index()
+    idx.append(
+        1,
+        0,
+        &vec![turn(TurnRole::Tool, Some("Edit"), None, "Edit a")],
+        10,
+        "/tmp/fixture.jsonl",
+    ).unwrap()
+    idx.append(
+        2,
+        0,
+        &vec![turn(TurnRole::Tool, Some("mcp__linear__issue"), None, "issue")],
+        10,
+        "/tmp/fixture.jsonl",
+    ).unwrap()
+    assert_eq(idx.tool_names(Some(1), 10).unwrap(), vec![("Edit".to_string(), 1)])
+    assert_eq(idx.tool_names(None, 10).unwrap().len(), 2)
+}
+
+#[test]
+fn matching_folds_case_including_non_ascii() {
+    let idx = index()
+    idx.append(
+        1,
+        0,
+        &vec![turn(TurnRole::User, None, None, "GRÖSSE und ΑΘΉΝΑ")],
+        10,
+        "/tmp/fixture.jsonl",
+    ).unwrap()
+    for needle in ["grösse", "GRÖSSE", "αθήνα"] {
+        assert_eq(
+            idx.search(&needle_query(needle), 10).unwrap().len(),
+            1,
+            "case folding failed for {needle}",
+        )
+    }
+    assert(
+        idx.search(&needle_query("größe"), 10).unwrap().is_empty(),
+        &format("ss and ß are distinct characters, and this index does not equate them"),
+    )
+}
+
+#[test]
+fn is_indexable_marks_the_floor_below_which_a_miss_means_nothing() {
+    assert(!is_indexable(""), "assertion failed: !is_indexable(\\\"\\\")")
+    assert(!is_indexable("ab"), "assertion failed: !is_indexable(\\\"ab\\\")")
+    assert(is_indexable("abc"), "assertion failed: is_indexable(\\\"abc\\\")")
+}

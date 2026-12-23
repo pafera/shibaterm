@@ -1,0 +1,28 @@
+/*
+ * The OSC 52 clipboard preview. Its own stylesheet rather than a shared one:
+ * the payload is the one thing this dialog must show in full, and the shape it
+ * needs — verbatim whitespace, capped height, its own scroll — is specific to
+ * it. See `Osc52ConfirmModal.tsx`.
+ */
+
+.payload {
+  margin: 0;
+  max-height: 8rem;
+  overflow: auto;
+  /* `pre-wrap`: newlines stay visible (that is half the signal) while a long
+     single line wraps instead of forcing the dialog wider than the viewport. */
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-family: var(--ui-mono);
+  font-size: var(--fs-10);
+  line-height: 1.5;
+  color: var(--ui-code-text);
+  background: var(--ui-code-bg);
+  border-radius: 4px;
+  padding: 6px 8px;
+}
+
+.meta {
+  color: var(--ui-text-dim);
+  font-size: var(--fs-10);
+}

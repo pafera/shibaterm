@@ -1,0 +1,130 @@
+//! Work that must happen before the first window exists.
+//!
+//! Everything here runs on the main thread ahead of the host builder, so none
+//! of it has an event sink and none of it can report a problem through the
+//! UI. That constraint is why the failure path is a native dialog rather
+//! than a banner.
+//!
+//! The detail string is the caller's.
+use std::process
+use std::time::{Duration, SystemTime}
+
+use pkg::app::state::{AppState, ConfigState}
+use pkg::base::lock_ext::RwLockExt
+
+/// Title of the native dialog a fatal startup error shows.
+pub const FATAL_STARTUP_TITLE: &str = "ShibaTerm cannot start"
+
+/// The instant a transcript must have been written after to survive the sweep,
+/// or `None` when no retention is configured.
+///
+/// Separate from the sweep for filesystem-free testing; "not configured" vs
+/// "configured to zero" is decided here only — see
+/// `TranscriptsConfig::retention_days`.
+pub fn retention_cutoff(config: &ConfigState) -> Option<SystemTime> {
+    let days = {
+        let guard = config.current.read_ignore_poison()
+        guard.transcripts.retention_days()
+    }?
+    // Saturating: a `retain_days` large enough to underflow the epoch means
+    // "keep everything", which is what the floor of `UNIX_EPOCH` produces.
+    SystemTime::now().checked_sub(Duration::from_secs(u64::from(days).saturating_mul(24 * 60 * 60)))
+}
+
+/// Collect transcript files no session row claims, plus any past the user's
+/// retention age.
+///
+/// Deletes are reversible (see `trash`), deferred to the end of the undo
+/// window. Reads `all_session_ids` as one snapshot and unlinks against that
+/// list rather than re-querying, so a session created mid-sweep can't be
+/// collected out from under itself.
+///
+/// Runs *after* the first window: both halves walk the whole transcript
+/// directory (cost proportional to history, unrelated to painting a window),
+/// safe to defer because nothing reads a transcript until the user asks for
+/// one.
+pub fn sweep_transcripts(state: &AppState) {
+    match state.storage.db.all_session_ids() {
+        Ok(keep) => {
+            let n = state.storage.transcripts.retain_sessions(&keep)
+            if n != 0 {
+                eprintln("[startup] collected {n} orphaned transcript(s)")
+            }
+        }
+        Err(e) => {
+            eprintln("[startup] transcript sweep skipped, session id read failed: {e}")
+        }
+    }
+    // Then, if the user asked for it, collect transcripts that are merely old.
+    // Opt-in and absent from a default config: see `TranscriptsConfig`.
+    if let Some(cutoff) = retention_cutoff(&state.config) {
+        let n = state.storage.transcripts.retain_written_since(cutoff)
+        if n != 0 {
+            eprintln("[startup] retention swept {n} transcript(s) past their age limit")
+        }
+    }
+}
+
+/// Report a startup failure the user can act on, then exit.
+///
+/// Exists mainly for an unresolvable data directory (`paths::data_root`):
+/// refusing to start beats silently writing session history to the wrong
+/// place, but only if the user is told why — a panic in a Finder-launched
+/// `.app` is silent, so the dialog is the report.
+///
+/// Runs before the host exists: no event sink, so the dialog is the host's
+/// native seam; until it lands, the log line is the report and the exit is the
+/// refusal. Must run on the main thread.
+pub fn fatal_startup_error(detail: &str) {
+    eprintln("[startup] fatal: {detail}")
+    pkg::logging::flush(Duration::from_millis(500))
+    // Finder launches have no terminal. `argv`, so the detail is never script text.
+    if pkg::app::notify_mac::is_bundled() {
+        let mut alert = process::Command::new("/usr/bin/osascript")
+        alert.args(
+            &[
+                "-e",
+                "on run argv",
+                "-e",
+                "display alert (item 1 of argv) message (item 2 of argv) as critical",
+                "-e",
+                "end run",
+                FATAL_STARTUP_TITLE,
+                detail,
+            ],
+        )
+        let _ = alert.output()
+    }
+    process::exit(1)
+}
+
+/// Reconcile the previous run's leftovers, before the frontend connects.
+///
+/// Four independent sweeps that share one requirement — they must all complete
+/// before any window can observe the database — so they are one function rather
+/// than four spawn points.
+pub fn reconcile_previous_run(state: &AppState) {
+    // Previous-run sessions left active/waiting record `ended`, not `crashed`.
+    // No cheaper check substitutes: PTYs are gone, a stale pid proves nothing
+    // (PID reuse), and pidless sessions are invisible to the tick's guard.
+    //
+    // No `capture.remove` sweep needed: this OutputCapture was just
+    // constructed with nothing pushed to it yet.
+    match state.storage.db.end_sessions_interrupted_by_shutdown() {
+        Ok(0) => {}
+        Ok(n) => {
+            eprintln("[startup] reconciled {n} session(s) left running by the previous run")
+        }
+        Err(e) => eprintln("[startup] failed to reconcile stale sessions: {e}")
+    }
+    // Transcript sweeps run later — see [`sweep_transcripts`], invoked by
+    // `app::tasks::spawn_all` once the first window exists. Seed the
+    // active-session counter from the DB rather than hardcoding 0 (always 0
+    // post-recovery), keeping "counter mirrors status IN ('active','waiting')"
+    // visible at the boot site.
+    let n: i64 = match state.storage.db.get_active_sessions() {
+        Ok(v) => v.len() as i64
+        Err(_) => 0
+    }
+    state.monitor.active_session_count.store(n)
+}

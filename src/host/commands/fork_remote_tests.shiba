@@ -1,0 +1,33 @@
+//! A fork runs where its parent runs.
+use std::fs
+use std::sync::Arc
+
+use pkg::app::state::AppState
+use pkg::db::schema::Database
+use pkg::host::commands::sessions::{fork_session_blocking, start_new_session_blocking}
+
+fn test_state() -> (Arc<AppState>, fs::TempDir) {
+    let home = fs::TempDir::new().unwrap()
+    let db = Arc::new(Database::open_in_memory().unwrap())
+    let tmp = fs::TempDir::new().unwrap()
+    let state = {
+        let _guard = std::env::scoped_var("HOME", home.path().to_string_lossy().as_str())
+        Arc::new(AppState::new_with_db(db, tmp.path().join("transcripts")))
+    }
+    (state, tmp)
+}
+
+#[test]
+fn a_fork_of_a_remote_session_stays_remote() {
+    let (state, _t) = test_state()
+    let parent = start_new_session_blocking(
+        &state,
+        "/srv/work".to_string(),
+        "claude-code".to_string(),
+        Some("build-box".to_string()),
+        None,
+    ).unwrap()
+    state.storage.db.bind_session_external_id(parent.id, "claude-code::-srv-work::abcd").unwrap()
+    let forked = fork_session_blocking(&state, parent.id).unwrap()
+    assert_eq(forked.remote_host, Some("build-box".to_string()))
+}

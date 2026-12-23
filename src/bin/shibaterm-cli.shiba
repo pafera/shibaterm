@@ -1,0 +1,21 @@
+//! `shibaterm-cli`, the read-only companion CLI: a `[[bin]]` over `pkg::cli`.
+//! Logic lives in `pkg::cli`, never here, so it stays testable.
+use std::env
+use std::io
+use std::io::{Write}
+use std::process
+
+use pkg::cli::{EXIT_FAILED, run_for_terminal}
+
+fn main() {
+    let args: Vec<String> = env::args().into_iter().skip(1).collect()
+    let stdout_is_tty = io::stdout_is_terminal()
+    let mut out = io::stdout().lock()
+    let mut err = io::stderr().lock()
+    let code = run_for_terminal(&args, &mut out, &mut err, stdout_is_tty)
+    // Flush before exiting: a failed write must not exit 0.
+    if out.flush().is_err() {
+        process::exit(EXIT_FAILED)
+    }
+    process::exit(code)
+}

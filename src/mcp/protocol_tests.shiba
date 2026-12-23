@@ -1,0 +1,332 @@
+//! Tests for `protocol.shiba`.
+use std::sync::Arc
+
+use pkg::db::schema::Database
+use pkg::mcp::protocol::{handle_line, Response, INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR, PROTOCOL_VERSION}
+use pkg::mcp::read_only_requested
+use pkg::mcp::tools
+use pkg::mcp::tools::{Context}
+
+fn ctx() -> Context {
+    tools::Context::for_test()
+}
+
+fn call(line: &str) -> Option<Response> {
+    handle_line(line, &ctx())
+}
+
+fn result_of(line: &str) -> std::json::Value {
+    let response = call(line).unwrap()
+    let Some(found) = response.result else {
+        panic("ok")
+    }
+    found
+}
+
+fn error_of(line: &str) -> std::json::Value {
+    let response = call(line).unwrap()
+    let Some(found) = response.error else {
+        panic("err")
+    }
+    found
+}
+
+#[test]
+fn initialize_declares_only_the_capability_it_implements() {
+    let r = result_of("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}")
+    assert_eq(r.get_str("protocolVersion"), Some(PROTOCOL_VERSION))
+    let capabilities = r.get("capabilities").unwrap()
+    assert(
+        capabilities.get("tools").unwrap().is_object(),
+        "assertion failed: capabilities.get(\\\"tools\\\").unwrap().is_object()",
+    )
+    assert(
+        capabilities.get("resources").is_none(),
+        "assertion failed: capabilities.get(\\\"resources\\\").is_none()",
+    )
+    assert(
+        capabilities.get("prompts").is_none(),
+        "assertion failed: capabilities.get(\\\"prompts\\\").is_none()",
+    )
+    let info = r.get("serverInfo").unwrap()
+    assert_eq(info.get_str("name"), Some("shibaterm"))
+}
+
+#[test]
+fn a_notification_gets_no_reply() {
+    assert(
+        call("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}").is_none(),
+        "assertion failed: call(\\\"{\\\\\\\"jsonrpc\\\\\\\":\\\\\\\"2.0\\\\\\\",\\\\\\\"method\\\\\\\":\\\\\\\"notifications/initialized\\\\\\\"}\\\").is_none()",
+    )
+}
+
+#[test]
+fn an_explicit_null_id_gets_a_response_with_null_id() {
+    let r = call(
+        "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"initialize\",\"params\":{}}",
+    ).unwrap()
+    assert_eq(r.id, std::json::Value::Null)
+    assert(r.result.is_some(), "assertion failed: r.result.is_some()")
+}
+
+#[test]
+fn a_batch_array_names_the_protocol_and_says_batching_is_unsupported() {
+    let r = call(
+        "[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}]",
+    ).unwrap()
+    assert_eq(r.id, std::json::Value::Null)
+    let e = r.error.unwrap()
+    assert_eq(e.get_i64("code"), Some(PARSE_ERROR))
+    let message = e.get_str("message").unwrap()
+    assert_eq(
+        message,
+        "shibaterm-mcp speaks MCP 2024-11-05 and does not implement JSON-RPC batching — batching was removed from MCP as of the 2025-06-18 revision. Send one request per line.",
+    )
+}
+
+#[test]
+fn a_request_with_no_method_is_invalid_not_unparseable() {
+    let r = call("{\"jsonrpc\":\"2.0\",\"id\":5}").unwrap()
+    assert_eq(r.id, std::json::Value::int(5))
+    assert_eq(r.error.unwrap().get_i64("code"), Some(INVALID_REQUEST))
+}
+
+#[test]
+fn a_non_object_request_names_the_serde_type_error() {
+    // Arrays never reach this (batching intercepts).
+    let cases = vec![
+        ("\"hello\"", "string \"hello\""),
+        ("42", "integer `42`"),
+        ("true", "boolean `true`"),
+        ("null", "null"),
+        ("18446744073709551615", "integer `18446744073709551615`"),
+        ("9223372036854775808", "integer `9223372036854775808`"),
+        ("1.5", "floating point `1.5`"),
+        ("100.0", "floating point `100.0`"),
+        ("0.00001", "floating point `0.00001`"),
+        ("1e-6", "floating point `1e-6`"),
+        ("1e15", "floating point `1000000000000000.0`"),
+        ("1234567890123456.0", "floating point `1234567890123456.0`"),
+        ("1e16", "floating point `1e+16`"),
+        ("1e21", "floating point `1e+21`"),
+        ("5e-324", "floating point `5e-324`"),
+        ("18446744073709551616", "floating point `1.8446744073709552e+19`"),
+    ]
+    for (line, unexpected) in cases.into_iter() {
+        let r = call(line).unwrap()
+        assert_eq(r.id, std::json::Value::Null, &format("{line}"))
+        let e = r.error.unwrap()
+        assert_eq(e.get_i64("code"), Some(INVALID_REQUEST), &format("{line}"))
+        let message = e.get_str("message").unwrap()
+        assert_eq(
+            message,
+            &format("could not parse request: invalid type: {unexpected}, expected struct Request"),
+            &format("{line}: {message}"),
+        )
+    }
+}
+
+#[test]
+fn a_malformed_line_is_a_parse_error_against_a_null_id() {
+    let r = call("{not json").unwrap()
+    assert_eq(r.id, std::json::Value::Null)
+    assert_eq(r.error.unwrap().get_i64("code"), Some(PARSE_ERROR))
+}
+
+#[test]
+fn an_unknown_method_is_reported_by_name() {
+    let e = error_of("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/nope\",\"params\":{}}")
+    assert_eq(e.get_i64("code"), Some(METHOD_NOT_FOUND))
+    assert(
+        e.get_str("message").unwrap().contains("tools/nope"),
+        "assertion failed: e.get_str(\\\"message\\\").unwrap().contains(\\\"tools/nope\\\")",
+    )
+}
+
+#[test]
+fn ping_is_answered_with_an_empty_result() {
+    let r = result_of("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"params\":{}}")
+    assert(r.is_object(), "assertion failed: r.is_object()")
+    assert_eq(r.as_object().unwrap().len(), 0)
+}
+
+#[test]
+fn tools_list_names_every_tool_with_a_schema() {
+    let r = result_of("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\",\"params\":{}}")
+    let list = r.get_array("tools").unwrap()
+    assert(!list.is_empty(), "assertion failed: !list.is_empty()")
+    for t in list.iter() {
+        assert(t.get("name").unwrap().is_string(), &format(&format("{t}")))
+        let description = t.get_str("description").unwrap_or("")
+        assert(!description.is_empty(), &format(&format("{t}")))
+        let schema = t.get("inputSchema").unwrap()
+        assert_eq(schema.get_str("type"), Some("object"), &format("{t}"))
+    }
+}
+
+#[test]
+fn a_read_only_server_does_not_list_the_write_tools() {
+    let mut owned = tools::Context::for_test()
+    owned.set_read_only(true)
+    let response = handle_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/list\",\"params\":{}}",
+        &owned,
+    ).unwrap()
+    let r = response.result.unwrap()
+    let mut names: Vec<&str> = Vec::new()
+    for t in r.get_array("tools").unwrap().iter() {
+        if let Some(name) = t.get_str("name") {
+            names.push(name)
+        }
+    }
+    for write in tools::WRITE_TOOLS.iter() {
+        assert(!names.contains(write), &format("write tool listed read-only"))
+    }
+    assert(
+        names.contains(&"search_history"),
+        "assertion failed: names.contains(&\\\"search_history\\\")",
+    )
+}
+
+#[test]
+fn an_unknown_tool_is_a_protocol_error_not_a_tool_result() {
+    let e = error_of(
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"nope\",\"arguments\":{}}}",
+    )
+    assert_eq(e.get_i64("code"), Some(METHOD_NOT_FOUND))
+}
+
+#[test]
+fn a_tool_that_cannot_answer_reports_through_content() {
+    let r = result_of(
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"search_history\",\"arguments\":{\"query\":\"ab\"}}}",
+    )
+    assert_eq(r.get_bool("isError"), Some(true))
+    let content = r.get_array("content").unwrap()
+    assert(
+        content[0].get_str("text").unwrap().contains("3 characters"),
+        "assertion failed: content[0].get_str(\\\"text\\\").unwrap().contains(\\\"3 characters\\\")",
+    )
+}
+
+#[test]
+fn a_missing_required_argument_is_a_protocol_error() {
+    let e = error_of(
+        "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"search_history\",\"arguments\":{}}}",
+    )
+    assert_eq(e.get_i64("code"), Some(-32602))
+}
+
+#[test]
+fn a_successful_call_marks_itself_not_an_error() {
+    let r = result_of(
+        "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"search_history\",\"arguments\":{\"query\":\"anything\"}}}",
+    )
+    assert_eq(r.get_bool("isError"), Some(false))
+    let content = r.get_array("content").unwrap()
+    assert_eq(content[0].get_str("type"), Some("text"))
+}
+
+/// First 5 mismatches printed.
+#[test]
+fn mcp_protocol_vectors_match() {
+    let text = std::fs::read_to_string("tests/vectors/mcp_protocol.json").unwrap()
+    let root: std::json::Value = std::json::from_str(&text).unwrap()
+    let cases = root.get("cases").unwrap().as_array().unwrap()
+    assert(!cases.is_empty(), "mcp_protocol: no cases")
+    let db = Database::open_in_memory().unwrap()
+    let pid = db.upsert_project("oracleproj", "/oracle/work", None, false).unwrap()
+    let sid = db.create_session(pid, "claude-code", None, None, "/oracle/work").unwrap()
+    let plain = tools::Context::for_test_with_db(Arc::new(db))
+    let mut failures: Vec<String> = Vec::new()
+    for case in cases.iter() {
+        let name = case.get_str("name").unwrap()
+        if name == "descriptors" {
+            let got = std::json::Value::array(tools::descriptors(false))
+            if got != *case.get("tools").unwrap() && failures.len() < 5 {
+                failures.push(format("{name}: descriptors differ"))
+            }
+            if case.get_bool("read_only").unwrap() != plain.read_only() && failures.len() < 5 {
+                failures.push(format("{name}: read_only"))
+            }
+        } else if name == "descriptors-ro" {
+            let got = std::json::Value::array(tools::descriptors(true))
+            if got != *case.get("tools").unwrap() && failures.len() < 5 {
+                failures.push(format("{name}: descriptors differ"))
+            }
+        } else if name == "write-tools" {
+            let mut got: Vec<std::json::Value> = Vec::new()
+            for w in tools::WRITE_TOOLS.iter() {
+                got.push(std::json::Value::text(w))
+            }
+            let got = std::json::Value::array(got)
+            if got != *case.get("output").unwrap() && failures.len() < 5 {
+                failures.push(format("{name}: WRITE_TOOLS differ"))
+            }
+            for check in case.get("checks").unwrap().as_array().unwrap().iter() {
+                let n = check.get_str("name").unwrap()
+                if tools::is_write_tool(n) != check.get_bool("is_write").unwrap() &&
+                    failures.len() < 5 {
+                    failures.push(format("{name}: is_write({n})"))
+                }
+            }
+        } else if name == "ro-arg" {
+            if read_only_requested(&["--read-only".to_string()], None) != case.get_bool(
+                "output",
+            ).unwrap() &&
+                failures.len() < 5 {
+                failures.push(format("{name}: read_only_requested"))
+            }
+        } else if name == "ro-none" {
+            if read_only_requested(&[], None) != case.get_bool("output").unwrap() &&
+                failures.len() < 5 {
+                failures.push(format("{name}: read_only_requested"))
+            }
+        } else if name == "ro-env-1" || name == "ro-env-true" || name == "ro-env-yes" ||
+            name == "ro-env-0" ||
+            name == "ro-env-junk" {
+            let env = match name {
+                "ro-env-1" => "1"
+                "ro-env-true" => "TRUE"
+                "ro-env-yes" => "yes"
+                "ro-env-0" => "0"
+                _ => "maybe"
+            }
+            if read_only_requested(&[], Some(env)) != case.get_bool("output").unwrap() &&
+                failures.len() < 5 {
+                failures.push(format("{name}: read_only_requested"))
+            }
+        } else if name == "protocol-version" {
+            if PROTOCOL_VERSION != case.get_str("output").unwrap() && failures.len() < 5 {
+                failures.push(format("{name}: PROTOCOL_VERSION"))
+            }
+        } else {
+            let input = case.get_str("input").unwrap()
+            let got = handle_line(input, &plain)
+            let want = case.get("output").unwrap()
+            let got_str: Option<String> = match got {
+                Some(r) => Some(std::json::to_string(&r.to_json()))
+                None => None
+            }
+            let ok = match (got_str.as_ref(), want.as_str()) {
+                (Some(g), Some(w)) => {
+                    let gv: std::json::Value = std::json::from_str(g).unwrap()
+                    let wv: std::json::Value = std::json::from_str(w).unwrap()
+                    gv == wv
+                }
+                (None, None) => true
+                (Some(_), None) => want.is_null()
+                (None, Some(_)) => false
+            }
+            let _ = sid
+            if !ok && failures.len() < 5 {
+                failures.push(format("{name}: got {got_str:?}, want {want}"))
+            }
+        }
+    }
+    for f in failures.iter() {
+        eprintln("{f}")
+    }
+    assert(cases.len() == 24, &format("cases: {}", cases.len()))
+    assert(failures.is_empty(), &format("mcp_protocol mismatches: {failures:?}"))
+}

@@ -1,0 +1,50 @@
+//! The shipping version, in one place.
+//!
+//! One constant, so a release bump is one edit.
+/// `shibaterm <VERSION>`; the `version` in `shiba.toml`.
+pub const VERSION: &str = "0.2.8"
+
+#[test]
+fn version_matches_the_manifest() {
+    // `shiba.toml` is the source the release bumps; this file is what the
+    // binaries print. They drift apart silently otherwise. Parse the manifest's
+    // version out rather than pinning the literal here twice, so a bump edits
+    // one place and this test names whichever side drifted. Section-aware: only
+    // a `version` key inside the `[package]` table counts, so a
+    // `[workspace.package]` or dependency table above it cannot mask drift;
+    // both TOML string spellings parse.
+    let manifest = std::fs::read_to_string("shiba.toml").unwrap()
+    let mut manifest_version: Option<String> = None
+    let mut in_package = false
+    for line in manifest.lines() {
+        let trimmed = line.trim()
+        if trimmed.starts_with('[') {
+            in_package = trimmed.starts_with("[package]")
+            continue
+        }
+        if !in_package {
+            continue
+        }
+        if let Some(rest) = trimmed.strip_prefix("version") {
+            let rest = rest.trim_start()
+            if let Some(eq) = rest.strip_prefix('=') {
+                let quoted = eq.trim()
+                let quote = if quoted.starts_with('"') {
+                    '"'
+                } else if quoted.starts_with('\'') {
+                    '\''
+                } else {
+                    '"'
+                }
+                if let Some(inner) = quoted.strip_prefix(quote) {
+                    if let Some(end) = inner.find(quote) {
+                        manifest_version = Some(inner[..end].to_string())
+                    }
+                }
+                break
+            }
+        }
+    }
+    let parsed = manifest_version.unwrap()
+    assert(parsed == VERSION, &format("shiba.toml version {parsed} drifted from VERSION {VERSION}"))
+}

@@ -1,0 +1,347 @@
+/* The trends view lives inside the digest overlay, so it owns no chrome — only
+   the scroll body and the charts in it. Bar *heights* and *widths* are inline
+   because they are computed per render from the data; everything else that is
+   knowable at author time is here. */
+
+.scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px;
+}
+
+.totals {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 24px;
+  padding: 12px 16px;
+  margin-bottom: 16px;
+  border: 1px solid var(--chrome-border);
+  border-radius: 8px;
+  background: var(--chrome-bg-deep);
+}
+
+.stat {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.statValue {
+  color: var(--ui-text-primary);
+  font-size: var(--fs-15);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.statLabel {
+  color: var(--ui-text-dim);
+  font-size: var(--fs-9);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+/* The qualification that makes the number true, rendered rather than hidden in
+   a tooltip: a median over three of forty sessions has to say so where the
+   median is read. */
+.statCaveat {
+  color: var(--ui-text-dim);
+  font-size: var(--fs-9);
+  max-width: 22rem;
+}
+
+.card {
+  border: 1px solid var(--chrome-border);
+  border-radius: 8px;
+  background: var(--chrome-bg-deep);
+  overflow: hidden;
+  margin-bottom: 12px;
+}
+
+.cardHeader {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  background: var(--chrome-bg-bar);
+  border-bottom: 1px solid var(--chrome-border);
+}
+
+.cardTitle {
+  color: var(--ui-text-primary);
+  font-size: var(--fs-13);
+  font-weight: 600;
+}
+
+.cardCaption {
+  color: var(--ui-text-dim);
+  font-size: var(--fs-10);
+}
+
+.cardBody {
+  padding: 12px;
+}
+
+.note {
+  color: var(--ui-text-dim);
+  font-size: var(--fs-9);
+  margin-top: 8px;
+  line-height: 1.6;
+}
+
+.repriceControl {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--chrome-border);
+  flex-wrap: wrap;
+}
+
+.repriceLabel {
+  color: var(--ui-text-dim);
+  font-size: var(--fs-10);
+}
+
+.repriceResult {
+  color: var(--ui-text-primary);
+  font-size: var(--fs-10);
+  font-variant-numeric: tabular-nums;
+}
+
+/* --- Marks -------------------------------------------------------------- */
+
+/* One bar spec for both the day chart and the small multiples: the two are the
+   same mark at two sizes, and a second rule is how they drift apart. The 2px
+   gap between neighbours is the surface showing through, not a border. */
+.bar {
+  flex: 1;
+  min-width: 1px;
+  border-radius: 2px 2px 0 0;
+  background: var(--ui-accent-primary);
+}
+
+/* A bucket with nothing in it still draws a 1px rule, so the axis reads as a
+   timeline rather than as missing data. */
+.bar[data-empty='true'] {
+  background: var(--chrome-border);
+}
+
+/* --- Sessions per day --------------------------------------------------- */
+
+.dayBars {
+  display: flex;
+  align-items: flex-end;
+  gap: 2px;
+}
+
+/* Ticks are positioned along the axis rather than laid out in per-day slots.
+   A slot per day is one pixel wide at 90 days, so a label either overflows its
+   neighbours or is clipped; the last one lost half its date off the right edge
+   of the card. Absolute placement lets each label be nudged by its own
+   transform instead — the ends pull inward, the interior centres. */
+.dayAxis {
+  position: relative;
+  height: 1.2em;
+  margin-top: 4px;
+}
+
+.tick {
+  position: absolute;
+  top: 0;
+  color: var(--ui-text-dim);
+  font-size: var(--fs-9);
+  white-space: nowrap;
+}
+
+/* The first tick starts at the axis origin and the last ends at its far edge,
+   so neither overhangs the card. */
+.tick[data-anchor='start'] {
+  transform: translateX(0);
+}
+
+.tick[data-anchor='middle'] {
+  transform: translateX(-50%);
+}
+
+.tick[data-anchor='end'] {
+  transform: translateX(-100%);
+}
+
+/* --- Small multiples ---------------------------------------------------- */
+
+.rows {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+/* The bar column is `max-content`, not `1fr`. Stretched, six weeks of bars sat
+   at the left of a 700px cell with its baseline rule running off across empty
+   space — the rules read as table borders and the totals ended up half a screen
+   from the data they belong to. `max-content` is uniform across rows because
+   every row has the same number of fixed-width bars, so the totals still line
+   up in a column. */
+.projectRow {
+  display: grid;
+  grid-template-columns: minmax(6rem, 12rem) max-content minmax(4rem, auto) 1fr;
+  align-items: end;
+  gap: 10px;
+}
+
+.projectName {
+  color: var(--ui-text-secondary);
+  font-size: var(--fs-10);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.projectTotal {
+  color: var(--ui-text-muted);
+  font-size: var(--fs-10);
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* Left-aligned and capped, not stretched. A `flex: 1` bar across six weeks of
+   a wide row draws a 180px block, which reads as a progress bar for the project
+   rather than as one week of it — and at 22px tall the height differences that
+   carry the actual data were invisible next to that width. */
+.weekBars {
+  display: flex;
+  align-items: flex-end;
+  justify-content: flex-start;
+  gap: 3px;
+  border-bottom: 1px solid var(--chrome-border);
+}
+
+/* Fixed rather than flexible: a `max-content` grid column measures its
+   children, and a flexible bar contributes its 1px minimum, which collapses the
+   column to nothing. */
+.weekBars > .bar {
+  flex: 0 0 14px;
+}
+
+/* --- Tokens by model ---------------------------------------------------- */
+
+.modelEntry {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.cacheLine {
+  font-size: var(--fs-10);
+  color: var(--ui-text-dim);
+  /* Aligned under the bar, not the name column, since it qualifies the cost
+     figure at the row's right rather than the model identity at its left. */
+  padding-left: min(14rem, 40%);
+}
+
+.cacheLine[data-negative] {
+  color: var(--ui-status-warning, var(--ui-text-dim));
+}
+
+.modelRow {
+  display: grid;
+  grid-template-columns: minmax(8rem, 14rem) 1fr minmax(3.5rem, auto) minmax(4rem, auto);
+  align-items: center;
+  gap: 10px;
+}
+
+.modelName {
+  color: var(--ui-text-secondary);
+  font-size: var(--fs-10);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.modelTrack {
+  height: 8px;
+  background: var(--chrome-bg-bar);
+  border-radius: 2px;
+  overflow: hidden;
+}
+
+.modelBar {
+  height: 100%;
+  border-radius: 2px;
+  background: var(--ui-accent-primary);
+}
+
+.modelValue,
+.modelCost {
+  font-size: var(--fs-10);
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.modelValue {
+  color: var(--ui-text-muted);
+}
+
+.modelCost {
+  color: var(--ui-text-dim);
+}
+
+/* --- Where the time went ------------------------------------------------ */
+
+/*
+ * One stacked bar, not a series: this is a composition of a single whole, and
+ * a reader compares the segments to each other rather than to yesterday's.
+ */
+.stateBar {
+  display: flex;
+  height: 14px;
+  gap: 2px;
+  border-radius: 3px;
+  overflow: hidden;
+}
+
+.stateSegment {
+  flex-basis: 0;
+  min-width: 2px;
+  background: var(--ui-accent-primary);
+}
+
+/* The same two colours the status dot uses for the same two states, so a
+   reader who has learned one has learned the other. */
+.stateSegment[data-state='waiting'],
+.stateSwatch[data-state='waiting'] {
+  background: var(--ui-status-waiting);
+}
+
+.stateLegend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-top: 6px;
+  color: var(--ui-text-dim);
+  font-size: var(--fs-8);
+}
+
+.stateKey {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.stateSwatch {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  background: var(--ui-accent-primary);
+  display: inline-block;
+}
+
+/* A day with a crash is tinted rather than given its own chart: a crash count
+   is only readable against the session count on the same bar. */
+.bar[data-crashed] {
+  background: var(--ui-status-error);
+}

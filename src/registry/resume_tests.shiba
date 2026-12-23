@@ -1,0 +1,1236 @@
+//! Tests for `resume.shiba`, plus the `resume` vector family
+//! (`tests/vectors/resume.json`, 21 cases).
+use std::env
+use std::fs
+use std::json::Value
+use std::path::PathBuf
+
+use pkg::base::error::ShibatermError
+use pkg::base::types::{Project, Session, SessionStatus, Tool}
+use pkg::monitor::title_watcher::encode_claude_project_dir as canonical_encode_claude_project_dir
+use pkg::registry::resume::{LocalProbes, ResumeDb, ResumeProbes, encode_claude_project_dir, exe_on_path, resume_command_for, resume_id_of, session_launch_command, session_resume_command, shell_quote, tool_spec, tool_supports_fork, user_set_title_of, validate_resume_id}
+
+fn make_session(tool: &str, external_id: Option<&str>) -> Session {
+    make_session_cwd(tool, external_id, "/tmp")
+}
+
+fn make_session_cwd(tool: &str, external_id: Option<&str>, cwd: &str) -> Session {
+    Session {
+        id: 1,
+        project_id: 1,
+        tool: Tool::from(tool),
+        pane_id: None,
+        pid: None,
+        cwd: cwd.to_string(),
+        bg_color: None,
+        started_at: std::time::DateTime::from_unix(1_700_000_000, 0),
+        ended_at: None,
+        status: SessionStatus::Active,
+        external_id: match external_id {
+            Some(s) => Some(s.to_string())
+            None => None
+        },
+        title: None,
+        exit_code: None,
+        tab_position: None,
+        auto_accept: false,
+        input_tokens: 0,
+        output_tokens: 0,
+        cached_tokens: 0,
+        cache_write_tokens: 0,
+        subagent_tokens: 0,
+        model: None,
+        git_branch: None,
+        git_head_start: None,
+        parent_session_id: None,
+        remote_host: None,
+        fan_out_group: None,
+        tags: None,
+        transcript_missing: false,
+        pending_approval: None,
+    }
+}
+
+fn quoted(session: &Session, auto_accept: bool) -> String {
+    let cmd = session_resume_command(session, auto_accept, None, &LocalProbes {}).unwrap()
+    let mut parts: Vec<String> = Vec::new()
+    for a in &cmd {
+        parts.push(shell_quote(a))
+    }
+    parts.join(" ")
+}
+
+fn last_seg(id: &str) -> String {
+    match id.rsplit("::").next() {
+        Some(s) => s.to_string()
+        None => id.to_string()
+    }
+}
+
+struct FakeDb {
+    sessions: std::collections::Map<i64, Session>
+    projects: std::collections::Map<i64, Project>
+    user_titles: std::collections::Set<i64>
+}
+
+impl FakeDb {
+    fn new() -> FakeDb {
+        FakeDb {
+            sessions: std::collections::Map::new(),
+            projects: std::collections::Map::new(),
+            user_titles: std::collections::Set::new(),
+        }
+    }
+}
+
+impl ResumeDb for FakeDb {
+    fn get_session(&self, id: i64) -> Result<Session, ShibatermError> {
+        match self.sessions.get(&id) {
+            Some(s) => Ok(s.clone())
+            None => Err(ShibatermError::Database { message: "Query returned no rows".to_string() })
+        }
+    }
+    fn get_project(&self, id: i64) -> Result<Option<Project>, ShibatermError> {
+        Ok(self.projects.get(&id).cloned())
+    }
+    fn title_is_user_set(&self, id: i64) -> Result<bool, ShibatermError> {
+        Ok(self.user_titles.contains(&id))
+    }
+}
+
+fn make_project(id: i64, path: &str, auto_accept: bool) -> Project {
+    Project {
+        id,
+        name: "proj".to_string(),
+        path: path.to_string(),
+        bg_color: None,
+        terminal_theme: None,
+        discovered: false,
+        auto_accept,
+        transcripts_enabled: None,
+        notifications_mode: None,
+        created_at: None,
+        updated_at: None,
+        workspace: None,
+        archived: false,
+    }
+}
+
+fn fake_db_with_session(session: Session, user_title: bool) -> FakeDb {
+    let mut db = FakeDb::new()
+    let _ = db.projects.insert(1, make_project(1, "/code/shiba", false))
+    if user_title {
+        let _ = db.user_titles.insert(session.id)
+    }
+    let _ = db.sessions.insert(session.id, session)
+    db
+}
+
+#[test]
+fn a_resume_command_is_pasteable_and_unquoted_when_it_can_be() {
+    let s = make_session("claude", Some("abc123"))
+    assert_eq(quoted(&s, false), "claude --resume abc123")
+}
+
+#[test]
+fn shell_quote_spells_out_control_bytes() {
+    assert_eq(shell_quote("a\u{1b}]52'b\\"), "$'a\\x1b]52\\x27b\\x5c'")
+}
+
+#[test]
+fn a_shell_without_ansi_c_quotes_runs_nothing_from_a_name() {
+    let line = format("printf %s {}", shell_quote("\u{1b}'; echo INJECTED; '\\"))
+    for shell in ["/bin/dash", "/bin/bash", "/bin/zsh"] {
+        if !std::path::Path::new(shell).exists() {
+            continue
+        }
+        let out = std::process::Command::new(shell).arg("-c").arg(&line).output().unwrap()
+        let text = String::from_utf8_lossy(&out.stdout)
+        assert(out.status.success(), &format("{shell} could not parse {line:?}"))
+        assert(
+            text.contains("; echo INJECTED; "),
+            &format("{shell} ran part of the name: {text:?}"),
+        )
+    }
+}
+
+#[test]
+fn the_auto_accept_flag_appears_only_when_it_is_actually_on() {
+    let s = make_session("claude", Some("abc123"))
+    assert(!quoted(&s, false).contains("--dangerously-skip-permissions"), "off")
+    assert(quoted(&s, true).ends_with("--dangerously-skip-permissions"), "on")
+}
+
+#[test]
+fn a_path_style_resume_id_is_quoted_when_it_contains_a_space() {
+    let s = make_session("pi", Some("/Users/me/My Sessions/abc.json"))
+    assert_eq(quoted(&s, false), "pi --session '/Users/me/My Sessions/abc.json'")
+}
+
+#[test]
+fn shell_quote_escapes_an_embedded_single_quote() {
+    assert_eq(shell_quote("it's"), "'it'\\''s'")
+}
+
+#[test]
+fn shell_quote_quotes_everything_a_shell_would_otherwise_act_on() {
+    let hostile = vec![
+        "a b".to_string(),
+        "a;b".to_string(),
+        "a$b".to_string(),
+        "a`b`".to_string(),
+        "a|b".to_string(),
+        "a>b".to_string(),
+        "a*b".to_string(),
+        "".to_string(),
+        "a\nb".to_string(),
+    ]
+    for h in hostile {
+        let out = shell_quote(&h)
+        assert(out.starts_with('\''), "quoted")
+        assert(out.ends_with('\''), "quoted end")
+    }
+}
+
+#[test]
+fn shell_quote_leaves_ordinary_argv_tokens_alone() {
+    let safe = vec![
+        "claude".to_string(),
+        "--resume".to_string(),
+        "abc-123_x.y".to_string(),
+        "/usr/bin/pi".to_string(),
+        "--resume=uuid".to_string(),
+    ]
+    for s in safe {
+        assert_eq(shell_quote(&s), s)
+    }
+}
+
+#[test]
+fn resume_command_for_a_local_session_cds_into_its_working_directory() {
+    let mut session = make_session_cwd(
+        "claude-code",
+        Some("claude-code::proj::abc-123"),
+        "/code/shiba",
+    )
+    session.id = 7
+    let db = fake_db_with_session(session, false)
+    let cmd = resume_command_for(&db, 7, None).unwrap()
+    assert(cmd.starts_with("cd /code/shiba && "), "must cd first")
+    assert(cmd.contains("claude --resume abc-123"), "contains resume")
+}
+
+#[test]
+fn resume_command_for_a_remote_session_does_not_add_another_cd() {
+    let mut session = make_session_cwd(
+        "claude-code",
+        Some("claude-code::proj::abc-123"),
+        "/code/shiba",
+    )
+    session.id = 8
+    session.remote_host = Some("build-box".to_string())
+    let db = fake_db_with_session(session, false)
+    let cmd = resume_command_for(&db, 8, None).unwrap()
+    assert(cmd.starts_with("ssh -tt build-box --"), "ssh prefix")
+    assert(!cmd.starts_with("cd "), "no double cd")
+}
+
+#[test]
+fn a_user_set_title_is_pushed_as_claudes_name_flag() {
+    let mut session = make_session_cwd(
+        "claude-code",
+        Some("claude-code::proj::abc-123"),
+        "/code/shiba",
+    )
+    session.id = 9
+    session.title = Some("My renamed session".to_string())
+    let db = fake_db_with_session(session, true)
+    let cmd = resume_command_for(&db, 9, None).unwrap()
+    assert(cmd.contains("--name 'My renamed session'"), "name flag")
+}
+
+#[test]
+fn a_watcher_derived_title_is_not_pushed_as_a_name_flag() {
+    let mut session = make_session_cwd(
+        "claude-code",
+        Some("claude-code::proj::abc-123"),
+        "/code/shiba",
+    )
+    session.id = 10
+    session.title = Some("scraped from transcript".to_string())
+    let db = fake_db_with_session(session, false)
+    let cmd = resume_command_for(&db, 10, None).unwrap()
+    assert(!cmd.contains("--name"), "no name flag")
+}
+
+#[test]
+fn a_tool_with_no_name_arg_never_gets_one() {
+    let mut session = make_session_cwd("codex", Some("codex::proj::abc-123"), "/code/shiba")
+    session.id = 11
+    session.title = Some("My renamed session".to_string())
+    let db = fake_db_with_session(session, true)
+    let cmd = resume_command_for(&db, 11, None).unwrap()
+    assert(!cmd.contains("--name"), "no name flag")
+}
+
+#[test]
+fn session_resume_command_appends_the_name_flag_only_when_given_a_title() {
+    let s = make_session("claude-code", Some("claude-code::/tmp/p::abc-123"))
+    let with_title = session_resume_command(
+        &s,
+        false,
+        Some("Fix the bug"),
+        &LocalProbes {},
+    ).unwrap()
+    assert_eq(
+        with_title,
+        vec![
+            "claude".to_string(),
+            "--resume".to_string(),
+            "abc-123".to_string(),
+            "--name".to_string(),
+            "Fix the bug".to_string(),
+        ],
+    )
+    let without_title = session_resume_command(&s, false, None, &LocalProbes {}).unwrap()
+    assert(!without_title.contains(&"--name".to_string()), "no --name")
+    let blank_title = session_resume_command(&s, false, Some("   "), &LocalProbes {}).unwrap()
+    assert(!blank_title.contains(&"--name".to_string()), "blank no --name")
+}
+
+#[test]
+fn a_shell_session_resumes_to_a_bare_shell_with_no_flags() {
+    let _sh = env::scoped_var("SHELL", "/bin/zsh")
+    let s = make_session("shell", None)
+    let out = quoted(&s, true)
+    assert(!out.contains("--"), "bare shell")
+}
+
+#[test]
+fn test_resume_command_claude_no_auto_accept() {
+    let s = make_session("claude-code", Some("claude-code::/tmp/p::abc-123"))
+    let cmd = session_resume_command(&s, false, None, &LocalProbes {}).unwrap()
+    assert_eq(cmd, vec!["claude".to_string(), "--resume".to_string(), "abc-123".to_string()])
+}
+
+#[test]
+fn test_resume_command_claude_auto_accept() {
+    let s = make_session("claude-code", Some("claude-code::/tmp/p::abc-123"))
+    let cmd = session_resume_command(&s, true, None, &LocalProbes {}).unwrap()
+    assert_eq(
+        cmd,
+        vec![
+            "claude".to_string(),
+            "--resume".to_string(),
+            "abc-123".to_string(),
+            "--dangerously-skip-permissions".to_string(),
+        ],
+    )
+}
+
+#[test]
+fn test_resume_command_opencode_auto_accept_no_flag() {
+    let s = make_session("opencode", Some("sess-456"))
+    let cmd = session_resume_command(&s, true, None, &LocalProbes {}).unwrap()
+    assert_eq(cmd, vec!["opencode".to_string(), "--session".to_string(), "sess-456".to_string()])
+}
+
+#[test]
+fn test_resume_command_shell_launches_dollar_shell() {
+    let _sh = env::scoped_var("SHELL", "/bin/zsh")
+    let s = make_session("shell", None)
+    let cmd = session_resume_command(&s, false, None, &LocalProbes {}).unwrap()
+    assert_eq(cmd, vec!["/bin/zsh".to_string()])
+}
+
+#[test]
+fn test_resume_command_shell_ignores_auto_accept() {
+    let _sh = env::scoped_var("SHELL", "/bin/zsh")
+    let s = make_session("shell", None)
+    let cmd = session_resume_command(&s, true, None, &LocalProbes {}).unwrap()
+    assert_eq(cmd.len(), 1)
+    assert(!cmd[0].starts_with("--"), "exe first")
+}
+
+#[test]
+fn test_resume_command_pi_no_external_id() {
+    let s = make_session("pi", None)
+    let cmd = session_resume_command(&s, false, None, &LocalProbes {}).unwrap()
+    assert_eq(cmd, vec!["pi".to_string()])
+}
+
+#[test]
+fn test_resume_command_pi_with_external_id() {
+    let s = make_session("pi", Some("pi::/some/session/path.jsonl"))
+    let cmd = session_resume_command(&s, true, None, &LocalProbes {}).unwrap()
+    assert_eq(
+        cmd,
+        vec!["pi".to_string(), "--session".to_string(), "/some/session/path.jsonl".to_string()],
+    )
+}
+
+#[test]
+fn test_resume_command_shibacode_no_external_id() {
+    let s = make_session("shibacode", None)
+    let cmd = session_resume_command(&s, false, None, &LocalProbes {}).unwrap()
+    assert_eq(cmd, vec!["shibacode".to_string()])
+}
+
+#[test]
+fn test_resume_command_shibacode_with_external_id() {
+    let s = make_session("shibacode", Some("shibacode::/some/session/path.json"))
+    let cmd = session_resume_command(&s, true, None, &LocalProbes {}).unwrap()
+    assert_eq(
+        cmd,
+        vec!["shibacode".to_string(), "--resume".to_string(), "/some/session/path.json".to_string()],
+    )
+}
+
+#[test]
+fn test_resume_command_claude_no_external_id() {
+    let s = make_session("claude-code", None)
+    let cmd = session_resume_command(&s, false, None, &LocalProbes {}).unwrap()
+    assert_eq(cmd, vec!["claude".to_string()])
+}
+
+#[test]
+fn test_resume_command_opencode_no_external_id() {
+    let s = make_session("opencode", None)
+    let cmd = session_resume_command(&s, false, None, &LocalProbes {}).unwrap()
+    assert_eq(cmd, vec!["opencode".to_string()])
+}
+
+#[test]
+fn test_resume_command_copilot_no_external_id() {
+    let s = make_session("GitHub Copilot", None)
+    let cmd = session_resume_command(&s, false, None, &LocalProbes {}).unwrap()
+    assert_eq(cmd, vec!["copilot".to_string()])
+}
+
+#[test]
+fn test_resume_command_codex_no_external_id() {
+    let s = make_session("OpenAI Codex", None)
+    let cmd = session_resume_command(&s, false, None, &LocalProbes {}).unwrap()
+    assert_eq(cmd, vec!["codex".to_string()])
+}
+
+#[test]
+fn test_resume_command_opencode_no_auto_accept() {
+    let s = make_session("opencode", Some("sess-789"))
+    let cmd = session_resume_command(&s, false, None, &LocalProbes {}).unwrap()
+    assert_eq(cmd, vec!["opencode".to_string(), "--session".to_string(), "sess-789".to_string()])
+}
+
+#[test]
+fn test_resume_command_copilot_auto_accept() {
+    let s = make_session("GitHub Copilot", Some("copilot::a1b2c3d4-e5f6-7890-abcd-ef1234567890"))
+    let cmd = session_resume_command(&s, true, None, &LocalProbes {}).unwrap()
+    assert_eq(
+        cmd,
+        vec![
+            "copilot".to_string(),
+            "--resume=a1b2c3d4-e5f6-7890-abcd-ef1234567890".to_string(),
+            "--allow-all-tools".to_string(),
+        ],
+    )
+}
+
+#[test]
+fn test_resume_command_codex_auto_accept() {
+    let s = make_session("OpenAI Codex", Some("codex::019d69bd-7fd5-79f2-bdbc-c2ea9fb291ba"))
+    let cmd = session_resume_command(&s, true, None, &LocalProbes {}).unwrap()
+    assert_eq(
+        cmd,
+        vec![
+            "codex".to_string(),
+            "resume".to_string(),
+            "019d69bd-7fd5-79f2-bdbc-c2ea9fb291ba".to_string(),
+            "--dangerously-bypass-approvals-and-sandbox".to_string(),
+        ],
+    )
+}
+
+#[test]
+fn test_resume_command_copilot_no_auto_accept() {
+    let s = make_session("GitHub Copilot", Some("copilot::a1b2c3d4-e5f6-7890-abcd-ef1234567890"))
+    let cmd = session_resume_command(&s, false, None, &LocalProbes {}).unwrap()
+    assert_eq(
+        cmd,
+        vec!["copilot".to_string(), "--resume=a1b2c3d4-e5f6-7890-abcd-ef1234567890".to_string()],
+    )
+}
+
+#[test]
+fn test_resume_command_codex_no_auto_accept() {
+    let s = make_session("OpenAI Codex", Some("codex::019d69bd-7fd5-79f2-bdbc-c2ea9fb291ba"))
+    let cmd = session_resume_command(&s, false, None, &LocalProbes {}).unwrap()
+    assert_eq(
+        cmd,
+        vec![
+            "codex".to_string(),
+            "resume".to_string(),
+            "019d69bd-7fd5-79f2-bdbc-c2ea9fb291ba".to_string(),
+        ],
+    )
+}
+
+#[test]
+fn test_session_resume_command_claude_with_external_id() {
+    let s = make_session("claude", Some("session-uuid::tab-id"))
+    let cmd = session_resume_command(&s, false, None, &LocalProbes {}).unwrap()
+    assert_eq(cmd, vec!["claude".to_string(), "--resume".to_string(), "tab-id".to_string()])
+}
+
+#[test]
+fn test_session_resume_command_claude_external_id_without_separator() {
+    let s = make_session("claude", Some("bare-uuid"))
+    let cmd = session_resume_command(&s, false, None, &LocalProbes {}).unwrap()
+    assert_eq(cmd, vec!["claude".to_string(), "--resume".to_string(), "bare-uuid".to_string()])
+}
+
+#[test]
+fn test_session_resume_command_unknown_tool_returns_err() {
+    let s = make_session("claud", None)
+    let cmd = session_resume_command(&s, false, None, &LocalProbes {})
+    match cmd {
+        Err(ShibatermError::ToolNotFound { tool }) => {
+            assert(tool.contains("claud"), "tool mentions claud")
+        }
+        _ => panic("expected ToolNotFound")
+    }
+}
+
+#[test]
+fn test_session_resume_command_shell_returns_ok() {
+    let _sh = env::scoped_var("SHELL", "/bin/zsh")
+    let s = make_session("shell", None)
+    let cmd = session_resume_command(&s, false, None, &LocalProbes {}).unwrap()
+    assert_eq(cmd, vec!["/bin/zsh".to_string()])
+}
+
+#[test]
+fn test_session_resume_command_auto_accept_claude() {
+    let s = make_session("claude", Some("uuid::tab"))
+    let cmd = session_resume_command(&s, true, None, &LocalProbes {}).unwrap()
+    assert_eq(
+        cmd,
+        vec![
+            "claude".to_string(),
+            "--resume".to_string(),
+            "tab".to_string(),
+            "--dangerously-skip-permissions".to_string(),
+        ],
+    )
+}
+
+#[test]
+fn test_resume_command_uppercase_shell_is_special_cased() {
+    let _sh = env::scoped_var("SHELL", "/bin/zsh")
+    let s = make_session("Shell", None)
+    let cmd = session_resume_command(&s, false, None, &LocalProbes {}).unwrap()
+    assert_eq(cmd, vec!["/bin/zsh".to_string()])
+}
+
+#[test]
+fn test_exe_on_path_finds_sh() {
+    assert(exe_on_path("sh"), "sh on PATH")
+}
+
+#[test]
+fn test_exe_on_path_rejects_a_name_nobody_installs() {
+    assert(!exe_on_path("thisbinarydoesnotexistanywhere_zzzqqq"), "bogus")
+}
+
+#[test]
+fn an_undeclared_tool_cannot_be_resumed() {
+    let session = make_session("sh", None)
+    assert(
+        session_resume_command(&session, false, None, &LocalProbes {}).is_err(),
+        "undeclared errs",
+    )
+}
+
+#[test]
+fn test_resume_command_pi_does_not_over_match_short_string() {
+    let s = make_session("piano", None)
+    assert(session_resume_command(&s, false, None, &LocalProbes {}).is_err(), "piano errs")
+}
+
+#[test]
+fn test_resume_command_normal_uuid_id_passes() {
+    let _home = env::scoped_var("HOME", "/nonexistent-m35-home")
+    let s = make_session("OpenAI Codex", Some("codex::019d69bd-7fd5-79f2-bdbc-c2ea9fb291ba"))
+    let cmd = session_resume_command(&s, false, None, &LocalProbes {}).unwrap()
+    assert_eq(
+        cmd,
+        vec![
+            "codex".to_string(),
+            "resume".to_string(),
+            "019d69bd-7fd5-79f2-bdbc-c2ea9fb291ba".to_string(),
+        ],
+    )
+}
+
+#[test]
+fn test_resume_command_flag_like_id_is_rejected() {
+    let s = make_session("claude-code", Some("claude-code::/tmp/p::--dangerously-skip-permissions"))
+    let err = session_resume_command(&s, false, None, &LocalProbes {}).unwrap_err()
+    match err {
+        ShibatermError::InvalidResumeId { id, reason: _ } => {
+            assert_eq(id, "--dangerously-skip-permissions")
+        }
+        _ => panic("expected InvalidResumeId")
+    }
+}
+
+#[test]
+fn test_resume_command_leading_dash_id_is_rejected_even_without_prefix() {
+    let s = make_session("OpenAI Codex", Some("codex::-rf"))
+    match session_resume_command(&s, false, None, &LocalProbes {}) {
+        Err(ShibatermError::InvalidResumeId { id: _, reason: _ }) => {}
+        _ => panic("expected InvalidResumeId")
+    }
+}
+
+#[test]
+fn test_resume_command_metachar_id_is_rejected() {
+    let s = make_session("opencode", Some("sess$(rm -rf)"))
+    match session_resume_command(&s, false, None, &LocalProbes {}) {
+        Err(ShibatermError::InvalidResumeId { id: _, reason: _ }) => {}
+        _ => panic("expected InvalidResumeId")
+    }
+}
+
+#[test]
+fn a_pi_uuid_id_resumes_via_the_transcript_path_not_the_bare_uuid() {
+    let tmp = std::fs::TempDir::new().unwrap()
+    let home_text = tmp.path().to_string_lossy()
+    let _home = env::scoped_var("HOME", home_text.as_str())
+    let uuid = "080e3aa1-d9e9-4d7c-aa09-827b854e1f6d"
+    let proj = tmp.path().join(".pi").join("agent").join("sessions").join(
+        "--Users-me-projects-foo--",
+    )
+    fs::create_dir_all(&proj).unwrap()
+    let transcript = proj.join(
+        "2026-04-10T18-52-47-964Z_080e3aa1-d9e9-4d7c-aa09-827b854e1f6d.jsonl",
+    )
+    fs::write(&transcript, "").unwrap()
+    let ext = format("pi::{uuid}")
+    let s = make_session("pi", Some(ext.as_str()))
+    let cmd = session_resume_command(&s, false, None, &LocalProbes {}).unwrap()
+    let expected = transcript.to_string_lossy()
+    assert_eq(cmd, vec!["pi".to_string(), "--session".to_string(), expected.clone()])
+    assert(!cmd.contains(&uuid.to_string()), "bare uuid absent")
+}
+
+#[test]
+fn a_shibacode_uuid_id_resumes_via_the_transcript_path_not_the_bare_uuid() {
+    let tmp = std::fs::TempDir::new().unwrap()
+    let home_text = tmp.path().to_string_lossy()
+    let _home = env::scoped_var("HOME", home_text.as_str())
+    let uuid = "44444444-4444-4444-4444-444444444444"
+    let root = tmp.path().join("Library").join("Application Support").join(
+        "dev.shibacode.shibacode",
+    ).join("sessions")
+    fs::create_dir_all(&root).unwrap()
+    let transcript = root.join("session-abc-1777300000-orig.json")
+    let payload = format(
+        "{{\"version\":1,\"id\":\"{uuid}\",\"cwd\":\"/projects/abc\",\"model\":\"local\",\"created_unix\":1777300000,\"updated_unix\":1777300000,\"messages\":[]}}",
+    )
+    fs::write(&transcript, payload.as_bytes()).unwrap()
+    let ext = format("shibacode::{uuid}")
+    let s = make_session("shibacode", Some(ext.as_str()))
+    let cmd = session_resume_command(&s, false, None, &LocalProbes {}).unwrap()
+    let expected = transcript.to_string_lossy()
+    assert_eq(cmd, vec!["shibacode".to_string(), "--resume".to_string(), expected.clone()])
+    assert(!cmd.contains(&uuid.to_string()), "bare uuid absent")
+}
+
+#[test]
+fn test_resume_command_path_id_still_allowed() {
+    let s = make_session("pi", Some("pi::/Users/me/.pi/sessions/abc-123.jsonl"))
+    let cmd = session_resume_command(&s, false, None, &LocalProbes {}).unwrap()
+    assert_eq(
+        cmd,
+        vec![
+            "pi".to_string(),
+            "--session".to_string(),
+            "/Users/me/.pi/sessions/abc-123.jsonl".to_string(),
+        ],
+    )
+}
+
+#[test]
+fn launching_an_unbound_claude_session_names_the_conversation_up_front() {
+    let s = make_session("Claude Code", None)
+    let launch = session_launch_command(&s, false, None, None, &LocalProbes {}).unwrap()
+    assert_eq(launch.cmd.len(), 3)
+    assert_eq(launch.cmd[0], "claude")
+    assert_eq(launch.cmd[1], "--session-id")
+    let minted = launch.minted_external_id.unwrap()
+    assert_eq(last_seg(&minted), launch.cmd[2])
+    assert_eq(
+        minted,
+        format("claude-code::{}::{}", encode_claude_project_dir(&s.cwd), launch.cmd[2]),
+    )
+    assert(is_uuid_shape(&launch.cmd[2]), "uuid shape")
+}
+
+fn is_uuid_shape(s: &str) -> bool {
+    let chars: Vec<char> = s.chars().collect()
+    if chars.len() != 36 {
+        return false
+    }
+    if chars[14] != '4' {
+        return false
+    }
+    let v = chars[19]
+    if v != '8' && v != '9' && v != 'a' && v != 'b' {
+        return false
+    }
+    for c in chars {
+        if !(c.is_ascii_hexdigit() || c == '-') {
+            return false
+        }
+    }
+    true
+}
+
+#[test]
+fn a_minted_id_carries_the_auto_accept_flag_too() {
+    let s = make_session("Claude Code", None)
+    let launch = session_launch_command(&s, true, None, None, &LocalProbes {}).unwrap()
+    assert_eq(launch.cmd[0], "claude")
+    assert_eq(launch.cmd[1], "--session-id")
+    assert_eq(launch.cmd[3], "--dangerously-skip-permissions")
+}
+
+#[test]
+fn a_tool_that_cannot_be_told_its_session_id_launches_bare() {
+    let tools = vec![
+        "OpenAI Codex".to_string(),
+        "opencode".to_string(),
+        "GitHub Copilot".to_string(),
+        "pi".to_string(),
+    ]
+    for tool in tools {
+        let s = make_session(&tool, None)
+        let launch = session_launch_command(&s, false, None, None, &LocalProbes {}).unwrap()
+        assert_eq(launch.cmd.len(), 1)
+        assert(launch.minted_external_id.is_none(), "no minted")
+    }
+}
+
+#[test]
+fn a_bound_session_whose_transcript_is_gone_is_not_resumed_into_an_error() {
+    // End-to-end through the real probes + launch command: a bound id whose
+    // transcript file is missing launches fresh (lost_conversation) rather than
+    // erroring; once the file exists the same session resumes the stored id.
+    let home = std::fs::TempDir::new().unwrap()
+    let ht = home.path().to_string_lossy()
+    let _h = env::scoped_var("HOME", ht.as_str())
+    let s = make_session_cwd("claude-code", Some("claude-code::-tmp::abc-123"), "/tmp")
+    let probes = LocalProbes {}
+    assert_eq(probes.conversation_exists(&s, "abc-123"), None)
+    let proj = home.path().join(".claude").join("projects").join("-tmp")
+    fs::create_dir_all(&proj).unwrap()
+    assert_eq(probes.conversation_exists(&s, "abc-123"), Some(false))
+    let gone = session_launch_command(&s, false, None, None, &probes).unwrap()
+    assert(gone.lost_conversation, "lost conversation reported")
+    assert_eq(gone.cmd[0], "claude")
+    assert(gone.cmd.contains(&"--session-id".to_string()), "fresh launch mints")
+    assert(!gone.cmd.contains(&"abc-123".to_string()), "gone id not resumed")
+    fs::write(proj.join("abc-123.jsonl"), "{}\n").unwrap()
+    assert_eq(probes.conversation_exists(&s, "abc-123"), Some(true))
+    let back = session_launch_command(&s, false, None, None, &probes).unwrap()
+    assert(!back.lost_conversation, "conversation found again")
+    assert_eq(back.cmd, vec!["claude".to_string(), "--resume".to_string(), "abc-123".to_string()])
+}
+
+#[test]
+fn an_unreadable_project_directory_is_not_evidence_the_transcript_is_gone() {
+    let probes = LocalProbes {}
+    let s = make_session_cwd(
+        "claude-code",
+        Some("claude-code::x::abc-123"),
+        "/nonexistent-m35-project",
+    )
+    let home_guard_home = std::fs::TempDir::new().unwrap()
+    let ht = home_guard_home.path().to_string_lossy()
+    let _h = env::scoped_var("HOME", ht.as_str())
+    assert_eq(probes.conversation_exists(&s, "abc-123"), None)
+    let _proj_none: Option<String> = probes.claude_project_dir("/nonexistent-m35-project")
+    assert_eq(_proj_none, None)
+}
+
+#[test]
+fn a_lost_conversation_launches_fresh_and_is_reported() {
+    let dir = std::fs::TempDir::new().unwrap()
+    let gone = dir.path().join("gone.jsonl")
+    let gone_text = gone.to_string_lossy()
+    let ext = format("pi::{gone_text}")
+    let session = make_session("pi", Some(ext.as_str()))
+    let launch = session_launch_command(&session, false, None, None, &LocalProbes {}).unwrap()
+    assert_eq(launch.cmd, vec!["pi".to_string()])
+    assert(launch.lost_conversation, "lost")
+    fs::write(&gone, "{}\n").unwrap()
+    let launch2 = session_launch_command(&session, false, None, None, &LocalProbes {}).unwrap()
+    let expected = gone.to_string_lossy()
+    assert_eq(launch2.cmd, vec!["pi".to_string(), "--session".to_string(), expected.clone()])
+    assert(!launch2.lost_conversation, "not lost")
+}
+
+#[test]
+fn codex_rollout_filenames_answer_whether_a_session_survives() {
+    let home = std::fs::TempDir::new().unwrap()
+    let ht = home.path().to_string_lossy()
+    let _h = env::scoped_var("HOME", ht.as_str())
+    let root = home.path().join(".codex").join("sessions")
+    let probes = LocalProbes {}
+    let s = make_session("codex", None)
+    assert_eq(probes.conversation_exists(&s, "gone-uuid"), None)
+    let day = root.join("2026").join("04").join("07")
+    fs::create_dir_all(&day).unwrap()
+    assert_eq(probes.conversation_exists(&s, "gone-uuid"), Some(false))
+    fs::write(day.join("rollout-2026-04-07T22-58-39-kept-uuid.jsonl"), "{}\n").unwrap()
+    assert_eq(probes.conversation_exists(&s, "kept-uuid"), Some(true))
+}
+
+#[test]
+fn copilot_session_state_directory_is_the_probe() {
+    let home = std::fs::TempDir::new().unwrap()
+    let ht = home.path().to_string_lossy()
+    let _h = env::scoped_var("HOME", ht.as_str())
+    let root = home.path().join(".copilot").join("session-state")
+    let probes = LocalProbes {}
+    let s = make_session("copilot", None)
+    assert_eq(probes.conversation_exists(&s, "abc"), None)
+    fs::create_dir_all(&root).unwrap()
+    assert_eq(probes.conversation_exists(&s, "abc"), Some(false))
+    fs::create_dir(root.join("abc")).unwrap()
+    assert_eq(probes.conversation_exists(&s, "abc"), Some(true))
+}
+
+#[test]
+fn a_path_shaped_resume_id_is_probed_as_a_file() {
+    let dir = std::fs::TempDir::new().unwrap()
+    let present = dir.path().join("abc-123.jsonl")
+    fs::write(&present, "{}\n").unwrap()
+    let probes = LocalProbes {}
+    let mut s = make_session("pi", None)
+    let present_text = present.to_string_lossy()
+    assert_eq(probes.conversation_exists(&s, &present_text), Some(true))
+    let absent = dir.path().join("gone.jsonl")
+    let absent_text = absent.to_string_lossy()
+    assert_eq(probes.conversation_exists(&s, &absent_text), Some(false))
+    assert_eq(probes.conversation_exists(&s, "/nonexistent-dir-for-tests/gone.jsonl"), None)
+    s.remote_host = Some("build-box".to_string())
+    assert_eq(probes.conversation_exists(&s, &absent_text), None)
+}
+
+#[test]
+fn the_copyable_command_never_mints_an_id() {
+    let s = make_session("Claude Code", None)
+    assert_eq(
+        session_resume_command(&s, false, None, &LocalProbes {}).unwrap(),
+        vec!["claude".to_string()],
+    )
+}
+
+#[test]
+fn a_fork_resumes_the_parent_and_names_its_own_transcript() {
+    let session = make_session("claude", None)
+    let launch = session_launch_command(
+        &session,
+        false,
+        Some("parent-uuid"),
+        None,
+        &LocalProbes {},
+    ).unwrap()
+    assert_eq(launch.cmd[0], "claude")
+    assert_eq(launch.cmd[1], "--resume")
+    assert_eq(launch.cmd[2], "parent-uuid")
+    assert_eq(launch.cmd[3], "--fork-session")
+    assert_eq(launch.cmd[4], "--session-id")
+    let minted = launch.cmd[5].clone()
+    assert(is_uuid_shape(&minted), "minted uuid")
+    let expected = format("claude-code::{}::{minted}", encode_claude_project_dir("/tmp"))
+    assert_eq(launch.minted_external_id, Some(expected))
+}
+
+#[test]
+fn a_fork_still_carries_auto_accept() {
+    let session = make_session("claude", None)
+    let launch = session_launch_command(
+        &session,
+        true,
+        Some("parent-uuid"),
+        None,
+        &LocalProbes {},
+    ).unwrap()
+    assert(launch.cmd.contains(&"--dangerously-skip-permissions".to_string()), "auto accept")
+}
+
+#[test]
+fn a_user_set_title_reaches_the_spawn_and_the_copyable_command_alike() {
+    let mut session = make_session("claude-code", Some("claude-code::-tmp::abcd"))
+    session.title = Some("refactor the reaper".to_string())
+    let spawned = session_launch_command(
+        &session,
+        false,
+        None,
+        Some("refactor the reaper"),
+        &LocalProbes {},
+    ).unwrap().cmd
+    let described = session_resume_command(
+        &session,
+        false,
+        Some("refactor the reaper"),
+        &LocalProbes {},
+    ).unwrap()
+    for cmd in vec![spawned, described] {
+        let mut at: Option<usize> = None
+        for (i, a) in cmd.iter().enumerate() {
+            if a == "--name" {
+                at = Some(i)
+            }
+        }
+        let idx = at.unwrap()
+        assert_eq(cmd[idx + 1], "refactor the reaper")
+    }
+}
+
+#[test]
+fn a_watcher_derived_title_is_never_pushed_into_the_tools_picker() {
+    let mut session = make_session("claude-code", Some("claude-code::-tmp::abcd"))
+    session.title = Some("fix the flaky test".to_string())
+    let spawned = session_launch_command(&session, false, None, None, &LocalProbes {}).unwrap().cmd
+    assert(!spawned.contains(&"--name".to_string()), "no name")
+}
+
+#[test]
+fn a_fork_refuses_a_parent_id_that_would_parse_as_a_flag() {
+    let session = make_session("claude", None)
+    let bad = vec![
+        "--dangerously-skip-permissions".to_string(),
+        "-x".to_string(),
+        "id with;semicolon".to_string(),
+        "".to_string(),
+    ]
+    for b in bad {
+        assert(
+            session_launch_command(
+                &session,
+                false,
+                Some(b.as_str()),
+                None,
+                &LocalProbes {},
+            ).is_err(),
+            "reject bad parent",
+        )
+    }
+}
+
+#[test]
+fn a_fork_that_has_spawned_resumes_itself() {
+    let session = make_session("claude", Some("claude-code::-tmp::child-uuid"))
+    let launch = session_launch_command(&session, false, None, None, &LocalProbes {}).unwrap()
+    assert_eq(
+        launch.cmd,
+        vec!["claude".to_string(), "--resume".to_string(), "child-uuid".to_string()],
+    )
+    assert_eq(launch.minted_external_id, None)
+}
+
+#[test]
+fn only_a_tool_that_can_both_branch_and_be_named_supports_forking() {
+    assert(tool_supports_fork(&Tool::ClaudeCode), "claude forks")
+    let others = vec![
+        Tool::Codex,
+        Tool::Copilot,
+        Tool::OpenCode,
+        Tool::Pi,
+        Tool::ShibaCode,
+        Tool::Shell,
+    ]
+    for t in others {
+        assert(!tool_supports_fork(&t), "others do not fork")
+    }
+    assert(tool_spec(&Tool::ClaudeCode).is_some(), "claude spec")
+    assert(tool_spec(&Tool::Shell).is_none(), "shell no spec")
+}
+
+#[test]
+fn the_copyable_resume_command_never_forks() {
+    let session = make_session("claude", Some("claude-code::-tmp::abc"))
+    let cmd = session_resume_command(&session, false, None, &LocalProbes {}).unwrap()
+    assert_eq(cmd, vec!["claude".to_string(), "--resume".to_string(), "abc".to_string()])
+    assert(!cmd.contains(&"--fork-session".to_string()), "never forks")
+}
+
+// --- Seam coverage (validate both raw paths). ---
+#[test]
+fn validate_resume_id_rejects_empty_leading_dash_and_metachars() {
+    assert(validate_resume_id("").is_err(), "empty")
+    assert(validate_resume_id("-flag").is_err(), "dash")
+    assert(validate_resume_id("bad;id").is_err(), "semicolon")
+    assert(validate_resume_id("good-id_1.2/path:~ x").is_ok(), "allowlist")
+}
+
+#[test]
+fn user_set_title_of_reads_only_user_set_titles() {
+    let mut session = make_session("claude-code", Some("claude-code::p::abc"))
+    session.id = 21
+    session.title = Some("Hello".to_string())
+    let db = fake_db_with_session(session.clone(), true)
+    assert_eq(user_set_title_of(&db, 21).unwrap(), Some("Hello".to_string()))
+    let db2 = fake_db_with_session(session, false)
+    assert_eq(user_set_title_of(&db2, 21).unwrap(), None)
+}
+
+#[test]
+fn resume_vectors_match() {
+    let text = fs::read_to_string("tests/vectors/resume.json").unwrap()
+    let root: std::json::Value = std::json::from_str(&text).unwrap()
+    let cases = root.get("cases").unwrap().as_array().unwrap()
+    let enc = encode_claude_project_dir("/oracle/work")
+    assert_eq(enc, "-oracle-work")
+    let home = std::fs::TempDir::new().unwrap()
+    let home_text = home.path().to_string_lossy()
+    let jsonl_path = home.path().join(".claude").join("projects").join(&enc).join(
+        "11111111-2222-3333-4444-555555555555.jsonl",
+    )
+    fs::create_dir_all(jsonl_path.parent().unwrap()).unwrap()
+    fs::write(&jsonl_path, "{}\n").unwrap()
+    let _sh = env::scoped_var("SHELL", "/bin/zsh")
+    let _h = env::scoped_var("HOME", home_text.as_str())
+    let mut n = 0usize
+    let mut failures: Vec<String> = Vec::new()
+    for case in cases {
+        n += 1
+        let name = case.get_str("name").unwrap()
+        check_vector_case(case, name, &mut failures)
+    }
+    assert(n > 0, "resume vectors must be non-empty")
+    let shown = failures.len().min(5)
+    for i in 0usize..shown {
+        println("{}", failures[i])
+    }
+    assert(failures.is_empty(), "resume vector mismatches (see above)")
+}
+
+fn vec_session(case: &std::json::Value) -> Session {
+    let tool = case.get_str("tool").unwrap_or("claude-code")
+    let ext = case.get_str("external_id")
+    let mut s = make_session_cwd(tool, ext, "/oracle/work")
+    s.id = 1
+    s
+}
+
+fn launch_fail(
+    failures: &mut Vec<String>,
+    name: &str,
+    what: &str,
+    got: &str,
+    want: &std::json::Value,
+) {
+    failures.push(format("{name}: {what} got {got} want {}", std::json::to_string(want)))
+}
+
+fn check_vector_case(case: &std::json::Value, name: &str, failures: &mut Vec<String>) {
+    if name == "claude-fork" {
+        let s = make_session_cwd("claude-code", None, "/oracle/work")
+        let launch = session_launch_command(&s, false, Some("parent-uuid-1"), None, &LocalProbes {})
+        if let Some(want) = case.get("launch") {
+            check_launch(failures, name, launch, want)
+        }
+        return
+    }
+    if name == "resume-command-for" {
+        let claude_ext = "claude-code::-oracle-work::11111111-2222-3333-4444-555555555555"
+        let session = make_session_cwd("claude-code", Some(claude_ext), "/oracle/work")
+        let db = fake_db_with_session(session, false)
+        let got = resume_command_for(&db, 1, Some(false))
+        let want = case.get("output").unwrap()
+        match got {
+            Ok(text) => {
+                if std::json::Value::text(&text) != *want {
+                    launch_fail(failures, name, "output", &text, want)
+                }
+            }
+            Err(e) => launch_fail(failures, name, "output error", &format("{e}"), want)
+        }
+        return
+    }
+    if name == "resume-command-for-missing" {
+        let db = FakeDb::new()
+        let got = resume_command_for(&db, 9999, None)
+        let want = case.get("output").unwrap()
+        match got {
+            Ok(text) => launch_fail(failures, name, "output", &text, want)
+            Err(e) => {
+                let got_value = error_value(&format("{e}"))
+                if got_value != *want {
+                    launch_fail(failures, name, "output", &std::json::to_string(&got_value), want)
+                }
+            }
+        }
+        return
+    }
+    if name == "exe-on-path-sh" || name == "exe-on-path-missing" {
+        let exe = if name == "exe-on-path-sh" {
+            "sh"
+        } else {
+            "definitely-not-a-real-exe-xyz"
+        }
+        let got = exe_on_path(exe)
+        let want = case.get("output").unwrap()
+        if Value::boolean(got) != *want {
+            launch_fail(failures, name, "output", &got.to_string(), want)
+        }
+        return
+    }
+    if name.starts_with("id-") {
+        // `id-*` cases carry no tool/external_id in the vector file.
+        let s = match name {
+            "id-claude" => make_session_cwd(
+                "claude-code",
+                Some("claude-code::-oracle-work::11111111-2222-3333-4444-555555555555"),
+                "/oracle/work",
+            )
+            "id-codex" => make_session_cwd("codex", Some("codex::abc-123"), "/oracle/work")
+            "id-plain" => make_session_cwd("shell", Some("plain-id"), "/oracle/work")
+            _ => make_session_cwd("codex", None, "/oracle/work")
+        }
+        let got = resume_id_of(&s)
+        let want = case.get("output").unwrap()
+        let got_value = match got {
+            Some(text) => std::json::Value::text(&text)
+            None => std::json::Value::Null
+        }
+        if got_value != *want {
+            launch_fail(failures, name, "output", &std::json::to_string(&got_value), want)
+        }
+        return
+    }
+    // Launch cases.
+    let s = vec_session(case)
+    let auto = case.get_bool("auto_accept").unwrap_or(false)
+    let title = case.get_str("title_arg")
+    let launch = session_launch_command(&s, auto, None, title, &LocalProbes {})
+    match case.get("launch") {
+        Some(want) => check_launch(failures, name, launch, want)
+        None => failures.push(format("{name}: missing launch"))
+    }
+}
+
+fn error_value(message: &str) -> std::json::Value {
+    let mut o = std::json::Object::new()
+    let _ = o.insert("error".to_string(), std::json::Value::text(message))
+    std::json::Value::object(o)
+}
+
+fn check_launch(
+    failures: &mut Vec<String>,
+    name: &str,
+    launch: Result<pkg::registry::resume::SessionLaunch, ShibatermError>,
+    want: &std::json::Value,
+) {
+    match want.get("error") {
+        Some(err_text) => {
+            match launch {
+                Ok(_) => failures.push(format("{name}: expected error {err_text}"))
+                Err(e) => {
+                    let got = format("{e}")
+                    if err_text.as_str() != Some(got.as_str()) {
+                        failures.push(format("{name}: error got {got} want {err_text}"))
+                    }
+                }
+            }
+        }
+        None => {
+            let l = match launch {
+                Ok(v) => v
+                Err(e) => {
+                    failures.push(format("{name}: unexpected error {e}"))
+                    return
+                }
+            }
+            let minted_raw = match &l.minted_external_id {
+                Some(m) => m.clone()
+                None => String::new()
+            }
+            let uuid_part = last_seg(&minted_raw)
+            let mut cmd_norm: Vec<String> = Vec::new()
+            for c in &l.cmd {
+                let replaced = if uuid_part.is_empty() {
+                    c.clone()
+                } else {
+                    c.replace(uuid_part.as_str(), "<minted>")
+                }
+                cmd_norm.push(replaced)
+            }
+            let want_cmd = want.get("cmd").unwrap().as_array().unwrap()
+            let mut want_cmds: Vec<String> = Vec::new()
+            for v in want_cmd {
+                want_cmds.push(v.as_str().unwrap().to_string())
+            }
+            if cmd_norm != want_cmds {
+                failures.push(format("{name}: cmd got {cmd_norm:?} want {want_cmds:?}"))
+            }
+            let want_minted = want.get("minted").unwrap()
+            let got_minted = if minted_raw.is_empty() {
+                std::json::Value::Null
+            } else if uuid_part.is_empty() {
+                std::json::Value::text(&minted_raw)
+            } else {
+                std::json::Value::text(&minted_raw.replace(uuid_part.as_str(), "<minted>"))
+            }
+            if got_minted != *want_minted {
+                failures.push(
+                    format(
+                        "{name}: minted got {} want {}",
+                        std::json::to_string(&got_minted),
+                        std::json::to_string(want_minted),
+                    ),
+                )
+            }
+            let want_lost = want.get_bool("lost_conversation").unwrap_or(false)
+            if l.lost_conversation != want_lost {
+                failures.push(format("{name}: lost got {} want {want_lost}", l.lost_conversation))
+            }
+        }
+    }
+}
+
+/// The two copies must agree byte for byte, including the >200-char Java-hash
+/// truncation (the pre-fix copies diverged there: per-step i32 wrap vs
+/// end-of-loop fixup).
+#[test]
+fn registry_encoder_matches_canonical_on_long_paths() {
+    let mut long1 = String::from("/tmp/")
+    for _ in 0..50 {
+        long1.push_str("a-long-directory-name-")
+    }
+    let mut long2 = String::from("/Users/me/")
+    for _ in 0..30 {
+        long2.push_str("project-\u{130}dir/")
+    }
+    let mut long3 = String::from("/a/")
+    for _ in 0..80 {
+        long3.push_str("\u{1f600}x")
+    }
+    for cwd in [
+        "/oracle/work",
+        "/Users/me/projects/shibaterm",
+        long1.as_str(),
+        long2.as_str(),
+        long3.as_str(),
+    ] {
+        assert_eq(
+            encode_claude_project_dir(cwd),
+            canonical_encode_claude_project_dir(cwd),
+            "encoders must agree for {cwd}",
+        )
+    }
+}

@@ -1,0 +1,225 @@
+//! Remembered session configurations — the "start it the way I started it
+//! last time" list behind the New Session and Fan Out modals.
+//!
+//! Both modals opened on blank defaults every time, so a repeated workflow
+//! (same repo, same two tools, same branch prefix, near-identical prompt) was
+//! retyped on every use. This records what was actually started and offers it
+//! back.
+//!
+//! Recorded on success, never on open: a configuration that failed to start is
+//! not one to offer again.
+//!
+//! Renamed for the limits gate.
+use pkg::db::schema::Database
+use pkg::db::schema::query_all
+
+/// Which modal a preset belongs to. Stored as a string, and unknown values
+/// are simply never matched — a build that drops a scope leaves its rows
+/// inert rather than mixing them into another modal's list.
+pub const SCOPE_NEW: &str = "new"
+
+pub const SCOPE_FANOUT: &str = "fanout"
+
+/// How many presets one scope keeps. A dropdown, not a history: past this
+/// many, picking one is slower than retyping.
+pub const PRESET_LIMIT_PER_SCOPE: usize = 8
+
+/// One remembered configuration.
+///
+/// `tools` is comma-joined rather than a list for the same reason
+/// `Session::tags` is (see [`pkg::db::tags`]): it crosses the wire into a
+/// frontend that compares rows shallowly. Fan-out selects several tools; the
+/// new-session modal writes exactly one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionPreset {
+    pub id: i64
+    pub scope: String
+    pub path: String
+    pub tools: String
+    /// Worktree branch (new session) or branch prefix (fan-out); `None` when
+    /// the run used neither.
+    #[json(default)]
+    pub branch: Option<String>
+    #[json(default)]
+    pub remote_host: Option<String>
+    /// The fan-out prompt. `None` for the new-session scope, which has no
+    /// prompt field.
+    #[json(default)]
+    pub prompt: Option<String>
+    pub used_at: String
+}
+
+/// The fields a caller supplies; `id` and `used_at` belong to the store.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewSessionPreset {
+    pub scope: String
+    pub path: String
+    pub tools: String
+    #[json(default)]
+    pub branch: Option<String>
+    #[json(default)]
+    pub remote_host: Option<String>
+    #[json(default)]
+    pub prompt: Option<String>
+}
+
+/// The dedup key. Every field participates, including the prompt: for
+/// fan-out the prompt *is* most of the configuration, and two runs of the
+/// same repo with different prompts are two things worth remembering.
+///
+/// `\u{1f}` (unit separator) as the joiner rather than a printable character:
+/// a path or prompt containing the separator would otherwise let two distinct
+/// tuples collide on one signature.
+pub fn signature(p: &NewSessionPreset) -> String {
+    [
+        p.scope.as_str(),
+        p.path.as_str(),
+        p.tools.as_str(),
+        p.branch.as_deref().unwrap_or(""),
+        p.remote_host.as_deref().unwrap_or(""),
+        p.prompt.as_deref().unwrap_or(""),
+    ].join("\u{1f}")
+}
+
+/// Longest prompt kept. A preset is a starting point, not an archive, and an
+/// unbounded prompt would put a whole pasted spec in a dropdown row.
+pub const PRESET_PROMPT_LEN_LIMIT: usize = 2000
+
+fn clamp(value: Option<String>, max: usize) -> Option<String> {
+    match value {
+        None => None
+        Some(v) => {
+            let trimmed = v.trim()
+            if trimmed.is_empty() {
+                return None
+            }
+            let mut out = String::new()
+            for c in trimmed.chars().take(max) {
+                out.push(c)
+            }
+            Some(out)
+        }
+    }
+}
+
+fn opt_text(value: &Option<String>) -> sqlite::Value {
+    match value {
+        Some(s) => sqlite::Value::Text(s.clone())
+        None => sqlite::Value::Null
+    }
+}
+
+impl Database {
+    /// Record a configuration that just started something, and prune the
+    /// scope back to [`PRESET_LIMIT_PER_SCOPE`].
+    ///
+    /// Re-running an identical configuration bumps `used_at` rather than
+    /// inserting: the list answers "what do I start", and eight rows of one
+    /// command is not an answer.
+    pub fn record_session_preset(&self, preset: &NewSessionPreset) -> Result<(), sqlite::Error> {
+        if preset.path.trim().is_empty() || preset.tools.trim().is_empty() {
+            // Nothing to offer back — a preset that cannot be replayed is
+            // worse than an empty dropdown.
+            return Ok(())
+        }
+        let normalized = NewSessionPreset {
+            scope: preset.scope.clone(),
+            path: preset.path.trim().to_string(),
+            tools: preset.tools.clone(),
+            branch: clamp(preset.branch.clone(), 200),
+            remote_host: clamp(preset.remote_host.clone(), 200),
+            prompt: clamp(preset.prompt.clone(), PRESET_PROMPT_LEN_LIMIT),
+        }
+        let conn = self.conn()?
+        let result = conn.execute(
+            "INSERT INTO session_presets (scope, signature, path, tools, branch, remote_host, prompt, used_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, datetime('now'))
+             ON CONFLICT(signature) DO UPDATE SET used_at = datetime('now')",
+            &[
+                sqlite::Value::Text(normalized.scope.clone()),
+                sqlite::Value::Text(signature(&normalized)),
+                sqlite::Value::Text(normalized.path.clone()),
+                sqlite::Value::Text(normalized.tools.clone()),
+                opt_text(&normalized.branch),
+                opt_text(&normalized.remote_host),
+                opt_text(&normalized.prompt),
+            ],
+        )
+        if result.is_err() {
+            self.pool.put(conn)
+            return Err(result.err().unwrap())
+        }
+        let pruned = conn.execute(
+            "DELETE FROM session_presets
+              WHERE scope = ?1
+                AND id NOT IN (
+                    SELECT id FROM session_presets
+                     WHERE scope = ?1
+                     ORDER BY datetime(used_at) DESC, id DESC
+                     LIMIT ?2
+                )",
+            &[
+                sqlite::Value::Text(normalized.scope.clone()),
+                sqlite::Value::Integer(PRESET_LIMIT_PER_SCOPE as i64),
+            ],
+        )
+        self.pool.put(conn)
+        pruned?
+        Ok(())
+    }
+    /// One scope's presets, most recently used first.
+    pub fn list_session_presets(&self, scope: &str) -> Result<Vec<SessionPreset>, sqlite::Error> {
+        let conn = self.conn()?
+        let rows = query_all(
+            &conn,
+            "SELECT id, scope, path, tools, branch, remote_host, prompt, used_at
+               FROM session_presets
+              WHERE scope = ?1
+              ORDER BY datetime(used_at) DESC, id DESC
+              LIMIT ?2",
+            &[
+                sqlite::Value::Text(scope.to_string()),
+                sqlite::Value::Integer(PRESET_LIMIT_PER_SCOPE as i64),
+            ],
+            fn(r) -> Result<SessionPreset, sqlite::Error> {
+                Ok(
+                    SessionPreset {
+                        id: r.i64(0),
+                        scope: r.text(1)?,
+                        path: r.text(2)?,
+                        tools: r.text(3)?,
+                        branch: if r.is_null(4) {
+                            None
+                        } else {
+                            Some(r.text(4)?)
+                        },
+                        remote_host: if r.is_null(5) {
+                            None
+                        } else {
+                            Some(r.text(5)?)
+                        },
+                        prompt: if r.is_null(6) {
+                            None
+                        } else {
+                            Some(r.text(6)?)
+                        },
+                        used_at: r.text(7)?,
+                    },
+                )
+            },
+        )
+        self.pool.put(conn)
+        rows
+    }
+    /// Forget one preset. Returns whether a row went.
+    pub fn delete_session_preset(&self, id: i64) -> Result<bool, sqlite::Error> {
+        let conn = self.conn()?
+        let result = conn.execute(
+            "DELETE FROM session_presets WHERE id = ?1",
+            &[sqlite::Value::Integer(id)],
+        )
+        self.pool.put(conn)
+        let changed = result?
+        Ok(changed > 0)
+    }
+}

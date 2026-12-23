@@ -1,0 +1,1196 @@
+//! Aggregate statistics and per-session token accounting.
+//!
+//! `ResponseEntry` has `at` as unix seconds; `IMPORTED_TOKEN_LIMIT` is aliased
+//! from `db::import` so import and rebuild clamps cannot drift.
+//!
+//! - Incremental `usage_daily` writes clamp each counter to
+//!   `IMPORTED_TOKEN_LIMIT`, but `rebuild_usage_daily` and the targeted
+//!   resync sum the samples unclamped (`SUM`), so a rebuild can resurrect
+//!   totals the incremental path capped.
+//! - `compact_usage_samples_before` folds hours with SQLite's truncating
+//!   `(bucket_start / 3600) * 3600`, while `usage_bucket_start` floors;
+//!   for pre-epoch (negative) buckets the SQL fold lands after the sample.
+use std::time::SystemTime
+
+use pkg::base::types::{CostEstimate, ModelUsage, SessionMetrics, TokenTotals, ToolUsage, UsageBucket, WeekActivity}
+use pkg::config::pricing::split_surcharge
+use pkg::db::schema::query_all
+use pkg::db::schema::{Database, spend_source, week_key_sql}
+use pkg::db::trends::LocalOffsets
+
+/// Width of one usage sample bucket, in seconds. Five minutes: narrower than
+/// a minute stores a row per 2s tick and grows with uptime, not spending;
+/// wider than ~10 minutes can't tell a runaway loop from a long turn.
+pub const USAGE_BUCKET_SECS: i64 = 5 * 60
+
+/// Floored division remainder: shiba `/` and `%` truncate toward zero, so a
+/// negative operand needs the fix-up or the bucket lands *after* the sample.
+fn rem_euclid(a: i64, b: i64) -> i64 {
+    let r = a % b
+    if r < 0 {
+        r + b
+    } else {
+        r
+    }
+}
+
+/// Unix seconds of the bucket `at` falls in. Floored against the epoch, not
+/// session start, so two sessions running at the same moment share a bucket.
+pub fn usage_bucket_start(at: i64) -> i64 {
+    at - rem_euclid(at, USAGE_BUCKET_SECS)
+}
+
+/// Width of one hour, in seconds — the granularity old samples are compacted
+/// to. Twelve five-minute buckets fold into one.
+pub const USAGE_HOUR_SECS: i64 = 3600
+
+/// Width of one UTC day, in seconds — the granularity of the daily rollup.
+/// Single definition in `base::limits`, shared with `db::trends`; this alias
+/// keeps metrics call sites spelling it here.
+pub const USAGE_DAY_SECS: i64 = pkg::base::limits::USAGE_DAY_SECS
+
+/// Unix seconds of the UTC day `at` falls in. Floored against the epoch, the
+/// same convention as [`usage_bucket_start`], so the rollup's day key and the
+/// rebuild's `date(bucket_start, 'unixepoch')` name the same day.
+pub fn usage_day_start(at: i64) -> i64 {
+    at - rem_euclid(at, USAGE_DAY_SECS)
+}
+
+/// The `YYYY-MM-DD` label of a [`usage_day_start`] value. The civil-date arithmetic that
+/// the trends module uses.
+pub fn usage_day_label(day_start: i64) -> String {
+    let label = pkg::db::trends::date_label(pkg::db::trends::floor_div(day_start, USAGE_DAY_SECS))
+    label
+}
+
+/// How many times its own recent median a bucket must reach to count as a
+/// spike. Four: below ~3, ordinary variation between turns trips it; much
+/// above 4, the alert waits until a loop is already obvious.
+pub const RATE_SPIKE_MULTIPLE: i64 = 4
+
+/// Buckets needed before a rate means anything.
+pub const RATE_MIN_BUCKETS: i64 = 4
+
+/// Is this session burning tokens far faster than it has been? `samples` is
+/// oldest-first; compares the last bucket against the *median* of the
+/// earlier ones. `None` means not enough history (or a zero median).
+pub fn rate_spike(samples: &[i64]) -> Option<bool> {
+    if (samples.len() as i64) < RATE_MIN_BUCKETS {
+        return None
+    }
+    let mut sorted: Vec<i64> = Vec::new()
+    for i in 0..samples.len() - 1 {
+        sorted.push(samples[i])
+    }
+    sorted.sort()
+    let median = sorted[sorted.len() / 2]
+    if median <= 0 {
+        return None
+    }
+    Some(samples[samples.len() - 1] >= median.saturating_mul(RATE_SPIKE_MULTIPLE))
+}
+
+/// One billion is far above any real single-session count and far below
+/// `i64::MAX`, so summing every column across thousands of sessions stays
+/// inside `i64`. Single definition in `db::import`; this alias keeps the
+/// metrics call sites and tests spelling it here.
+pub const IMPORTED_TOKEN_LIMIT: i64 = pkg::db::r#import::IMPORTED_TOKEN_LIMIT
+
+/// One `usage_daily` row — a day's spend for one project, branch and model,
+/// with the distinct sessions that produced it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsageDailyRow {
+    pub day: String
+    pub project_id: i64
+    pub branch: String
+    pub model: String
+    pub usage: TokenTotals
+    pub sessions: i64
+}
+
+/// One session's per-response ledger, aggregated. `by_model` carries the
+/// split the caller prices; `responses` counts distinct `message.id` rows.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResponseLedgerRow {
+    pub session_id: i64
+    pub responses: i64
+    pub usage: TokenTotals
+    pub by_model: Vec<ModelUsage>
+}
+
+/// One model's tool-reported cost beside the token totals the table-derived
+/// estimate is priced from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReportedModelCost {
+    pub model: Option<String>
+    pub sessions: i64
+    pub reported_cents: i64
+    pub usage: TokenTotals
+}
+
+/// A response's finished totals, as banked by [`Database::bank_responses`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResponseEntry {
+    pub id: String
+    pub totals: TokenTotals
+    pub model: Option<String>
+    pub at: Option<i64>
+    pub subagent: bool
+}
+
+fn totals_from_row(
+    r: &sqlite::Row,
+    input: i64,
+    output: i64,
+    cached: i64,
+    cache_write: i64,
+    cache_write_1h: i64,
+) -> TokenTotals {
+    TokenTotals {
+        input: r.i64(input),
+        output: r.i64(output),
+        cached: r.i64(cached),
+        cache_write: r.i64(cache_write),
+        cache_write_1h: r.i64(cache_write_1h),
+    }
+}
+
+fn opt_text(r: &sqlite::Row, index: i64) -> Option<String> {
+    if r.is_null(index) {
+        None
+    } else {
+        Some(r.text_lossy(index))
+    }
+}
+
+fn clamp_tokens(t: TokenTotals) -> TokenTotals {
+    let clamp = fn(v: i64) -> i64 {
+        if v < 0 {
+            0
+        } else if v > IMPORTED_TOKEN_LIMIT {
+            IMPORTED_TOKEN_LIMIT
+        } else {
+            v
+        }
+    }
+    TokenTotals {
+        input: clamp(t.input),
+        output: clamp(t.output),
+        cached: clamp(t.cached),
+        cache_write: clamp(t.cache_write),
+        cache_write_1h: clamp(t.cache_write_1h),
+    }
+}
+
+impl Database {
+    /// Aggregate statistics over the `sessions` table, for one project when
+    /// `project_id` is `Some` and across all of them otherwise. Durations use
+    /// `julianday()`; only *finished* sessions contribute to durations, but
+    /// tokens include live sessions. Cost is left at zero — pricing is filled
+    /// in by the caller.
+    pub fn session_metrics(&self, project_id: Option<i64>, offsets: LocalOffsets) -> Result<
+        SessionMetrics,
+        sqlite::Error,
+    > {
+        let conn = self.conn()?
+        // One derived table shared by all three queries: `dur` is the
+        // session's wall-clock in seconds, NULL while it is still running.
+        // Two texts, not `(?1 IS NULL OR project_id = ?1)`: that pattern
+        // cannot be satisfied by an index.
+        let scoped = if project_id.is_some() {
+            " WHERE project_id = ?1"
+        } else {
+            ""
+        }
+        let durations = format(
+            "SELECT status, tool, started_at, ended_at,
+                    input_tokens, output_tokens, cached_tokens, cache_write_tokens,
+                    CASE WHEN ended_at IS NULL THEN NULL
+                         ELSE MAX(0, (julianday(ended_at) - julianday(started_at)) * 86400.0)
+                    END AS dur
+             FROM sessions{scoped}",
+        )
+        let params: Vec<sqlite::Value> = match project_id {
+            Some(id) => vec![sqlite::Value::Integer(id)]
+            None => Vec::new()
+        }
+        let totals_sql = format(
+            "SELECT COUNT(*),
+                    COALESCE(SUM(status IN ('active','waiting')), 0),
+                    COALESCE(SUM(status = 'ended'), 0),
+                    COALESCE(SUM(status = 'crashed'), 0),
+                    COALESCE(SUM(dur), 0.0),
+                    COUNT(dur),
+                    COALESCE(SUM(input_tokens), 0),
+                    COALESCE(SUM(output_tokens), 0),
+                    COALESCE(SUM(cached_tokens), 0),
+                    COALESCE(SUM(cache_write_tokens), 0)
+             FROM ({durations})",
+        )
+        let totals = conn.query_row(
+            &totals_sql,
+            &params,
+            fn(r) {
+                Ok(
+                    (
+                        r.i64(0),
+                        r.i64(1),
+                        r.i64(2),
+                        r.i64(3),
+                        r.f64(4),
+                        r.i64(5),
+                        TokenTotals {
+                            input: r.i64(6),
+                            output: r.i64(7),
+                            cached: r.i64(8),
+                            cache_write: r.i64(9),
+                            cache_write_1h: 0,
+                        },
+                    ),
+                )
+            },
+        )
+        let totals = match totals {
+            Ok(v) => v
+            Err(e) => {
+                self.pool.put(conn)
+                return Err(e)
+            }
+        }
+        let (total, live, ended, crashed, total_duration, finished, usage) = totals
+        let by_tool_sql = format(
+            "SELECT tool, COUNT(*), AVG(dur),
+                    COALESCE(SUM(input_tokens), 0),
+                    COALESCE(SUM(output_tokens), 0),
+                    COALESCE(SUM(cached_tokens), 0),
+                    COALESCE(SUM(cache_write_tokens), 0)
+             FROM ({durations})
+             GROUP BY tool
+             ORDER BY COUNT(*) DESC, tool ASC",
+        )
+        let by_tool = query_all(
+            &conn,
+            &by_tool_sql,
+            &params,
+            fn(r) {
+                let avg = if r.is_null(2) {
+                    None
+                } else {
+                    Some(r.f64(2).round() as i64)
+                }
+                Ok(
+                    ToolUsage {
+                        tool: r.text_lossy(0),
+                        sessions: r.i64(1),
+                        avg_duration_secs: avg,
+                        usage: TokenTotals {
+                            input: r.i64(3),
+                            output: r.i64(4),
+                            cached: r.i64(5),
+                            cache_write: r.i64(6),
+                            cache_write_1h: 0,
+                        },
+                    },
+                )
+            },
+        )
+        let by_tool = match by_tool {
+            Ok(v) => v
+            Err(e) => {
+                self.pool.put(conn)
+                return Err(e)
+            }
+        }
+        let active_at = "datetime(COALESCE(ended_at, started_at))"
+        let week_key = week_key_sql(
+            active_at,
+            &offsets.modifier_sql(&format("unixepoch({active_at})")),
+        )
+        let weeks_sql = format(
+            "SELECT {week_key} AS week_start, COUNT(*)
+             FROM ({durations})
+             GROUP BY week_start",
+        )
+        let week_rows = query_all(
+            &conn,
+            &weeks_sql,
+            &params,
+            fn(r) { Ok((opt_text(r, 0), r.i64(1))) },
+        )
+        self.pool.put(conn)
+        let week_rows = week_rows?
+        let mut counts: Map<String, i64> = Map::new()
+        for (week, n) in week_rows.iter() {
+            if let Some(w) = week {
+                counts.insert(w.clone(), *n)
+            }
+        }
+        // Emit a contiguous run of weeks rather than only the ones with rows.
+        const WEEKS: i64 = 8
+        let now_secs = SystemTime::now().unix_seconds()
+        let local_secs = now_secs + offsets.at(now_secs) as i64 * 60
+        let today_days = pkg::db::trends::floor_div(local_secs, USAGE_DAY_SECS)
+        let this_monday = pkg::db::trends::week_start_of(today_days)
+        let mut by_week: Vec<WeekActivity> = Vec::new()
+        let mut back = WEEKS - 1
+        while back >= 0 {
+            let key = pkg::db::trends::date_label(this_monday - back * 7)
+            let sessions = match counts.get(&key) {
+                Some(n) => *n
+                None => 0
+            }
+            by_week.push(WeekActivity { week_start: key, sessions })
+            back -= 1
+        }
+        let avg_duration = if finished > 0 {
+            Some((total_duration / finished as f64).round() as i64)
+        } else {
+            None
+        }
+        Ok(
+            SessionMetrics {
+                total,
+                live,
+                ended,
+                crashed,
+                avg_duration_secs: avg_duration,
+                total_duration_secs: total_duration.round() as i64,
+                by_tool,
+                by_week,
+                usage,
+                cost: CostEstimate::default(),
+            },
+        )
+    }
+    /// Token totals grouped by the model that spent them, for the same scope
+    /// as [`Self::session_metrics`]. Sessions with no tokens are excluded.
+    /// Reads `session_model_spend` (via [`spend_source`]), not
+    /// `sessions.model`.
+    pub fn session_usage_by_model(&self, project_id: Option<i64>) -> Result<
+        Vec<ModelUsage>,
+        sqlite::Error,
+    > {
+        let conn = self.conn()?
+        let scope = if project_id.is_some() {
+            "s.project_id = ?1"
+        } else {
+            "1 = 1"
+        }
+        let spend = spend_source(scope)
+        let params: Vec<sqlite::Value> = match project_id {
+            Some(id) => vec![sqlite::Value::Integer(id)]
+            None => Vec::new()
+        }
+        let sql = format(
+            "{spend}
+             SELECT sp.model,
+                    COUNT(DISTINCT sp.session_id),
+                    COALESCE(SUM(sp.input), 0),
+                    COALESCE(SUM(sp.output), 0),
+                    COALESCE(SUM(sp.cached), 0),
+                    COALESCE(SUM(sp.cache_write), 0),
+                    COALESCE(SUM(sp.cache_write_1h), 0)
+             FROM session_model_spend sp
+             GROUP BY sp.model
+             ORDER BY SUM(sp.input + sp.output + sp.cached + sp.cache_write + sp.cache_write_1h) DESC",
+        )
+        let rows = query_all(
+            &conn,
+            &sql,
+            &params,
+            fn(r) {
+                Ok(
+                    ModelUsage {
+                        model: opt_text(r, 0),
+                        sessions: r.i64(1),
+                        usage: totals_from_row(r, 2, 3, 4, 5, 6),
+                    },
+                )
+            },
+        )
+        self.pool.put(conn)
+        rows
+    }
+    /// Recompute [`usage_daily`] from scratch out of `session_usage_samples`.
+    /// Returns the number of rows the rebuilt table holds. Parity bug: the
+    /// `SUM`s here are unclamped, unlike the incremental clamped writes in
+    /// `add_session_usage_by_model`.
+    pub fn rebuild_usage_daily(&self) -> Result<i64, sqlite::Error> {
+        self.with_tx(
+            fn(conn) -> Result<i64, sqlite::Error> {
+                conn.execute("DELETE FROM usage_daily", &[])?
+                conn.execute(
+                    "INSERT INTO usage_daily
+                     (day, project_id, branch, model,
+                      input, output, cached, cache_write, cache_write_1h, sessions)
+                 SELECT date(u.bucket_start, 'unixepoch') AS day,
+                        s.project_id,
+                        COALESCE(s.git_branch, ''),
+                        u.model,
+                        COALESCE(SUM(u.input), 0),
+                        COALESCE(SUM(u.output), 0),
+                        COALESCE(SUM(u.cached), 0),
+                        COALESCE(SUM(u.cache_write), 0),
+                        COALESCE(SUM(u.cache_write_1h), 0),
+                        COUNT(DISTINCT u.session_id)
+                   FROM session_usage_samples u
+                   JOIN sessions s ON s.id = u.session_id
+                  GROUP BY day, s.project_id, COALESCE(s.git_branch, ''), u.model",
+                    &[],
+                )?
+                conn.query_row("SELECT COUNT(*) FROM usage_daily", &[], fn(r) { Ok(r.i64(0)) })
+            },
+        )
+    }
+    /// Rebuild the [`usage_daily`] rows for the `(day, project, branch)`
+    /// partitions a session's samples changed in. `days` are `YYYY-MM-DD`
+    /// labels. Run after the writer's transaction commits.
+    pub fn resync_usage_daily_days(&self, session_id: i64, days: Vec<String>) -> Result<
+        (),
+        sqlite::Error,
+    > {
+        if days.is_empty() {
+            return Ok(())
+        }
+        self.with_tx(
+            fn(conn) -> Result<(), sqlite::Error> {
+                let scope = query_all(
+                    conn,
+                    "SELECT project_id, COALESCE(git_branch, '') FROM sessions WHERE id = ?1",
+                    &[sqlite::Value::Integer(session_id)],
+                    fn(r) { Ok((r.i64(0), r.text_lossy(1))) },
+                )?
+                if scope.is_empty() {
+                    return Ok(())
+                }
+                let (project_id, branch) = scope[0].clone()
+                resync_usage_daily_partitions_tx(conn, project_id, &branch, &days)
+            },
+        )
+    }
+    /// The whole [`usage_daily`] rollup, one row per `(day, project, branch,
+    /// model)`, ordered by day then project then branch then model.
+    pub fn usage_daily(&self) -> Result<Vec<UsageDailyRow>, sqlite::Error> {
+        let conn = self.conn()?
+        let rows = query_all(
+            &conn,
+            "SELECT day, project_id, branch, model,
+                    input, output, cached, cache_write, cache_write_1h, sessions
+               FROM usage_daily
+              ORDER BY day ASC, project_id ASC, branch ASC, model ASC",
+            &[],
+            fn(r) {
+                Ok(
+                    UsageDailyRow {
+                        day: r.text_lossy(0),
+                        project_id: r.i64(1),
+                        branch: r.text_lossy(2),
+                        model: r.text_lossy(3),
+                        usage: totals_from_row(r, 4, 5, 6, 7, 8),
+                        sessions: r.i64(9),
+                    },
+                )
+            },
+        )
+        self.pool.put(conn)
+        rows
+    }
+    /// Fold every usage sample older than `cutoff` (unix seconds) into hourly
+    /// buckets. Idempotent. Returns the number of rows removed. Parity bug: the
+    /// hour fold below uses SQLite truncating division, which rounds pre-epoch
+    /// buckets toward zero rather than flooring like `usage_bucket_start`.
+    pub fn compact_usage_samples_before(&self, cutoff: i64) -> Result<i64, sqlite::Error> {
+        self.with_tx(
+            fn(conn) -> Result<i64, sqlite::Error> {
+                let before: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM session_usage_samples WHERE bucket_start < ?1",
+                    &[sqlite::Value::Integer(cutoff)],
+                    fn(r) { Ok(r.i64(0)) },
+                )?
+                conn.execute("DROP TABLE IF EXISTS _usage_hourly", &[])?
+                conn.execute(
+                    "CREATE TEMP TABLE _usage_hourly AS
+                     SELECT session_id,
+                            (bucket_start / ?2) * ?2 AS hour,
+                            model,
+                            SUM(tokens)         AS tokens,
+                            SUM(input)          AS input,
+                            SUM(output)         AS output,
+                            SUM(cached)         AS cached,
+                            SUM(cache_write)    AS cache_write,
+                            SUM(cache_write_1h) AS cache_write_1h
+                       FROM session_usage_samples
+                      WHERE bucket_start < ?1
+                      GROUP BY session_id, hour, model",
+                    &[sqlite::Value::Integer(cutoff), sqlite::Value::Integer(USAGE_HOUR_SECS)],
+                )?
+                conn.execute(
+                    "DELETE FROM session_usage_samples WHERE bucket_start < ?1",
+                    &[sqlite::Value::Integer(cutoff)],
+                )?
+                conn.execute(
+                    "INSERT INTO session_usage_samples
+                     (session_id, bucket_start, model, tokens,
+                      input, output, cached, cache_write, cache_write_1h)
+                 SELECT session_id, hour, model, tokens,
+                        input, output, cached, cache_write, cache_write_1h
+                   FROM _usage_hourly",
+                    &[],
+                )?
+                conn.execute("DROP TABLE _usage_hourly", &[])?
+                let after: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM session_usage_samples WHERE bucket_start < ?1",
+                    &[sqlite::Value::Integer(cutoff)],
+                    fn(r) { Ok(r.i64(0)) },
+                )?
+                let removed = before - after
+                if removed > 0 {
+                    Ok(removed)
+                } else {
+                    Ok(0)
+                }
+            },
+        )
+    }
+    /// Whether the row for `external_id` still needs an import's usage
+    /// tallied: absent, or present with every token counter still zero. A
+    /// lookup error reads as "needs usage".
+    pub fn session_needs_usage(&self, external_id: &str) -> bool {
+        let Ok(conn) = self.conn() else {
+            return true
+        }
+        let rows = query_all(
+            &conn,
+            "SELECT input_tokens + output_tokens + cached_tokens + cache_write_tokens
+               FROM sessions WHERE external_id = ?1",
+            &[sqlite::Value::Text(external_id.to_string())],
+            fn(r) { Ok(r.i64(0)) },
+        )
+        self.pool.put(conn)
+        match rows {
+            Ok(v) => {
+                if v.is_empty() {
+                    true
+                } else {
+                    v[0] == 0
+                }
+            }
+            Err(_) => true
+        }
+    }
+    /// Add one observation's worth of tokens to a session's running totals.
+    pub fn add_session_usage(
+        &self,
+        session_id: i64,
+        usage: TokenTotals,
+        model: Option<&str>,
+        subagent_tokens: i64,
+    ) -> Result<(), sqlite::Error> {
+        self.add_session_usage_by_model(session_id, usage, model, subagent_tokens, &Map::new())
+    }
+    /// [`Self::add_session_usage`], attributing `session_model_usage` per
+    /// `by_model` instead of banking the whole tick under `model`. Empty
+    /// `by_model` falls back to one row keyed on `model`.
+    pub fn add_session_usage_by_model(
+        &self,
+        session_id: i64,
+        usage: TokenTotals,
+        model: Option<&str>,
+        subagent_tokens: i64,
+        by_model: &Map<String, TokenTotals>,
+    ) -> Result<(), sqlite::Error> {
+        self.with_tx(
+            fn(conn) -> Result<(), sqlite::Error> {
+                let plain_model: Option<String> = match model {
+                    Some(m) => Some(split_surcharge(m).0)
+                    None => None
+                }
+                let plain_value = match &plain_model {
+                    Some(m) => sqlite::Value::Text(m.clone())
+                    None => sqlite::Value::Null
+                }
+                // Each increment is clamped to `IMPORTED_TOKEN_LIMIT`.
+                conn.execute(
+                    &format(
+                        "UPDATE sessions
+                        SET input_tokens       = MIN(input_tokens       + ?1, {IMPORTED_TOKEN_LIMIT}),
+                            output_tokens      = MIN(output_tokens      + ?2, {IMPORTED_TOKEN_LIMIT}),
+                            cached_tokens      = MIN(cached_tokens      + ?3, {IMPORTED_TOKEN_LIMIT}),
+                            cache_write_tokens = MIN(cache_write_tokens + ?4, {IMPORTED_TOKEN_LIMIT}),
+                            model              = COALESCE(?5, model),
+                            subagent_tokens    = MIN(subagent_tokens    + ?7, {IMPORTED_TOKEN_LIMIT})
+                      WHERE id = ?6",
+                    ),
+                    &[
+                        sqlite::Value::Integer(usage.input),
+                        sqlite::Value::Integer(usage.output),
+                        sqlite::Value::Integer(usage.cached),
+                        sqlite::Value::Integer(usage.cache_write),
+                        plain_value,
+                        sqlite::Value::Integer(session_id),
+                        sqlite::Value::Integer(subagent_tokens),
+                    ],
+                )?
+                // Ledger rows: unattributed tokens stay in the flat totals but are
+                // not guessed into a model bucket.
+                let mut ledger_models: Vec<String> = Vec::new()
+                let mut ledger_totals: Vec<TokenTotals> = Vec::new()
+                if by_model.is_empty() {
+                    if let Some(m) = model {
+                        ledger_models.push(m.to_string())
+                        ledger_totals.push(usage)
+                    }
+                } else {
+                    for (m, t) in by_model.iter() {
+                        ledger_models.push(m.clone())
+                        ledger_totals.push(*t)
+                    }
+                }
+                for (i, ledger_model) in ledger_models.iter().enumerate() {
+                    let totals = ledger_totals[i]
+                    conn.execute(
+                        &format(
+                            "INSERT INTO session_model_usage
+                             (session_id, model, input, output, cached, cache_write, cache_write_1h)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                         ON CONFLICT(session_id, model) DO UPDATE SET
+                             input          = MIN(input          + excluded.input,          {IMPORTED_TOKEN_LIMIT}),
+                             output         = MIN(output         + excluded.output,         {IMPORTED_TOKEN_LIMIT}),
+                             cached         = MIN(cached         + excluded.cached,         {IMPORTED_TOKEN_LIMIT}),
+                             cache_write    = MIN(cache_write    + excluded.cache_write,    {IMPORTED_TOKEN_LIMIT}),
+                             cache_write_1h = MIN(cache_write_1h + excluded.cache_write_1h, {IMPORTED_TOKEN_LIMIT})",
+                        ),
+                        &[
+                            sqlite::Value::Integer(session_id),
+                            sqlite::Value::Text(ledger_model.clone()),
+                            sqlite::Value::Integer(totals.input),
+                            sqlite::Value::Integer(totals.output),
+                            sqlite::Value::Integer(totals.cached),
+                            sqlite::Value::Integer(totals.cache_write),
+                            sqlite::Value::Integer(totals.cache_write_1h),
+                        ],
+                    )?
+                }
+                // Time-series rows, one per model per bucket; the part of the
+                // flat totals `by_model` does not claim goes under `model = ''`.
+                let mut row_models: Vec<String> = Vec::new()
+                let mut row_totals: Vec<TokenTotals> = Vec::new()
+                if by_model.is_empty() {
+                    let key = match model {
+                        Some(m) => m.to_string()
+                        None => String::new()
+                    }
+                    row_models.push(key)
+                    row_totals.push(usage)
+                } else {
+                    let mut attributed = TokenTotals::default()
+                    for (m, t) in by_model.iter() {
+                        attributed.add(*t)
+                        row_models.push(m.clone())
+                        row_totals.push(*t)
+                    }
+                    let remainder = TokenTotals {
+                        input: usage.input.saturating_sub(attributed.input),
+                        output: usage.output.saturating_sub(attributed.output),
+                        cached: usage.cached.saturating_sub(attributed.cached),
+                        cache_write: usage.cache_write.saturating_sub(attributed.cache_write),
+                        cache_write_1h: usage.cache_write_1h.saturating_sub(
+                            attributed.cache_write_1h,
+                        ),
+                    }
+                    if remainder.total() > 0 {
+                        row_models.push(String::new())
+                        row_totals.push(remainder)
+                    }
+                }
+                let bucket = usage_bucket_start(SystemTime::now().unix_seconds())
+                let scope_rows = query_all(
+                    conn,
+                    "SELECT project_id, COALESCE(git_branch, '') FROM sessions WHERE id = ?1",
+                    &[sqlite::Value::Integer(session_id)],
+                    fn(r) { Ok((r.i64(0), r.text_lossy(1))) },
+                )?
+                let day_start = usage_day_start(bucket)
+                for (i, item) in row_models.iter().enumerate() {
+                    let row_model = item.clone()
+                    let totals = row_totals[i]
+                    if totals.total() == 0 {
+                        continue
+                    }
+                    let already: Vec<i64> = query_all(
+                        conn,
+                        "SELECT EXISTS(SELECT 1 FROM session_usage_samples
+                                    WHERE session_id = ?1 AND model = ?2
+                                      AND bucket_start >= ?3 AND bucket_start < ?4)",
+                        &[
+                            sqlite::Value::Integer(session_id),
+                            sqlite::Value::Text(row_model.clone()),
+                            sqlite::Value::Integer(day_start),
+                            sqlite::Value::Integer(day_start + USAGE_DAY_SECS),
+                        ],
+                        fn(r) { Ok(r.i64(0)) },
+                    )?
+                    let already_counted = !already.is_empty() && already[0] != 0
+                    conn.execute(
+                        &format(
+                            "INSERT INTO session_usage_samples
+                             (session_id, bucket_start, model, tokens, input, output, cached, cache_write, cache_write_1h)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                         ON CONFLICT(session_id, bucket_start, model) DO UPDATE SET
+                             tokens         = MIN(tokens         + excluded.tokens,         {IMPORTED_TOKEN_LIMIT}),
+                             input          = MIN(input          + excluded.input,          {IMPORTED_TOKEN_LIMIT}),
+                             output         = MIN(output         + excluded.output,         {IMPORTED_TOKEN_LIMIT}),
+                             cached         = MIN(cached         + excluded.cached,         {IMPORTED_TOKEN_LIMIT}),
+                             cache_write    = MIN(cache_write    + excluded.cache_write,    {IMPORTED_TOKEN_LIMIT}),
+                             cache_write_1h = MIN(cache_write_1h + excluded.cache_write_1h, {IMPORTED_TOKEN_LIMIT})",
+                        ),
+                        &[
+                            sqlite::Value::Integer(session_id),
+                            sqlite::Value::Integer(bucket),
+                            sqlite::Value::Text(row_model.clone()),
+                            sqlite::Value::Integer(totals.total()),
+                            sqlite::Value::Integer(totals.input),
+                            sqlite::Value::Integer(totals.output),
+                            sqlite::Value::Integer(totals.cached),
+                            sqlite::Value::Integer(totals.cache_write),
+                            sqlite::Value::Integer(totals.cache_write_1h),
+                        ],
+                    )?
+                    if !scope_rows.is_empty() {
+                        let (project_id, branch) = scope_rows[0].clone()
+                        conn.execute(
+                            &format(
+                                "INSERT INTO usage_daily
+                                 (day, project_id, branch, model,
+                                  input, output, cached, cache_write, cache_write_1h, sessions)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                             ON CONFLICT(day, project_id, branch, model) DO UPDATE SET
+                                 input          = MIN(input          + excluded.input,          {IMPORTED_TOKEN_LIMIT}),
+                                 output         = MIN(output         + excluded.output,         {IMPORTED_TOKEN_LIMIT}),
+                                 cached         = MIN(cached         + excluded.cached,         {IMPORTED_TOKEN_LIMIT}),
+                                 cache_write    = MIN(cache_write    + excluded.cache_write,    {IMPORTED_TOKEN_LIMIT}),
+                                 cache_write_1h = MIN(cache_write_1h + excluded.cache_write_1h, {IMPORTED_TOKEN_LIMIT}),
+                                 sessions       = sessions + excluded.sessions",
+                            ),
+                            &[
+                                sqlite::Value::Text(usage_day_label(day_start)),
+                                sqlite::Value::Integer(project_id),
+                                sqlite::Value::Text(branch),
+                                sqlite::Value::Text(row_model.clone()),
+                                sqlite::Value::Integer(totals.input),
+                                sqlite::Value::Integer(totals.output),
+                                sqlite::Value::Integer(totals.cached),
+                                sqlite::Value::Integer(totals.cache_write),
+                                sqlite::Value::Integer(totals.cache_write_1h),
+                                sqlite::Value::Integer(
+                                    if already_counted {
+                                        0
+                                    } else {
+                                        1
+                                    },
+                                ),
+                            ],
+                        )?
+                    }
+                }
+                Ok(())
+            },
+        )
+    }
+    /// Bank each response under its globally unique `message.id`, returning
+    /// the tokens not already banked for that id. One `message.id` is one
+    /// charge: a later sighting banks only the increase.
+    pub fn bank_responses(&self, session_id: i64, entries: &[ResponseEntry]) -> Result<
+        Vec<TokenTotals>,
+        sqlite::Error,
+    > {
+        self.with_tx(
+            fn(conn) -> Result<Vec<TokenTotals>, sqlite::Error> {
+                let mut deltas: Vec<TokenTotals> = Vec::new()
+                for entry in entries.iter() {
+                    let t = clamp_tokens(entry.totals)
+                    let stored = query_all(
+                        conn,
+                        "SELECT input, output, cached, cache_write, cache_write_1h
+                       FROM response_usage WHERE message_id = ?1",
+                        &[sqlite::Value::Text(entry.id.clone())],
+                        fn(r) { Ok((r.i64(0), r.i64(1), r.i64(2), r.i64(3), r.i64(4))) },
+                    )?
+                    let model_value = match &entry.model {
+                        Some(m) => sqlite::Value::Text(m.clone())
+                        None => sqlite::Value::Null
+                    }
+                    let at_value = match entry.at {
+                        Some(v) => sqlite::Value::Integer(v)
+                        None => sqlite::Value::Null
+                    }
+                    if stored.is_empty() {
+                        conn.execute(
+                            "INSERT INTO response_usage
+                             (message_id, session_id, ts, model,
+                              input, output, cached, cache_write, cache_write_1h)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                            &[
+                                sqlite::Value::Text(entry.id.clone()),
+                                sqlite::Value::Integer(session_id),
+                                at_value,
+                                model_value,
+                                sqlite::Value::Integer(t.input),
+                                sqlite::Value::Integer(t.output),
+                                sqlite::Value::Integer(t.cached),
+                                sqlite::Value::Integer(t.cache_write),
+                                sqlite::Value::Integer(t.cache_write_1h),
+                            ],
+                        )?
+                        deltas.push(t)
+                    } else {
+                        let (si, so, sc, scw, scw1) = stored[0]
+                        let grow = fn(a: i64, b: i64) -> i64 {
+                            if a > b {
+                                a - b
+                            } else {
+                                0
+                            }
+                        }
+                        let delta = TokenTotals {
+                            input: grow(t.input, si),
+                            output: grow(t.output, so),
+                            cached: grow(t.cached, sc),
+                            cache_write: grow(t.cache_write, scw),
+                            cache_write_1h: grow(t.cache_write_1h, scw1),
+                        }
+                        conn.execute(
+                            "UPDATE response_usage
+                            SET input          = MAX(input, ?2),
+                                output         = MAX(output, ?3),
+                                cached         = MAX(cached, ?4),
+                                cache_write    = MAX(cache_write, ?5),
+                                cache_write_1h = MAX(cache_write_1h, ?6),
+                                model          = COALESCE(model, ?7)
+                          WHERE message_id = ?1",
+                            &[
+                                sqlite::Value::Text(entry.id.clone()),
+                                sqlite::Value::Integer(t.input),
+                                sqlite::Value::Integer(t.output),
+                                sqlite::Value::Integer(t.cached),
+                                sqlite::Value::Integer(t.cache_write),
+                                sqlite::Value::Integer(t.cache_write_1h),
+                                model_value,
+                            ],
+                        )?
+                        deltas.push(delta)
+                    }
+                }
+                Ok(deltas)
+            },
+        )
+    }
+    /// One session's recent token rate, oldest bucket first, bounded by
+    /// `buckets`. Summed per `bucket_start`.
+    pub fn session_usage_rate(&self, session_id: i64, buckets: i64) -> Result<
+        Vec<i64>,
+        sqlite::Error,
+    > {
+        let conn = self.conn()?
+        let rows = query_all(
+            &conn,
+            "SELECT bucket_start, SUM(tokens)
+               FROM session_usage_samples
+              WHERE session_id = ?1
+              GROUP BY bucket_start
+              ORDER BY bucket_start DESC
+              LIMIT ?2",
+            &[sqlite::Value::Integer(session_id), sqlite::Value::Integer(buckets)],
+            fn(r) { Ok(r.i64(1)) },
+        )
+        self.pool.put(conn)
+        let mut rows = rows?
+        rows.reverse()
+        Ok(rows)
+    }
+    /// One session's spend, broken out by the model that spent it, ordered by
+    /// total tokens descending.
+    pub fn session_model_usage(&self, session_id: i64) -> Result<Vec<ModelUsage>, sqlite::Error> {
+        let conn = self.conn()?
+        let rows = query_all(
+            &conn,
+            "SELECT model, input, output, cached, cache_write, cache_write_1h
+               FROM session_model_usage
+              WHERE session_id = ?1
+              ORDER BY (input + output + cached + cache_write + cache_write_1h) DESC, model ASC",
+            &[sqlite::Value::Integer(session_id)],
+            fn(r) {
+                Ok(
+                    ModelUsage {
+                        model: Some(r.text_lossy(0)),
+                        sessions: 1,
+                        usage: totals_from_row(r, 1, 2, 3, 4, 5),
+                    },
+                )
+            },
+        )
+        self.pool.put(conn)
+        rows
+    }
+    /// One session's spend, bucketed over wall-clock time, ascending.
+    pub fn session_usage_timeline(&self, session_id: i64) -> Result<
+        Vec<UsageBucket>,
+        sqlite::Error,
+    > {
+        let conn = self.conn()?
+        let rows = query_all(
+            &conn,
+            "SELECT bucket_start, NULLIF(model, ''), input, output, cached, cache_write, cache_write_1h
+               FROM session_usage_samples
+              WHERE session_id = ?1
+              ORDER BY bucket_start ASC",
+            &[sqlite::Value::Integer(session_id)],
+            fn(r) {
+                Ok(
+                    UsageBucket {
+                        bucket_start: r.i64(0),
+                        model: opt_text(r, 1),
+                        usage: totals_from_row(r, 2, 3, 4, 5, 6),
+                    },
+                )
+            },
+        )
+        self.pool.put(conn)
+        rows
+    }
+    /// How many per-response ledger rows this database holds.
+    pub fn response_usage_count(&self) -> Result<i64, sqlite::Error> {
+        self.count_rows("SELECT COUNT(*) FROM response_usage")
+    }
+    /// How many five-minute sample rows this database holds.
+    pub fn usage_sample_count(&self) -> Result<i64, sqlite::Error> {
+        self.count_rows("SELECT COUNT(*) FROM session_usage_samples")
+    }
+    fn count_rows(&self, sql: &str) -> Result<i64, sqlite::Error> {
+        let conn = self.conn()?
+        let n = conn.query_row(sql, &[], fn(r) { Ok(r.i64(0)) })
+        self.pool.put(conn)
+        n
+    }
+    /// Per-response ledger rows belonging to `ids`.
+    pub fn response_usage_count_for_sessions(&self, ids: &[i64]) -> Result<i64, sqlite::Error> {
+        if ids.is_empty() {
+            return Ok(0)
+        }
+        let mut list = String::new()
+        for id in ids.iter() {
+            if !list.is_empty() {
+                list.push(',')
+            }
+            list.push_str(&format("{id}"))
+        }
+        let conn = self.conn()?
+        let n = conn.query_row(
+            &format("SELECT COUNT(*) FROM response_usage WHERE session_id IN ({list})"),
+            &[],
+            fn(r) { Ok(r.i64(0)) },
+        )
+        self.pool.put(conn)
+        n
+    }
+    /// The per-response ledger, aggregated per session with its model split.
+    /// A session with no ledger rows is absent.
+    pub fn response_ledger_by_session(&self) -> Result<Vec<ResponseLedgerRow>, sqlite::Error> {
+        let conn = self.conn()?
+        let grouped = query_all(
+            &conn,
+            "SELECT session_id, NULLIF(model, ''), COUNT(*),
+                    COALESCE(SUM(input), 0),
+                    COALESCE(SUM(output), 0),
+                    COALESCE(SUM(cached), 0),
+                    COALESCE(SUM(cache_write), 0),
+                    COALESCE(SUM(cache_write_1h), 0)
+               FROM response_usage
+              GROUP BY session_id, model
+              ORDER BY session_id ASC",
+            &[],
+            fn(r) {
+                Ok(
+                    (
+                        r.i64(0),
+                        ModelUsage {
+                            model: opt_text(r, 1),
+                            sessions: 1,
+                            usage: totals_from_row(r, 3, 4, 5, 6, 7),
+                        },
+                        r.i64(2),
+                    ),
+                )
+            },
+        )
+        self.pool.put(conn)
+        let grouped = grouped?
+        let mut out: Vec<ResponseLedgerRow> = Vec::new()
+        for (session_id, model_usage, responses) in grouped.iter() {
+            let mut found = false
+            if !out.is_empty() {
+                let last = out.len() - 1
+                if out[last].session_id == *session_id {
+                    out[last].responses += *responses
+                    out[last].usage.add(model_usage.usage)
+                    out[last].by_model.push(model_usage.clone())
+                    found = true
+                }
+            }
+            if !found {
+                out.push(
+                    ResponseLedgerRow {
+                        session_id: *session_id,
+                        responses: *responses,
+                        usage: model_usage.usage,
+                        by_model: vec![model_usage.clone()],
+                    },
+                )
+            }
+        }
+        Ok(out)
+    }
+    /// Per-model comparison of the table-derived spend against what the tools
+    /// themselves reported. Only sessions that reported a cost are listed.
+    pub fn reported_cost_by_model(&self) -> Result<Vec<ReportedModelCost>, sqlite::Error> {
+        let conn = self.conn()?
+        let rows = query_all(
+            &conn,
+            "SELECT model,
+                    COUNT(*),
+                    COALESCE(SUM(reported_cost_cents), 0),
+                    COALESCE(SUM(input_tokens), 0),
+                    COALESCE(SUM(output_tokens), 0),
+                    COALESCE(SUM(cached_tokens), 0),
+                    COALESCE(SUM(cache_write_tokens), 0)
+               FROM sessions
+              WHERE reported_cost_cents <> 0
+              GROUP BY model
+              ORDER BY SUM(reported_cost_cents) DESC, model ASC",
+            &[],
+            fn(r) {
+                Ok(
+                    ReportedModelCost {
+                        model: opt_text(r, 0),
+                        sessions: r.i64(1),
+                        reported_cents: r.i64(2),
+                        usage: TokenTotals {
+                            input: r.i64(3),
+                            output: r.i64(4),
+                            cached: r.i64(5),
+                            cache_write: r.i64(6),
+                            cache_write_1h: 0,
+                        },
+                    },
+                )
+            },
+        )
+        self.pool.put(conn)
+        rows
+    }
+}
+
+/// Rebuild the rollup rows for `days` in one `(project, branch)` partition
+/// from the samples that survive. Callable with the samples already deleted.
+pub fn resync_usage_daily_partitions_tx(
+    conn: &sqlite::Connection,
+    project_id: i64,
+    branch: &str,
+    days: &[String],
+) -> Result<(), sqlite::Error> {
+    for day in days.iter() {
+        conn.execute(
+            "DELETE FROM usage_daily
+              WHERE day = ?1 AND project_id = ?2 AND branch = ?3",
+            &[
+                sqlite::Value::Text(day.clone()),
+                sqlite::Value::Integer(project_id),
+                sqlite::Value::Text(branch.to_string()),
+            ],
+        )?
+        conn.execute(
+            "INSERT INTO usage_daily
+                 (day, project_id, branch, model,
+                  input, output, cached, cache_write, cache_write_1h, sessions)
+             SELECT ?1, ?2, ?3, u.model,
+                    COALESCE(SUM(u.input), 0),
+                    COALESCE(SUM(u.output), 0),
+                    COALESCE(SUM(u.cached), 0),
+                    COALESCE(SUM(u.cache_write), 0),
+                    COALESCE(SUM(u.cache_write_1h), 0),
+                    COUNT(DISTINCT u.session_id)
+               FROM session_usage_samples u
+               JOIN sessions s ON s.id = u.session_id
+              WHERE s.project_id = ?2
+                AND COALESCE(s.git_branch, '') = ?3
+                AND u.bucket_start >= unixepoch(?1) AND u.bucket_start < unixepoch(?1) + 86400
+              GROUP BY u.model",
+            &[
+                sqlite::Value::Text(day.clone()),
+                sqlite::Value::Integer(project_id),
+                sqlite::Value::Text(branch.to_string()),
+            ],
+        )?
+    }
+    Ok(())
+}
+
+/// The `(project, branch, days)` rollup partitions a set of session ids
+/// occupies, read **before** the sessions are deleted. `ids` is a
+/// comma-joined list of integer ids.
+pub fn rollup_scope_tx(conn: &sqlite::Connection, ids: &str) -> Result<
+    Vec<(i64, String, Vec<String>)>,
+    sqlite::Error,
+> {
+    let rows = query_all(
+        conn,
+        &format(
+            "SELECT s.project_id, COALESCE(s.git_branch, ''), date(u.bucket_start, 'unixepoch')
+               FROM session_usage_samples u JOIN sessions s ON s.id = u.session_id
+              WHERE u.session_id IN ({ids}) GROUP BY 1, 2, 3",
+        ),
+        &[],
+        fn(r) { Ok((r.i64(0), r.text_lossy(1), r.text_lossy(2))) },
+    )?
+    let mut keys: Vec<(i64, String)> = Vec::new()
+    let mut day_sets: Vec<Vec<String>> = Vec::new()
+    for (project, branch, day) in rows.iter() {
+        let mut idx: i64 = -1
+        for (i, key) in keys.iter().enumerate() {
+            if key.0 == *project && key.1 == *branch {
+                idx = i64::saturating_from(i)
+            }
+        }
+        if idx < 0 {
+            keys.push((*project, branch.clone()))
+            day_sets.push(Vec::new())
+            idx = i64::saturating_from(keys.len() - 1)
+        }
+        let set = &mut day_sets[usize::saturating_from(idx)]
+        if !set.contains(day) {
+            set.push(day.clone())
+        }
+    }
+    // Sort partitions by (project, branch) and days ascending (insertion sort).
+    let mut order: Vec<usize> = Vec::new()
+    for i in 0..keys.len() {
+        order.push(i)
+    }
+    for i in 0..order.len() {
+        for j in i + 1..order.len() {
+            let a = order[i]
+            let b = order[j]
+            let less = keys[b].0 < keys[a].0 || (keys[b].0 == keys[a].0 && keys[b].1 < keys[a].1)
+            if less {
+                order.swap(i, j)
+            }
+        }
+    }
+    let mut out: Vec<(i64, String, Vec<String>)> = Vec::new()
+    for idx in order.iter() {
+        let mut days = day_sets[*idx].clone()
+        days.sort()
+        out.push((keys[*idx].0, keys[*idx].1.clone(), days))
+    }
+    Ok(out)
+}

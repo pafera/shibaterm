@@ -1,0 +1,40 @@
+[package]
+name = "shibaterm"
+version = "0.2.8"
+edition = "2026"
+license = "GPL-3.0-or-later"
+description = "A desktop session manager for AI coding tools"
+shibac = ">=0.2.2, <0.3"
+
+[dependencies]
+regex = "0.1"
+toml = "0.2"
+unicode_width = "0.1"
+flate = "0.1"
+image = "0.1"
+sqlite = "0.1"
+http = "0.3"
+digest = "0.1"
+vt = "0.1"
+fonts = "0.1"
+usernotify = "0.1"
+
+[features]
+default = []
+
+[profile.release]
+panic = "abort"
+# LLVM, never a silent Cranelift release: that one is ~25% slower under load.
+backend = "llvm"
+
+# `src/main.shiba` is the default binary and `src/bin/<name>.shiba` are the
+# companions. Shared code is in modules under `src/`, reached as `pkg::…`: a
+# `src/lib.shiba` would be a second root module (E0402).
+[[bin]]
+name = "shibaterm"
+
+[[bin]]
+name = "shibaterm-cli"
+
+[[bin]]
+name = "shibaterm-mcp"

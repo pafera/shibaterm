@@ -1,0 +1,67 @@
+{
+  "family": "transcript",
+  "count": 6,
+  "cases": [
+    {
+      "name": "store",
+      "read1": "hello needle world\nsecond line\nthird needle line\n\n",
+      "tail64": "hello needle world\nsecond line\nthird needle line\n\n",
+      "search": [
+        {
+          "session_id": 1,
+          "match_count": 2,
+          "snippets": [
+            {
+              "line": 1,
+              "text": "hello needle world"
+            },
+            {
+              "line": 3,
+              "text": "third needle line"
+            }
+          ]
+        }
+      ],
+      "usage": {
+        "count": 2,
+        "bytes": 97
+      },
+      "session_ids": [
+        1,
+        2
+      ],
+      "files": [
+        "1.txt.gz",
+        "2.txt.gz",
+        "index.db",
+        "index.db-shm",
+        "index.db-wal"
+      ]
+    },
+    {
+      "name": "stuck-repeat",
+      "k": 3,
+      "output": "repeated_tool_call"
+    },
+    {
+      "name": "stuck-rising",
+      "k": 3,
+      "output": "rising_error_tokens"
+    },
+    {
+      "name": "stuck-none",
+      "k": 3,
+      "output": null
+    },
+    {
+      "name": "stuck-k1",
+      "k": 1,
+      "output": null
+    },
+    {
+      "name": "stuck-short-lines",
+      "k": 3,
+      "output": null
+    }
+  ]
+}

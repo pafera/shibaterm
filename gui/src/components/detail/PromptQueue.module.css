@@ -1,0 +1,137 @@
+/* Shares the detail panel's row/heading idiom rather than composing across
+   files: `SessionMetrics.module.css` owns those names for a different
+   component, and a cross-file `composes` would couple two panels that only
+   happen to look alike. */
+
+.group {
+  border-top: 1px solid var(--chrome-border);
+  margin-top: 20px;
+  padding-top: 16px;
+}
+
+.heading {
+  color: var(--ui-text-muted);
+  font-size: var(--fs-10);
+  text-transform: uppercase;
+  margin-bottom: 8px;
+}
+
+.list {
+  list-style: none;
+  margin: 0 0 8px;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.row {
+  display: grid;
+  grid-template-columns: 1.2rem 1fr auto;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+}
+
+.position {
+  color: var(--ui-text-dim);
+  font-size: var(--fs-9);
+  font-variant-numeric: tabular-nums;
+}
+
+/* One line per entry: a queue is scanned to check the order, and a wrapped
+   paragraph per step turns four prompts into a wall. The full text is the
+   title. */
+.prompt {
+  color: var(--ui-text-secondary);
+  font-size: var(--fs-10);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.remove {
+  border: none;
+  background: none;
+  color: var(--ui-text-dim);
+  cursor: pointer;
+  font-size: var(--fs-10);
+  padding: 0 2px;
+}
+
+.remove:hover {
+  color: var(--ui-status-error);
+}
+
+.input {
+  width: 100%;
+  box-sizing: border-box;
+  resize: vertical;
+  background: var(--ui-control-surface);
+  border: 1px solid var(--chrome-border);
+  border-radius: 4px;
+  color: var(--ui-text-primary);
+  font: inherit;
+  font-size: var(--fs-10);
+  padding: 5px 7px;
+}
+
+.input:focus {
+  outline: 1px solid var(--ui-accent-primary);
+}
+
+.actions {
+  display: flex;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.action {
+  background: var(--ui-control-surface);
+  border: 1px solid var(--chrome-border);
+  border-radius: 4px;
+  color: var(--ui-text-secondary);
+  cursor: pointer;
+  font-size: var(--fs-10);
+  padding: 3px 8px;
+}
+
+.action:hover:not(:disabled) {
+  color: var(--ui-hover-text);
+  background: var(--ui-hover-bg);
+}
+
+.action:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.error {
+  color: var(--ui-status-error);
+  font-size: var(--fs-9);
+  margin-top: 5px;
+}
+
+.note {
+  color: var(--ui-text-dim);
+  font-size: var(--fs-9);
+  margin-top: 5px;
+  line-height: 1.6;
+}
+
+/* Delivery failures. Warning-coloured rather than error-coloured: nothing is
+   lost — the prompt is back in the queue below — but a queue that is retrying
+   against a wedged PTY is indistinguishable from one waiting patiently, and
+   the queue exists for exactly the case where nobody is watching. */
+.failure {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  border: 1px solid var(--ui-status-waiting);
+  border-radius: 3px;
+  padding: 4px 6px;
+  margin-bottom: 6px;
+  font-size: var(--fs-8);
+  color: var(--ui-status-waiting);
+  line-height: 1.4;
+}

@@ -1,0 +1,902 @@
+//! Tests for `redact.shiba` plus the `redact` oracle-vector consumer.
+use pkg::base::limits::MAX_PRIVATE_KEY_LINES
+use pkg::redact::redact::{REDACTED, RedactionReport, Redactor, SecretKind, entropy_bits_per_char_for_test, locate_secrets, redact_line, redact_secrets, redact_with_report, rules_len_for_test}
+use pkg::redact::redact::{compile_user_patterns, set_user_patterns}
+
+const SUSPICIOUS_MIN_ENTROPY_FOR_TEST: f64 = 3.9
+
+fn contains(text: &str, needle: &str) -> bool {
+    text.contains(needle)
+}
+
+/// Formats an agent prints routinely that used to pass through untouched:
+/// a scheme word before the header value, connection-string keys, and the
+/// issuer prefixes.
+#[test]
+fn redacts_header_schemes_connection_strings_and_issuer_prefixes() {
+    let cases = vec![
+        ("Authorization: token 0123456789abcdef0123456789abcdef01234567", "0123456789abcdef0123"),
+        (
+            "AccountName=a;AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq==;",
+            "Eby8vdM02x",
+        ),
+        ("//registry.npmjs.org/:_authToken=0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0", "0f1e2d3c"),
+        ("glrt-t1_abcdefghijklmnopqrstu", "abcdefghijklmnop"),
+        ("gldt-abcdefghijklmnopqrst", "abcdefghijklmnop"),
+        ("ATATT3xFfGF0abcdefghijklmnopqrstuvwxyz0123456789", "ATATT3xFfGF0abc"),
+        ("lin_api_abcdefghijklmnopqrstuvwxyz0123456789ABCD", "lin_api_abc"),
+        (
+            "client.login('MTAxNzQ4MjM0NTY3ODkwMTIzNA.GhIjKl.abcdefghijklmnopqrstuvwxyz0123456')",
+            "abcdefghijklmnopqrstuvwxyz0123456",
+        ),
+    ]
+    for (line, secret) in cases {
+        let got = redact_secrets(line)
+        assert(!contains(&got, secret), &format("{line:?} -> {got:?}"))
+    }
+}
+
+/// A private key whose body shares the BEGIN line, which the block state
+/// machine — it only drops *following* lines — cannot reach.
+#[test]
+fn a_one_line_private_key_is_redacted() {
+    let lines = vec![
+        "-----BEGIN RSA PRIVATE KEY----- MIIEowIBAAKCAQEAu1SU1LfVLPHCozMxH2Mo4lgOEePzNm0tRgeLezV6ffAt0gun -----END RSA PRIVATE KEY-----",
+        "{\"pem\": \"-----BEGIN PRIVATE KEY-----\\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7\\n-----END PRIVATE KEY-----\\n\"}",
+        "-----BEGIN PRIVATE KEY-----MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7",
+    ]
+    for line in lines {
+        let got = redact_secrets(line)
+        assert(!contains(&got, "MIIE"), &format("{got:?}"))
+    }
+}
+
+/// An env assignment mid-line — `docker run -e X=…`, an inline env block,
+/// `env TOKEN=…` — carries an AWS secret key that no issuer prefix marks,
+/// so only the variable name identifies it. Upper-case names only, and a
+/// value that is not a reference or a path, so ordinary configuration
+/// stays readable.
+#[test]
+fn mid_line_env_assignments_are_redacted() {
+    let lines = vec![
+        "docker run -e AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY img",
+        "AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY aws s3 ls",
+        "env API_TOKEN=abcdef0123456789 ./run",
+        "sudo DB_PASSWORD=correcthorse psql",
+    ]
+    for line in lines {
+        let got = redact_secrets(line)
+        assert(
+            !contains(&got, "wJalrXUtnFEMI") && !contains(&got, "abcdef0123456789") &&
+                !contains(&got, "correcthorse"),
+            &format("{line:?} -> {got:?}"),
+        )
+    }
+    assert_eq(
+        redact_secrets("the TOKEN=value pairs are documented"),
+        String::from("the TOKEN=value pairs are documented"),
+    )
+    assert_eq(
+        redact_secrets("PASSWORD_FILE=/run/secrets/db_password"),
+        String::from("PASSWORD_FILE=/run/secrets/db_password"),
+    )
+}
+
+#[test]
+fn every_pattern_compiles() {
+    // Forces a bad pattern to fail here rather than crash at first export.
+    assert(rules_len_for_test() > 0, "rules table must not be empty")
+    assert_eq(rules_len_for_test(), 71)
+}
+
+#[test]
+fn redacts_issuer_prefixed_tokens() {
+    let secrets = vec![
+        "sk-ant-api03-AbCdEf0123456789ghijkl",
+        "sk-proj-0123456789abcdefghij",
+        "ghp_0123456789abcdefghij0123456789abcd",
+        "github_pat_11ABCDEFG0123456789_abcdefghij",
+        "AKIAIOSFODNN7EXAMPLE",
+        "xoxb-1234567890-abcdefghijkl",
+        "AIzaSyA0123456789abcdefghijklmnopqrstuv",
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dBjftJeZ4CVPmB92K27uhbUJU1p1r_wW1gFWFOEjXk",
+    ]
+    for secret in secrets {
+        let line = format("prefix {secret} suffix")
+        let got = redact_secrets(&line)
+        assert(!contains(&got, secret), &format("{secret} survived redaction: {got:?}"))
+        assert(contains(&got, "prefix") && contains(&got, "suffix"), &format("{got:?}"))
+    }
+}
+
+#[test]
+fn generic_assignment_keeps_the_key_and_drops_the_value() {
+    let got = redact_secrets("export AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCY\n")
+    assert(contains(&got, "AWS_SECRET_ACCESS_KEY"), &format("{got:?}"))
+    assert(!contains(&got, "wJalrXUtnFEMI"), &format("{got:?}"))
+}
+
+#[test]
+fn generic_assignment_covers_the_shapes_secrets_actually_arrive_in() {
+    let lines = vec![
+        "api_key: hunter2hunter2",
+        "--token=abcdefghijklmnop",
+        "PASSWORD = correct-horse",
+        "{\"access_token\": \"abc123def456\"}",
+    ]
+    for line in lines {
+        let got = redact_secrets(line)
+        assert(contains(&got, REDACTED), &format("{line:?} was not redacted: {got:?}"))
+    }
+}
+
+/// Every prefix / URL / header shape that reached the export/log-tee unredacted
+/// before this pass.
+#[test]
+fn redacts_the_added_prefix_and_header_shapes() {
+    let secrets = vec![
+        "glpat-abcdefghij0123456789",
+        "hf_abcdefghij0123456789",
+        "sk_live_abcdefghij0123456789",
+        "sk_test_abcdefghij0123456789",
+        "xapp-1-A1B2C3D4E5-abcdefghij",
+        "ya29.a0AbCdEf0123456789ghijklmnop",
+        "SG.abc123DEFghi456jkl789.xyz012mnopqrs789012345TUV",
+    ]
+    for secret in secrets {
+        let line = format("prefix {secret} suffix")
+        let got = redact_secrets(&line)
+        assert(!contains(&got, secret), &format("{secret} survived: {got:?}"))
+    }
+}
+
+#[test]
+fn redacts_bearer_and_basic_authorization_headers() {
+    let bearer = redact_secrets("Authorization: Bearer abcdefghijklmnopqrstuvwxyz012345")
+    assert(!contains(&bearer, "abcdefghijklmnop"), &format("{bearer:?}"))
+    // Scheme stays, so the record shape is still readable.
+    assert(contains(&bearer, "Bearer"), &format("{bearer:?}"))
+    let basic = redact_secrets("Authorization: Basic dXNlcjpwYXNzd29yZDEyMzQ1Ng==")
+    assert(!contains(&basic, "dXNlcjpwYXNz"), &format("{basic:?}"))
+    assert(contains(&basic, "Basic"), &format("{basic:?}"))
+}
+
+#[test]
+fn the_word_bearer_in_prose_is_not_redacted() {
+    // "bearer" is an English word; the 16-char floor keeps this rule off
+    // ordinary text.
+    let got = redact_secrets("the bearer of bad news arrived")
+    assert_eq(got, String::from("the bearer of bad news arrived"))
+}
+
+#[test]
+fn redacts_url_inline_credentials() {
+    let got = redact_secrets("connect: postgres://myuser:mypassword@db:5432/app")
+    assert(!contains(&got, "mypassword"), &format("{got:?}"))
+    // The user survives — often the account label a reader needs.
+    assert(contains(&got, "myuser"), &format("{got:?}"))
+}
+
+#[test]
+fn does_not_touch_urls_without_inline_credentials() {
+    // A colon-and-port URL has no `@` and must survive verbatim.
+    let text = "redis: redis://cache-host:6379/0\n"
+    assert_eq(redact_secrets(text), String::from(text))
+}
+
+#[test]
+fn redacts_slack_incoming_webhooks() {
+    let got = redact_secrets(
+        "post to https://hooks.slack.com/services/T00000000/B11111111/XYZabc123",
+    )
+    assert(!contains(&got, "XYZabc123"), &format("{got:?}"))
+    assert(!contains(&got, "T00000000"), &format("{got:?}"))
+}
+
+/// Env-style `STRIPE_KEY=`/`OPENAI_KEY=` used to fall through the generic
+/// rule because `KEY` alone wasn't a keyword. The uppercase-KEY branch
+/// closes it without also redacting `pty_key` (lowercase, common here).
+#[test]
+fn redacts_uppercase_key_env_assignments() {
+    let stripe = redact_secrets("STRIPE_KEY=sk_live_abcdefghij0123456789")
+    assert(!contains(&stripe, "sk_live_"), &format("{stripe:?}"))
+    assert(contains(&stripe, "STRIPE_KEY"), &format("{stripe:?}"))
+    let openai = redact_secrets("OPENAI_KEY=sk-proj-abcdefghij0123456789ABCD")
+    assert(!contains(&openai, "sk-proj"), &format("{openai:?}"))
+    assert(contains(&openai, "OPENAI_KEY"), &format("{openai:?}"))
+}
+
+/// `tokens: TokenTotals {` became `tokens: [redacted] {`. The line-start rule
+/// now anchors on word boundaries and requires a specific keyword or the
+/// uppercase-KEY suffix, and the JSON-quoted / CLI-flag rules never see plain
+/// source at all.
+#[test]
+fn generic_assignment_does_not_corrupt_ordinary_source_lines() {
+    let lines = vec![
+        "        tokens: TokenTotals {\n",
+        "            token: 1,\n",
+        "        let token = self.next_token.fetch_add(1, Ordering::Relaxed) + 1;\n",
+        "        let secret = \"Zk3nQ8vX2mB7pL4tR9wY6cH1sD5fG0jA\";\n",
+        "            pty_key: \"pty-on-dup\".into(),\n",
+        "                    at_key = depth == 1 && c == '{';\n",
+        "    tokenize = 'trigram case_sensitive 0',\n",
+        "                tokens: TokenTotals::default(),\n",
+    ]
+    // Skip the sk- prefix / other issuer rules by construction — none of
+    // these lines contain a real prefix — so a difference here can only be
+    // the generic rule misfiring.
+    for line in lines {
+        assert_eq(redact_secrets(line), String::from(line))
+    }
+}
+
+#[test]
+fn drops_private_key_bodies_but_keeps_the_surrounding_transcript() {
+    let text = "$ cat id_rsa\n-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAAB\nAAAAMwAAAAtzc2gtZWQyNTUxOQAAACBmYWtlZmFrZWZha2VmYWtl\n-----END OPENSSH PRIVATE KEY-----\n$ echo done\n"
+    let got = redact_secrets(text)
+    assert(!contains(&got, "b3BlbnNzaC1rZXktdjEA"), &format("{got:?}"))
+    assert(contains(&got, "$ cat id_rsa"), &format("{got:?}"))
+    assert(contains(&got, "$ echo done"), &format("{got:?}"))
+    assert(contains(&got, "-----END OPENSSH PRIVATE KEY-----"), &format("{got:?}"))
+}
+
+/// An unterminated BEGIN (ring-truncated transcript) must not drop the rest
+/// of the text.
+#[test]
+fn an_unterminated_private_key_does_not_swallow_the_rest_of_the_text() {
+    let text = "$ cat id_rsa\n-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: DES-EDE3-CBC,0123456789ABCDEF\n\nMIIEowIBAAKCAQEAvT7dfakefakefakefakefakefakefakefakefake\n$ echo done\nrunning 727 tests\n"
+    let got = redact_secrets(text)
+    // Nothing between the headers and the body closed the block early.
+    assert(!contains(&got, "MIIEowIBAAKCAQEA"), &format("{got:?}"))
+    assert(contains(&got, "$ cat id_rsa"), &format("{got:?}"))
+    assert(contains(&got, "$ echo done"), &format("{got:?}"))
+    assert(contains(&got, "running 727 tests"), &format("{got:?}"))
+}
+
+/// Output that keeps looking like a PEM body forever; the line cap bounds it.
+#[test]
+fn a_private_key_block_closes_at_the_line_cap() {
+    const BODY: &str = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVph"
+    let mut text = String::from("-----BEGIN OPENSSH PRIVATE KEY-----\n")
+    for _ in 0..MAX_PRIVATE_KEY_LINES * 2 {
+        text.push_str(BODY)
+        text.push('\n')
+    }
+    text.push_str("$ echo done\n")
+    let got = redact_secrets(&text)
+    let mut kept = 0
+    for line in got.lines() {
+        if line == BODY {
+            kept += 1
+        }
+    }
+    assert(kept > 0, "the block must close at the cap rather than run to the end of the text")
+    assert(kept < MAX_PRIVATE_KEY_LINES * 2, &format("{kept} of the body survived"))
+    assert(contains(&got, "$ echo done"), &format("{got:?}"))
+}
+
+/// A streaming caller can open the block in one chunk and close it two
+/// chunks later.
+#[test]
+fn a_private_key_split_across_chunks_stays_suppressed() {
+    let mut redactor = Redactor::new()
+    let first = redactor.redact_chunk(
+        "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmU\n",
+    )
+    let second = redactor.redact_chunk(
+        "AAAAMwAAAAtzc2gtZWQyNTUxOQAAACBmYWtl\n-----END OPENSSH PRIVATE KEY-----\n",
+    )
+    let third = redactor.redact_chunk("$ echo done\n")
+    assert(!contains(&first, "b3BlbnNzaC1rZXktdjEA"), &format("{first:?}"))
+    assert(!contains(&second, "AAAAMwAAAAtzc2gtZWQyNTUxOQ"), &format("{second:?}"))
+    assert(contains(&second, "-----END OPENSSH PRIVATE KEY-----"), &format("{second:?}"))
+    assert_eq(third, String::from("$ echo done\n"))
+}
+
+/// Token counts are printed by every hosted AI tool; redacting them would
+/// make the feature worse than absent.
+#[test]
+fn does_not_redact_token_counts() {
+    let text = "{\"input_tokens\": 4096, \"total_tokens\": 51231}\n"
+    assert_eq(redact_secrets(text), String::from(text))
+}
+
+#[test]
+fn leaves_ordinary_terminal_output_alone() {
+    // Ordinary output must survive untouched.
+    let text = "$ cargo test --lib\nrunning 727 tests\ntest backup::tests::test_redact_home_macos_style ... ok\nCompiling shibaterm v0.2.7 (/Users/sam/projects/shibaterm)\nwarning: unused variable: `sk_line_count`\ncommit a29fa29e1b3c4d5e6f708192a3b4c5d6e7f80912\n"
+    assert_eq(redact_secrets(text), String::from(text))
+}
+
+#[test]
+fn preserves_line_structure_exactly() {
+    // No trailing newline and CRLF both occur in real transcripts/logs.
+    for text in ["a\r\nb\r\n", "no trailing newline", "", "\n\n"] {
+        assert_eq(redact_secrets(text), String::from(text))
+    }
+}
+
+#[test]
+fn is_idempotent() {
+    let once = redact_secrets("token=abcdefghijklmnop and sk-abcdefghijklmnopqrst")
+    assert_eq(redact_secrets(&once), once)
+}
+
+#[test]
+fn redacts_multi_segment_env_names() {
+    for line in [
+        "export AWS_SESSION_TOKEN=FwoGZXIvYXdzEBaDOFxxxxxxxxxxxxxxxxxxxx",
+        "SLACK_BOT_TOKEN=abcdefghijklmnopqrstuvwx",
+    ] {
+        let got = redact_secrets(line)
+        assert(contains(&got, REDACTED), &format("{line:?} was not redacted: {got:?}"))
+    }
+}
+
+/// One line per prefilter keyword, so the gate cannot drop a keyword rule.
+#[test]
+fn every_keyword_passes_the_prefilter() {
+    for name in ["API_KEY", "Client_Secret", "AUTH_TOKEN", "DB_PASS", "DB_PWD", "My_Credential"] {
+        let out = redact_secrets(&format("  {name}: abcdefgh12345678"))
+        assert_eq(out, format("  {name}: [redacted]"))
+    }
+}
+
+#[test]
+fn redacts_prompt_prefixed_and_dockerfile_assignments() {
+    for line in [
+        "$ export API_TOKEN=abcdefghijklmnop",
+        "ENV DATABASE_PASSWORD=abcdefghijklmnop",
+        "+ export SECRET_KEY=abcdefghijklmnop",
+    ] {
+        let got = redact_secrets(line)
+        assert(contains(&got, REDACTED), &format("{line:?} was not redacted: {got:?}"))
+    }
+}
+
+#[test]
+fn redacts_single_quoted_assignment_values() {
+    for line in ["token: 'abcdefghijklmnop'", "--token='abcdefghijklmnop'"] {
+        let got = redact_secrets(line)
+        assert(!contains(&got, "abcdefghijklmnop"), &format("{line:?} leaked: {got:?}"))
+    }
+}
+
+#[test]
+fn redacts_space_separated_cli_flag_values() {
+    for line in [
+        "curl --token abcdefghijklmnop https://api.example.com",
+        "curl --token 'abcdefghijklmnop' https://api.example.com",
+    ] {
+        let got = redact_secrets(line)
+        assert(!contains(&got, "abcdefghijklmnop"), &format("{line:?} leaked: {got:?}"))
+    }
+}
+
+#[test]
+fn redacts_empty_user_url_credentials() {
+    let got = redact_secrets("redis://:mypassword12@cache-host:6379/0")
+    assert(!contains(&got, "mypassword12"), &format("{got:?}"))
+}
+
+#[test]
+fn redacts_ten_more_issuer_prefixes() {
+    let hex32 = "0123456789abcdef".repeat(2)
+    let hex64 = "0123456789abcdef".repeat(4)
+    let secrets = vec![
+        format("npm_{}", "a".repeat(36)),
+        format("pypi-{}", "a".repeat(20)),
+        format("shpat_{}", "a".repeat(20)),
+        format("AC{hex32}"),
+        format("SK{hex32}"),
+        format("key-{hex32}"),
+        format("sq0atp-{}", "a".repeat(24)),
+        format("secret_{}", "a".repeat(34)),
+        format("pat{}.{}", "a".repeat(14), "b".repeat(34)),
+        format("dop_v1_{hex64}"),
+        format("dckr_pat_{}", "a".repeat(20)),
+    ]
+    for secret in secrets {
+        let line = format("prefix {secret} suffix")
+        let got = redact_secrets(&line)
+        assert(!contains(&got, &secret), &format("{secret} survived: {got:?}"))
+    }
+}
+
+/// Shapes that resemble the new issuer prefixes or the tolerant anchor
+/// but are not credentials, so the added rules must not fire on them.
+#[test]
+fn issuer_prefix_and_anchor_lookalikes_are_not_redacted() {
+    for line in [
+        "npm run build && npm test",
+        "install pypi packages with pip",
+        "shopify store setup guide",
+        "ACME_WIDGET_COUNT=42",
+        "the key-value store is fast",
+        "square footage calculation",
+        "the secret garden movie",
+        "patio furniture for sale",
+        "ENVIRONMENT=production",
+        "ENVOY_CONFIG=value12345",
+        "the set of environment variables",
+        "--secretary-general announcement",
+        "+ ls -la",
+    ] {
+        assert_eq(redact_secrets(line), String::from(line))
+    }
+}
+
+/// One fixture per secret shape an AI session emits. Every case names the
+/// substring that must not survive; a shape that passes here is a leak the
+/// user believes redaction already covers.
+#[test]
+fn redacts_the_ai_session_secret_corpus() {
+    let cases = vec![
+        ("aws session key", "aws_session_key: ASIAIOSFODNN7EXAMPLE", "ASIAIOSFODNN7EXAMPLE"),
+        (
+            "stripe restricted key",
+            "stripe rk_live_51H8xYzAbCdEfGhIjKlMnOp end",
+            "rk_live_51H8xYzAbCdEfGhIjKlMnOp",
+        ),
+        (
+            "stripe webhook secret",
+            "stripe whsec_abcdefghij0123456789 end",
+            "whsec_abcdefghij0123456789",
+        ),
+        (
+            "google oauth client secret",
+            "google GOCSPX-abcdefghij0123456789 end",
+            "GOCSPX-abcdefghij0123456789",
+        ),
+        ("groq key", "groq gsk_abcdefghij0123456789 end", "gsk_abcdefghij0123456789"),
+        ("xai key", "xai xai-abcdefghij0123456789 end", "xai-abcdefghij0123456789"),
+        ("replicate token", "replicate r8_abcdefghij0123456789 end", "r8_abcdefghij0123456789"),
+        (
+            "telegram bot token",
+            "telegram 110201543:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw end",
+            "AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw",
+        ),
+        (
+            "camelCase json key",
+            "{\"accessToken\": \"abcdefghij0123456789\"}",
+            "abcdefghij0123456789",
+        ),
+        (
+            "source-code assignment",
+            "const apiKey = \"abcdefghij0123456789\";",
+            "abcdefghij0123456789",
+        ),
+        (
+            "python os.environ",
+            "os.environ[\"SERVICE_PASSWORD\"] = \"correcthorsebattery\"",
+            "correcthorsebattery",
+        ),
+        (
+            "x-api-key header",
+            "x-api-key: 7f3a9b2c1d4e5f60718293a4b5c6d7e8",
+            "7f3a9b2c1d4e5f60718293a4b5c6d7e8",
+        ),
+        (
+            "x-api-key inside a curl argument",
+            "curl -H \"x-api-key: 7f3a9b2c1d4e5f60718293a4b5c6d7e8\" https://api.example.com",
+            "7f3a9b2c1d4e5f60718293a4b5c6d7e8",
+        ),
+        (
+            "authorization raw token",
+            "Authorization: 7f3a9b2c1d4e5f60718293a4b5c6d7e8",
+            "7f3a9b2c1d4e5f60718293a4b5c6d7e8",
+        ),
+        ("curl basic auth", "curl -u admin:hunter2 https://api.example.com", "hunter2"),
+        ("short env password", "DB_PASSWORD=hunter2", "hunter2"),
+        ("url password with at-sign", "postgres://user:p@ssw0rd@db.internal/app", "p@ssw0rd"),
+    ]
+    for (label, text, secret) in cases {
+        let got = redact_secrets(text)
+        assert(!contains(&got, secret), &format("{label} leaked: {got:?}"))
+    }
+}
+
+#[test]
+fn redacts_private_key_shapes_carrying_line_prefixes() {
+    let numbered = "$ cat -n id_rsa\n1\t-----BEGIN OPENSSH PRIVATE KEY-----\n2\tb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQ\n3\t-----END OPENSSH PRIVATE KEY-----\n"
+    let got = redact_secrets(numbered)
+    assert(!contains(&got, "b3BlbnNzaC1rZXktdjEA"), &format("{got:?}"))
+    assert(contains(&got, "$ cat -n id_rsa"), &format("{got:?}"))
+    let read_tool = "Read(id_rsa)\n1→-----BEGIN RSA PRIVATE KEY-----\n2→MIIEowIBAAKCAQEAvT7dfakefakefakefakefakefake\n3→-----END RSA PRIVATE KEY-----\n"
+    let got = redact_secrets(read_tool)
+    assert(!contains(&got, "MIIEowIBAAKCAQEAvT7d"), &format("{got:?}"))
+    assert(contains(&got, "Read(id_rsa)"), &format("{got:?}"))
+    let quoted = "> -----BEGIN OPENSSH PRIVATE KEY-----\n> b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQ\n> -----END OPENSSH PRIVATE KEY-----\n"
+    let got = redact_secrets(quoted)
+    assert(!contains(&got, "b3BlbnNzaC1rZXktdjEA"), &format("{got:?}"))
+    assert(contains(&got, "-----END OPENSSH PRIVATE KEY-----"), &format("{got:?}"))
+}
+
+/// Non-secrets that resemble a corpus shape must survive: a bare `let
+/// secret` binding, an unquoted source assignment, a token count, and a
+/// host that merely reads like a key name.
+#[test]
+fn corpus_lookalikes_are_not_redacted() {
+    for line in [
+        "        let secret = \"Zk3nQ8vX2mB7pL4tR9wY6cH1sD5fG0jA\";\n",
+        "        let token = self.next_token.fetch_add(1, Ordering::Relaxed) + 1;\n",
+        "        tokens: TokenTotals {\n",
+        "    tokenize = 'trigram case_sensitive 0',\n",
+        "x-api-key: short\n",
+        "telegram: 110201543 not a token\n",
+    ] {
+        assert_eq(redact_secrets(line), String::from(line))
+    }
+}
+
+/// The corpus fixture: one realistic line per provider, each carrying a
+/// real-format (fake) credential. A shape added to `rules()` with no line
+/// here is coverage nobody notices is missing; a line here that stops
+/// being redacted is a leak a user would have shipped. One line per new
+/// provider — see `redact_corpus.txt` for the format.
+#[test]
+fn the_provider_corpus_leaks_nothing() {
+    let fixture = include_str("../../tests/data/redact_corpus.txt")
+    let mut cases = 0
+    for (n, line) in fixture.lines().enumerate() {
+        if line.is_empty() || line.starts_with('#') {
+            continue
+        }
+        let (needle, text) = line.split_once('\t').unwrap_or_else(
+            fn() { panic(&format("line {} is not `needle<TAB>text`: {line:?}", n + 1)) },
+        )
+        let got = redact_secrets(text)
+        assert(
+            !contains(&got, needle),
+            &format("line {}: {needle:?} survived redaction: {got:?}", n + 1),
+        )
+        cases += 1
+    }
+    assert(cases >= 40, &format("the corpus covers every provider; got {cases}"))
+    assert_eq(cases, 62)
+}
+
+#[test]
+fn a_clean_document_reports_nothing() {
+    // Silence is the common case.
+    let (_, report) = redact_with_report("$ cargo test\nok. 12 passed\n")
+    assert_eq(
+        report,
+        RedactionReport {
+            redacted: 0,
+            suspected: 0,
+        },
+    )
+}
+
+#[test]
+fn matched_secrets_are_counted_not_merely_removed() {
+    let text = "export ANTHROPIC_API_KEY=sk-ant-api03-AbCdEf0123456789ghijklmn\nexport GITHUB_TOKEN=ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ012345\n"
+    let (cleaned, report) = redact_with_report(text)
+    assert(!contains(&cleaned, "sk-ant-api03"), &format("{cleaned:?}"))
+    assert(report.redacted >= 2, &format("{report:?}"))
+}
+
+#[test]
+fn a_removed_secret_is_never_also_reported_as_suspected() {
+    // Double-counting one secret as both would misreport.
+    let text = "api_key = sk-ant-api03-AbCdEf0123456789ghijklmnopqrstuvwxyz012345\n"
+    let (_, report) = redact_with_report(text)
+    assert(report.redacted >= 1, &format("{report:?}"))
+    assert_eq(report.suspected, 0)
+}
+
+#[test]
+fn an_unprefixed_high_entropy_value_is_flagged_but_left_alone() {
+    // Shape matching misses unprefixed secrets by design; flag, don't
+    // redact — the same signal fires on base64 image data and minified JS.
+    let secret = "Zk3nQ8vX2mB7pL4tR9wY6cH1sD5fG0jA"
+    let text = format("$ echo {secret}\n{secret}\n")
+    let (cleaned, report) = redact_with_report(&text)
+    assert(contains(&cleaned, secret), "an advisory flag must not remove anything")
+    assert(report.suspected > 0, &format("{report:?}"))
+}
+
+#[test]
+fn ordinary_prose_and_short_tokens_are_not_flagged() {
+    // False-positive floor matters more than recall.
+    let text = "The quick brown fox jumps over the lazy dog, repeatedly and at length, while the build runs and the tests pass and nothing at all goes wrong.\ncommit a1b2c3d\nversion 1.2.3\n#ff8800\n"
+    let (_, report) = redact_with_report(text)
+    assert_eq(report.suspected, 0)
+}
+
+#[test]
+fn a_long_single_class_run_is_not_flagged() {
+    // A single-class run (hex digest, repeated digit) is a checksum, not a key.
+    let (_, report) = redact_with_report(&format("{}\n", "a".repeat(64)))
+    assert_eq(report.suspected, 0)
+    let (_, digits) = redact_with_report(&format("{}\n", "1".repeat(64)))
+    assert_eq(digits.suspected, 0)
+}
+
+/// Threshold pinned against measured entropy of real tokens (secrets ~4.3-5.0
+/// bits/char; identifiers/hashes/UUIDs ~3.4-3.9). English prose measures ~4.4
+/// but never matters: `count_suspicious` splits into single runs, and the
+/// length/letter+digit gates exclude ordinary words before entropy is checked.
+#[test]
+fn the_entropy_threshold_separates_real_secrets_from_real_identifiers() {
+    for (label, token) in [
+        ("random key", "Zk3nQ8vX2mB7pL4tR9wY6cH1sD5fG0jA"),
+        ("aws secret", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"),
+        ("base64 payload", "aGVsbG8gd29ybGQgdGhpcyBpcyBhIHRlc3Q="),
+    ] {
+        let e = entropy_bits_per_char_for_test(token)
+        assert(e >= SUSPICIOUS_MIN_ENTROPY_FOR_TEST, &format("{label} measured {e}"))
+    }
+    for (label, token) in [
+        ("snake identifier", "user_account_settings_manager_v2x"),
+        ("sha1 digest", "a94a8fe5ccb19ba61c4c0873d391e987982fbbd3"),
+        ("camel identifier", "averyveryverylongidentifiername1x"),
+        ("uuid", "550e8400-e29b-41d4-a716-446655440000"),
+    ] {
+        let e = entropy_bits_per_char_for_test(token)
+        assert(e < SUSPICIOUS_MIN_ENTROPY_FOR_TEST, &format("{label} measured {e}"))
+    }
+}
+
+/// Real-world leak shapes that reached export/log-tee unredacted: a
+/// mid-URL query-string token, a one-line GCP service-account JSON
+/// private key, `mysql -p`, `PGPASSWORD`, `db_pass`, and a `curl -v`
+/// request header.
+#[test]
+fn redacts_real_world_leak_shapes() {
+    let cases = vec![
+        ("mid-URL query token", "GET /callback?state=abc&access_token=abcdef0123456789&scope=read"),
+        (
+            "one-line GCP service-account private_key",
+            "{\"type\": \"service_account\", \"private_key\": \"-----BEGIN PRIVATE KEY-----\\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEA\\n-----END PRIVATE KEY-----\\n\"}",
+        ),
+        ("mysql inline password flag", "mysql -u root -pHunter2Secret -h db.internal"),
+        ("PGPASSWORD env var", "PGPASSWORD=SuperSecret123 psql -U app -h db.internal"),
+        ("db_pass config key", "{\"db_pass\": \"hunter2hunter2\"}"),
+        ("curl -v request header", "> X-Api-Key: abcdef0123456789ghijklmn\n> Host: api.example.com"),
+    ]
+    for (label, text) in &cases {
+        let got = redact_secrets(text)
+        assert(contains(&got, REDACTED), &format("{label}: not redacted: {got:?}"))
+        assert(got != *text, &format("{label}: unchanged: {got:?}"))
+    }
+    // The secret values themselves must actually be gone, not just present
+    // alongside a stray `[redacted]` elsewhere in the line.
+    assert(!contains(&redact_secrets(cases[0].1), "abcdef0123456789"), "case 0 leaked")
+    assert(
+        !contains(&redact_secrets(cases[1].1), "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEA"),
+        "case 1 leaked",
+    )
+    assert(!contains(&redact_secrets(cases[2].1), "Hunter2Secret"), "case 2 leaked")
+    assert(!contains(&redact_secrets(cases[3].1), "SuperSecret123"), "case 3 leaked")
+    assert(!contains(&redact_secrets(cases[4].1), "hunter2hunter2"), "case 4 leaked")
+    assert(!contains(&redact_secrets(cases[5].1), "abcdef0123456789ghijklmn"), "case 5 leaked")
+}
+
+/// Shapes that resemble the newer leak rules but must survive untouched: a
+/// spaced `mysql -p` (a positional argument, not a password), an
+/// unrelated query param that merely contains "key" as a substring, a
+/// `PASSWORD`-prefixed name that isn't actually the keyword, and a short
+/// value under the length floor.
+#[test]
+fn real_world_leak_lookalikes_are_not_redacted() {
+    for line in [
+        "mysql -u root -p mydatabase",
+        "GET /search?keyword=rust&page=2",
+        "PASSWORDLESS_MODE=true",
+        "{\"db_pass\": \"short\"}",
+        "GET /report?key=ok",
+    ] {
+        assert_eq(redact_secrets(line), String::from(line))
+    }
+}
+
+#[test]
+fn a_uuid_in_output_is_not_flagged() {
+    // Session ids are UUIDs and appear constantly; flagging them would
+    // make the count useless.
+    let (_, report) = redact_with_report("session 550e8400-e29b-41d4-a716-446655440000\n")
+    assert_eq(report.suspected, 0)
+}
+
+#[test]
+fn locate_secrets_points_at_lines_without_revealing_values() {
+    let text = "$ cargo test\nexport ANTHROPIC_API_KEY=sk-ant-api03-AbCdEf0123456789ghijklmn\nordinary output\necho Zk3nQ8vX2mB7pL4tR9wY6cH1sD5fG0jA\n"
+    let located = locate_secrets(text)
+    assert_eq(located.len(), 2)
+    assert_eq(located[0].line, 2)
+    assert_eq(located[0].kind, SecretKind::Redacted)
+    // Unprefixed but credential-shaped — flagged, not removed.
+    assert_eq(located[1].line, 4)
+    assert_eq(located[1].kind, SecretKind::Suspected)
+    // The struct carries a line number only; no value can leak through it.
+    let debug = format("{located:?}")
+    assert(!contains(&debug, "sk-ant"), &format("{debug}"))
+    assert(!contains(&debug, "Zk3nQ8vX"), &format("{debug}"))
+}
+
+/// The counts [`redact_with_report`] reports and the locations
+/// [`locate_secrets`] finds must describe the same document.
+#[test]
+fn located_lines_agree_with_the_report_counts() {
+    let text = "export A=sk-ant-api03-AbCdEf0123456789ghijklmn\nplain line\nexport B=sk-ant-api03-ZyXwVu0123456789abcdefgh\n"
+    let (_, report) = redact_with_report(text)
+    let located = locate_secrets(text)
+    let mut redacted_count: usize = 0
+    let mut suspected_count: usize = 0
+    for loc in &located {
+        match loc.kind {
+            SecretKind::Redacted => redacted_count += 1
+            SecretKind::Suspected => suspected_count += 1
+        }
+    }
+    assert_eq(redacted_count, report.redacted)
+    assert_eq(suspected_count, report.suspected)
+}
+
+/// A PEM block is suppressed by state, not by a per-line rule, so a
+/// locator that only diffed lines would miss it. Its head must be found.
+#[test]
+fn locate_secrets_finds_a_private_key_block() {
+    let text = "$ cat id_rsa\n-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQ\n-----END OPENSSH PRIVATE KEY-----\n$ done\n"
+    let located = locate_secrets(text)
+    let mut head_found = false
+    let mut ordinary_flagged = false
+    for loc in &located {
+        if loc.line == 2 {
+            head_found = true
+        }
+        if loc.line == 1 || loc.line == 5 {
+            ordinary_flagged = true
+        }
+    }
+    assert(head_found, &format("the block's head must be located: {located:?}"))
+    assert(!ordinary_flagged, &format("ordinary lines must not be flagged: {located:?}"))
+}
+
+/// A stored transcript is redacted at write, so a panel that only diffed
+/// raw lines would find nothing in it. The marker counts as a location.
+#[test]
+fn locate_secrets_finds_the_marker_in_an_already_redacted_body() {
+    let stored = "$ cat .env\nANTHROPIC_API_KEY=[redacted]\nordinary\n"
+    let located = locate_secrets(stored)
+    assert_eq(located.len(), 1)
+    assert_eq(located[0].line, 2)
+    assert_eq(located[0].kind, SecretKind::Redacted)
+}
+
+#[test]
+fn redact_vectors_match() {
+    let raw = include_str("../../tests/vectors/redact.json")
+    let root: std::json::Value = std::json::from_str(&raw).unwrap()
+    let cases = root.get_array("cases").unwrap()
+    assert(cases.len() > 0, "redact vectors must not be empty")
+    let mut mismatches = 0
+    for case in cases.iter() {
+        let name = case.get_str("name").unwrap_or("<unnamed>")
+        if let Some(chunks) = case.get_array("chunks") {
+            let mut redactor = Redactor::new()
+            let mut streamed = String::new()
+            for chunk in chunks.iter() {
+                streamed.push_str(&redactor.redact_chunk(chunk.as_str().unwrap_or("")))
+            }
+            let expected = "-----BEGIN PRIVATE KEY-----\n-----END PRIVATE KEY-----\ntail [redacted]\n"
+            if streamed != expected {
+                if mismatches < 5 {
+                    println(
+                        "vector {name} streamed mismatch:\n  got:      {streamed:?}\n  expected: {expected:?}",
+                    )
+                }
+                mismatches += 1
+            }
+            continue
+        }
+        let input = case.get_str("input").unwrap_or("")
+        let (cleaned, report) = redact_with_report(input)
+        let line_out = redact_line(input)
+        let locations = locate_secrets(input)
+        let mut ok = true
+        if let Some(expected) = case.get_str("redacted") {
+            if cleaned != expected {
+                ok = false
+            }
+        }
+        if let Some(expected) = case.get_str("cleaned") {
+            if cleaned != expected {
+                ok = false
+            }
+        }
+        if let Some(expected) = case.get_str("line") {
+            if line_out != expected {
+                ok = false
+            }
+        }
+        if let Some(rep) = case.get("report") {
+            let want_redacted = rep.get_i64("redacted").unwrap_or(-1)
+            let want_suspected = rep.get_i64("suspected").unwrap_or(-1)
+            if i64::saturating_from(report.redacted) != want_redacted ||
+                i64::saturating_from(report.suspected) != want_suspected {
+                ok = false
+            }
+        }
+        if let Some(want) = case.get_array("locations") {
+            if locations.len() != want.len() {
+                ok = false
+            } else {
+                for (got, w) in locations.iter().zip(want.iter()) {
+                    let want_line = w.get_i64("line").unwrap_or(-1)
+                    let want_kind = w.get_str("kind").unwrap_or("")
+                    let got_kind = match got.kind {
+                        SecretKind::Redacted => "redacted"
+                        SecretKind::Suspected => "suspected"
+                    }
+                    if i64::saturating_from(got.line) != want_line || got_kind != want_kind {
+                        ok = false
+                    }
+                }
+            }
+        }
+        if !ok {
+            if mismatches < 5 {
+                println("vector {name} mismatch")
+            }
+            mismatches += 1
+        }
+    }
+    assert_eq(mismatches, 0)
+}
+
+#[test]
+fn secrets_behind_decorations_and_in_cookies_are_redacted() {
+    let key = "abcdEFGH1234/abcdEFGH1234abcdEFGH1234abc"
+    for line in [
+        "aws_secret_access_key = KEY",
+        "aws_secret_access_key = abc/abcdEFGH1234abcdEFGH1234abcdEFGH1234",
+        "+api_secret=KEY",
+        ".env:3:api_secret=KEY",
+        "cfg.yml:3:  password: KEY",
+        "     3→api_secret=KEY",
+        "Cookie: _ga=GA1.2.3; session=KEY",
+        "Set-Cookie: sid=KEY; HttpOnly",
+    ] {
+        let out = redact_secrets(&line.replace("KEY", key))
+        assert(!out.contains("abcdEFGH1234"), &format("{line} -> {out}"))
+    }
+    let resend = "re_c1tpEyD8_NKFusih9vKVQknRAQfmFcWCv"
+    assert(!redact_secrets(resend).contains("NKFusih9"), "resend")
+    let pem = "1:-----BEGIN RSA PRIVATE KEY-----\n2:MIIEowIBAAKCAQEA0Z3VS5JJcds3\n3:-----END RSA PRIVATE KEY-----\n"
+    assert(!redact_secrets(pem).contains("MIIEow"), "grep -n PEM")
+}
+
+#[test]
+fn paths_and_urls_under_secretish_names_survive() {
+    for line in [
+        "token_url: https://auth.example.com/oauth2/token",
+        "  secretName: vault/production/app",
+        "  password_file: config/db-password.txt",
+        "  private_key: ~/.ssh/id_ed25519",
+        "cookie: name=${{process.env.SESSION_COOKIE_NAME}}",
+    ] {
+        assert_eq(redact_secrets(line), line)
+    }
+}
+
+// --- User patterns. They are process-wide: keep them distinctive. ---
+#[test]
+fn user_patterns_apply_and_bad_ones_are_reported_not_fatal() {
+    let patterns = vec![
+        "zzcorp_[0-9]{6}".to_string(),
+        "(".to_string(),
+        "q*".to_string(),
+        "\\w{5000}{5000}".to_string(),
+    ]
+    let (rules, problems) = compile_user_patterns(&patterns)
+    assert_eq(rules.len(), 1)
+    assert_eq(problems.len(), 3)
+    assert(problems[0].contains("#2"), &problems[0])
+    set_user_patterns(&patterns)
+    assert_eq(redact_secrets("id zzcorp_123456 end\nnext\n"), "id [redacted] end\nnext\n")
+    set_user_patterns(&[])
+    assert_eq(redact_secrets("zzcorp_123456"), "zzcorp_123456")
+}

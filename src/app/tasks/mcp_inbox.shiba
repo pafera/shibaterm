@@ -1,0 +1,375 @@
+//! Applies the intents an out-of-process MCP client filed.
+//!
+//! The MCP server may only append to `mcp_requests` (see
+//! `pkg::db::inbox`); this is the half that acts. Each intent is applied
+//! through the call the UI itself makes and announced with the event the UI
+//! already listens on, so a tag set by an agent appears in the sidebar the
+//! same way one typed into the chip editor does.
+//!
+//! The two kinds are not symmetric. A tag is applied on sight — mislabelling
+//! a session is cheap to undo. A prompt is typed into a live terminal, and it
+//! is the one MCP write that acts on a session other than the one that asked
+//! for it, so it is never applied on sight: a native dialog names the session
+//! and shows the exact text, and nothing reaches the queue until a person at
+//! this machine says yes.
+//!
+//! Notes:
+//!
+//! * The dialog seam is the synchronous plain fn `PromptDialogFn`, so [`spawn`]
+//!   runs ONE prompt worker thread fed by a FIFO queue
+//!   ([`PromptQueue`]/[`spawn_prompt_worker`]): dialogs show one at a time in
+//!   mailbox order and `prompt_queued` emits arrive in that order, the drain
+//!   loop only enqueues and never stalls behind a dialog (tags queued after a
+//!   prompt still apply immediately), and a panicking dialog fn is caught and
+//!   takes only that job. The host's dialog fn must therefore not block the UI
+//!   thread it may be posted to.
+//! * An entry is fresh up to and including the max age; future timestamps are
+//!   fresh.
+use std::json::{Object, Value}
+use std::panic
+use std::sync::{Arc, mpsc}
+use std::thread
+use std::time::{DateTime, Duration, SystemTime}
+
+use pkg::app::notifications::NotificationSink
+use pkg::app::pane_tracker::core::{push_hook_signal, HookSignal}
+use pkg::app::shutdown::{DialogButtons, DialogResult}
+use pkg::app::state::AppState
+use pkg::cli::render::one_line
+use pkg::db::inbox::{McpRequest, McpRequestKind}
+use pkg::db::sessions::parse_db_timestamp
+use pkg::db::tags::parse_tags
+use pkg::registry::claude_hooks::HookReport
+
+/// How often the mailbox is checked.
+///
+/// A queued prompt is delivered on the session's next turn boundary, which is
+/// minutes away at best, so a tighter loop would buy nothing; a much looser
+/// one would leave an agent's tag missing long enough for the user to think it
+/// failed.
+const DRAIN_INTERVAL: Duration = Duration::from_secs(3)
+
+/// How stale a queued prompt may be and still be delivered.
+///
+/// The queue itself is deliberately not persisted — a plan that outlives the
+/// app run belongs to a conversation that has moved on — and an intent sitting
+/// in the mailbox while the app was closed is exactly that plan. Ten minutes
+/// covers a drain that was slow or an app restarted mid-task, and refuses the
+/// prompt filed overnight.
+const PROMPT_MAX_AGE_SECS: i64 = 600
+
+/// How stale a Claude Code hook report may be and still be applied. A report
+/// describes the screen at one moment; one filed while the app was closed
+/// describes a turn long over.
+const HOOK_MAX_AGE_SECS: i64 = 60
+
+/// Longest session title the dialog shows. A title is a first prompt, routinely
+/// a paragraph; one that long pushes the payload off the alert.
+const DIALOG_TITLE_CHARS: usize = 200
+
+/// Longest prompt body the dialog shows before it is summarised by length.
+const DIALOG_TEXT_CHARS: usize = 2000
+
+/// Labels for the two buttons the prompt confirmation shows.
+///
+/// The first label is the dialog's default button — activated by Return —
+/// because `NSAlert` on macOS makes the first button added the default, and
+/// the two must decline first so that typing to dismiss a dialog that
+/// appeared mid-keystroke can never approve an agent-sourced prompt.
+pub const DECLINE_LABEL: &str = "Don't Type It"
+
+pub const ACCEPT_LABEL: &str = "Type It Into The Session"
+
+/// Title of the prompt confirmation dialog.
+const PROMPT_DIALOG_TITLE: &str = "ShibaTerm: queue a prompt from MCP?"
+
+/// Show the confirmation dialog and return the user's answer. The host supplies
+/// the native dialog over this plain-fn seam — the
+/// `host::commands::sessions::ShowDialogFn` precedent.
+pub type PromptDialogFn = fn(&str, &str, DialogButtons) -> DialogResult
+
+/// Signed age of `created_at` at `now`, in whole seconds plus the sub-second
+/// remainder, for the ≤-max-age comparisons below. `None` stays `None`.
+fn age_nanos(created_at: &DateTime, now: &DateTime) -> i128 {
+    let secs = now.unix_seconds() as i128 - created_at.unix_seconds() as i128
+    let nanos = now.nanosecond() as i128 - created_at.nanosecond() as i128
+    secs * 1000000000 + nanos
+}
+
+/// Should this hook report still be applied? Unreadable timestamps are stale.
+pub fn hook_is_fresh(created_at: Option<DateTime>, now: DateTime) -> bool {
+    match created_at {
+        Some(at) => age_nanos(&at, &now) <= HOOK_MAX_AGE_SECS as i128 * 1000000000
+        None => false
+    }
+}
+
+/// Should this prompt still be typed into its session?
+///
+/// Split out as a pure decision so the age rule is testable without a clock,
+/// a database or an app handle. An unparseable timestamp is treated as stale:
+/// the safe answer for "should I type into somebody's terminal" is no.
+pub fn prompt_is_fresh(created_at: Option<DateTime>, now: DateTime) -> bool {
+    match created_at {
+        Some(at) => age_nanos(&at, &now) <= PROMPT_MAX_AGE_SECS as i128 * 1000000000
+        None => false
+    }
+}
+
+/// The confirmation dialog's text for one queued prompt.
+///
+/// Split out so the wording is testable without a window: `apply` hands this
+/// straight to a native dialog, which needs a real display and is not
+/// exercised in tests — the same split as [`prompt_is_fresh`]. Names the
+/// session by title and project, not just its id, because the id is not
+/// something a person typing in a terminal can match to a tab; the
+/// auto-accept state is shown because it changes what "type this in" means —
+/// an auto-accepting session runs the text unattended.
+///
+/// Both strings are untrusted: the title comes from a transcript, the payload
+/// from an MCP client. The title is collapsed to one line so a newline or a
+/// bidi override can't forge a second line or reverse what the user reads,
+/// and the payload is shown with visible escapes for non-printable content,
+/// capped so a long string can't bury the warning.
+pub fn confirmation_message(
+    session_id: i64,
+    session_title: Option<&str>,
+    project_name: &str,
+    auto_accept: bool,
+    text: &str,
+) -> String {
+    let session_label = one_line(session_title.unwrap_or("(untitled)"), DIALOG_TITLE_CHARS)
+    let auto_accept_note = if auto_accept {
+        "auto-accept is ON for this session \u{2014} the text below would run unattended"
+    } else {
+        "auto-accept is off for this session"
+    }
+    format(
+        "An MCP client wants to type this into session {session_id} \"{session_label}\" ({project_name}) on its next turn ({auto_accept_note}):\n\n{}",
+        dialog_text(text),
+    )
+}
+
+/// Render a prompt payload for the native dialog: non-printable content is
+/// shown as a visible escape rather than allowed to act on the alert's own
+/// text layout, and a body past [`DIALOG_TEXT_CHARS`] is cut with its true
+/// length appended, so the user knows how much was hidden.
+pub fn dialog_text(text: &str) -> String {
+    let total = text.chars().count()
+    let mut out = String::new()
+    for c in text.chars().take(DIALOG_TEXT_CHARS) {
+        match c {
+            '\n' | '\t' => out.push(c)
+            c if c.is_control() => {
+                let hex = format("{:x}", c as u32)
+                let padded = format("{hex:0>4}")
+                out.push_str(&format("\\u{{{padded}}}"))
+            }
+            _ => out.push(c)
+        }
+    }
+    if total > DIALOG_TEXT_CHARS {
+        out.push_str(&format("\n\u{2026} ({total} characters)"))
+    }
+    out
+}
+
+pub fn prompt_dialog_buttons() -> DialogButtons {
+    DialogButtons::OkCancelCustom(DECLINE_LABEL.to_string(), ACCEPT_LABEL.to_string())
+}
+
+/// Whether the button the user pressed was the one that approves the prompt.
+pub fn prompt_was_accepted(result: &DialogResult) -> bool {
+    match result {
+        DialogResult::Custom(label) => label.as_str() == ACCEPT_LABEL
+        _ => false
+    }
+}
+
+fn now_utc() -> DateTime {
+    DateTime::from_system_time_utc(SystemTime::now())
+}
+
+/// One queued prompt confirmation: everything the dialog and the
+/// `prompt_queued` emit need, carried to the prompt worker.
+pub struct PromptJob {
+    pub session_id: i64
+    pub message: String
+    pub text: String
+    pub sink: Arc<dyn NotificationSink>
+}
+
+/// The sending end of the prompt queue. [`spawn`] owns one and hands it
+/// to the drain loop; the worker thread owns the receiving end.
+pub struct PromptQueue { tx: mpsc::Sender<PromptJob> }
+
+impl PromptQueue {
+    pub fn new(tx: mpsc::Sender<PromptJob>) -> PromptQueue {
+        PromptQueue { tx }
+    }
+    /// Queue one confirmation. A disconnected worker logs and drops the
+    /// job rather than panicking the drain loop that enqueued it.
+    pub fn enqueue(&self, job: PromptJob) {
+        if let Err(e) = self.tx.send(job) {
+            eprintln("[mcp_inbox] prompt queue send failed: {e}")
+        }
+    }
+}
+
+/// Show confirmations one at a time, in queue order, on this thread.
+///
+/// The drain loop only enqueues, so it never stalls behind a dialog; the
+/// queue is what serializes them — one native dialog at a time and
+/// `prompt_queued` emits in arrival order. A panicking dialog fn is
+/// caught and drops only its own job; the worker continues with the next.
+pub fn spawn_prompt_worker(rx: mpsc::Receiver<PromptJob>, show_dialog: PromptDialogFn) {
+    for job in rx.iter() {
+        let session_id = job.session_id
+        let caught = panic::catch(
+            fn() { show_dialog(PROMPT_DIALOG_TITLE, &job.message, prompt_dialog_buttons()) },
+        )
+        let result = match caught {
+            Ok(r) => r
+            Err(e) => {
+                eprintln(
+                    "[mcp_inbox] prompt dialog for session {session_id} panicked: {}",
+                    e.message(),
+                )
+                continue
+            }
+        }
+        if !prompt_was_accepted(&result) {
+            eprintln("[mcp_inbox] prompt for session {session_id} declined by the user")
+            continue
+        }
+        let mut o = Object::new()
+        o.insert("session_id".to_string(), session_id.to_json())
+        o.insert("text".to_string(), Value::text(&job.text))
+        if let Err(e) = job.sink.emit("prompt_queued", Value::object(o)) {
+            eprintln("[mcp_inbox] emit prompt_queued failed: {e}")
+        }
+    }
+}
+
+/// Apply one intent. Returns what to log when it could not be applied.
+pub fn apply(
+    request: &McpRequest,
+    state: &AppState,
+    sink: &dyn NotificationSink,
+    prompts: &PromptQueue,
+) -> Option<String> {
+    let db = &state.storage.db
+    match request.kind {
+        McpRequestKind::Hook => {
+            let created = parse_db_timestamp(&request.created_at)
+            if !hook_is_fresh(created, now_utc()) {
+                return Some(
+                    format(
+                        "[mcp_inbox] dropped a stale hook report for session {}",
+                        request.session_id,
+                    ),
+                )
+            }
+            let report: HookReport = match std::json::from_str::<HookReport>(&request.payload) {
+                Ok(r) => r
+                Err(e) => return Some(format("[mcp_inbox] unreadable hook report: {e}"))
+            }
+            // Applied by the monitor tick, which owns session status; woken
+            // so the report lands now rather than on the next idle tick.
+            push_hook_signal(
+                &state.monitor.hook_signals,
+                HookSignal { session_id: request.session_id, report },
+            )
+            state.monitor.wake.notify_one()
+            None
+        }
+        McpRequestKind::Tag => {
+            let tags = parse_tags(Some(&request.payload))
+            let stored = match db.set_session_tags(request.session_id, &tags) {
+                Ok(s) => s
+                Err(e) => {
+                    return Some(format("[mcp_inbox] tagging {} failed: {e}", request.session_id))
+                }
+            }
+            // Same event the tag editor's own write announces, so every
+            // render site updates through one path rather than a second
+            // outside-write one.
+            let mut o = Object::new()
+            o.insert("session_id".to_string(), request.session_id.to_json())
+            let mut tag_values: Vec<Value> = Vec::new()
+            for t in &stored {
+                tag_values.push(Value::text(t))
+            }
+            o.insert("tags".to_string(), Value::array(tag_values))
+            if let Err(e) = sink.emit("session_tags_updated", Value::object(o)) {
+                return Some(format("[mcp_inbox] emit session_tags_updated failed: {e}"))
+            }
+            None
+        }
+        McpRequestKind::Prompt => {
+            let created = parse_db_timestamp(&request.created_at)
+            if !prompt_is_fresh(created, now_utc()) {
+                return Some(
+                    format(
+                        "[mcp_inbox] dropped a prompt for session {} filed at {}: too old to deliver",
+                        request.session_id,
+                        request.created_at,
+                    ),
+                )
+            }
+            let session_id = request.session_id
+            let text = request.payload.clone()
+            let session = db.get_session(session_id).ok()
+            let project_name = match &session {
+                Some(s) => match db.get_project_by_id(s.project_id) {
+                    Ok(Some(p)) => p.name.clone()
+                    _ => "unknown project".to_string()
+                }
+                None => "unknown project".to_string()
+            }
+            let (title, auto_accept) = match &session {
+                Some(s) => (s.title.as_deref(), s.auto_accept)
+                None => (None, false)
+            }
+            let message = confirmation_message(session_id, title, &project_name, auto_accept, &text)
+            // Enqueued, not shown here: the single prompt worker
+            // serializes the dialogs (module header), so the drain loop
+            // keeps applying later intents while a dialog is up, and the
+            // answer emits `prompt_queued` from there.
+            prompts.enqueue(
+                PromptJob {
+                    session_id,
+                    message,
+                    text,
+                    sink: sink.handle(),
+                },
+            )
+            None
+        }
+    }
+}
+
+pub fn spawn(state: Arc<AppState>, sink: Arc<dyn NotificationSink>, show_dialog: PromptDialogFn) {
+    let (tx, rx) = mpsc::channel::<PromptJob>()
+    let prompts = PromptQueue::new(tx)
+    let _ = thread::spawn(move fn() { spawn_prompt_worker(rx, show_dialog) })
+    let _ = thread::spawn(
+        move fn() {
+            loop {
+                thread::sleep(DRAIN_INTERVAL)
+                let taken = match state.storage.db.take_mcp_requests() {
+                    Ok(t) => t
+                    Err(e) => {
+                        eprintln("[mcp_inbox] reading the mailbox failed: {e}")
+                        continue
+                    }
+                }
+                for request in &taken {
+                    if let Some(line) = apply(request, &state, sink.as_ref(), &prompts) {
+                        eprintln("{line}")
+                    }
+                }
+            }
+        },
+    )
+}

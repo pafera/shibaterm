@@ -1,0 +1,28 @@
+.crash {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 24px;
+  height: 100%;
+  min-height: 200px;
+  text-align: center;
+  color: var(--ui-text-primary);
+  background: var(--chrome-bg-surface);
+}
+
+.crashTitle {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.crashButton {
+  background: var(--ui-control-surface);
+  color: var(--ui-text-primary);
+  border: 1px solid var(--chrome-border);
+  border-radius: 4px;
+  padding: 6px 14px;
+  font-size: 12px;
+  cursor: pointer;
+}

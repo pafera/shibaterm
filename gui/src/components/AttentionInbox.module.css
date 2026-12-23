@@ -1,0 +1,100 @@
+.panel {
+  flex: 1;
+  overflow-y: auto;
+  padding: 20px;
+  background: var(--chrome-bg-main);
+  color: var(--ui-text-muted);
+  font-size: var(--fs-12);
+}
+
+.header {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin-bottom: 16px;
+  flex-wrap: wrap;
+}
+
+.title {
+  color: var(--ui-text-primary);
+  font-size: var(--fs-16);
+  font-weight: 600;
+}
+
+.subtitle {
+  color: var(--ui-text-dim);
+  font-size: var(--fs-11);
+}
+
+.launchToggle {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--ui-text-dim);
+  font-size: var(--fs-10);
+  cursor: pointer;
+}
+
+.empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 200px;
+  color: var(--ui-text-dim);
+  font-size: var(--fs-13);
+}
+
+.list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.rowWrap {
+  display: block;
+}
+
+.row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 10px 12px;
+  border-radius: 6px;
+  border: 1px solid var(--chrome-border);
+  background: var(--chrome-bg-deep);
+  cursor: pointer;
+  text-align: left;
+  font: inherit;
+  color: inherit;
+}
+
+.row:hover,
+.row:focus-visible {
+  background: var(--ui-hover-bg);
+}
+
+.projectName {
+  color: var(--ui-text-primary);
+  font-size: var(--fs-13);
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  flex: 1;
+}
+
+.tool {
+  color: var(--ui-text-muted);
+  font-size: var(--fs-11);
+  flex-shrink: 0;
+}
+
+.waitTime {
+  color: var(--ui-status-waiting);
+  font-size: var(--fs-10);
+  flex-shrink: 0;
+  white-space: nowrap;
+}

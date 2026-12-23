@@ -1,0 +1,537 @@
+//! Tests for `reader.shiba`.
+use std::io
+use std::io::{Read}
+use std::sync::atomic::AtomicBool
+use std::sync::mpsc::{Receiver, channel}
+use std::sync::{Arc, Mutex}
+use std::time::{Duration, Instant}
+
+use pkg::base::limits::{MAX_OUTSTANDING_CREDIT_BYTES, MAX_PENDING_BYTES, PTY_FLUSH_THRESHOLD}
+use pkg::base::lock_ext::MutexExt
+use pkg::pty::capture::OutputCapture
+use pkg::pty::reader::{CANCEL_SEQUENCE, ChunkSink, OutputPump, PTY_FLUSH_WINDOW, PendingState, PtyCredits, Reader, should_flush_pending}
+
+/// `bytes` as a `Vec`, so assertions compare `&[u8]` with `&[u8]`.
+fn bytes_of(text: &str) -> Vec<u8> {
+    text.as_bytes().to_vec()
+}
+
+/// How many times `needle` occurs in `haystack`, overlapping.
+fn windows_count(haystack: &[u8], needle: &[u8]) -> usize {
+    let mut count = 0
+    for window in haystack.windows(needle.len()) {
+        if window == needle {
+            count += 1
+        }
+    }
+    count
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    windows_count(haystack, needle) > 0
+}
+
+/// One polling step of a bounded wait; see `manager.shiba`'s `poll_step` for
+/// why the sleep is not written inline.
+fn poll_step(step: Duration) {
+    std::thread::sleep(step)
+}
+
+struct RecordingSink {
+    sent: Mutex<Vec<u8>>
+    last_chunk: Mutex<Vec<u8>>
+    ended: AtomicBool
+}
+
+impl RecordingSink {
+    fn new() -> RecordingSink {
+        RecordingSink {
+            sent: Mutex::new(Vec::new()),
+            last_chunk: Mutex::new(Vec::new()),
+            ended: AtomicBool::new(false),
+        }
+    }
+    fn sent_contains(&self, needle: &[u8]) -> bool {
+        let sent = self.sent.lock_ignore_poison()
+        contains_bytes(sent.as_slice(), needle)
+    }
+}
+
+impl ChunkSink for RecordingSink {
+    fn send(&self, _sid: i64, bytes: &[u8], _scratch: &mut String) {
+        {
+            let mut sent = self.sent.lock_ignore_poison()
+            sent.extend_from_slice(bytes)
+        }
+        {
+            let mut last = self.last_chunk.lock_ignore_poison()
+            *last = bytes.to_vec()
+        }
+    }
+    fn ended(&self, _sid: i64) {
+        self.ended.store(true)
+    }
+}
+
+struct Fixture {
+    pump: Arc<OutputPump>
+    capture: Arc<OutputCapture>
+    credits: Arc<PtyCredits>
+    sink: Arc<RecordingSink>
+}
+
+fn fixture(sid: i64) -> Fixture {
+    let capture = Arc::new(OutputCapture::new())
+    let credits = Arc::new(PtyCredits::new())
+    let sink = Arc::new(RecordingSink::new())
+    let dyn_sink: Arc<dyn ChunkSink> = sink.clone()
+    let pump = OutputPump::new(sid, capture.clone(), dyn_sink, credits.clone())
+    Fixture { pump, capture, credits, sink }
+}
+
+/// A `Read` that blocks like a PTY master until the sender is dropped.
+struct ChannelReader(Receiver<Vec<u8>>)
+
+impl Read for ChannelReader {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, io::Error> {
+        match self.0.recv() {
+            Ok(chunk) => {
+                let n = if chunk.len() < buf.len() {
+                    chunk.len()
+                } else {
+                    buf.len()
+                }
+                for i in 0..n {
+                    buf[i] = chunk[i]
+                }
+                Ok(n)
+            }
+            Err(_) => Ok(0)
+        }
+    }
+}
+
+fn poll_until(mut done: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(2)
+    while Instant::now() < deadline {
+        if done() {
+            return true
+        }
+        poll_step(Duration::from_millis(2))
+    }
+    false
+}
+
+/// `total` bytes of output in macOS-sized reads, marker last.
+fn flood(reader: &mut Reader, total: usize, marker: &[u8]) {
+    let mut line: Vec<u8> = vec![b'x'; 1024]
+    line[1023] = b'\n'
+    for _ in 0..total / line.len() {
+        reader.on_read(line.as_slice())
+    }
+    reader.on_read(marker)
+}
+
+/// Grant + note_emitted keep the outstanding counter balanced, and a
+/// forget resets the entry so a later spawn starts clean. The credit path
+/// is on the emit hot path — a wrong sign or off-by-one here silently
+/// stalls or over-emits the reader, so pin the arithmetic.
+#[test]
+fn credits_balance_across_emit_and_grant() {
+    let credits = PtyCredits::new()
+    let sid: i64 = 5
+    assert(credits.can_emit(sid))
+    credits.note_emitted(sid, 3 * 1024 * 1024)
+    assert_eq(credits.outstanding_for(sid), 3 * 1024 * 1024)
+    credits.grant(sid, 1024 * 1024)
+    assert_eq(credits.outstanding_for(sid), 2 * 1024 * 1024)
+    // Over the ceiling: the reader must refuse to take.
+    credits.note_emitted(sid, usize::saturating_from(MAX_OUTSTANDING_CREDIT_BYTES))
+    assert(!credits.can_emit(sid))
+    // A grant that brings us back under the ceiling re-opens the emit path.
+    credits.grant(sid, MAX_OUTSTANDING_CREDIT_BYTES + 10 * 1024 * 1024)
+    assert_eq(credits.outstanding_for(sid), 0)
+    assert(credits.can_emit(sid))
+    credits.forget(sid)
+    assert_eq(credits.outstanding_for(sid), 0)
+}
+
+/// Flushes immediately on the size threshold regardless of recency —
+/// bulk transfers must never back up.
+#[test]
+fn should_flush_pending_fires_on_size_threshold() {
+    assert(should_flush_pending(PTY_FLUSH_THRESHOLD, Duration::from_millis(0)))
+    assert(should_flush_pending(PTY_FLUSH_THRESHOLD + 1, Duration::from_millis(0)))
+}
+
+/// Small pending buffers are held within the flush window — the crux of
+/// the coalescing fix; without it, spinner streams pin the WebView main
+/// thread with an IPC event per frame.
+#[test]
+fn should_flush_pending_holds_below_threshold_inside_window() {
+    // 1 byte is well below threshold; 1 ms is well inside the 8 ms window.
+    assert(!should_flush_pending(1, Duration::from_millis(1)))
+    // Still inside the window even right up to its edge.
+    let edge = PTY_FLUSH_WINDOW.checked_sub(Duration::from_micros(1)).unwrap()
+    assert(!should_flush_pending(512, edge))
+}
+
+/// Once the window elapses, any non-empty buffer flushes, so the trailing
+/// chunk after a quiet period crosses promptly.
+#[test]
+fn should_flush_pending_fires_when_window_elapses() {
+    assert(should_flush_pending(1, PTY_FLUSH_WINDOW))
+    assert(should_flush_pending(1, PTY_FLUSH_WINDOW + Duration::from_millis(50)))
+}
+
+/// Regression test for the zsh menuselect bug: a small chunk arriving
+/// inside the flush window must still release after it elapses, or the
+/// reader can block on `read()` and strand the bytes. The watchdog owns
+/// this guarantee in production; here we exercise `PendingState` directly
+/// since the watchdog calls the same `take_if_due`.
+#[test]
+fn pending_state_holds_chunk_inside_window_then_releases_after() {
+    let mut state = PendingState::new()
+    // Initial drain: a freshly-constructed PendingState's `last_flush`
+    // is far in the past so the very first chunk flushes immediately.
+    // This mirrors the first read after spawn.
+    let _discarded = state.append(b"first")
+    let mut flushed: Vec<u8> = Vec::new()
+    assert(state.take_if_due(&mut flushed), "first chunk should flush immediately")
+    assert_eq(flushed.as_slice(), bytes_of("first").as_slice())
+    // Mirrors production: callers clear the scratch after emit, keeping
+    // `take_now`'s "out is empty" contract.
+    flushed.clear()
+    // A second small chunk lands inside PTY_FLUSH_WINDOW from the
+    // previous flush. Coalescing rule: must NOT come out yet.
+    let _discarded = state.append(b"second")
+    assert(
+        !state.take_if_due(&mut flushed),
+        "chunk inside flush window must be held for coalescing",
+    )
+    assert(flushed.is_empty(), "a held chunk must not reach the scratch")
+    // Once the window has elapsed the next call must release it —
+    // this is the line the production watchdog tick depends on.
+    std::thread::sleep(PTY_FLUSH_WINDOW + Duration::from_millis(2))
+    assert(state.take_if_due(&mut flushed), "chunk should release once window has elapsed")
+    assert_eq(flushed.as_slice(), bytes_of("second").as_slice())
+}
+
+/// The flush path trades two buffers rather than allocating per emit —
+/// at the ~125 Hz cap, a fresh 64 KiB `Vec` per flush was steady churn.
+#[test]
+fn flushing_reuses_the_scratch_buffer_rather_than_reallocating() {
+    let mut state = PendingState::new()
+    let mut scratch: Vec<u8> = Vec::with_capacity(PTY_FLUSH_THRESHOLD)
+    let scratch_ptr = scratch.as_ptr()
+    let _discarded = state.append(b"chunk")
+    assert(state.take_if_due(&mut scratch))
+    assert_eq(scratch.as_slice(), bytes_of("chunk").as_slice())
+    assert(
+        state.bytes.as_ptr() == scratch_ptr,
+        "the state must adopt the scratch's allocation — a fresh pointer here means `take_now` reallocated instead of swapping",
+    )
+    assert(
+        state.bytes.capacity() >= PTY_FLUSH_THRESHOLD,
+        "the swapped-in buffer must arrive at threshold capacity",
+    )
+}
+
+/// The emit scratch must come back empty, or the swap re-sends each batch
+/// with the next one. Three rounds because duplication only shows on the
+/// flush after the leak.
+#[test]
+fn a_flushed_batch_is_never_emitted_again_with_the_next_one() {
+    let f = fixture(7)
+    let mut reader = Reader::new(f.pump.clone())
+    reader.on_read(b"one")
+    std::thread::sleep(PTY_FLUSH_WINDOW + Duration::from_millis(2))
+    reader.on_read(b"two")
+    std::thread::sleep(PTY_FLUSH_WINDOW + Duration::from_millis(2))
+    reader.on_read(b"three")
+    std::thread::sleep(PTY_FLUSH_WINDOW + Duration::from_millis(2))
+    reader.finish()
+    let sent = {
+        let guard = f.sink.sent.lock_ignore_poison()
+        guard.clone()
+    }
+    assert_eq(sent.as_slice(), bytes_of("onetwothree").as_slice())
+}
+
+/// A renderer that never acknowledges (a tabless session, a window whose
+/// credit flush never runs) must neither grow backend memory nor freeze
+/// the capture that replay, transcripts and waiting detection read.
+#[test]
+fn unacknowledged_output_stays_bounded_and_still_reaches_the_capture() {
+    let sid = 11
+    let f = fixture(sid)
+    let mut reader = Reader::new(f.pump.clone())
+    flood(&mut reader, 24 * 1024 * 1024, b"LIVE-MARKER")
+    assert(
+        f.credits.outstanding_for(sid) < MAX_OUTSTANDING_CREDIT_BYTES +
+            u64::saturating_from(PTY_FLUSH_THRESHOLD),
+        "emits must stop at the credit ceiling",
+    )
+    assert(f.pump.pending_len() <= MAX_PENDING_BYTES, "held bytes past the cap")
+    let dropped = {
+        let state = f.pump.pending.lock_ignore_poison()
+        state.dropped()
+    }
+    assert(dropped > 0)
+    let tail = f.capture.buffer_tail_raw(sid, 256).unwrap_or_default()
+    assert(tail.contains("LIVE-MARKER"), "capture froze")
+}
+
+/// Stalled past the cap on output dense with SGR and multi-byte UTF-8,
+/// then granted credit.
+fn overflow_while_stalled(sid: i64) -> (Fixture, Reader) {
+    let f = fixture(sid)
+    f.credits.note_emitted(sid, usize::saturating_from(MAX_OUTSTANDING_CREDIT_BYTES))
+    let mut reader = Reader::new(f.pump.clone())
+    let line = "\x1b[38;5;196m€€€ red €€€\x1b[0m plain\r\n".as_bytes()
+    for _ in 0..MAX_PENDING_BYTES / line.len() + 64 {
+        reader.on_read(line)
+    }
+    (f, reader)
+}
+
+/// A trimmed stream can start mid-character or mid-escape, which the
+/// renderer shows as literal `38;5;196m` or lets an OSC swallow what
+/// follows. After an overflow the next emit must reset the parser and
+/// repaint the screen instead.
+#[test]
+fn a_grant_after_an_overflow_repaints_rather_than_resuming_mid_stream() {
+    let sid = 12
+    let (f, mut reader) = overflow_while_stalled(sid)
+    reader.on_read(b"NEWEST")
+    let dropped = {
+        let state = f.pump.pending.lock_ignore_poison()
+        state.dropped()
+    }
+    assert(dropped > 0)
+    assert(!f.sink.sent_contains(b"NEWEST"))
+    f.credits.grant(sid, u64::MAX)
+    reader.on_read(b"!")
+    let last = {
+        let guard = f.sink.last_chunk.lock_ignore_poison()
+        guard.clone()
+    }
+    assert_eq(last.first(), Some(&CANCEL_SEQUENCE), "not a repaint")
+    assert(contains_bytes(last.as_slice(), b"NEWEST!"), "the repaint must show the current screen")
+}
+
+/// Bytes read while a repaint is owed are already in the screen it is
+/// rendered from, so they must not also reach the renderer as a chunk.
+#[test]
+fn bytes_read_while_a_repaint_is_owed_reach_the_renderer_once() {
+    let sid = 13
+    let (f, mut reader) = overflow_while_stalled(sid)
+    reader.on_read(b"AFTER-DROP")
+    let sent_before = {
+        let guard = f.sink.sent.lock_ignore_poison()
+        guard.len()
+    }
+    f.credits.grant(sid, u64::MAX)
+    reader.on_read(b" NEXT")
+    reader.finish()
+    let sent = {
+        let guard = f.sink.sent.lock_ignore_poison()
+        guard.slice(sent_before, guard.len()).to_vec()
+    }
+    assert_eq(windows_count(sent.as_slice(), b"AFTER-DROP"), 1)
+    assert(windows_count(sent.as_slice(), b"NEXT") >= 1)
+}
+
+/// Diagnostics account for every byte: read = emitted + dropped + held,
+/// with one drop per overflow however many reads land during it.
+#[test]
+fn diagnostics_account_for_every_byte_across_a_drop_and_resync() {
+    let sid = 14
+    let (f, mut reader) = overflow_while_stalled(sid)
+    reader.on_read(b"during")
+    let d = f.pump.diagnostics()
+    assert_eq((d.drops, d.resyncs), (1, 0))
+    assert(d.resync_pending)
+    assert_eq(d.outstanding_credit, MAX_OUTSTANDING_CREDIT_BYTES)
+    assert_eq(d.bytes_read, d.bytes_emitted + d.bytes_dropped + d.held_bytes)
+    f.credits.grant(sid, u64::MAX)
+    reader.on_read(b"x")
+    let d = f.pump.diagnostics()
+    assert_eq((d.drops, d.resyncs), (1, 1))
+    assert(!d.resync_pending)
+    assert_eq(d.held_bytes, 0)
+    // The grant cleared the debt; only the repaint is outstanding.
+    assert(d.bytes_emitted > 0)
+    assert_eq(d.outstanding_credit, d.bytes_emitted)
+    assert_eq(d.bytes_read, d.bytes_dropped + d.held_bytes)
+}
+
+/// `EINTR` from `read` is a signal, not end of output: treating it as EOF
+/// ended the session's output while the child was still writing.
+#[test]
+fn an_interrupted_read_is_retried_not_treated_as_eof() {
+    struct InterruptOnce(u8)
+    impl Read for InterruptOnce {
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize, io::Error> {
+            self.0 += 1
+            if self.0 == 1 {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "interrupted"))
+            }
+            if self.0 == 2 {
+                let after = bytes_of("after")
+                for i in 0..5 {
+                    buf[i] = after[i]
+                }
+                return Ok(5)
+            }
+            Ok(0)
+        }
+    }
+    let sid = 17
+    let f = fixture(sid)
+    Reader::new(f.pump.clone()).run(InterruptOnce(0))
+    let tail = f.capture.buffer_tail_raw(sid, 64).unwrap_or_default()
+    assert(tail.contains("after"), "output after EINTR was lost")
+}
+
+/// The reader notifies the watchdog only on the empty→held edge. macOS
+/// caps a master read at 1 KiB, so notifying per read would cost ~33×
+/// the wakeups for the same flushes.
+#[test]
+fn notify_only_on_edge() {
+    let f = fixture(14)
+    let mut reader = Reader::new(f.pump.clone())
+    let reads = 200
+    let chunk: Vec<u8> = vec![b'z'; 1024]
+    for _ in 0..reads {
+        reader.on_read(chunk.as_slice())
+    }
+    let notifies = f.pump.notifies.load()
+    assert(notifies * 4 <= reads, "notify count not much smaller than read count")
+}
+
+/// Held bytes must surface with no further input while the reader is
+/// parked in `read()`: the first chunk flushes at once and stamps
+/// `last_flush`, the second is held inside the window, and only the
+/// watchdog's clock can release it.
+#[test]
+fn watchdog_flushes_held_bytes_while_the_reader_is_parked() {
+    let f = fixture(15)
+    let (tx, rx) = channel()
+    let (reader, watchdog) = f.pump.spawn_threads(ChannelReader(rx))
+    let _sent = tx.send(bytes_of("first"))
+    assert(poll_until(fn() { f.sink.sent_contains(b"first") }))
+    let _sent = tx.send(bytes_of("second"))
+    assert(
+        poll_until(fn() { f.sink.sent_contains(b"second") }),
+        "held bytes stranded while the reader was parked",
+    )
+    std::mem::drop(tx)
+    let _reader_joined = reader.join()
+    let _watchdog_joined = watchdog.join()
+    assert(f.pump.is_drained())
+    assert(f.sink.ended.load())
+}
+
+/// Stalled on credit, the watchdog sleeps until a grant wakes it: no
+/// flush-window polling, and no lost wakeup either.
+#[test]
+fn a_credit_stalled_watchdog_sleeps_until_a_grant_wakes_it() {
+    let sid = 16
+    let f = fixture(sid)
+    f.credits.note_emitted(sid, usize::saturating_from(MAX_OUTSTANDING_CREDIT_BYTES))
+    let (tx, rx) = channel()
+    let (reader, watchdog) = f.pump.spawn_threads(ChannelReader(rx))
+    let _sent = tx.send(bytes_of("held"))
+    assert(poll_until(fn() { f.pump.pending_len() > 0 }))
+    let turns_before = f.pump.watchdog_turns.load()
+    // `Duration * N` is missing.
+    std::thread::sleep(Duration::from_millis(200))
+    let turns = f.pump.watchdog_turns.load() - turns_before
+    assert(turns <= 2, "watchdog polled while stalled")
+    assert(!f.sink.sent_contains(b"held"))
+    f.credits.grant(sid, u64::MAX)
+    f.pump.wake()
+    assert(poll_until(fn() { f.sink.sent_contains(b"held") }), "grant did not release held bytes")
+    std::mem::drop(tx)
+    let _reader_joined = reader.join()
+    let _watchdog_joined = watchdog.join()
+}
+
+/// The pump's own entry points must still be callable: panicking the closer
+/// would strand every later session in `close_all`.
+#[test]
+fn a_poisoned_pending_lock_leaves_the_pump_entry_points_callable() {
+    let f = fixture(31)
+    let pump = f.pump.clone()
+    let handle = std::thread::spawn(
+        move fn() {
+            let _guard = pump.pending.lock()
+            panic("simulate a reader panic while holding pending")
+        },
+    )
+    let _ = handle.join()
+    assert(f.pump.pending.is_poisoned(), "the pending lock must be poisoned")
+    f.pump.wake()
+    assert(
+        !f.pump.wait_drained(Instant::now() + Duration::from_millis(20)),
+        "drained was never set, so the wait times out instead of panicking",
+    )
+    let diag = f.pump.diagnostics()
+    assert_eq(diag.held_bytes, 0)
+    assert_eq(f.pump.pending_len(), 0)
+}
+
+/// Holds the chunk "B" until released, as a full socket would.
+struct GatedSink {
+    order: Mutex<Vec<String>>
+    gate: Mutex<bool>
+}
+
+impl ChunkSink for GatedSink {
+    fn send(&self, _sid: i64, bytes: &[u8], _scratch: &mut String) {
+        let text = String::from_utf8_lossy(bytes)
+        if text == "B" {
+            while !*self.gate.lock() {
+                poll_step(Duration::from_millis(2))
+            }
+        }
+        self.order.lock().push(text)
+    }
+    fn ended(&self, _sid: i64) {
+        self.order.lock().push("ended".to_string())
+    }
+}
+
+#[test]
+fn the_reader_neither_overtakes_nor_waits_for_a_stalled_watchdog_send() {
+    let sink = Arc::new(GatedSink { order: Mutex::new(Vec::new()), gate: Mutex::new(false) })
+    let dyn_sink: Arc<dyn ChunkSink> = sink.clone()
+    let credits = Arc::new(PtyCredits::new())
+    let pump = OutputPump::new(1, Arc::new(OutputCapture::new()), dyn_sink, credits.clone())
+    let (tx, rx) = channel::<Vec<u8>>()
+    let (reader, watchdog) = pump.spawn_threads(ChannelReader(rx))
+    tx.send(b"A".to_vec()).unwrap()
+    tx.send(b"B".to_vec()).unwrap()
+    // Past the flush window: the watchdog now sits in the sink with B.
+    poll_step(Duration::from_millis(60))
+    tx.send(b"C".to_vec()).unwrap()
+    poll_step(Duration::from_millis(60))
+    // Nothing that takes `pending` may block on that send.
+    let began = Instant::now()
+    credits.grant(1, 1)
+    pump.wake()
+    let read = pump.diagnostics().bytes_read
+    drop(tx)
+    let drained = pump.wait_drained(Instant::now() + Duration::from_millis(50))
+    let took = began.elapsed()
+    println("read {read} bytes; drained {drained}; {took:?}")
+    *sink.gate.lock() = true
+    let _ = reader.join()
+    let _ = watchdog.join()
+    let order = sink.order.lock().join(",")
+    println("order {order}")
+    assert_eq(order.as_str(), "A,B,C,ended")
+    assert_eq(read, 3, "the reader kept reading")
+    assert(took < Duration::from_millis(500), "a closer waited on the socket")
+}

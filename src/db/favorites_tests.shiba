@@ -1,0 +1,61 @@
+//! Tests for `favorites.shiba`.
+use pkg::db::schema::Database
+use pkg::db::test_support::upsert_project_for_tests
+
+fn test_db() -> Database {
+    Database::open_in_memory().unwrap()
+}
+
+#[test]
+fn test_add_and_list_favorites() {
+    let db = test_db()
+    let pid = upsert_project_for_tests(&db, "proj", "/code/proj", None, true).unwrap()
+    db.add_favorite(pid).unwrap()
+    let ids = db.list_favorites().unwrap()
+    assert_eq(ids, vec![pid])
+}
+
+#[test]
+fn test_add_favorite_is_idempotent() {
+    let db = test_db()
+    let pid = upsert_project_for_tests(&db, "proj", "/code/proj", None, true).unwrap()
+    db.add_favorite(pid).unwrap()
+    db.add_favorite(pid).unwrap()
+    let ids = db.list_favorites().unwrap()
+    assert_eq(ids.len(), 1)
+}
+
+#[test]
+fn test_remove_favorite() {
+    let db = test_db()
+    let p1 = upsert_project_for_tests(&db, "p1", "/code/p1", None, true).unwrap()
+    let p2 = upsert_project_for_tests(&db, "p2", "/code/p2", None, true).unwrap()
+    db.add_favorite(p1).unwrap()
+    db.add_favorite(p2).unwrap()
+    db.remove_favorite(p1).unwrap()
+    let ids = db.list_favorites().unwrap()
+    assert_eq(ids, vec![p2])
+}
+
+#[test]
+fn test_list_favorites_sorted_alphabetically() {
+    let db = test_db()
+    let p1 = upsert_project_for_tests(&db, "p1", "/code/p1", None, true).unwrap()
+    let p2 = upsert_project_for_tests(&db, "p2", "/code/p2", None, true).unwrap()
+    let p3 = upsert_project_for_tests(&db, "p3", "/code/p3", None, true).unwrap()
+    db.add_favorite(p3).unwrap()
+    db.add_favorite(p1).unwrap()
+    db.add_favorite(p2).unwrap()
+    let ids = db.list_favorites().unwrap()
+    assert_eq(ids, vec![p1, p2, p3])
+}
+
+#[test]
+fn test_remove_nonexistent_favorite_is_ok() {
+    let db = test_db()
+    db.remove_favorite(999).unwrap()
+    assert(
+        db.list_favorites().unwrap().is_empty(),
+        "assertion failed: db.list_favorites().unwrap().is_empty()",
+    )
+}

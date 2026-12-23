@@ -1,0 +1,117 @@
+//! The reaping phase of the monitor tick: end the process behind a session
+//! nobody is using, and leave its tab resumable.
+//!
+//! One of the tick phases split out of `pane_tracker` — see the note in
+//! `pkg::app::pane_tracker::budgets` for why the file was split along these seams.
+use std::collections::Set
+use std::time::Instant
+
+use pkg::app::pane_tracker::core::{PaneTracker, StatusEmitter, TickContext}
+use pkg::base::lock_ext::RwLockExt
+use pkg::base::types::Tool
+use pkg::config::dormancy::should_reap
+
+impl PaneTracker {
+    /// End the process behind every session that has sat idle past the
+    /// configured threshold, leaving the row `ended` and the tab resumable.
+    /// Returns the ids reaped, which the caller folds into `ended_this_tick`.
+    ///
+    /// The gates, cheapest first:
+    ///
+    /// 1. **A threshold is configured.** Absent (or zero) returns immediately.
+    /// 2. **Nobody has been looking at *this pane* for the threshold.** Per
+    ///    session, not per window: `waiting_since` accrues while a pane is on
+    ///    screen too, so a bare not-focused check would end a session the
+    ///    instant the user clicked away from an afternoon-long wait. A pane
+    ///    actually being watched is never reaped.
+    /// 3. **It is an AI session.** Never a shell: a shell's state lives only in
+    ///    its process, nothing here could restore it. An AI session's durable
+    ///    part is its transcript, which `--resume` reconstructs.
+    /// 4. **It has been waiting, untouched, for the threshold.** See
+    ///    `pkg::config::dormancy::should_reap`.
+    pub fn reap_idle_sessions(
+        &mut self,
+        ctx: &TickContext,
+        emitter: &dyn StatusEmitter,
+        now: Instant,
+    ) -> Set<i64> {
+        let mut reaped: Set<i64> = Set::new()
+        let threshold: Option<std::time::Duration> = {
+            let cfg = self.config.read_ignore_poison()
+            cfg.dormancy.idle_threshold()
+        }
+        let Some(threshold) = threshold else {
+            // Cleared, not left stale, so re-enabling starts every clock from
+            // that moment rather than from an absence nobody was timing.
+            self.unattended_since.clear()
+            return reaped
+        }
+        // One read per tick, not per session: contended with the IPC handler
+        // that writes it.
+        let focused = self.focused_now()
+        for session in ctx.sessions.iter() {
+            if focused.contains(&session.id) {
+                self.unattended_since.remove(&session.id)
+                continue
+            }
+            // Stamped on the first tick after the pane leaves the screen; idle
+            // time only counts while nobody is looking at this session.
+            let unattended_since = match self.unattended_since.get(&session.id) {
+                Some(t) => *t
+                None => {
+                    let _ = self.unattended_since.insert(session.id, now)
+                    now
+                }
+            }
+            if session.tool == Tool::Shell {
+                continue
+            }
+            let last_input = match self.pty.as_ref() {
+                Some(p) => p.last_input_at(session.id)
+                None => None
+            }
+            let waiting_since = match self.waiting_since.get(&session.id) {
+                Some(t) => Some(*t)
+                None => None
+            }
+            if !should_reap(now, waiting_since, last_input, unattended_since, threshold) {
+                continue
+            }
+            // Kill first, record second: the row must never say `ended` while
+            // the process is still running.
+            if let Some(pty) = self.pty.as_ref() {
+                pty.close(session.id)
+            }
+            if let Some(capture) = self.output_capture.as_ref() {
+                capture.remove(session.id)
+            }
+            // `Some(0)`, not a new status: the row is `ended` as if the user
+            // closed it; the frontend's dormant set, not the DB, makes the tab
+            // resumable rather than dead.
+            let transitioned = match self.db.end_session(session.id, Some(0)) {
+                Ok(t) => t
+                Err(e) => {
+                    eprintln("[pane_tracker] reap end_session failed for {}: {e}", session.id)
+                    continue
+                }
+            }
+            if transitioned {
+                self.active_session_count.fetch_sub(1)
+            }
+            // Not `on_session_ended`: the app ended this, not the agent.
+            // `clear_waiting` also drops any pending dwell candidate that would
+            // otherwise fire for a session that no longer exists.
+            if let Some(nm) = self.notification_manager.as_mut() {
+                nm.clear_waiting(session.id)
+                nm.on_pane_removed(session.id)
+            }
+            let idle_mins: u64 = match self.waiting_since.get(&session.id) {
+                Some(since) => now.duration_since(*since).as_secs() / 60
+                None => 0
+            }
+            emitter.emit_reaped(session.id, idle_mins)
+            reaped.insert(session.id)
+        }
+        reaped
+    }
+}

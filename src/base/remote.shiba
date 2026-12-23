@@ -1,0 +1,284 @@
+//! Running a session on another machine over `ssh`.
+//!
+//! Nearly free to support: the PTY, capture ring, transcript, progress-line
+//! scraper, title watcher and notification path all just consume a byte
+//! stream, and `ssh`'s stdout is a byte stream like any other. The feature
+//! is "put `ssh -tt host --` in front of the argv, don't stat the working
+//! dir".
+//!
+//! What degrades: the tool's JSONL is on the remote host, so the state
+//! watcher finds nothing and the session falls to the screen-stability
+//! heuristic that already covers `pi`/`shibacode`. Not a silent loss —
+//! `Session::remote_host` is `Some`, which the UI reads to say so. Git
+//! context does *not* degrade: `GitWorktree` carries the host alongside
+//! the path, so branch/commits/diff go over the same ssh, one connection
+//! per question rather than on the monitor tick. `open_session_file`
+//! stays local by construction — it resolves a path for *this* machine's
+//! opener, so it refuses a remote session outright.
+//!
+//! # Threat model
+//!
+//! `host` becomes an argv token of a spawned process, validated like the
+//! tool registry validates `exe`: it must not begin with `-`
+//! (`ssh -oProxyCommand=…` is arbitrary local command execution), plus a
+//! narrow character allowlist as defence in depth.
+//!
+//! The *remote command* needs a different answer: ssh concatenates its
+//! trailing arguments with spaces and hands the result to the remote
+//! login shell, so — unlike every other spawn in this codebase — there
+//! genuinely is a shell on the path and an argv array isn't enough. Every
+//! token is therefore single-quoted by `shell_quote` before joining, the
+//! one escaping form POSIX shells treat as fully literal.
+/// One saved `ssh` target: a nickname the New Session / Fan Out picker
+/// shows, and the host string that goes wherever a hand-typed one would.
+/// `default_cwd` pre-fills the path field; `None` means type it every
+/// time.
+///
+/// Every field defaults, so a hand-edited `[[remote_hosts]]` entry with only
+/// `nickname` set still parses.
+///
+/// The attribute is per-field here because shiba's `#[json(default)]` is
+/// field-only (`E0507. Spelling it on each field is the same wire behaviour.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteHostProfile {
+    #[json(default)]
+    pub nickname: String
+    #[json(default)]
+    pub host: String
+    #[json(default)]
+    pub default_cwd: Option<String>
+}
+
+/// Validate a profile before it is saved.
+///
+/// `host` goes through the exact check an argv-bound host does — see the
+/// module's threat model — so a saved profile can never become a way
+/// around it: a hostile `host` is refused here at save time, and even a
+/// hand-edited `config.toml` entry that skipped this is refused again by
+/// `validate_host` the moment a session actually tries to use it.
+pub fn validate_profile(profile: &RemoteHostProfile) -> Result<(), String> {
+    if profile.nickname.trim().is_empty() {
+        return Err("a saved host needs a nickname")
+    }
+    validate_host(&profile.host)
+}
+
+/// Characters permitted in a remote host specification.
+///
+/// Covers `user@host`, dotted names, IPv4 literals, and `Host` aliases
+/// from `~/.ssh/config` (which may contain `-` and `_`). IPv6 literals are
+/// not admitted: they need brackets, and a `[` in an argv token is the
+/// kind of thing to allow only once somebody actually needs it.
+fn is_host_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' || c == '@'
+}
+
+/// Validate a host specification before it becomes `argv` for `ssh`.
+///
+/// Returns the reason as text rather than a typed error because every
+/// caller shows it to the person who typed the string.
+pub fn validate_host(host: &str) -> Result<(), String> {
+    if host.is_empty() {
+        return Err("a remote session needs a host")
+    }
+    // `ssh -oProxyCommand=...` is arbitrary local exec; a leading `-` is
+    // the only way this field reaches ssh's option parser.
+    if host.starts_with('-') {
+        return Err("a host may not begin with '-' (it would parse as an ssh option)")
+    }
+    if !host.chars().all(is_host_char) {
+        return Err("a host may contain only letters, digits, '.', '-', '_' and '@'")
+    }
+    // A bare `@` or empty side reaches ssh as an unresolvable hostname;
+    // catch it here rather than in a connection error later.
+    if host.split('@').any(fn(part) { part.is_empty() }) {
+        return Err("a host must have a name on both sides of '@'")
+    }
+    if host.matches('@').count() > 1 {
+        return Err("a host may contain at most one '@'")
+    }
+    Ok(())
+}
+
+/// Wrap one token so a POSIX shell reads it literally.
+///
+/// Single quotes, not backslash escaping: inside `'…'` a POSIX shell
+/// treats everything literally, so the only case to handle is the quote
+/// itself. `'\''` closes the string, emits an escaped quote, and reopens
+/// it.
+pub fn shell_quote(token: &str) -> String {
+    format("'{}'", token.replace('\'', "'\\''"))
+}
+
+/// Escape every extended-regex metacharacter so `s` matches literally.
+///
+/// `pgrep -f` treats its argument as an ERE, and a directory path is a
+/// literal: an unescaped `[` or `(` makes pgrep fail to compile the
+/// pattern (exit 2), and a `.` over-matches (`/srv/a.b` matching
+/// `/srv/axb`).
+pub fn escape_regex(s: &str) -> String {
+    let mut out = String::with_capacity(s.len())
+    for c in s.chars() {
+        if "\\^$.[]|()?*+{}".contains(c) {
+            out.push('\\')
+        }
+        out.push(c)
+    }
+    out
+}
+
+/// The argv that runs `command` in `cwd` on `host`.
+///
+/// `-tt` forces a remote PTY; without it the AI CLIs' rich rendering,
+/// readline, and the progress line the scraper reads degrade to line
+/// mode.
+///
+/// `exec` replaces the login shell with the tool, so the remote process
+/// tree matches a local one: tool exit closes the ssh session and PTY,
+/// which the exit detector and tab lifecycle already understand. Without
+/// it, an extra shell outlives the tool.
+///
+/// `cd … &&` because OpenSSH has no working-directory option; the remote
+/// shell always starts in the home directory.
+pub fn ssh_command(host: &str, cwd: &str, command: &[String]) -> Vec<String> {
+    let mut remote: Vec<String> = Vec::new()
+    for token in command {
+        remote.push(shell_quote(token))
+    }
+    let script = format("cd {} && exec {}", shell_quote(cwd), remote.join(" "))
+    vec![
+        "ssh",
+        "-tt",
+        String::from(host),
+        // `--` so a host that somehow reached here starting with `-` still
+        // cannot be read as an option. Belt to `validate_host`'s braces.
+        "--",
+        script,
+    ]
+}
+
+/// The argv that asks `host` who is already working in `cwd`.
+///
+/// **A question asked now, not a lock left behind.** The obvious design
+/// is a marker file written into the shared directory at session start,
+/// but nothing would ever refresh or remove it: `ssh_command` ends in
+/// `exec`, which replaces the shell, so the writer is gone before the
+/// session even begins. Every marker would go stale while its session
+/// was still live, and a warning that is wrong in both directions is one
+/// people learn to click through. This asks the host instead, at the
+/// moment the answer matters, and leaves nothing in anyone's working
+/// tree.
+///
+/// `pgrep -a -f` matches the cwd anywhere in a process's argv, which is
+/// what an AI CLI started with a path argument looks like. It is a
+/// heuristic and is presented as one: the caller warns, never refuses.
+pub fn occupancy_command(host: &str, cwd: &str) -> Vec<String> {
+    // `pgrep -f` takes an extended regex and reads a leading `-` as an
+    // option, so the cwd is escaped to a literal and passed after `--`;
+    // an unbalanced `[` or a leading `-` used to make pgrep exit 2, which
+    // `|| true` then reported as "nobody here". rc 1 (no match) is that
+    // answer; any higher rc is a real failure and is propagated rather
+    // than collapsed into it.
+    let script = format(
+        "pgrep -a -f -- {}; rc=$?; [ $rc -le 1 ] || exit $rc",
+        shell_quote(&escape_regex(cwd)),
+    )
+    vec!["ssh", "-o", "BatchMode=yes", String::from(host), "--", script]
+}
+
+/// Remote upload directories are `<tmp>/<prefix>XXXXXXXX`; cleanup matches only those.
+pub const UPLOAD_DIR_PREFIX: &str = "shibaterm-up."
+
+/// The argv that stores stdin (file name, newline, `len` content bytes) in a
+/// fresh private temp directory on `host` and prints the path. Exit 65: over
+/// `max`; 66: not stored. The command line carries numbers only, never the
+/// name, and has no `'`, `!` or `\`, so any login shell passes it through.
+pub fn upload_command(host: &str, len: usize, max: usize) -> Vec<String> {
+    let script = [
+        "umask 077",
+        "t=${TMPDIR:-/tmp}",
+        "case $t in /*) ;; *) t=/tmp ;; esac",
+        "t=${t%/}",
+        &format(
+            "find \"$t/\" -mindepth 1 -maxdepth 1 -type d -name \"{UPLOAD_DIR_PREFIX}????????\" -user \"$(id -u)\" -mtime +1 -exec rm -rf {{}} + >/dev/null 2>&1",
+        ),
+        "IFS= read -r n || exit 66",
+        "case $n in \"\"|.|..|*/*) exit 66 ;; esac",
+        &format("d=$(mktemp -d \"$t/{UPLOAD_DIR_PREFIX}XXXXXXXX\") || exit 66"),
+        "c() { rm -rf \"$d\"; }",
+    ].join("; ")
+    let store = [
+        "trap c EXIT",
+        "trap \"exit 66\" HUP INT TERM PIPE",
+        &format("head -c {} > \"$d/$n\" || exit 66", max + 1),
+        "s=$(($(wc -c < \"$d/$n\")))",
+        &format("[ \"$s\" -le {max} ] || exit 65"),
+        &format("[ \"$s\" -eq {len} ] || exit 66"),
+        "printf %s \"$d/$n\" || exit 66",
+        "trap - EXIT",
+    ].join("; ")
+    vec![
+        "ssh",
+        "-T",
+        "-o",
+        "BatchMode=yes",
+        "--",
+        String::from(host),
+        format("exec sh -c {}", shell_quote(&format("{script}; {store}"))),
+    ]
+}
+
+/// One process the occupancy probe found.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RemoteProcess {
+    pub pid: u32
+    /// The command line, already stripped of control characters — it is
+    /// rendered in the UI and comes from another machine.
+    pub command: String
+}
+
+/// Parse `pgrep -a -f` output into the processes worth naming.
+///
+/// Drops the probe's own line: the `pgrep` command contains the cwd it is
+/// searching for, so it always matches itself, and reporting it would
+/// mean every directory looks occupied.
+pub fn parse_occupancy(stdout: &str, cwd: &str) -> Vec<RemoteProcess> {
+    let _ = cwd
+    let mut out: Vec<RemoteProcess> = Vec::new()
+    for line in stdout.lines() {
+        let trimmed = line.trim()
+        let mut split_at: Option<(usize, usize)> = None
+        for (i, c) in trimmed.char_indices() {
+            if c.is_whitespace() {
+                split_at = Some((i, c.len_utf8()))
+                break
+            }
+        }
+        let Some((at, sep_len)) = split_at else {
+            continue
+        }
+        let pid_text = &trimmed[..at]
+        let pid: u32 = match pid_text.parse() {
+            Ok(p) => p
+            Err(_) => continue
+        }
+        let rest = &trimmed[at + sep_len..]
+        let mut command = String::new()
+        let mut taken = 0usize
+        for c in rest.chars() {
+            if c.is_control() {
+                continue
+            }
+            if taken >= 200 {
+                break
+            }
+            command.push(c)
+            taken += 1
+        }
+        if command.contains("pgrep") {
+            continue
+        }
+        out.push(RemoteProcess { pid, command })
+    }
+    out
+}

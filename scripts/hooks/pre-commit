@@ -1,0 +1,7 @@
+#!/bin/sh
+# Enable: git config core.hooksPath scripts/hooks
+# Checks the working tree, not the staged index.
+top=$(git rev-parse --show-toplevel) || exit 1
+# Git's hook variables would redirect the git commands the gate's tests run.
+unset $(git rev-parse --local-env-vars)
+exec sh "$top/scripts/gate.sh" --quick

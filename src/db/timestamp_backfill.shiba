@@ -1,0 +1,231 @@
+//! One-shot repair of imported sessions' start and end times.
+//!
+//! Discovery used to stamp an imported session with the transcript file's
+//! mtime, which is when the conversation *last* had activity — so every
+//! imported row was dated to whenever the file was last touched, and none of
+//! them carried an end at all. Sorting, the day and week buckets in trends
+//! and the digest, and every duration average (a NULL end is excluded) read
+//! from those two columns.
+//!
+//! The sources now take both from the transcript. This does the same for the
+//! rows already stored, from the files still on disk; a row whose transcript
+//! the tool has pruned keeps what it has, because nothing better survives.
+//!
+//! Only imported rows are touched, selected by `pid IS NULL` — a session
+//! ShibaTerm started itself carries the pid it ran under, and the live
+//! monitor's own timing for it is better evidence than a re-read of the file.
+//!
+//! **Copy of the transcript parser.** Layering (db=4 <
+//! monitor/discovery=5) forbids importing discovery's `transcript_head` /
+//! `record_timestamp` or title's `claude_code_tail`. The minimal scans are
+//! re-implemented inline here, the same pattern as
+//! `usage_repair`'s parser and `registry::resume::encode_claude_project_dir`.
+//! The path resolution reuses `usage_repair`'s
+//! `claude_code_path_from_external_id` copy (one home inside the db layer).
+use std::fs
+use std::io::{Read, Seek, SeekFrom}
+use std::path::Path
+use std::time::DateTime
+
+use pkg::db::schema::query_all
+use pkg::db::schema::{Database, chrono_rfc3339, meta_get, meta_set}
+use pkg::db::usage_repair::claude_code_path_from_external_id
+
+/// `app_meta` key marking the backfill as spent.
+pub const MARKER: &str = "backfill::imported_session_timestamps"
+
+/// What one run did, for the log line and for tests.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct BackfillTally {
+    pub repaired: usize
+    pub unreadable: usize
+    pub already_done: bool
+}
+
+/// `usage_repair` has a copy of this; keep them equal. Parse a
+/// record's `timestamp` field (RFC 3339).
+fn record_timestamp(value: &std::json::Value) -> Option<DateTime> {
+    let raw = value.get("timestamp")?.as_str()?
+    match DateTime::parse_rfc3339(raw) {
+        Ok(dt) => Some(dt.to_utc())
+        Err(_) => None
+    }
+}
+
+/// Keep both copies equal. The first `timestamp` any of the first 64
+/// records carries: when the conversation began. Bounded: read in 64 KiB chunks
+/// so no line is ever materialised whole — at most 1 MiB of any line is kept
+/// (the rest is skipped to its newline), at most 64 well-formed lines are
+/// examined, and at most 64 MiB is scanned in total. Oversized/invalid-UTF-8
+/// lines do not consume one of the 64 slots.
+fn transcript_first_ts(path: Path) -> Option<DateTime> {
+    let Ok(mut file) = fs::File::open(path) else {
+        return None
+    }
+    let mut scanned = 0usize
+    let mut budget: u64 = 64 * 1024 * 1024
+    let mut chunk = vec![0u8; 65536]
+    let mut line: Vec<u8> = Vec::new()
+    let mut overflow = false
+    while scanned < 64 && budget > 0 {
+        let n = match file.read(&mut chunk) {
+            Ok(0) => break
+            Ok(n) => n
+            Err(_) => break
+        }
+        budget = budget.saturating_sub(n as u64)
+        for i in 0usize..n {
+            let b = chunk[i]
+            if b == b'\n' {
+                if !overflow {
+                    if let Ok(text) = std::str::from_utf8(&line) {
+                        scanned += 1
+                        let value: std::json::Value = match std::json::from_str(text.trim_end()) {
+                            Ok(v) => v
+                            Err(_) => continue
+                        }
+                        if let Some(ts) = record_timestamp(&value) {
+                            return Some(ts)
+                        }
+                    }
+                }
+                line.clear()
+                overflow = false
+                if scanned >= 64 {
+                    break
+                }
+            } else if !overflow {
+                if line.len() >= 1024 * 1024 {
+                    overflow = true
+                    line.clear()
+                } else {
+                    line.push(b)
+                }
+            }
+        }
+    }
+    if !overflow && !line.is_empty() && scanned < 64 {
+        if let Ok(text) = std::str::from_utf8(&line) {
+            let value: std::json::Value = match std::json::from_str(text.trim_end()) {
+                Ok(v) => v
+                Err(_) => return None
+            }
+            return record_timestamp(&value)
+        }
+    }
+    None
+}
+
+/// Keep both copies equal.
+fn transcript_last_ts(path: Path) -> Option<DateTime> {
+    let Ok(mut file) = fs::File::open(path) else {
+        return None
+    }
+    let Ok(m) = file.metadata() else {
+        return None
+    }
+    let len = m.len()
+    if file.seek(SeekFrom::Start(len.saturating_sub(64 * 1024))).is_err() {
+        return None
+    }
+    let mut tail: Vec<u8> = Vec::new()
+    if file.read_to_end(&mut tail).is_err() {
+        return None
+    }
+    let text = String::from_utf8_lossy(&tail)
+    let mut lines: Vec<&str> = Vec::new()
+    for line in text.lines() {
+        lines.push(line)
+    }
+    let mut i = lines.len()
+    while i > 0 {
+        i -= 1
+        let value: std::json::Value = match std::json::from_str(lines[i]) {
+            Ok(v) => v
+            Err(_) => continue
+        }
+        if let Some(ts) = record_timestamp(&value) {
+            return Some(ts)
+        }
+    }
+    None
+}
+
+/// Start and end as the transcript itself records them.
+fn bounds_from_transcript(path: Path) -> (Option<DateTime>, Option<DateTime>) {
+    (transcript_first_ts(path), transcript_last_ts(path))
+}
+
+/// Run the backfill once per database.
+pub fn run(db: &Database) -> Result<BackfillTally, sqlite::Error> {
+    let conn = db.conn()?
+    if meta_get(&conn, MARKER)?.is_some() {
+        db.pool.put(conn)
+        return Ok(BackfillTally { repaired: 0, unreadable: 0, already_done: true })
+    }
+    let rows = query_all(
+        &conn,
+        "SELECT id, external_id FROM sessions
+          WHERE external_id LIKE 'claude-code::%'
+            AND pid IS NULL",
+        &[],
+        fn(r) { Ok((r.i64(0), r.text(1)?)) },
+    )
+    db.pool.put(conn)
+    let rows = rows?
+    let mut tally = BackfillTally::default()
+    for (session_id, external_id) in rows.iter() {
+        let Some(path) = claude_code_path_from_external_id(external_id) else {
+            continue
+        }
+        if !path.is_file() {
+            tally.unreadable += 1
+            continue
+        }
+        let (start, end) = bounds_from_transcript(path.as_path())
+        if start.is_none() && end.is_none() {
+            tally.unreadable += 1
+            continue
+        }
+        // COALESCE so a transcript that carries only one of the two still
+        // repairs that one, and an end before the start is refused rather
+        // than inverting the row.
+        let sid = *session_id
+        let start_text = start.map(fn(t) { chrono_rfc3339(&t) })
+        let end_text = end.map(fn(t) { chrono_rfc3339(&t) })
+        let changed = db.with_tx(
+            move fn(tx) -> Result<i64, sqlite::Error> {
+                let start_value = match &start_text {
+                    Some(s) => sqlite::Value::Text(s.clone())
+                    None => sqlite::Value::Null
+                }
+                let end_value = match &end_text {
+                    Some(s) => sqlite::Value::Text(s.clone())
+                    None => sqlite::Value::Null
+                }
+                tx.execute(
+                    "UPDATE sessions
+                    SET started_at = COALESCE(?2, started_at),
+                        ended_at   = COALESCE(?3, ended_at)
+                  WHERE id = ?1
+                    AND (?3 IS NULL OR ?2 IS NULL OR ?3 >= ?2)",
+                    &[sqlite::Value::Integer(sid), start_value, end_value],
+                )
+            },
+        )?
+        if changed > 0 {
+            tally.repaired += 1
+        }
+    }
+    // Only mark spent when every transcript was readable: a row whose
+    // transcript appears later must be retried on the next run (mirrors
+    // usage_repair's `skipped == 0` gate).
+    if tally.unreadable == 0 {
+        let conn = db.conn()?
+        let now = DateTime::from_system_time_utc(std::time::SystemTime::now())
+        let result = meta_set(&conn, MARKER, &chrono_rfc3339(&now))
+        db.pool.put(conn)
+        result?
+    }
+    Ok(tally)
+}

@@ -1,0 +1,77 @@
+//! Discovery IPC handlers.
+//!
+//! `rescan_external_sessions` fires the `discovery.wake` notify so the rescan
+//! task runs `scan_all` once. Coalesced by the watcher, so a burst of palette
+//! clicks collapses to one scan.
+//!
+//! The `in_progress` guard in `run_scan` makes a colliding call a logged no-op.
+use std::sync::Arc
+use std::sync::atomic::AtomicBool
+
+use pkg::app::state::AppState
+use pkg::base::lock_ext::RwLockExt
+use pkg::db::schema::Database
+use pkg::discovery::ScanTally
+
+/// Ask the discovery watcher to run a scan. Returns immediately; the scan
+/// happens off the caller thread. If one is already in flight, the notify
+/// is buffered and the follow-up scan runs when the current one finishes.
+pub fn rescan_external_sessions(state: &AppState) {
+    state.discovery.wake.notify_one()
+}
+
+/// Scan now and resolve once imports have landed, for callers that read the
+/// session list next (opening a favorite).
+///
+/// Synchronous here, there is no join to fail, so this returns `()`.
+pub fn scan_external_sessions_now(state: &AppState) {
+    scan_external_sessions_now_blocking(
+        state.storage.db.clone(),
+        state.discovery.in_progress.clone(),
+        &state.config.current.read_ignore_poison().session_discovery.enabled,
+    )
+}
+
+/// Run one scan on the caller's thread and return once the DB reflects
+/// disk.
+///
+/// No-op when discovery is disabled.
+pub fn scan_external_sessions_now_blocking(
+    db: Arc<Database>,
+    in_progress: Arc<AtomicBool>,
+    enabled: &bool,
+) {
+    if !*enabled {
+        return
+    }
+    let _ = run_scan(&db, &in_progress, "on-demand")
+}
+
+/// Title for the banner shown when the discovery scan found sessions on disk
+/// that it could not import. Pure helper so the pluralisation is unit-testable.
+pub fn import_failure_title(failed: usize) -> String {
+    pkg::discovery::import_failure_title(failed)
+}
+
+/// One log line naming how many sessions the path filter rejected and
+/// which components it was applying, or `None` when it rejected nothing.
+///
+/// A log line, not a banner: a filtered path is an *expected* non-import,
+/// so interrupting the user every launch would be wrong. But the rule can
+/// be wrong too (`bench` is an ordinary directory name), so the answer
+/// waits in the log for whoever goes looking for missing sessions.
+///
+/// Pure helper for testable wording and the empty case.
+pub fn filtered_notice(filtered: usize, components: &[String]) -> Option<String> {
+    pkg::discovery::filtered_notice(filtered, components)
+}
+
+/// Run one `scan_all` pass and emit the completion banner.
+///
+/// Guarded by `in_progress`: a call landing while another scan is running
+/// returns immediately. The rescan watcher relies on Notify's queued-permit
+/// semantics to trigger the follow-up scan, so a skipped call here does not
+/// lose the work.
+pub fn run_scan(db: &Database, in_progress: &Arc<AtomicBool>, label: &str) -> ScanTally {
+    pkg::discovery::run_scan(db, in_progress, label)
+}

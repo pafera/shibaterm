@@ -1,0 +1,190 @@
+//! Tests that the public docs (`README.md` and `docs/guide.md`) say what the app
+//! does.
+use std::fs
+use std::path::PathBuf
+use std::process::Command
+
+use pkg::config::loader::Config
+use pkg::mcp::tools::descriptors
+
+const GUIDE: &str = "docs/guide.md"
+
+fn docs_text() -> String {
+    let mut text = String::new()
+    for path in ["README.md", GUIDE].iter() {
+        text.push_str(
+            &fs::read_to_string(*path).unwrap_or_else(fn(e) { panic(&format("read {path}: {e}")) }),
+        )
+        text.push_str("\n")
+    }
+    text
+}
+
+#[test]
+fn every_documented_default_matches_the_shipped_default() {
+    let text = docs_text()
+    let config = Config::default()
+    let claims: Vec<(&str, &str, bool)> = vec![
+        (
+            "[session_discovery]",
+            "the guide tells the user how to turn discovery off, which is only the right instruction while it is on by default",
+            config.session_discovery.enabled,
+        ),
+        (
+            "does find sessions you ran elsewhere",
+            "this is the disclosure that ShibaTerm reads each tool's own session directory at launch; it must not be softened while the scan still runs unasked",
+            config.session_discovery.enabled,
+        ),
+        (
+            "once-a-day version check",
+            "the privacy answer names exactly one outbound request; if the check ever defaulted off, the answer would be describing a feature the user does not have",
+            config.updates.check_enabled,
+        ),
+        (
+            "retain_days",
+            "the guide documents retention as something the user opts into, which is only true while the default keeps everything",
+            config.transcripts.retain_days.is_none(),
+        ),
+        (
+            "About transcripts",
+            "recording is on by default, so the guide has to have a section saying so",
+            config.transcripts.enabled,
+        ),
+    ]
+    let mut failures: Vec<String> = Vec::new()
+    for (phrase, why, holds) in claims.iter() {
+        if !text.contains(*phrase) {
+            failures.push(
+                format("the docs no longer contain {phrase:?}.\n    Why it mattered: {why}"),
+            )
+        }
+        if !*holds {
+            failures.push(
+                format(
+                    "the shipped default contradicts the guide passage containing {phrase:?}.\n    Why it mattered: {why}\n    Change the passage, or change the default back.",
+                ),
+            )
+        }
+    }
+    assert(
+        failures.is_empty(),
+        &format("the guide and the shipped defaults disagree:\n\n  - {}", failures.join("\n  - ")),
+    )
+}
+
+#[test]
+fn shortcut_table_is_in_sync_with_the_generator() {
+    let mut cmd = Command::new("node")
+    cmd.arg("scripts/regen-shortcuts.mjs")
+    cmd.arg("--check")
+    match cmd.output() {
+        Ok(output) => {
+            assert(
+                output.status.success(),
+                &format(
+                    "the shortcut table is stale — run: node scripts/regen-shortcuts.mjs\nstdout: {}\nstderr: {}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr),
+                ),
+            )
+        }
+        Err(e) => eprintln("skip shortcut-table check: node not runnable ({e})")
+    }
+}
+
+fn chrome_themes_block_in(path: &PathBuf) -> String {
+    let src = fs::read_to_string(path).unwrap_or_else(
+        fn(_e) { panic(&format("read {}: missing", path.display())) },
+    )
+    let start = src.find("export const CHROME_THEMES:").unwrap()
+    let rest = &src[start..]
+    let end_rel = rest.find("\n};\n").unwrap()
+    rest[..end_rel].trim().to_string()
+}
+
+fn count_chrome_themes_in(path: &PathBuf) -> usize {
+    let block = chrome_themes_block_in(path)
+    let mut count = 0usize
+    for line in block.lines() {
+        let bytes = line.as_bytes()
+        if bytes.len() > 4 && bytes[0] == b' ' && bytes[1] == b' ' &&
+            bytes[2].is_ascii_alphabetic() &&
+            line.trim_end().ends_with(": {") {
+            count += 1
+        }
+    }
+    count
+}
+
+#[test]
+fn documented_names_and_counts_match_the_app() {
+    let text = docs_text()
+    let chrome_count = count_chrome_themes_in(&PathBuf::from("gui/src/themes.ts"))
+    let count_phrase = format("{chrome_count} prebuilt **app themes**")
+    let picker_phrase = format("pick from {chrome_count} prebuilt themes")
+    assert(
+        text.contains(&count_phrase),
+        &format(
+            "the docs must say {count_phrase:?} — the source `gui/src/themes.ts::CHROME_THEMES` has {chrome_count} entries.",
+        ),
+    )
+    assert(
+        text.contains(&picker_phrase),
+        &format("The docs' Appearance section must say {picker_phrase:?} to match CHROME_THEMES."),
+    )
+    assert(
+        text.contains("bash scripts/install-macos.sh"),
+        "the docs must point at `bash scripts/install-macos.sh`.",
+    )
+    assert(
+        text.contains("appear as **Ended** in the sidebar"),
+        "The docs' `What happens if I close ShibaTerm with sessions running?` answer must say **Ended**, not **Crashed** — that is what the shutdown path writes and what its test pins.",
+    )
+    assert(
+        text.contains("Settings → **Budgets**"),
+        "the docs must mention the Settings → Budgets UI.",
+    )
+    assert(
+        text.contains("daily_usd"),
+        "the docs must document the `daily_usd` ceiling exposed by Settings → Budgets.",
+    )
+    assert(
+        !text.contains("Budgets are config-file only"),
+        "The docs' retracted `Budgets are config-file only` phrasing is back — the UI writes them.",
+    )
+}
+
+#[test]
+fn every_mcp_tool_is_named_in_the_readme() {
+    let text = docs_text()
+    let tools = descriptors(false)
+    assert(!tools.is_empty(), "descriptors() must list at least one tool")
+    for descriptor in tools.iter() {
+        let name = descriptor.get_str("name").unwrap()
+        assert(
+            text.contains(&format("`{name}`")),
+            &format(
+                "The MCP section no longer mentions `{name}` — it and mcp::tools::descriptors() have drifted.",
+            ),
+        )
+    }
+}
+
+#[test]
+fn the_retracted_privacy_claims_do_not_come_back() {
+    let text = docs_text()
+    let retracted: Vec<(&str, &str)> = vec![
+        (
+            "It only knows about sessions you start inside ShibaTerm itself",
+            "discovery imports sessions started anywhere on the machine",
+        ),
+        ("does not import them automatically", "the startup scan imports them automatically"),
+        ("no network connectivity of its own", "the update check makes one HTTPS request a day"),
+    ]
+    for (claim, reality) in retracted.iter() {
+        assert(
+            !text.contains(*claim),
+            &format("the docs claim {claim:?}, which is false: {reality}."),
+        )
+    }
+}

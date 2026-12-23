@@ -1,0 +1,462 @@
+//! Filesystem-event wake-ups for the monitor loop.
+//!
+//! Watches the directories the AI tools write session records into; its only
+//! action on an event is `monitor_wake.notify_one()` (plus the discovery
+//! nudge below). The monitor tick owns every rule about what a change
+//! *means* — this module duplicates none of that, it just makes the tick run
+//! when something happened rather than only when a timer says so. The timer
+//! stays as a backstop.
+//!
+//! `monitor_wake` is an existing `std::sync::Notify` the loop already waits
+//! on (window focus, new sessions); this is the missing filesystem producer
+//! for it.
+//!
+//! Every failure mode here (watcher unavailable, missing directory, no
+//! platform backend, exhausted watch descriptors) degrades to timer-only
+//! behaviour — nothing here returns an error or surfaces a banner, only logs
+//! and stands down.
+//!
+//! There is no read-event to filter. `is_interesting` therefore passes every
+//! kind the backend reports (see its doc).
+use std::fs::Watcher
+use std::path::{Path, PathBuf}
+use std::sync::{Arc, Condvar, Mutex, Notify}
+use std::thread
+use std::time::{Duration, Instant, SystemTime}
+
+use pkg::app::state::AppState
+use pkg::base::lock_ext::MutexExt
+use pkg::base::paths::resolved_home
+use pkg::config::loader::Config
+use pkg::discovery::shibacode::sessions_root
+
+/// Shortest gap between two wake-ups this watcher will request.
+///
+/// A streaming JSONL append produces a burst of events — several per line,
+/// more on macOS where FSEvents coalesces by directory. Without a floor the
+/// monitor would tick hundreds of times a second, worse than the polling it
+/// replaces (each tick walks every session and touches the database).
+///
+/// 250 ms keeps latency far below the 2 s tick while bounding the rate to
+/// 4/s at the heaviest burst; an extra tick costs time, never correctness.
+const WAKE_DEBOUNCE: Duration = Duration::from_millis(250)
+
+/// Files followed in a root that cannot be watched whole (kqueue holds a
+/// descriptor per file): the ones live sessions append to.
+const NEWEST_FILES: usize = 24
+
+/// How often those are polled: one syscall each, so not at the 50 ms a single
+/// watch could afford.
+const NEWEST_POLL: Duration = Duration::from_millis(250)
+
+/// How often that choice is made again.
+const NEWEST_REFRESH: Duration = Duration::from_secs(30)
+
+/// Every directory a discovery source imports from, unfiltered by existence.
+///
+/// Every entry here must correspond to one of the sources in
+/// `SourceScanner::default_sources`; that pairing is pinned by the test at
+/// the bottom of this module. A missing entry makes `fs_wake` blind to that
+/// tool's sessions — a live import stays on the 2 s timer instead of waking
+/// on the file event.
+///
+/// Duplicates the roots the sources resolve rather than adding a trait
+/// method whose only implementation would be a constant. If a tool moves
+/// its storage the watcher just stops helping it — a lost optimisation,
+/// not a lost feature.
+pub fn declared_watch_roots() -> Vec<PathBuf> {
+    let Some(home) = resolved_home() else {
+        return Vec::new()
+    }
+    let mut roots = vec![
+        home.join(".claude").join("projects"),
+        home.join(".codex").join("sessions"),
+        home.join(".copilot").join("session-state"),
+        home.join(".pi").join("agent").join("sessions"),
+        home.join(".local").join("share").join("opencode"),
+    ]
+    if let Some(shibacode_root) = sessions_root() {
+        roots.push(shibacode_root)
+    }
+    roots
+}
+
+/// The subset of [`declared_watch_roots`] that actually exists on disk.
+///
+/// Nonexistent paths are dropped, not watched-and-retried: a user without
+/// Codex has no `~/.codex`, and the watcher would hard-error on it every
+/// start.
+pub fn watch_roots() -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new()
+    for p in declared_watch_roots() {
+        if p.is_dir() {
+            out.push(p)
+        }
+    }
+    out
+}
+
+/// True when an event is worth waking the monitor for.
+///
+/// Shiba's `std::fs::EventKind` has no Access variant at all — kqueue reports
+/// only create/modify/remove/rename — so there is no read event to suppress and
+/// nothing to exempt: every kind passes. See the module header for what bounds
+/// the resulting wake rate instead.
+pub fn is_interesting(_kind: &std::fs::EventKind) -> bool {
+    true
+}
+
+/// SQLite sidecars whose mtime moves without any tool having written a
+/// session.
+///
+/// `-shm` is the load-bearing one: opening a WAL database read-only
+/// truncates and re-creates the shared-memory file, so discovery's own
+/// OpenCode scan bumps it, which wakes discovery, which scans again. `-wal`
+/// is *not* here — a live OpenCode commit lands there and nowhere else until
+/// SQLite checkpoints, so it is the one real signal that a session was
+/// written.
+pub fn is_self_inflicted_sidecar(path: Path) -> bool {
+    let Some(name) = path.file_name() else {
+        return false
+    }
+    name.ends_with("-shm") || name.ends_with("-journal")
+}
+
+/// Does an event path concern `config`?
+///
+/// True for the config file and anything named after it in the same
+/// directory — `config.toml.tmp` is what `Config::save_to` and most editors
+/// write before renaming into place, and the rename may be reported under
+/// either name depending on the platform backend.
+///
+/// Nothing else in that directory matches, which is the point: `sessions.db`,
+/// its WAL and its shared-memory file live beside the config and are written
+/// continuously.
+pub fn touches_config(path: Path, config: Path) -> bool {
+    let (Some(name), Some(wanted)) = (path.file_name(), config.file_name()) else {
+        return false
+    }
+    path.parent() == config.parent() && name.starts_with(wanted)
+}
+
+/// Is this event from a directory an AI tool writes session records into?
+///
+/// The routing rule, and load-bearing: on macOS `config_dir()` and
+/// `data_local_dir()` are the same directory, so `config.toml` and
+/// `sessions.db` share one watch with one handler. A write to
+/// `sessions.db-wal` is interesting, is not the config, and — before this
+/// check — fell through to `monitor_wake`. The monitor's own tick writes that
+/// file, so every tick scheduled the next one and the loop ran at the
+/// debounce floor instead of the 2 s tick.
+///
+/// Waking on a tool root only means the monitor is woken by the thing it
+/// watches, never by its own writes.
+pub fn from_tool_root(path: Path, tool_roots: &[PathBuf]) -> bool {
+    for root in tool_roots {
+        if path.starts_with(root) {
+            return true
+        }
+    }
+    false
+}
+
+/// Leading-and-trailing wake debounce.
+///
+/// At most one wake per [`WAKE_DEBOUNCE`] window. The *first* event of a burst
+/// wakes immediately — latency on the transition the user is waiting for is
+/// the whole point. Every event inside the window is suppressed, but each
+/// arms a single trailing wake that a dedicated thread fires once the window
+/// elapses, so the *last* event of a burst still produces one.
+/// Leading-edge-only debouncing dropped that event, leaving a state change
+/// (a tool's final write, e.g. a "waiting for approval" record) to wait for
+/// the next timer tick.
+///
+/// `window` is a field rather than the constant so tests can use a short one.
+pub struct DebounceState {
+    /// When the last wake was delivered; `None` before the first.
+    last_wake: Option<Instant>
+    /// An event arrived inside the window and is waiting for the trailing wake.
+    pending: bool
+}
+
+pub struct Debounce {
+    window: Duration
+    state: Mutex<DebounceState>
+    /// Signalled when `pending` is set; the trailing thread waits on it.
+    cv: Condvar
+}
+
+impl Debounce {
+    pub fn new() -> Debounce {
+        Debounce::with_window(WAKE_DEBOUNCE)
+    }
+    pub fn with_window(window: Duration) -> Debounce {
+        Debounce {
+            window,
+            state: Mutex::new(DebounceState { last_wake: None, pending: false }),
+            cv: Condvar::new(),
+        }
+    }
+    /// Feed one event observed at `now`. Returns `true` when the caller should
+    /// wake immediately (the leading edge, or the window already elapsed);
+    /// `false` when the event is inside the window, where the trailing thread
+    /// will wake instead.
+    pub fn on_event(&self, now: Instant) -> bool {
+        let mut st = self.state.lock_ignore_poison()
+        match st.last_wake {
+            Some(prev) if now.duration_since(prev) < self.window => {
+                st.pending = true
+                self.cv.notify_one()
+                false
+            }
+            _ => {
+                st.last_wake = Some(now)
+                true
+            }
+        }
+    }
+    /// Block until a trailing wake is due, then return so the caller can fire
+    /// it. Run on a dedicated thread; parks on the condvar while no event is
+    /// pending.
+    pub fn wait_trailing(&self) {
+        let mut st = self.state.lock_ignore_poison()
+        loop {
+            if !st.pending {
+                self.cv.wait(&mut st)
+                continue
+            }
+            let due = st.last_wake.unwrap_or_else(fn() { Instant::now() }) + self.window
+            let now = Instant::now()
+            if now >= due {
+                st.pending = false
+                st.last_wake = Some(now)
+                return
+            }
+            let remaining = due.duration_since(now)
+            self.cv.wait_timeout(&mut st, remaining)
+        }
+    }
+}
+
+/// Route one filesystem event. Split out of `spawn`'s poll loop so the routing
+/// reads top-to-bottom; `spawn` owns the watchers and the thread.
+fn handle_event(
+    event: &std::fs::Event,
+    config_path: Option<Path>,
+    tool_roots: &[PathBuf],
+    debounce: &Debounce,
+    config_wake: &Notify,
+    monitor_wake: &Notify,
+    discovery_wake: &Notify,
+) {
+    if !is_interesting(&event.kind) {
+        return
+    }
+    // The config directory is watched too (it also holds `sessions.db`/WAL),
+    // so an event there wakes the reload task only when it names the config.
+    // Undebounced: the task's first act is a cheap `stat` comparison, and the
+    // user's just-saved edit must not be the one that gets swallowed.
+    if let Some(config) = config_path {
+        if touches_config(&event.path, config) {
+            config_wake.notify_one()
+            return
+        }
+    }
+    // Anything else in that directory is the app's own storage —
+    // `sessions.db` and its WAL, written by the very tick a wake would
+    // schedule. See `from_tool_root`.
+    if !from_tool_root(&event.path, tool_roots) {
+        return
+    }
+    // An event naming nothing but sidecars discovery itself touches is not
+    // news. See `is_self_inflicted_sidecar`.
+    if is_self_inflicted_sidecar(&event.path) {
+        return
+    }
+    let now = Instant::now()
+    if debounce.on_event(now) {
+        monitor_wake.notify_one()
+        // A tool-root event may be an externally started session, not just
+        // progress in an existing one — nudge discovery too. Coalesced by
+        // the rescan watcher and cheap when there is nothing new.
+        discovery_wake.notify_one()
+    }
+}
+
+/// The `keep` most recently written files under `root`, links not followed.
+pub fn newest_files(root: Path, keep: usize) -> Vec<PathBuf> {
+    let mut files: Vec<(SystemTime, PathBuf)> = Vec::new()
+    let mut dirs: Vec<PathBuf> = vec![root.to_path_buf()]
+    while let Some(dir) = dirs.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue
+        }
+        for entry in entries {
+            let Ok(entry) = entry else {
+                continue
+            }
+            let path = entry.path()
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue
+            }
+            if meta.is_dir() {
+                dirs.push(path)
+            } else if meta.is_file() {
+                files.push((meta.modified(), path))
+            }
+        }
+    }
+    files.sort_by(fn(a, b) { b.0.cmp(&a.0) })
+    files.truncate(keep)
+    files.into_iter().map(fn(f) { f.1 }).collect()
+}
+
+/// Deliver a watcher's events for ever, blocking between them.
+fn follow_all(watcher: &mut Watcher, route: &dyn Fn(&std::fs::Event)) {
+    let mut logged = false
+    loop {
+        match watcher.recv() {
+            Ok(event) => route(&event)
+            Err(e) => {
+                // Transient; the watcher stays registered. Sleep so it cannot spin.
+                if !logged {
+                    logged = true
+                    eprintln("[fs-wake] watcher error ({e}); watcher stays registered")
+                }
+                thread::sleep(Duration::from_secs(1))
+            }
+        }
+    }
+}
+
+/// Follow only the newest files of a root that could not be watched whole. A file it
+/// has not picked yet waits for the monitor's timer.
+fn follow_newest(root: Path, route: &dyn Fn(&std::fs::Event)) {
+    loop {
+        let mut watchers: Vec<Watcher> = Vec::new()
+        for file in newest_files(root, NEWEST_FILES) {
+            if let Ok(w) = Watcher::new(&file, false) {
+                watchers.push(w)
+            }
+        }
+        let refresh = Instant::now() + NEWEST_REFRESH
+        while Instant::now() < refresh {
+            for w in watchers.iter_mut() {
+                if let Ok(Some(event)) = w.try_recv() {
+                    route(&event)
+                }
+            }
+            thread::sleep(NEWEST_POLL)
+        }
+    }
+}
+
+/// Start watching the AI tools' session directories.
+///
+/// Returns without doing anything if no directory exists — a fresh install
+/// with no AI CLI ever run — which is also what makes this safe to call
+/// unconditionally at startup.
+pub fn spawn(state: Arc<AppState>) {
+    let roots = watch_roots()
+    // `config.toml`'s directory rides along on a watcher of its own.
+    // Non-recursive, and events are matched by file name before waking
+    // anything — this is also where `sessions.db` and its WAL live, written
+    // constantly.
+    //
+    // A *directory* watch: `save_to` (and vim, and most editors) renames a
+    // temp file over the target, so a watch on the inode stops seeing
+    // changes after the first save. The directory sees the rename.
+    let config_path = Config::config_path().ok()
+    // Kept apart from the watch list: it is what `from_tool_root` matches
+    // events against, so the config directory's own churn can't wake the
+    // monitor. See that function.
+    let tool_roots = roots.clone()
+    let mut watch_list: Vec<(PathBuf, bool)> = Vec::new()
+    for r in roots {
+        watch_list.push((r, true))
+    }
+    if let Some(path) = config_path.as_ref() {
+        if let Some(dir) = path.parent() {
+            if dir.is_dir() {
+                // Non-recursive is load-bearing: `transcripts/` is a
+                // subdirectory of this one, written into continuously.
+                watch_list.push((dir.to_path_buf(), false))
+            }
+        }
+    }
+    if watch_list.is_empty() {
+        eprintln("[fs-wake] no AI tool session directories found; monitor stays timer-driven")
+        return
+    }
+    let monitor_wake = state.monitor.wake.clone()
+    let config_wake = state.config.wake.clone()
+    let discovery_wake = state.discovery.wake.clone()
+    // A dedicated OS thread: the watcher must outlive this function.
+    // Nothing joins it — it lives for the process, like PTY reader threads.
+    let _ = thread::spawn(
+        move fn() {
+            let debounce = Arc::new(Debounce::new())
+            // One `Watcher` per root (shiba's `Watcher::new(path, recursive)`
+            // watches a single root, unlike `notify`'s multi-root watcher).
+            let mut watchers: Vec<Watcher> = Vec::new()
+            let mut crowded: Vec<PathBuf> = Vec::new()
+            for (root, recursive) in watch_list {
+                match Watcher::new(&root, recursive) {
+                    Ok(w) => watchers.push(w)
+                    Err(e) => {
+                        eprintln("[fs-wake] cannot watch {}: {e}", root.display())
+                        if recursive {
+                            eprintln("[fs-wake] following its {NEWEST_FILES} newest files instead")
+                            crowded.push(root)
+                        }
+                    }
+                }
+            }
+            if watchers.is_empty() && crowded.is_empty() {
+                eprintln("[fs-wake] watcher unavailable; monitor stays timer-driven")
+                return
+            }
+            eprintln("[fs-wake] watching {} session director(ies)", watchers.len() + crowded.len())
+            // The trailing thread fires the same two wakes the leading edge
+            // does; spawn it only once a live watcher exists, so the
+            // all-watchers-failed stand-down above leaks no thread parked on
+            // the debounce condvar for the process life.
+            let trailing_debounce = debounce.clone()
+            let trailing_monitor_wake = monitor_wake.clone()
+            let trailing_discovery_wake = discovery_wake.clone()
+            let _ = thread::spawn(
+                move fn() {
+                    loop {
+                        trailing_debounce.wait_trailing()
+                        trailing_monitor_wake.notify_one()
+                        trailing_discovery_wake.notify_one()
+                    }
+                },
+            )
+            let config = config_path.clone()
+            let route: Arc<dyn Fn(&std::fs::Event) + Send + Sync> = Arc::new(
+                move fn(event: &std::fs::Event) {
+                    handle_event(
+                        event,
+                        config.as_ref().map(fn(p) { p.as_path() }),
+                        &tool_roots,
+                        &debounce,
+                        &config_wake,
+                        &monitor_wake,
+                        &discovery_wake,
+                    )
+                },
+            )
+            // One thread per root, for the life of the process.
+            for watcher in watchers {
+                let mut watcher = watcher
+                let route = route.clone()
+                let _ = thread::spawn(move fn() { follow_all(&mut watcher, route.get()) })
+            }
+            for root in crowded {
+                let route = route.clone()
+                let _ = thread::spawn(move fn() { follow_newest(&root, route.get()) })
+            }
+        },
+    )
+}

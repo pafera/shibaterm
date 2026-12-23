@@ -1,0 +1,420 @@
+//! Locating the user's shell, and adopting the PATH it would give.
+//!
+//! When launched from Finder/Launchpad, macOS GUI apps inherit launchd's
+//! minimal PATH, not the user's shell PATH — so AI CLIs installed via
+//! homebrew, nvm, or `~/.local/bin` are unreachable and `resume_session`
+//! fails silently. The fix: shell out to the user's login+interactive
+//! shell and adopt its PATH. `-i` is required because most PATH edits
+//! (brew shellenv, nvm/pyenv init) live in interactive-only rc files.
+use std::env
+use std::io::Read
+use std::path::PathBuf
+use std::process::{Command, Stdio}
+use std::sync::mpsc
+use std::thread
+use std::time::{Duration, Instant}
+
+use pkg::base::limits::{ALLOWED_SHELL_PREFIXES, MAX_PROBE_OUTPUT_BYTES}
+use pkg::shell::path_cache
+
+const MARKER: &str = "___SHIBATERM_PATH___"
+
+const PROBE_DEADLINE: Duration = Duration::from_secs(5)
+
+/// Cap on probe output buffered by the reader thread. A real PATH is a few KiB;
+/// past 1 MiB the output is garbage (a misbehaving rc spewing forever), so the
+/// reader stops storing and sends what it has — the marker search then fails
+/// and the probe falls back.
+const PROBE_OUTPUT_LIMIT: usize = MAX_PROBE_OUTPUT_BYTES
+
+/// Run `<shell> <flags> -c 'printf MARKER$PATHMARKER'` under a hard deadline
+/// and return the captured PATH, or `None` on spawn failure, timeout,
+/// non-zero exit, or unparseable output.
+///
+/// Bounded wait: `-i` sources rc files that routinely block on a prompt
+/// (ssh-agent passphrase, tmux auto-attach), and this runs before any
+/// window exists, so a plain blocking read on stdout EOF would leave the
+/// app with no window and no log. stdin is /dev/null so a reading shell
+/// sees EOF instead of blocking.
+///
+/// The deadline must cover the stdout read too, not just the shell's exit:
+/// an rc file that backgrounds a job (`(daemon) &`) makes that job inherit
+/// the write end of the pipe, so a read that waited for EOF would wait for
+/// the job. The read therefore runs on a helper thread that stops at the
+/// closing MARKER, and the shell is its own process group so a timeout
+/// reaps the job.
+///
+/// Process-group mechanism: `process_group(0)`. shiba std's `spawn` hands it to
+/// `posix_spawnattr_setpgroup(0)` (fork path: `setpgid(0, 0)`), which makes the
+/// child a process-group leader whose pgid is its pid. `kill_group(pid,
+/// SIGKILL)` then signals `-pid`, the whole group. (`setsid(true)` would also
+/// lead a new group but additionally detaches the session; not used.)
+///
+/// Probe threading shape: one `thread::spawn`ed reader owning the taken
+/// `ChildStdout`, sending its raw bytes over an mpsc channel once it sees the
+/// closing marker or EOF; the main thread polls `try_wait` to the deadline,
+/// then `recv_timeout(remaining)` —, so a pipe held open by a backgrounded job
+/// can neither stall the read past the deadline nor block the join.
+pub fn probe_shell_path(shell: &str, flags: &[&str]) -> Option<String> {
+    let script = format("printf '{MARKER}%s{MARKER}' \"$PATH\"")
+    let start = Instant::now()
+    let mut cmd = Command::new(shell)
+    cmd.args(flags)
+    cmd.arg("-c")
+    cmd.arg(&script)
+    cmd.stdin(Stdio::null())
+    cmd.stdout(Stdio::piped())
+    cmd.stderr(Stdio::null())
+    // Own process group: a job the rc file backgrounds inherits the stdout
+    // pipe, so a read that waited for EOF would wait for that job. Grouping
+    // lets a timeout kill the shell and the job together.
+    cmd.process_group(0)
+    let Ok(mut child) = cmd.spawn() else {
+        return None
+    }
+    // Started right after spawn so the shell's own exit never blocks on a
+    // pipe a backgrounded job still holds open; the thread stops at the
+    // closing MARKER rather than waiting for EOF.
+    let Some(mut stdout_pipe) = child.stdout.take() else {
+        // Never leak a spawned shell: kill and reap before giving up.
+        let _ = child.kill()
+        let _ = child.wait()
+        return None
+    }
+    let (tx, rx) = mpsc::channel::<Vec<u8>>()
+    thread::spawn(
+        move fn() {
+            let mut raw: Vec<u8> = Vec::new()
+            let mut chunk = vec![0u8; 4096]
+            loop {
+                match stdout_pipe.read(&mut chunk) {
+                    Ok(0) => break
+                    Ok(n) => {
+                        // Stop storing past the cap: a spewing rc file would
+                        // otherwise grow `raw` without bound until the
+                        // deadline. Sending what we have makes the marker
+                        // search fail → fallback.
+                        if raw.len() < PROBE_OUTPUT_LIMIT {
+                            let room = PROBE_OUTPUT_LIMIT - raw.len()
+                            let take = std::cmp::min(n, room)
+                            raw.extend_from_slice(&chunk[..take])
+                            if take < n {
+                                break
+                            }
+                        } else {
+                            break
+                        }
+                        if saw_closing_marker(&raw, MARKER.as_bytes()) {
+                            break
+                        }
+                    }
+                    Err(_) => break
+                }
+            }
+            let _ = tx.send(raw)
+        },
+    )
+    let pid = child.id()
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status
+            Ok(None) => {
+                if start.elapsed() >= PROBE_DEADLINE {
+                    // Rc file likely parked on a prompt (or cold disk cache
+                    // at boot). Kill the group and reap, then let the caller
+                    // try the next fallback.
+                    kill_probe_group(pid)
+                    let _ = child.wait()
+                    eprintln(
+                        "[startup] `{shell} {}` PATH probe timed out after {}s",
+                        join_flags(flags),
+                        PROBE_DEADLINE.as_secs(),
+                    )
+                    return None
+                }
+                thread::sleep(Duration::from_millis(25))
+            }
+            Err(_) => {
+                kill_probe_group(pid)
+                let _ = child.wait()
+                return None
+            }
+        }
+    }
+    if !status.success() {
+        kill_probe_group(pid)
+        return None
+    }
+    // The shell has exited; the reader returns once the closing MARKER
+    // lands, which a job holding the pipe cannot delay. Bound the wait by
+    // what is left of the deadline — a job that holds the pipe forever is
+    // still reaped by the group kill below.
+    let remaining = PROBE_DEADLINE.checked_sub(start.elapsed()).unwrap_or_else(
+        fn() { Duration::zero() },
+    )
+    let Ok(raw) = rx.recv_timeout(remaining) else {
+        kill_probe_group(pid)
+        eprintln(
+            "[startup] `{shell} {}` PATH probe produced no output within {}s",
+            join_flags(flags),
+            PROBE_DEADLINE.as_secs(),
+        )
+        return None
+    }
+    let stdout_text = String::from_utf8_lossy(&raw)
+    let mut parts = stdout_text.split(MARKER)
+    match (parts.next(), parts.next()) {
+        (Some(_prefix), Some(path)) => {
+            if !path.trim().is_empty() {
+                Some(path.trim().to_string())
+            } else {
+                None
+            }
+        }
+        _ => None
+    }
+}
+
+fn join_flags(flags: &[&str]) -> String {
+    let mut out = String::new()
+    let mut first = true
+    for flag in flags {
+        if !first {
+            out.push(' ')
+        }
+        first = false
+        out.push_str(flag)
+    }
+    out
+}
+
+/// True once `buf` holds the closing marker. The probe's script emits
+/// `MARKER<path>MARKER`, so the second occurrence means the PATH is
+/// complete and the reader need not wait for EOF — which a backgrounded
+/// job delays.
+fn saw_closing_marker(buf: &[u8], marker: &[u8]) -> bool {
+    if marker.is_empty() {
+        return false
+    }
+    let mut seen = 0
+    let mut i = 0
+    while i + marker.len() <= buf.len() {
+        if &buf[i..i + marker.len()] == marker {
+            seen += 1
+            if seen >= 2 {
+                return true
+            }
+            i += marker.len()
+        } else {
+            i += 1
+        }
+    }
+    false
+}
+
+/// Kill the probe's whole process group, reaping any job the shell
+/// backgrounded that inherited the stdout pipe. `kill_group` signals
+/// `-pid`; a failure (the group is already gone) is ignored.
+fn kill_probe_group(pid: u32) {
+    let _ = std::process::kill_group(pid, 9)
+}
+
+/// Append well-known CLI install dirs to `path` when they exist and aren't
+/// already present. Last-ditch fallback for when both shell probes fail
+/// (e.g. cold-boot login-item launch where even `zsh -l` is slow): the AI
+/// CLIs ShibaTerm resumes overwhelmingly live in one of these.
+pub fn append_well_known_bin_dirs(path: &str) -> String {
+    let mut result = path.to_string()
+    let home = env::var("HOME").unwrap_or_default()
+    let candidates: Vec<String> = vec![
+        format("{home}/.local/bin"),
+        "/opt/homebrew/bin".to_string(),
+        "/usr/local/bin".to_string(),
+    ]
+    for dir in &candidates {
+        let mut already = false
+        for entry in result.split(':') {
+            if entry == dir.as_str() || entry.trim_end_matches('/') == dir.as_str() {
+                already = true
+            }
+        }
+        if !already && PathBuf::from(dir).is_dir() {
+            result.push(':')
+            result.push_str(dir)
+        }
+    }
+    result
+}
+
+/// The login shell's PATH with every entry that could resolve against a
+/// child's working directory dropped.
+///
+/// `Command` resolves a bare program name with `execvp` *after* `chdir`, so
+/// a relative entry (`node_modules/.bin`, `.`, or the empty entry a
+/// trailing colon makes) resolves inside whatever repository a command is
+/// pointed at — and a committed `node_modules/.bin/git` then runs as the
+/// user on the next `git rev-parse`. A literal `~` entry never worked
+/// either; it is expanded.
+pub fn absolute_path_entries(path: &str) -> String {
+    let home = env::var("HOME").unwrap_or_default()
+    let mut kept: Vec<String> = Vec::new()
+    for e in path.split(':') {
+        if e.starts_with('/') {
+            kept.push(e.to_string())
+        } else if let Some(rest) = e.strip_prefix("~/") {
+            if home.starts_with('/') {
+                kept.push(format("{home}/{rest}"))
+            }
+        }
+    }
+    kept.join(":")
+}
+
+fn unix_inherit_login_shell_path() -> Result<(), String> {
+    let shell = resolve_shell()?
+    // Stage 0: the answer this machine gave last time, if nothing that
+    // feeds it changed since. The probes below source the whole rc chain
+    // and run before any window exists, worst-case at a cold-cache
+    // login-item launch. Keyed on the shell and every rc file's mtime, so
+    // a stale one re-probes. See `path_cache`.
+    if let Some(path) = path_cache::load(&shell) {
+        env::set_var("PATH", absolute_path_entries(&path))
+        return Ok(())
+    }
+    // Stage 1: interactive login shell — the only mode that sources
+    // `~/.zshrc`/`~/.bashrc`, where PATH edits usually live, but also the
+    // slow, prompt-prone mode that can blow past the deadline at cold boot.
+    if let Some(path) = probe_shell_path(&shell, &["-i", "-l"]) {
+        path_cache::store(&shell, &path)
+        env::set_var("PATH", absolute_path_entries(&path))
+        return Ok(())
+    }
+    // Stage 2: non-interactive login shell — sources only profile files,
+    // skipping the heavyweight interactive plumbing, typically resolving
+    // in milliseconds and still yielding homebrew etc. on most setups.
+    if let Some(path) = probe_shell_path(&shell, &["-l"]) {
+        eprintln("[startup] interactive probe failed; using non-interactive login-shell PATH")
+        path_cache::store(&shell, &path)
+        env::set_var("PATH", absolute_path_entries(&path))
+        return Ok(())
+    }
+    // Stage 3: both probes failed. Keep the inherited PATH but graft on the
+    // well-known install dirs so `resume_session` can still find the CLIs.
+    let inherited = env::var("PATH").unwrap_or_default()
+    let patched = append_well_known_bin_dirs(&inherited)
+    eprintln(
+        "[startup] both shell PATH probes failed; appending well-known bin dirs to inherited PATH",
+    )
+    env::set_var("PATH", absolute_path_entries(&patched))
+    Ok(())
+}
+
+/// macOS variant: adopt the login shell's PATH.
+pub fn inherit_login_shell_path() -> Result<(), String> {
+    unix_inherit_login_shell_path()
+}
+
+/// Allow-list of directories a user-supplied `$SHELL` value must live under
+/// to be honored. Defense-in-depth: shelling out to `$SHELL -il -c <script>`
+/// to inherit the login PATH means pointing it at an attacker-placed binary
+/// would run that binary at startup. Real-world risk is near-zero (the
+/// user is the one running ShibaTerm), but the check is cheap.
+///
+/// Includes Homebrew and LinuxBrew so a brew-installed `fish`/`nushell` is
+/// still honored. Because [`shell_path_is_allowlisted`] also matches the
+/// *canonicalized* path, both halves of the brew layout are listed: the
+/// real binary lives in a versioned Cellar and is exposed as a relative
+/// symlink from `bin` — listing only `bin` would fail the canonical arm
+/// and reject every brew-installed shell.
+// `ALLOWED_SHELL_PREFIXES` is the single definition in `base::limits`, shared
+// with `registry::resume`'s copy so the two allowlists cannot drift.
+/// Prefix-matching half of [`shell_path_is_allowlisted`], split out so it
+/// can be tested against synthetic layouts (e.g. Homebrew's Cellar
+/// symlink) a test machine isn't guaranteed to have on disk.
+///
+/// Requires BOTH arms to match. AND, not OR, is load-bearing: with OR the
+/// textual arm accepts the path regardless of where it resolves, so a
+/// malicious symlink in an allowed dir could never be rejected. Requiring
+/// the canonical path to ALSO land under an allowed prefix rejects
+/// `/usr/local/bin/myshell -> /tmp/evil`.
+pub fn shell_location_is_allowed(literal: &str, canonical: &str) -> bool {
+    let mut lit_ok = false
+    let mut can_ok = false
+    for p in ALLOWED_SHELL_PREFIXES {
+        if literal.starts_with(p) {
+            lit_ok = true
+        }
+        if canonical.starts_with(p) {
+            can_ok = true
+        }
+    }
+    lit_ok && can_ok
+}
+
+/// Whether a user-supplied `$SHELL` may be honored.
+///
+/// A textual `starts_with` against [`ALLOWED_SHELL_PREFIXES`] alone is
+/// bypassable via path-traversal (`/bin/../tmp/evil`) or a symlink
+/// pointing out of the allow-list. Two layers defend against that:
+///
+/// 1. Reject any input containing `..` or `//` — no legitimate `$SHELL`
+///    needs them, and this keeps the textual arm of
+///    [`shell_location_is_allowed`] from re-introducing the bypass.
+/// 2. Resolve symlinks via `fs::canonicalize` and require both the
+///    literal and resolved path under an allow-listed prefix — see
+///    [`shell_location_is_allowed`] for why that conjunction matters.
+///
+/// `canonicalize` also implicitly performs the existence check.
+pub fn shell_path_is_allowlisted(path: &str) -> bool {
+    if path.contains("..") || path.contains("//") {
+        return false
+    }
+    match std::fs::canonicalize(path) {
+        Ok(p) => shell_location_is_allowed(path, &p.to_string_lossy())
+        Err(_) => false
+    }
+}
+
+/// Resolve the user's shell (macOS arm). The result is a path that can be
+/// handed to `Command`.
+///
+/// Fallible rather than panicking: reachable at startup (before any window
+/// exists, where a panic in a Finder-launched `.app` is silent) and from
+/// IPC, where the frontend can render the message.
+pub fn resolve_shell() -> Result<String, String> {
+    if let Ok(s) = env::var("SHELL") {
+        // Must be non-empty, exist, and live under an allowlisted
+        // directory — see `shell_path_is_allowlisted`.
+        if !s.is_empty() && PathBuf::from(&s).exists() && shell_path_is_allowlisted(&s) {
+            return Ok(s)
+        }
+        if !s.is_empty() && !shell_path_is_allowlisted(&s) {
+            eprintln(
+                "[startup] $SHELL={s:?} is not under an allowlisted directory; falling back to /bin/zsh",
+            )
+        }
+    }
+    let candidates: &[&str] = &["/bin/zsh", "/bin/bash", "/bin/sh"]
+    for candidate in candidates {
+        if PathBuf::from(candidate).exists() {
+            return Ok(candidate.to_string())
+        }
+    }
+    Err(no_shell_found(candidates))
+}
+
+/// The "every candidate is missing" error, shared by the Unix variants.
+/// Names each path probed: the user can act on that, not on "no shell
+/// found".
+pub fn no_shell_found(candidates: &[&str]) -> String {
+    let shell_var = env::var("SHELL").unwrap_or_default()
+    let shell_note = if shell_var.is_empty() {
+        "$SHELL is unset".to_string()
+    } else {
+        format("$SHELL={shell_var:?} is not a usable, allowlisted shell")
+    }
+    format(
+        "No usable shell found. {shell_note}, and none of these exist: {}.",
+        candidates.join(", "),
+    )
+}

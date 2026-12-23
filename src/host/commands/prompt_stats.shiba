@@ -1,0 +1,160 @@
+//! Response-ledger cost stats, exported as CSV.
+//!
+//! The per-response ledger (`response_usage`, keyed by `message.id`) records
+//! which session each response belongs to and what it cost in tokens. It
+//! records nothing about *why* a response happened: no persisted link joins
+//! a queued or saved prompt to the responses it produced (the app's prompt
+//! queue is in-memory; the MCP mailbox is drained on read). So this reports
+//! what the ledger *can* attribute — responses and their cost, per session —
+//! and does not invent a prompt-to-response attribution it cannot support.
+//!
+//! CSV rather than a panel: "which session cost the most" is a question a
+//! spreadsheet answers better than an overlay, and the numbers are already
+//! exact counts.
+use std::collections::Map
+use std::time::DateTime
+
+use pkg::app::state::AppState
+use pkg::base::error::ShibatermError
+use pkg::base::lock_ext::RwLockExt
+use pkg::base::types::{CostEstimate, SessionLabel, TokenTotals}
+use pkg::config::pricing::PricingConfig
+use pkg::db::schema::Database
+use pkg::host::commands::helpers::{LEDGER_EXPORT_FILE, validate_user_file_path, write_validated_user_file}
+
+/// One session's response-ledger cost, priced.
+#[derive(Debug, Clone)]
+pub struct PromptStatRow {
+    pub session_id: i64
+    pub project_id: i64
+    pub project_name: String
+    pub tool: String
+    pub title: Option<String>
+    pub started_at: DateTime
+    /// Distinct `message.id` rows banked to this session.
+    pub responses: i64
+    pub usage: TokenTotals
+    pub cost: CostEstimate
+}
+
+/// CSV column order, written by both the header and every row so the two
+/// cannot drift.
+pub const COLUMNS: &[&str] = &[
+    "session_id",
+    "project",
+    "tool",
+    "title",
+    "started_at",
+    "responses",
+    "input",
+    "output",
+    "cached",
+    "cache_write",
+    "cache_write_1h",
+    "cost_usd",
+    "unpriced_sessions",
+]
+
+/// Price the ledger per session, labelled from the session table. A ledger
+/// row whose session is gone is dropped — the same race `search_transcripts`
+/// tolerates; the delete cascade normally takes the row first.
+pub fn build_rows(db_record: &Database, pricing: &PricingConfig) -> Result<
+    Vec<PromptStatRow>,
+    ShibatermError,
+> {
+    let ledger = db_record.response_ledger_by_session().map_err(
+        pkg::host::commands::helpers::db_error,
+    )?
+    let mut ids: Vec<i64> = Vec::new()
+    for r in ledger.iter() {
+        ids.push(r.session_id)
+    }
+    let labels_result = db_record.session_labels_for(&ids).map_err(
+        pkg::host::commands::helpers::db_error,
+    )?
+    let mut labels: Map<i64, SessionLabel> = Map::new()
+    for l in labels_result {
+        let _ = labels.insert(l.id, l)
+    }
+    let mut out: Vec<PromptStatRow> = Vec::new()
+    for row in ledger {
+        let Some(label) = labels.get(&row.session_id) else {
+            continue
+        }
+        out.push(
+            PromptStatRow {
+                session_id: row.session_id,
+                project_id: label.project_id,
+                project_name: label.project_name.clone(),
+                tool: label.tool.clone(),
+                title: label.title.clone(),
+                started_at: label.started_at,
+                responses: row.responses,
+                usage: row.usage.clone(),
+                cost: pricing.estimate(&row.by_model),
+            },
+        )
+    }
+    Ok(out)
+}
+
+/// Render the report as RFC-4180 CSV.
+pub fn render_csv(rows: &[PromptStatRow]) -> String {
+    let mut out = COLUMNS.join(",")
+    out.push('\n')
+    for r in rows {
+        // A model with no price row leaves the cost cell empty rather than
+        // writing `0`: the tokens were counted, the rate is unknown, and
+        // `unpriced_sessions` says how many rows that covers. Writing a zero
+        // would claim the session was free.
+        let cost = if r.cost.unpriced_sessions > 0 && r.cost.usd == 0.0 {
+            String::new()
+        } else {
+            format("{:.4}", r.cost.usd)
+        }
+        let fields: Vec<String> = vec![
+            r.session_id.to_string(),
+            csv_field(&r.project_name),
+            csv_field(&r.tool),
+            csv_field(r.title.as_deref().unwrap_or("")),
+            r.started_at.to_rfc3339(),
+            r.responses.to_string(),
+            r.usage.input.to_string(),
+            r.usage.output.to_string(),
+            r.usage.cached.to_string(),
+            r.usage.cache_write.to_string(),
+            r.usage.cache_write_1h.to_string(),
+            cost,
+            r.cost.unpriced_sessions.to_string(),
+        ]
+        out.push_str(&fields.join(","))
+        out.push('\n')
+    }
+    out
+}
+
+/// Quote a field that carries a delimiter, a quote, or a newline; doubling
+/// the quote is RFC 4180's escape. A title is scraped text and may contain
+/// any of the three.
+pub fn csv_field(value: &str) -> String {
+    if value.contains(',') || value.contains('"') || value.contains('\n') || value.contains('\r') {
+        format("\"{}\"", value.replace('"', "\"\""))
+    } else {
+        value.to_string()
+    }
+}
+
+/// IPC: write the per-session response-ledger cost report to a user-chosen
+/// CSV file. Path validated exactly as a transcript export; returns the
+/// resolved path actually written.
+///
+/// Both run inline (no join to fail).
+///
+/// Wire args: `path`.
+pub fn export_prompt_stats_csv(state: &AppState, path: &str) -> Result<String, ShibatermError> {
+    let validated = validate_user_file_path(path, true, &LEDGER_EXPORT_FILE)?
+    let pricing = state.config.current.read_ignore_poison().pricing.clone()
+    let csv = render_csv(&build_rows(&state.storage.db, &pricing)?)
+    write_validated_user_file(&validated, &csv, &LEDGER_EXPORT_FILE)?
+    Ok(validated.display().to_string())
+}

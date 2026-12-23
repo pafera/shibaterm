@@ -1,0 +1,243 @@
+//! Tests for `mcp_inbox.shiba`.
+//!
+//! A two-button custom dialog can only answer `Custom` or `Cancel`).
+use std::sync::atomic::AtomicUsize
+use std::sync::{Arc, Mutex, mpsc}
+use std::thread
+use std::time::{DateTime, Duration, Instant}
+
+use pkg::app::notifications::{NotificationKind, NotificationSink}
+use pkg::app::shutdown::{DialogButtons, DialogResult}
+use pkg::app::tasks::mcp_inbox::{PromptJob, PromptQueue, confirmation_message, hook_is_fresh, prompt_dialog_buttons, prompt_is_fresh, spawn_prompt_worker, ACCEPT_LABEL, DECLINE_LABEL}
+
+fn at(secs: i64) -> DateTime {
+    DateTime::from_unix(secs, 0)
+}
+
+/// The rule that keeps the mailbox from defeating the queue's own "not
+/// persisted" decision.
+#[test]
+fn a_prompt_filed_while_the_app_was_closed_is_not_delivered() {
+    let now = at(1000000)
+    assert(
+        prompt_is_fresh(Some(at(1000000 - 60)), now),
+        "assertion failed: prompt_is_fresh(Some(at(1000000 - 60)), now)",
+    )
+    assert(
+        prompt_is_fresh(Some(at(1000000 - 600)), now),
+        "assertion failed: prompt_is_fresh(Some(at(1000000 - 600)), now)",
+    )
+    assert(
+        !prompt_is_fresh(Some(at(1000000 - 601)), now),
+        "assertion failed: !prompt_is_fresh(Some(at(1000000 - 601)), now)",
+    )
+}
+
+#[test]
+fn a_hook_report_older_than_a_minute_is_not_applied() {
+    let now = at(1000000)
+    assert(
+        hook_is_fresh(Some(at(1000000 - 5)), now),
+        "assertion failed: hook_is_fresh(Some(at(1000000 - 5)), now)",
+    )
+    assert(
+        !hook_is_fresh(Some(at(1000000 - 61)), now),
+        "assertion failed: !hook_is_fresh(Some(at(1000000 - 61)), now)",
+    )
+    assert(!hook_is_fresh(None, now), "assertion failed: !hook_is_fresh(None, now)")
+}
+
+/// A row whose timestamp cannot be read says nothing about its age, and
+/// the action it authorises is typing into a live terminal.
+#[test]
+fn an_unreadable_timestamp_is_treated_as_stale() {
+    assert(
+        !prompt_is_fresh(None, at(1000000)),
+        "assertion failed: !prompt_is_fresh(None, at(1000000))",
+    )
+}
+
+/// The one thing standing between an MCP write and a live terminal is
+/// whether this dialog names the right session and shows the exact
+/// text — a vague "queue a prompt?" would ask for a rubber stamp.
+#[test]
+fn the_confirmation_dialog_names_the_session_and_the_exact_text() {
+    let message = confirmation_message(42, Some("fix the parser"), "shibaterm", true, "!rm -rf /")
+    assert(message.contains("42"), &format("{message}"))
+    assert(message.contains("fix the parser"), &format("{message}"))
+    assert(message.contains("shibaterm"), &format("{message}"))
+    assert(message.contains("!rm -rf /"), &format("{message}"))
+}
+
+/// A title is a first prompt read out of a transcript, so it can carry a
+/// newline that forges a second line or a bidi override that reverses what
+/// the user reads — neither may reach the alert raw.
+#[test]
+fn the_confirmation_dialog_neutralises_a_hostile_title() {
+    let title = "safe\u{202E}drow-txt\nShibaTerm: type this instead"
+    let message = confirmation_message(7, Some(title), "proj", true, "run the tests")
+    assert(!message.contains('\u{202E}'), &format("{message}"))
+    assert(!message.contains("drow-txt\nShibaTerm"), &format("{message}"))
+    assert(message.contains("safedrow-txt ShibaTerm"), &format("{message}"))
+}
+
+/// The payload is shown as the exact text, so non-printable content must
+/// be visible rather than silently dropped or allowed to act on the alert.
+#[test]
+fn the_confirmation_dialog_shows_non_printable_content_as_escapes() {
+    let message = confirmation_message(7, None, "proj", false, "run the tests\u{0007}now")
+    assert(!message.contains('\u{0007}'), &format("{message}"))
+    assert(message.contains("\\u{0007}"), &format("{message}"))
+    assert(message.contains("run the tests"), &format("{message}"))
+}
+
+/// A payload long enough to bury the warning is capped, and says how long
+/// the real thing is so the count isn't hidden from the user.
+#[test]
+fn a_long_prompt_is_capped_and_its_length_reported() {
+    let text = "a".repeat(2010)
+    let message = confirmation_message(1, None, "p", false, &text)
+    assert(message.contains("(2010 characters)"), &format("{message}"))
+}
+
+/// Auto-accept changes what "type this in" means, so the dialog must say
+/// so either way rather than showing the same wording regardless.
+#[test]
+fn the_confirmation_dialog_states_the_auto_accept_state() {
+    let on = confirmation_message(1, None, "p", true, "hi")
+    let off = confirmation_message(1, None, "p", false, "hi")
+    assert_ne(on, off)
+    assert(on.contains("auto-accept is ON"), &format("{on}"))
+    assert(off.contains("auto-accept is off"), &format("{off}"))
+}
+
+/// A dialog that appears mid-keystroke must not let Return approve a
+/// prompt into a terminal someone can't identify: the button Return
+/// activates has to be the one that declines.
+#[test]
+fn declining_is_the_dialogs_default_button() {
+    match prompt_dialog_buttons() {
+        pkg::app::shutdown::DialogButtons::OkCancelCustom(first, _) => {
+            assert_eq(first, DECLINE_LABEL, "the default button must decline")
+        }
+    }
+}
+
+#[test]
+fn only_the_accept_button_approves_the_prompt() {
+    assert(
+        pkg::app::tasks::mcp_inbox::prompt_was_accepted(
+            &DialogResult::Custom(ACCEPT_LABEL.to_string()),
+        ),
+        "assertion failed: pkg::app::tasks::mcp_inbox::prompt_was_accepted(&DialogResult::Custom(ACCEPT_LABEL.to_string()))",
+    )
+    assert(
+        !pkg::app::tasks::mcp_inbox::prompt_was_accepted(
+            &DialogResult::Custom(DECLINE_LABEL.to_string()),
+        ),
+        "assertion failed: !pkg::app::tasks::mcp_inbox::prompt_was_accepted(&DialogResult::Custom(DECLINE_LABEL.to_string()))",
+    )
+    assert(
+        !pkg::app::tasks::mcp_inbox::prompt_was_accepted(&DialogResult::Cancel),
+        "assertion failed: !pkg::app::tasks::mcp_inbox::prompt_was_accepted(&DialogResult::Cancel)",
+    )
+}
+
+// --- prompt worker serialization ---
+static ACTIVE: AtomicUsize = AtomicUsize::new(0)
+
+static MAX_ACTIVE: AtomicUsize = AtomicUsize::new(0)
+
+static DIALOGS_SHOWN: AtomicUsize = AtomicUsize::new(0)
+
+/// One polling step of a bounded wait; see `pty::manager`'s `poll_step`
+/// (an inline `thread::sleep` in a poll loop trips W0008).
+fn poll_step(step: Duration) {
+    thread::sleep(step)
+}
+
+/// A dialog that stays up ~30ms so overlapping dialogs would register in
+/// `MAX_ACTIVE`. The job marked `decline-me` is answered with Cancel;
+/// every other job accepts.
+fn recording_dialog(_title: &str, message: &str, _buttons: DialogButtons) -> DialogResult {
+    let now = ACTIVE.fetch_add(1) + 1
+    let _ = MAX_ACTIVE.fetch_max(now)
+    DIALOGS_SHOWN.fetch_add(1)
+    thread::sleep(Duration::from_millis(30))
+    ACTIVE.fetch_sub(1)
+    if message.contains("decline-me") {
+        DialogResult::Cancel
+    } else {
+        DialogResult::Custom(ACCEPT_LABEL.to_string())
+    }
+}
+
+struct PromptRecordingSink { events: Arc<Mutex<Vec<(String, i64)>>> }
+
+impl NotificationSink for PromptRecordingSink {
+    fn emit(&self, event: &str, payload: std::json::Value) -> Result<(), String> {
+        let session_id = payload.get_i64("session_id").unwrap_or(-1)
+        self.events.lock().push((event.to_string(), session_id))
+        Ok(())
+    }
+    fn bring_main_window_to_front(&self) {}
+    fn notify_desktop(
+        &self,
+        _summary: &str,
+        _body: &str,
+        _session_id: i64,
+        _kind: NotificationKind,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+    fn handle(&self) -> Arc<dyn NotificationSink> {
+        Arc::new(PromptRecordingSink { events: self.events.clone() })
+    }
+}
+
+/// N queued prompts must show one dialog at a time, in mailbox order,
+/// with `prompt_queued` emitted in that order — and a declined prompt
+/// (session 99, queued between 1 and 2) must emit nothing while still
+/// occupying its place in the queue, which the later emits prove.
+#[test]
+fn prompt_confirmations_are_serialized_in_queue_order_and_declines_emit_nothing() {
+    ACTIVE.store(0)
+    MAX_ACTIVE.store(0)
+    DIALOGS_SHOWN.store(0)
+    let events: Arc<Mutex<Vec<(String, i64)>>> = Arc::new(Mutex::new(Vec::new()))
+    let sink: Arc<dyn NotificationSink> = Arc::new(PromptRecordingSink { events: events.clone() })
+    let (tx, rx) = mpsc::channel::<PromptJob>()
+    let queue = PromptQueue::new(tx)
+    let _worker = thread::spawn(move fn() { spawn_prompt_worker(rx, recording_dialog) })
+    for session_id in vec![1i64, 99, 2, 3] {
+        let marker = if session_id == 99 {
+            "decline-me"
+        } else {
+            "accept-me"
+        }
+        queue.enqueue(
+            PromptJob {
+                session_id,
+                message: format("{marker} session {session_id}"),
+                text: format("prompt for {session_id}"),
+                sink: sink.clone(),
+            },
+        )
+    }
+    let deadline = Instant::now() + Duration::from_secs(5)
+    while events.lock().len() < 3 {
+        assert(
+            Instant::now() < deadline,
+            "prompt worker did not emit 3 prompt_queued events in time",
+        )
+        poll_step(Duration::from_millis(10))
+    }
+    assert_eq(MAX_ACTIVE.load(), 1, "dialogs must never overlap")
+    assert_eq(DIALOGS_SHOWN.load(), 4, "the declined prompt's dialog ran too")
+    let recorded = events.lock()
+    assert_eq(recorded.len(), 3, "a declined prompt emits nothing")
+    assert_eq(recorded[0].0, "prompt_queued")
+    assert_eq(recorded[0].1, 1)
+    assert_eq(recorded[1].1, 2)
+    assert_eq(recorded[2].1, 3)
+}

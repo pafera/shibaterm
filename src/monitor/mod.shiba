@@ -1,0 +1,5 @@
+//! Reading what the AI coding tools leave on disk, and what a terminal prints.
+//!
+//! Parsing and storage only. The half that emits events and owns app state
+//! (`pane_tracker`, `notifications`, `capture`) lives in `pkg::app` and
+//! `pkg::pty`. The per-tool state sources are `pkg::monitor::state::<stem>`.

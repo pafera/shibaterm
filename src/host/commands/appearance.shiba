@@ -1,0 +1,456 @@
+//! Config / window-level IPC handlers: read the loaded config, persist the
+//! per-section UI settings (appearance, notifications, sidebar) and track
+//! whether the app window is frontmost (used by the notification suppression
+//! logic in the monitor loop).
+//!
+//! `reveal_app_file`'s final reveal is the host's opener seam ([`RevealFn`],
+//! supplied by the router from `HostSeams`): this module resolves and
+//! existence-checks the target, then the seam performs the reveal.
+//!
+//! `renderer_heartbeat` / `set_app_frontmost` take the window's millisecond
+//! stamp / previous value as state reads (see their docs).
+use std::collections::Map
+use std::time::{SystemTime}
+
+use pkg::app::state::AppState
+use pkg::base::error::ShibatermError
+use pkg::base::lock_ext::{MutexExt, RwLockExt}
+use pkg::base::paths::log_dir
+use pkg::config::budgets::BudgetsConfig
+use pkg::config::dormancy::DormancyConfig
+use pkg::config::loader::{ActionsConfig, AppearanceConfig, Config, NotificationsConfig, SidebarConfig, TerminalPermissionsConfig, TranscriptsConfig}
+use pkg::config::pricing::BillingMode
+use pkg::config::updates::UpdatesConfig
+use pkg::host::commands::helpers::save_config_section
+
+pub fn get_config(state: &AppState) -> Config {
+    state.config.current.read_ignore_poison().clone()
+}
+
+pub fn set_app_frontmost(state: &AppState, frontmost: bool) -> Result<(), ShibatermError> {
+    let prev = state.windows.app_is_frontmost.swap(frontmost)
+    // On return to foreground, tick immediately rather than wait out the
+    // idle sleep, or up to 30s of state transitions land at the next tick.
+    if frontmost && !prev {
+        state.monitor.wake.notify_one()
+    }
+    Ok(())
+}
+
+/// Which sessions this window currently has on screen.
+///
+/// A list, since a split shows up to four panes at once. Empty when the
+/// window is not frontmost, so an entry means "a person can see this pane",
+/// not "this tab is open" — without it the reaper would treat a glance at
+/// any tab as attention to every session.
+///
+/// Keyed on the calling window's label from the IPC frame, not an argument —
+/// same rule as [`renderer_heartbeat`], and it keeps the answer independent
+/// of arrival order (a blur from the window just left can't erase the focus
+/// of the one just entered).
+///
+/// Wakes the monitor on loss of focus, not gain: that's the edge that starts
+/// a session's unattended clock. Gain is covered by `set_app_frontmost`.
+///
+/// Wire args: `sessionIds`; the label arrives via the IPC frame.
+pub fn set_focused_sessions(state: &AppState, window_label: &str, session_ids: Vec<i64>) {
+    let became_empty = session_ids.is_empty()
+    let previous = state.windows.focused_sessions.lock_ignore_poison().insert(
+        window_label.to_string(),
+        session_ids,
+    )
+    let was_non_empty = match previous {
+        Some(p) => !p.is_empty()
+        None => false
+    }
+    if became_empty && was_non_empty {
+        state.monitor.wake.notify_one()
+    }
+}
+
+/// Frontend liveness ping on a fixed interval; the watchdog reloads the
+/// webview when these stop arriving (WebContent died/hung — a blank window
+/// WKWebView never self-recovers). Records arrival time only; the watchdog
+/// owns the staleness decision.
+///
+/// Stamped against the calling window's label from the IPC frame, not an
+/// argument: a frontend-supplied label would let one window's health stand
+/// in for another's, as a single shared timestamp did before multi-window.
+///
+/// The router stamps it and passes it in.
+pub fn renderer_heartbeat(state: &AppState, window_label: &str, now_ms: u64) {
+    state.windows.renderer_last_heartbeat.lock_ignore_poison().insert(
+        window_label.to_string(),
+        now_ms,
+    )
+}
+
+/// The host seam for callers that do not carry their own stamp.
+pub fn now_ms() -> u64 {
+    u64::saturating_from(SystemTime::now().duration_since_epoch().as_millis())
+}
+
+/// Frontend diagnostic sink (WebGL context loss/restore/init failure, failed
+/// IPC calls). `console.error` is invisible in release WKWebView builds, so
+/// the frontend hands events here to `eprintln!` into the per-launch log
+/// (`~/Library/Logs/ShibaTerm/…` via the FD tee in `logging`). `payload` is
+/// pre-serialised JSON; only a wall-clock stamp is prepended.
+///
+/// Wire args: `payload`.
+pub fn log_diagnostic(payload: &str) {
+    eprintln("[diag] {} {}", now_ms(), sanitize_diagnostic(payload))
+}
+
+pub use pkg::base::limits::MAX_DIAGNOSTIC_LEN
+
+/// Flatten a renderer-supplied diagnostic to exactly one log line.
+///
+/// The log is read as records (`[pty] …`, `[monitor] …`); a payload
+/// containing a newline could forge a fake record under another subsystem's
+/// prefix. Control characters stripped too — the log is read in a terminal.
+pub fn sanitize_diagnostic(payload: &str) -> String {
+    let mut out = String::new()
+    for c in payload.chars() {
+        if c.is_control() {
+            out.push(' ')
+        } else {
+            out.push(c)
+        }
+    }
+    if out.len() > MAX_DIAGNOSTIC_LEN {
+        // Truncate on a char boundary.
+        let mut cut = MAX_DIAGNOSTIC_LEN
+        while cut > 0 && !out.is_char_boundary(cut) {
+            cut -= 1
+        }
+        out.truncate(cut)
+        out.push_str("…[truncated]")
+    }
+    out
+}
+
+/// Read the "corrupted config on startup" flag. The frontend calls this once
+/// on mount and raises a sticky error notification when true. Set in
+/// `AppState::new` only on `Config::load()` failure, so true is always
+/// actionable (some user data was lost).
+pub fn was_config_corrupted_on_startup(state: &AppState) -> bool {
+    state.config.was_corrupted.load()
+}
+
+/// Where the unreadable `config.toml` was moved at startup, if it was.
+///
+/// `None` when nothing was corrupt, and also when the rename itself failed —
+/// the banner then says only that the settings were reset, which is the truth
+/// in that case.
+pub fn config_corrupt_backup_path(state: &AppState) -> Option<String> {
+    state.config.corrupt_backup.read_ignore_poison().clone()
+}
+
+/// Config values that loaded fine but name something unusable — a quiet-hours
+/// bound of `"25:00"`, say. See `Config::warnings`.
+///
+/// Pulled on mount, not pushed at startup — a startup emit races the
+/// renderer's `app_notification` listener registering. Reloads are pushed
+/// (listener is long up by then), so every unusable value reaches the user once.
+pub fn get_config_warnings(state: &AppState) -> Vec<String> {
+    state.config.current.read_ignore_poison().warnings()
+}
+
+/// Persist `[appearance]`.
+///
+/// Wire args: `appearance`.
+pub fn save_appearance(state: &AppState, appearance: AppearanceConfig) -> Result<
+    (),
+    ShibatermError,
+> {
+    save_config_section(&state.config, fn(c) { c.appearance = appearance.clone() })
+}
+
+/// Persist `[transcripts]` and apply the recording flag to the running app.
+///
+/// Flag pushed into the live store immediately, not waiting for relaunch: a
+/// privacy control that silently keeps recording until next launch is worse
+/// than no control. `max_bytes` still needs a relaunch (rings already
+/// sized) — same deal `scrollback_lines` offers.
+///
+/// Wire args: `transcripts`.
+pub fn save_transcripts(state: &AppState, transcripts: TranscriptsConfig) -> Result<
+    (),
+    ShibatermError,
+> {
+    let enabled = transcripts.enabled
+    save_config_section(&state.config, fn(c) { c.transcripts = transcripts.clone() })?
+    state.storage.transcripts.set_enabled(enabled)
+    Ok(())
+}
+
+/// Persist `[notifications]`.
+///
+/// Wire args: `notifications`.
+pub fn save_notifications(state: &AppState, notifications: NotificationsConfig) -> Result<
+    (),
+    ShibatermError,
+> {
+    save_config_section(&state.config, fn(c) { c.notifications = notifications.clone() })
+}
+
+/// Persist `[dormancy]`. Its own command, not a field on an existing
+/// section: it decides whether the app may end a running process, unlike
+/// anything else here.
+///
+/// Wire args: `dormancy`.
+pub fn save_dormancy(state: &AppState, dormancy: DormancyConfig) -> Result<(), ShibatermError> {
+    save_config_section(&state.config, fn(c) { c.dormancy = dormancy.clone() })
+}
+
+/// Persist `[updates]`. Its own command, like `save_dormancy`: this is the
+/// one setting deciding whether the app talks to a machine that isn't the
+/// user's, and shouldn't be reachable as a side effect of saving a font size.
+///
+/// Wire args: `updates`.
+pub fn save_updates(state: &AppState, updates: UpdatesConfig) -> Result<(), ShibatermError> {
+    save_config_section(&state.config, fn(c) { c.updates = updates.clone() })
+}
+
+/// Persist how the user is billed, and what their plan costs.
+///
+/// Deliberately not part of the pricing-table commands next door: those set
+/// one model's rate, this changes what every dollar figure in the app
+/// *claims* (spend vs. list price) — too different a blast radius to share a call.
+///
+/// Fee is `Option` and travels with the mode: read together everywhere, and
+/// a fee without a mode is meaningless.
+///
+/// Wire args: `billingMode`, `monthlyFeeUsd`.
+pub fn save_billing(
+    state: &AppState,
+    billing_mode: BillingMode,
+    monthly_fee_usd: Option<f64>,
+) -> Result<(), ShibatermError> {
+    // Reaches a division in the effective-rate readout, so non-finite or
+    // negative would produce a confidently-formatted nonsense multiple. Zero
+    // rejected, not clamped: "costs nothing" isn't a subscription, and would divide by zero.
+    if let Some(fee) = monthly_fee_usd {
+        if !fee.is_finite() || fee <= 0.0 {
+            return Err(
+                ShibatermError::Other { message: "a monthly fee must be a number of dollars greater than zero".to_string() },
+            )
+        }
+    }
+    save_config_section(
+        &state.config,
+        fn(c) {
+            c.pricing.billing_mode = billing_mode
+            c.pricing.monthly_fee_usd = monthly_fee_usd
+        },
+    )
+}
+
+/// Persist `[budgets]`. Its own command, like `save_billing`: a spending
+/// ceiling's whole job is to interrupt the user, so it shouldn't be a side
+/// effect of saving something else.
+///
+/// Validated, not clamped: a non-finite ceiling would compare false against
+/// every total and silently never fire — worse than no budget. Zero/negative
+/// spell "off" (per config's `warnings()`) and are accepted;
+/// `session_token_ceiling`/`monthly_for` filter them out.
+///
+/// Wire args: `budgets`.
+pub fn save_budgets(state: &AppState, budgets: BudgetsConfig) -> Result<(), ShibatermError> {
+    let ceilings: Vec<(&str, Option<f64>)> = vec![
+        ("a session budget", budgets.session_usd),
+        ("a monthly budget", budgets.monthly_usd),
+        ("a daily budget", budgets.daily_usd),
+    ]
+    for (label, ceiling) in ceilings.iter() {
+        if let Some(usd) = ceiling {
+            if !usd.is_finite() {
+                return Err(
+                    ShibatermError::Other { message: format("{label} must be a number of dollars") },
+                )
+            }
+        }
+    }
+    for (path, usd) in budgets.projects.iter() {
+        if !usd.is_finite() {
+            return Err(
+                ShibatermError::Other { message: format(
+                    "the budget for {path} must be a number of dollars",
+                ) },
+            )
+        }
+    }
+    save_config_section(&state.config, fn(c) { c.budgets = budgets.clone() })
+}
+
+/// Persist the keyboard chord overrides as a whole map. Whole-map, not
+/// one-entry-at-a-time: "reset all shortcuts" would otherwise be N racing
+/// read-modify-write cycles. One call, one write.
+///
+/// Map is opaque here; chord syntax, defaults, and conflict rules live in
+/// `src/lib/keybindings.ts` to avoid a second definition drifting.
+///
+/// Wire args: `shortcuts`.
+pub fn save_shortcuts(state: &AppState, shortcuts: Map<String, String>) -> Result<
+    (),
+    ShibatermError,
+> {
+    save_config_section(&state.config, fn(c) { c.shortcuts = shortcuts.clone() })
+}
+
+/// Persist the Actions menu's pinned rows. Saved on each toggle rather than
+/// on a drawer close: the menu is a popover with no Done button.
+///
+/// Wire args: `actions`.
+pub fn save_actions(state: &AppState, actions: ActionsConfig) -> Result<(), ShibatermError> {
+    save_config_section(&state.config, fn(c) { c.actions = actions.clone() })
+}
+
+/// Persist sidebar settings (currently width as a percent of window width).
+/// Mirrors `save_appearance`/`save_notifications`: re-reads config from disk
+/// to avoid clobbering external edits, swaps `[sidebar]`, writes back; the
+/// in-memory copy updates last so a write failure leaves it in sync with disk.
+///
+/// Wire args: `sidebar`.
+pub fn save_sidebar(state: &AppState, sidebar: SidebarConfig) -> Result<(), ShibatermError> {
+    save_config_section(&state.config, fn(c) { c.sidebar = sidebar.clone() })
+}
+
+/// Persist `[terminal_permissions]`. Its own command, like `save_dormancy`:
+/// the OSC 52 policy and link toggles decide whether PTY output can reach the
+/// clipboard or the OS shell, not something to risk as a side effect of
+/// saving a font size.
+///
+/// Wire args: `terminalPermissions`.
+pub fn save_terminal_permissions(
+    state: &AppState,
+    terminal_permissions: TerminalPermissionsConfig,
+) -> Result<(), ShibatermError> {
+    save_config_section(
+        &state.config,
+        fn(c) { c.terminal_permissions = terminal_permissions.clone() },
+    )
+}
+
+/// The host's font enumeration: every face's first family and whether it is
+/// monospaced.
+pub type FontsFn = fn() -> Vec<(String, bool)>
+
+/// Reveal a resolved path in the OS file manager. Failures surface as `could
+/// not reveal {path}: {e}` at the call sites.
+pub type RevealFn = fn(std::path::Path) -> Result<(), String>
+
+/// The installed monospace font families, sorted and deduplicated, for the
+/// font picker. A preset list cannot stand in for this: a family that is not
+/// installed is silently replaced by the default monospace font, so picking it
+/// changes nothing on screen.
+///
+/// `faces` is the host seam's enumeration (see [`FontsFn`]); the router
+/// errors `missing host seam` when the host supplied none, so an empty
+/// answer here always means "no monospaced faces installed".
+pub fn list_monospace_fonts(faces: &[(String, bool)]) -> Result<Vec<String>, ShibatermError> {
+    Ok(monospace_families(faces))
+}
+
+/// The family name of every monospaced face, sorted and deduplicated. A face's
+/// first family is its English name, which is what CSS `font-family` matches.
+///
+/// A pair carries exactly the two fields this logic reads. Faces with no family
+/// (empty `family`) are skipped.
+pub fn monospace_families(faces: &[(String, bool)]) -> Vec<String> {
+    let mut families: Vec<String> = Vec::new()
+    for (family, monospaced) in faces {
+        if !*monospaced || family.is_empty() {
+            continue
+        }
+        let mut seen = false
+        for existing in &families {
+            if existing == family {
+                seen = true
+            }
+        }
+        if !seen {
+            families.push(family.clone())
+        }
+    }
+    families.sort()
+    families
+}
+
+/// Return the absolute path to the user's `config.toml` as a string, for the
+/// corrupted-config banner. `String`, not `PathBuf`: the frontend treats it
+/// as opaque display text. Mirrors `Config::load()`'s resolution. On an
+/// unresolvable config dir (rare `NoHomeDir`), returns the literal
+/// "~/.config/shibaterm/config.toml" as a best-effort hint rather than
+/// failing — the banner is a UX nicety, not a correctness path.
+pub fn get_config_path() -> String {
+    match Config::config_path() {
+        Ok(p) => p.display().to_string()
+        Err(_) => "~/.config/shibaterm/config.toml".to_string()
+    }
+}
+
+/// What a "reveal this app file" request may name. An enum, not a path —
+/// same reason `open_session_file` takes a repo-relative path: the renderer
+/// must not name an arbitrary location. Exactly two files are ever pointed
+/// at (the config, the log directory), so that's the whole choice.
+#[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[json(rename_all = "snake_case")]
+pub enum AppFile {
+    Config
+    LogDir
+}
+
+/// IPC: select one of the app's own files in the OS file manager.
+///
+/// **Reveal, not open** — same rule as `open_session_file`. A `config.toml`
+/// is harmless to open, but the rule is structural, not per-file: a third
+/// variant later inherits the safe default for free.
+///
+/// Wire args: `which`.
+pub fn reveal_app_file(which: AppFile, reveal: RevealFn) -> Result<(), ShibatermError> {
+    reveal_app_file_blocking(which, reveal)
+}
+
+pub fn reveal_app_file_blocking(which: AppFile, reveal: RevealFn) -> Result<(), ShibatermError> {
+    let target = match which {
+        AppFile::Config => Config::config_path().map_err(
+            fn(e) {
+                ShibatermError::Other { message: format(
+                    "cannot resolve the config directory: {e}",
+                ) }
+            },
+        )?
+        AppFile::LogDir => log_dir().map_err(
+            fn(e) {
+                ShibatermError::Other { message: format("cannot resolve the log directory: {e}") }
+            },
+        )?
+    }
+    // An unwritten config or pre-first-output log dir doesn't exist yet;
+    // fall back to the parent so the user lands somewhere real.
+    let target = if target.exists() {
+        target
+    } else {
+        let Some(parent) = target.parent() else {
+            return Err(
+                ShibatermError::Other { message: format("{} does not exist yet", target.display()) },
+            )
+        }
+        let buf = parent.to_path_buf()
+        if buf.exists() {
+            buf
+        } else {
+            return Err(
+                ShibatermError::Other { message: format("{} does not exist yet", target.display()) },
+            )
+        }
+    }
+    // The host's opener seam ([`RevealFn`]) performs it here.
+    match reveal(&target) {
+        Ok(()) => Ok(())
+        Err(e) => Err(
+            ShibatermError::Other { message: format("could not reveal {}: {e}", target.display()) },
+        )
+    }
+}

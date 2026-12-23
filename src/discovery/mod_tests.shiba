@@ -1,0 +1,394 @@
+//! Tests for `discovery/mod.shiba`.
+//!
+//! Shiba's equivalent is `std::fs::set_modified` with a `SystemTime::now() -
+//! Duration` stamp (the `jsonl_tail_tests` precedent).
+use std::fs
+use std::io
+use std::path::{Path, PathBuf}
+use std::time::{Duration, SystemTime}
+
+use pkg::base::types::{TokenTotals, Tool}
+use pkg::db::r#import::ExternalSession
+use pkg::db::schema::Database
+use pkg::db::sessions::ImportOutcome
+use pkg::discovery::{ImportCursor, MTIME_GRANULARITY_SECS, SCAN_STATS_KEY, ScanTally, ScanWatermark, SessionSource, SourceScanner, has_source_for}
+
+fn touch(path: &PathBuf, secs_ago: u64) {
+    fs::write(path, b"x").unwrap()
+    let when = SystemTime::now().checked_sub(Duration::from_secs(secs_ago)).unwrap()
+    fs::set_modified(path, when).unwrap()
+}
+
+fn open_db() -> Database {
+    Database::open_in_memory().unwrap()
+}
+
+#[test]
+fn empty_scanner_inserts_no_rows() {
+    let scanner = SourceScanner::new(Vec::new())
+    let db = open_db()
+    scanner.scan_all(&db)
+    assert(
+        db.list_projects().unwrap().is_empty(),
+        &format("an empty scanner must not insert any rows"),
+    )
+}
+
+/// An explicitly-empty scanner imports nothing.
+#[test]
+fn scan_all_persists_scan_stats_even_with_no_sources() {
+    let scanner = SourceScanner::new(Vec::new())
+    let db = open_db()
+    let tally = scanner.scan_all(&db)
+    assert_eq(
+        tally,
+        ScanTally {
+            imported: 0,
+            failed: 0,
+            filtered: 0,
+            skipped: 0,
+        },
+    )
+    let stats = db.last_scan_stats()
+    assert(stats.is_some(), &format("scan_all persists ScanStats: {SCAN_STATS_KEY}"))
+    let stats = stats.unwrap()
+    assert_eq(stats.imported, 0)
+    assert_eq(stats.failed, 0)
+    assert_eq(stats.filtered, 0)
+    assert_eq(stats.skipped, 0)
+    // A scanner that stopped persisting any field would otherwise pass
+    // silently.
+    assert_eq(stats.tracked_files, 0)
+    assert_eq(stats.banked_tokens, 0)
+    // `duration_ms` is measured, so it cannot be asserted exactly; bound it
+    // instead — an empty scan that took minutes would mean the persisted stats
+    // no longer describe this scan.
+    assert(
+        stats.duration_ms < 120_000,
+        &format("empty scan duration must be sane, was {}ms", stats.duration_ms),
+    )
+}
+
+#[test]
+fn watermark_skips_seen_files_and_admits_new_ones() {
+    let dir = fs::TempDir::new().unwrap()
+    let db = open_db()
+    let old = dir.path().join("old.jsonl")
+    touch(&old, 600)
+    let mut first = ScanWatermark::load(&db, "Test", "test::")
+    assert(first.mtime_if_new(&old).is_some(), &format("first scan sees it"))
+    first.commit(&db, &ScanTally::default())
+    let newer = dir.path().join("newer.jsonl")
+    touch(&newer, 60)
+    let mut second = ScanWatermark::load(&db, "Test", "test::")
+    assert(
+        second.mtime_if_new(&old).is_none(),
+        &format("a file the last clean scan covered must be skipped"),
+    )
+    assert(
+        second.mtime_if_new(&newer).is_some(),
+        &format("a file written since must still be examined"),
+    )
+}
+
+#[test]
+fn watermark_does_not_commit_after_a_failed_scan() {
+    let dir = fs::TempDir::new().unwrap()
+    let db = open_db()
+    let f = dir.path().join("s.jsonl")
+    touch(&f, 600)
+    let mut first = ScanWatermark::load(&db, "Test", "test::")
+    first.mtime_if_new(&f)
+    first.commit(
+        &db,
+        &ScanTally {
+            imported: 0,
+            failed: 1,
+            filtered: 0,
+            skipped: 0,
+        },
+    )
+    let mut second = ScanWatermark::load(&db, "Test", "test::")
+    assert(
+        second.mtime_if_new(&f).is_some(),
+        &format("a file the failed scan couldn't import must be retried"),
+    )
+}
+
+#[test]
+fn bulk_deletes_reset_the_watermarks() {
+    let dir = fs::TempDir::new().unwrap()
+    let db = open_db()
+    let f = dir.path().join("s.jsonl")
+    touch(&f, 600)
+    let mut first = ScanWatermark::load(&db, "Test", "test::")
+    first.mtime_if_new(&f)
+    first.commit(&db, &ScanTally::default())
+    assert(
+        ScanWatermark::load(&db, "Test", "test::").mtime_if_new(&f).is_none(),
+        &format("covered before the wipe"),
+    )
+    db.truncate_all_user_data().unwrap()
+    assert(
+        ScanWatermark::load(&db, "Test", "test::").mtime_if_new(&f).is_some(),
+        &format("wiping user data must re-open every file to discovery"),
+    )
+}
+
+#[test]
+fn backdated_file_still_imported() {
+    let dir = fs::TempDir::new().unwrap()
+    let db = open_db()
+    let existing = dir.path().join("existing.jsonl")
+    touch(&existing, 600)
+    let mut first = ScanWatermark::load(&db, "Test", "test::")
+    assert(
+        first.must_process(&existing, "test::existing").is_some(),
+        "assertion failed: first.must_process(&existing, \\\"test::existing\\\").is_some()",
+    )
+    db.insert_external_session(
+        ExternalSession::new(
+            "/proj",
+            "proj",
+            Tool::Custom("Test".to_string()),
+            "/proj",
+            std::time::DateTime::from_system_time_utc(SystemTime::now()),
+            "test::existing",
+        ).title(None),
+    ).unwrap()
+    first.commit(&db, &ScanTally::default())
+    // Simulate the restore: a file with an older mtime and an id the
+    // sessions table has never seen.
+    let restored = dir.path().join("restored.jsonl")
+    touch(&restored, 800)
+    let mut second = ScanWatermark::load(&db, "Test", "test::")
+    assert(
+        second.must_process(&restored, "test::restored").is_some(),
+        &format("a file below the mtime cutoff but with an unknown external_id must not be skipped"),
+    )
+    // The fast path still holds for known ids.
+    assert(
+        second.must_process(&existing, "test::existing").is_none(),
+        &format("a known id at or below the cutoff stays on the fast-path skip"),
+    )
+}
+
+#[test]
+fn mtime_if_new_processes_a_file_whose_stat_fails() {
+    let db = open_db()
+    let mut w = ScanWatermark::load(&db, "Test", "test::")
+    // A non-existent path: `metadata()` returns Err.
+    let missing = PathBuf::from("/nonexistent/discovery/target.jsonl")
+    assert(
+        w.mtime_if_new(&missing).is_some(),
+        &format("an unreadable stat must not be treated as evidence the file is old"),
+    )
+}
+
+#[test]
+fn ignore_components_change_resets_the_cutoff() {
+    let dir = fs::TempDir::new().unwrap()
+    let db = open_db()
+    db.set_ignored_path_components(vec!["bench".to_string()])
+    let f = dir.path().join("s.jsonl")
+    touch(&f, 600)
+    let mut first = ScanWatermark::load(&db, "Test", "test::")
+    first.mtime_if_new(&f)
+    first.commit(&db, &ScanTally::default())
+    assert(
+        ScanWatermark::load(&db, "Test", "test::").mtime_if_new(&f).is_none(),
+        &format("unchanged ignore list keeps the fast-path skip"),
+    )
+    // Relax the filter — the file it used to exclude is behind the
+    // watermark under the old rule; the load must let the next scan
+    // re-examine everything.
+    db.set_ignored_path_components(Vec::new())
+    assert(
+        ScanWatermark::load(&db, "Test", "test::").mtime_if_new(&f).is_some(),
+        &format("changing the ignore list must reset the mtime cutoff"),
+    )
+}
+
+#[test]
+fn watermark_never_swallows_a_file_written_during_the_scan() {
+    let dir = fs::TempDir::new().unwrap()
+    let db = open_db()
+    let settled = dir.path().join("settled.jsonl")
+    touch(&settled, 600)
+    let mut first = ScanWatermark::load(&db, "Test", "test::")
+    first.mtime_if_new(&settled)
+    // Written *after* the scan began — the race a tool appending to its
+    // session log while discovery walks the tree creates.
+    let concurrent = dir.path().join("concurrent.jsonl")
+    fs::write(&concurrent, b"x").unwrap()
+    first.mtime_if_new(&concurrent)
+    first.commit(&db, &ScanTally::default())
+    let mut second = ScanWatermark::load(&db, "Test", "test::")
+    assert(
+        second.mtime_if_new(&settled).is_none(),
+        "assertion failed: second.mtime_if_new(&settled).is_none()",
+    )
+    assert(
+        second.mtime_if_new(&concurrent).is_some(),
+        &format("a file touched during the previous scan must be re-examined"),
+    )
+}
+
+#[test]
+fn import_cursor_skips_only_an_unchanged_length() {
+    let db = open_db()
+    let mut c = ImportCursor::load(&db, "Test")
+    let path = PathBuf::from("/tmp/discovery/cursor.jsonl")
+    assert(!c.unchanged(&path, 100), &format("nothing recorded yet"))
+    c.record(&path, 100, 100, TokenTotals::default())
+    assert(c.unchanged(&path, 100), &format("same length is skipped"))
+    assert(!c.unchanged(&path, 200), &format("a grown file is re-parsed"))
+    c.commit(&db)
+    let reloaded = ImportCursor::load(&db, "Test")
+    assert(reloaded.unchanged(&path, 100), &format("survives a reload"))
+    assert_eq(reloaded.tracked_files(), 1)
+}
+
+#[test]
+fn bulk_deletes_reset_the_import_cursor() {
+    let db = open_db()
+    let mut c = ImportCursor::load(&db, "Test")
+    let path = PathBuf::from("/tmp/discovery/cursor.jsonl")
+    c.record(&path, 100, 100, TokenTotals::default())
+    c.commit(&db)
+    assert(
+        ImportCursor::load(&db, "Test").unchanged(&path, 100),
+        "assertion failed: ImportCursor::load(&db, \\\"Test\\\").unchanged(&path, 100)",
+    )
+    db.truncate_all_user_data().unwrap()
+    assert(
+        !ImportCursor::load(&db, "Test").unchanged(&path, 100),
+        "wiping user data must clear the cursor too",
+    )
+}
+
+#[test]
+fn tally_counts_only_real_failures() {
+    // Three of the five outcomes are normal and must not be reported.
+    let mut t = ScanTally::default()
+    t.record("s", "a", Ok(ImportOutcome::Imported))
+    t.record("s", "b", Ok(ImportOutcome::AlreadyPresent))
+    t.record("s", "c", Ok(ImportOutcome::Blocked))
+    t.record("s", "d", Ok(ImportOutcome::Filtered))
+    assert_eq(
+        t,
+        ScanTally {
+            imported: 1,
+            failed: 0,
+            // A filtered path is neither imported nor failed — counted
+            // separately so an over-broad ignore rule is reportable
+            // without raising the failure banner.
+            filtered: 1,
+            skipped: 0,
+        },
+    )
+    t.record("s", "e", Ok(ImportOutcome::Failed("name taken".to_string())))
+    assert_eq(t.failed, 1)
+    // A hard DB error is the same user-visible problem as a soft refusal.
+    let err = pkg::db::schema::db_err("no rows")
+    t.record("s", "f", Err(err))
+    assert_eq(t.failed, 2)
+    assert_eq(t.imported, 1, "failures must not disturb the import count")
+}
+
+#[test]
+fn tally_merge_sums_both_counters() {
+    let mut a = ScanTally {
+        imported: 2,
+        failed: 1,
+        filtered: 6,
+        skipped: 0,
+    }
+    a.merge(
+        ScanTally {
+            imported: 3,
+            failed: 4,
+            filtered: 7,
+            skipped: 0,
+        },
+    )
+    assert_eq(
+        a,
+        ScanTally {
+            imported: 5,
+            failed: 5,
+            filtered: 13,
+            skipped: 0,
+        },
+    )
+}
+
+struct BrokenSource
+
+impl SessionSource for BrokenSource {
+    fn name(&self) -> &str {
+        "broken"
+    }
+    fn id_prefix(&self) -> &'static str {
+        "broken::"
+    }
+    fn scan(&self, _db: &Database) -> Result<ScanTally, io::Error> {
+        Err(io::Error::other("root dir exploded"))
+    }
+}
+
+#[test]
+fn scan_all_counts_a_source_that_cannot_run_as_one_failure() {
+    // A source that dies on its first step must not report a clean scan.
+    let scanner = SourceScanner::new(vec![Box::new(BrokenSource)])
+    let db = open_db()
+    let tally = scanner.scan_all(&db)
+    assert_eq(
+        tally,
+        ScanTally {
+            imported: 0,
+            failed: 1,
+            filtered: 0,
+            skipped: 0,
+        },
+    )
+}
+
+#[test]
+fn has_source_for_is_pinned() {
+    assert(has_source_for(&Tool::ClaudeCode), "claude code has a source")
+    assert(has_source_for(&Tool::Codex), "codex has a source")
+    assert(has_source_for(&Tool::Copilot), "copilot has a source")
+    assert(has_source_for(&Tool::OpenCode), "opencode has a source")
+    assert(has_source_for(&Tool::Pi), "pi has a source")
+    assert(has_source_for(&Tool::ShibaCode), "shibacode has a source")
+    assert(!has_source_for(&Tool::Shell), "shell has no source")
+    let custom = Tool::Custom("bash".to_string())
+    assert(!has_source_for(&custom), "custom has no source")
+}
+
+#[test]
+fn mtime_granularity_is_two_seconds() {
+    assert_eq(MTIME_GRANULARITY_SECS, 2)
+}
+
+#[test]
+fn default_sources_includes_all_six_tools() {
+    let scanner = SourceScanner::default_sources()
+    let mut names: Vec<String> = Vec::new()
+    for source in &scanner.sources {
+        names.push(source.name().to_string())
+    }
+    // The exact strings here MUST match what each source's `name()` returns.
+    for expected in [
+        "Claude Code",
+        "OpenAI Codex",
+        "GitHub Copilot",
+        "OpenCode",
+        "pi",
+        "shibacode",
+    ] {
+        assert(names.contains(&expected.to_string()), &format("missing {expected}: got {names:?}"))
+    }
+    assert_eq(names.len(), 6, "expected exactly 6 sources, got {names:?}")
+}

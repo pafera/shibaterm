@@ -1,0 +1,177 @@
+//! The frame file the host passes as `--state` is one JSON object mapping a
+//! window label to its `{x,y,width,height,maximized}` frame -- `main` for the
+//! main window, `shiba-<n>` for secondaries.
+//!
+//! A saved frame should only be restored when it still overlaps a screen: a
+//! window saved on a monitor that is no longer attached would otherwise open
+//! entirely off-screen, which looks exactly like a window that never opened.
+//! `restore` implements that rule and the helper calls it with the screens
+//! `webview` reports (`App::screens`).
+use std::collections::Map
+use std::option::Option
+use std::string::String
+
+/// One screen's visible frame: `(x, y, width, height)` in screen coordinates.
+pub type Screen = (i32, i32, u32, u32)
+
+/// Where one window was, and whether it was zoomed.
+///
+/// `Deserialize` (not hand reads) so a missing or mistyped field is an
+/// `Err` the caller turns into "no saved frame" -- the derive reads it the
+/// same way `json_derive`'s warning asks, and a zero size is rejected by
+/// `from_value` below rather than by a field default.
+#[derive(Clone, PartialEq, Eq, Debug, Deserialize)]
+pub struct WindowState {
+    pub x: i32
+    pub y: i32
+    pub width: u32
+    pub height: u32
+    pub maximized: bool
+}
+
+impl WindowState {
+    pub fn new(x: i32, y: i32, width: u32, height: u32, maximized: bool) -> WindowState {
+        WindowState { x, y, width, height, maximized }
+    }
+    /// One frame as a JSON object member.
+    fn to_object(&self) -> std::json::Object {
+        let mut out = std::json::Object::new()
+        let _ = out.insert("x".to_string(), self.x.to_json())
+        let _ = out.insert("y".to_string(), self.y.to_json())
+        let _ = out.insert("width".to_string(), std::json::Value::int(self.width as i64))
+        let _ = out.insert("height".to_string(), std::json::Value::int(self.height as i64))
+        let _ = out.insert("maximized".to_string(), std::json::Value::boolean(self.maximized))
+        out
+    }
+    /// Read one frame. A missing or mistyped field, or a zero size, is
+    /// `None`, which the caller treats as "no saved frame": a corrupt entry
+    /// must not stop the window opening, and must not discard the labels
+    /// beside it.
+    fn from_value(value: &std::json::Value) -> Option<WindowState> {
+        let state: WindowState = std::json::from_value(value).ok()?
+        if state.width == 0 || state.height == 0 {
+            return None
+        }
+        Some(state)
+    }
+}
+
+/// The whole file: one frame per window label, in the order they were first
+/// saved. `Map` keeps insertion order, so a file written, read back and
+/// written again is byte-identical.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Frames { pub by_label: Map<String, WindowState> }
+
+impl Frames {
+    pub fn new() -> Frames {
+        Frames { by_label: Map::new() }
+    }
+    pub fn get(&self, label: &str) -> Option<&WindowState> {
+        self.by_label.get(label)
+    }
+    /// Record `label`'s frame. Returns `true` when it differs from what was
+    /// saved (or was not saved yet): frames arrive as `windowDidMove:` /
+    /// `windowDidResize:` pairs, and the per-call atomic rewrite of the whole
+    /// file only earns its keep when the value actually changed.
+    pub fn put(&mut self, label: &str, state: WindowState) -> bool {
+        if let Some(existing) = self.by_label.get(label) {
+            if *existing == state {
+                return false
+            }
+        }
+        let _ = self.by_label.insert(String::from(label), state)
+        true
+    }
+}
+
+/// The file's contents: one JSON object, no trailing newline.
+pub fn encode(frames: &Frames) -> String {
+    let mut out = std::json::Object::new()
+    for (label, state) in frames.by_label.iter() {
+        let _ = out.insert(label.clone(), std::json::Value::object(state.to_object()))
+    }
+    std::json::to_string(&std::json::Value::object(out))
+}
+
+/// Read back `encode`'s output. A label whose frame is missing, malformed or
+/// zero-sized is dropped while the rest survive; a text that is not a JSON
+/// object at all is an empty table, which the caller treats as "no saved
+/// frames".
+pub fn decode(text: &str) -> Frames {
+    let mut frames = Frames::new()
+    let Ok(value) = std::json::parse(text) else {
+        return frames
+    }
+    let Some(object) = value.as_object() else {
+        return frames
+    }
+    for (label, member) in object.iter() {
+        if let Some(state) = WindowState::from_value(member) {
+            let _ = frames.by_label.insert(label.clone(), state)
+        }
+    }
+    frames
+}
+
+/// The saved frames at `path`, or an empty table when there is no file.
+pub fn load(path: &str) -> Frames {
+    match std::fs::read_to_string(path) {
+        Ok(text) => decode(&text)
+        Err(_) => Frames::new()
+    }
+}
+
+/// Write `frames` to `path`, creating the directory above it.
+///
+/// Atomic, because the quit path may be interrupted: a half-written file
+/// would lose every window's frame silently.
+pub fn save(path: &str, frames: &Frames) -> Result<(), String> {
+    let path = std::path::Path::new(path)
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir)
+    }
+    match std::fs::write_atomic(path, encode(frames)) {
+        Ok(()) => Ok(())
+        Err(e) => Err(format("the window state could not be written: {}", e.message()))
+    }
+}
+
+/// Whether `state` still overlaps one of `screens`.
+///
+/// The test is intersection, not containment: a window deliberately dragged
+/// half off the right edge is still the user's window.
+pub fn fits_on_screen(state: &WindowState, screens: &[Screen]) -> bool {
+    if state.width == 0 || state.height == 0 {
+        return false
+    }
+    for screen in screens.iter() {
+        let (sx, sy, sw, sh) = *screen
+        let left = state.x
+        let right = state.x.saturating_add(i32::saturating_from(state.width))
+        let top = state.y
+        let bottom = state.y.saturating_add(i32::saturating_from(state.height))
+        let sleft = sx
+        let sright = sx.saturating_add(i32::saturating_from(sw))
+        let stop = sy
+        let sbottom = sy.saturating_add(i32::saturating_from(sh))
+        if left < sright && sleft < right && top < sbottom && stop < bottom {
+            return true
+        }
+    }
+    false
+}
+
+/// The frame to restore for one label, or `None` when there is no saved one
+/// or it is off every screen -- in which case the caller uses the default
+/// size and lets AppKit place the window. An empty `screens` (no window
+/// server to ask) restores nothing: a frame that cannot be checked is not
+/// trusted.
+///
+/// The helper calls this with `App::screens` before creating each window.
+pub fn restore(saved: Option<&WindowState>, screens: &[Screen]) -> Option<WindowState> {
+    let state = saved?
+    if !fits_on_screen(state, screens) {
+        return None
+    }
+    Some(state.clone())
+}

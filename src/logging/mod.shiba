@@ -1,0 +1,650 @@
+//! Per-launch session log file.
+//!
+//! A deployed `.app` launched from Finder has no terminal, so `eprintln!`
+//! diagnostics (`[monitor]`, `[pty]`, `[diag]`, etc.) are dropped on the
+//! floor and the user can't share logs that don't exist.
+//!
+//! Captures stderr and stdout into a timestamped file in the OS-conventional
+//! logs directory (e.g. `~/Library/Logs/ShibaTerm/` on macOS). Windows only
+//! emits a banner; full tee would need `SetStdHandle`.
+//!
+//! Call `logging::init()` first in `run()`, before any background task
+//! spawns, so all subsequent `eprintln!`/`println!` lines are captured.
+use std::fs::File
+use std::io
+use std::io::{Read, Write}
+use std::path::PathBuf
+use std::process
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering}
+use std::sync::{mpsc, Arc, Mutex, OnceLock}
+use std::thread
+use std::time::{DateTime, Duration, Instant, SystemTime}
+
+use pkg::base::paths
+use pkg::redact::redact::Redactor
+
+/// Resolve the per-OS log directory. Unlike the data root, an unresolvable
+/// path here is **not** fatal: `init()` degrades to a no-op rather than
+/// refusing to start, because losing diagnostics is not worth losing the app.
+/// See `pkg::paths::log_dir` for the per-OS choices.
+pub fn log_directory() -> Option<PathBuf> {
+    paths::log_dir().ok()
+}
+
+/// Build a filename safe across every platform's filesystem rules. Windows
+/// rejects `:` in filenames, so we use dashes throughout the time component.
+pub fn log_filename_for_now() -> String {
+    let now = DateTime::from_system_time_local(SystemTime::now())
+    format("shibaterm-{}.log", now.format("%Y-%m-%d_%H-%M-%S"))
+}
+
+/// A fresh log path in `dir`, named by the current time.
+///
+/// [`log_filename_for_now`] has one-second resolution, so a rotation inside the
+/// same second the file was opened would reuse the name — and reopening an
+/// append-mode file appends to the one just closed rather than starting a new
+/// one. A numeric suffix disambiguates, and still satisfies
+/// [`is_log_filename`]. The separator is `_`, not `-`: `-` sorts before `.`, so
+/// a suffixed name would sort *older* than the plain name from the same second
+/// and could be swept while still being written; `_` sorts after `.`, keeping
+/// lexicographic order chronological. The suffix is zero-padded to three digits
+/// (`_001`, `_010`): unpadded, `_10` would sort lexicographically before `_2`,
+/// breaking the same invariant once a run rolls ten times in one second. Past
+/// 999 the field simply widens, which cannot happen at a human roll rate.
+pub fn unique_log_path(dir: &PathBuf) -> PathBuf {
+    let base = log_filename_for_now()
+    let mut candidate = dir.join(&base)
+    let mut n = 1
+    while candidate.exists() {
+        let stem = base.strip_suffix(".log").unwrap_or(&base)
+        candidate = dir.join(format("{stem}_{n:03}.log"))
+        n += 1
+    }
+    candidate
+}
+
+/// Launches whose log file is kept; anything older is swept at startup.
+///
+/// A count, not an age: a bug report needs "the last few runs" regardless
+/// of how often the app launches. Twenty is comfortably more than the
+/// reproduce-and-send loop ever needs.
+pub const KEEP_LOGS: usize = 20
+
+/// Ceiling on what the retained logs may occupy together.
+///
+/// The count alone bounds nothing: a single long-running launch writes one
+/// file, and how big that file gets is a function of how chatty the app is,
+/// not of how many times it started. Oldest-first is the same order the
+/// count rule uses, so the two cannot fight.
+pub const LOG_TOTAL_LIMIT: u64 = 256 * 1024 * 1024
+
+/// Cap on a single log file *within one run*.
+///
+/// The startup sweep bounds the directory, but it runs before the file is
+/// opened and never again: a single long-running launch writes one file for as
+/// long as it stays up, however chatty it is. Past this the tee writer rolls to
+/// a fresh file, so uptime — not the launch count — cannot grow one file without
+/// bound.
+pub const LOG_FILE_LIMIT: u64 = 64 * 1024 * 1024
+
+/// Is `name` a log file this module wrote?
+///
+/// Deliberately narrow: the sweep runs `remove_file` in a directory the user
+/// can open, and `~/Library/Logs/ShibaTerm/` is a plausible place for someone
+/// to have parked a note or a crash report from elsewhere.
+pub fn is_log_filename(name: &str) -> bool {
+    name.starts_with("shibaterm-") && name.ends_with(".log")
+}
+
+/// Keep the newest [`KEEP_LOGS`] log files and delete the rest.
+///
+/// Every launch creates a file here and nothing else removes one, so
+/// without this an app opened twice a day accrues 730 files of raw output a
+/// year.
+///
+/// Best-effort: an unreadable directory or a file that vanished under us
+/// isn't worth failing a launch over. Ordered by the timestamp in the
+/// *name*, not mtime — mtime moves whenever the tee flushes, which would
+/// make a still-running previous instance's open file look newest.
+pub fn sweep_old_logs(dir: &PathBuf, keep: usize) -> usize {
+    sweep_logs(dir, keep, LOG_TOTAL_LIMIT)
+}
+
+/// The count and size rules, with both limits given, so a test can drive the
+/// size rule without writing a quarter of a gigabyte.
+///
+/// The newest file is never deleted whatever its size: it is the one the
+/// current launch is writing, and a log directory that deletes the live log
+/// reports nothing at all.
+pub fn sweep_logs(dir: &PathBuf, keep: usize, max_bytes: u64) -> usize {
+    sweep_logs_except(dir, keep, max_bytes, None)
+}
+
+/// [`sweep_logs`] with one filename exempted from deletion (either rule).
+/// `RollingFile::roll` passes its live file: name order alone must never make
+/// the file being written a candidate. The live file still *counts* — toward
+/// `keep` and toward the byte budget — it is just never deleted, so the
+/// exemption cannot leave kept+live files behind or blow `max_bytes` by the
+/// live file's size.
+pub fn sweep_logs_except(
+    dir: &PathBuf,
+    keep: usize,
+    max_bytes: u64,
+    exclude_name: Option<&str>,
+) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0
+    }
+    let mut names: Vec<String> = Vec::new()
+    for entry in entries {
+        if let Ok(e) = entry {
+            if let Some(name) = e.file_name().to_str() {
+                if is_log_filename(name) {
+                    names.push(name.to_string())
+                }
+            }
+        }
+    }
+    names.sort_unstable()
+    let live_idx: Option<usize> = match exclude_name {
+        Some(live) => names.iter().position(fn(n) { n.as_str() == live })
+        None => None
+    }
+    let sizes: Vec<u64> = names.iter().map(
+        fn(n) { std::fs::metadata(dir.join(n)).map(fn(m) { m.len() }).unwrap_or(0) },
+    ).collect()
+    // Saturating: a `.sum()` here panics on overflow in debug builds if the
+    // directory somehow holds over u64::MAX of logs.
+    let mut kept_bytes: u64 = 0
+    for size in &sizes {
+        kept_bytes = kept_bytes.saturating_add(*size)
+    }
+    let mut survivors = names.len()
+    let mut doomed_names: Vec<String> = Vec::new()
+    for (i, name) in names.iter().enumerate() {
+        if live_idx == Some(i) {
+            continue
+        }
+        // Count rule: survivors (live included) must fit `keep`; the live
+        // file is skipped above, so with a live file this deletes down to
+        // it alone. Size rule: likewise while the kept bytes (live
+        // included) exceed `max_bytes`, but never below one survivor —
+        // the live file, or the newest when there is no live file.
+        let count_doomed = survivors > keep
+        let size_doomed = kept_bytes > max_bytes && survivors > 1
+        if count_doomed || size_doomed {
+            kept_bytes = kept_bytes.saturating_sub(sizes[i])
+            survivors -= 1
+            doomed_names.push(name.clone())
+        }
+    }
+    doomed_names.into_iter().filter(
+        fn(name) { std::fs::remove_file(dir.join(name)).is_ok() },
+    ).count()
+}
+
+/// Retained log files and what they occupy. See [`logs_usage`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LogUsage {
+    pub count: u64
+    pub bytes: u64
+}
+
+/// How many log files this module is holding and what they occupy.
+///
+/// Reported by the Storage panel alongside the database and transcripts. An
+/// unreadable directory reports zero rather than failing the whole panel,
+/// the same rule `database_bytes` uses for a missing WAL.
+pub fn logs_usage() -> LogUsage {
+    let Some(dir) = log_directory() else {
+        return LogUsage::default()
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return LogUsage::default()
+    }
+    let mut usage = LogUsage::default()
+    for entry in entries {
+        if let Ok(e) = entry {
+            if let Some(name) = e.file_name().to_str() {
+                if is_log_filename(name) {
+                    if let Ok(meta) = e.metadata() {
+                        usage.count += 1
+                        usage.bytes = usage.bytes.saturating_add(meta.len())
+                    }
+                }
+            }
+        }
+    }
+    usage
+}
+
+/// Open the log file owner-only, in append mode, and write a banner line.
+/// Logs carry the same `[pty]` / `[monitor]` output that ends up in
+/// transcripts, so they get the same mode; see `paths::open_private_append`
+/// for why append rather than truncate.
+pub fn open_log_file(path: &PathBuf) -> Result<(File, u64), io::Error> {
+    let mut file = paths::open_private_append(path)?
+    // See the `chrono_rfc3339` note in `db::schema`).
+    let stamp = local_rfc3339()
+    let banner = format("===== ShibaTerm log start {stamp} pid={} =====\n", process::id())
+    file.write_all(banner.as_bytes())?
+    Ok((file, banner.len() as u64))
+}
+
+fn local_rfc3339() -> String {
+    let s = DateTime::from_system_time_local(SystemTime::now()).to_rfc3339()
+    if s.ends_with('Z') {
+        format("{}+00:00", &s[..s.len() - 1])
+    } else {
+        s
+    }
+}
+
+/// The log file the tee writer owns, with what it takes to roll it: the
+/// directory, the byte cap, and how much has been written to the current file.
+///
+/// Owned by the single writer thread ([`LogSink`]'s), so a roll can never race
+/// another writer — the same "one writer owns the file" property the tee has
+/// always had, extended to cover replacing it.
+pub struct RollingFile {
+    dir: PathBuf
+    path: PathBuf
+    file: File
+    written: u64
+    cap: u64
+}
+
+impl RollingFile {
+    /// Open a fresh, banner-stamped log file in `dir`.
+    pub fn create(dir: PathBuf, cap: u64) -> Result<RollingFile, io::Error> {
+        let path = unique_log_path(&dir)
+        let (file, written) = open_log_file(&path)?
+        Ok(
+            RollingFile {
+                dir,
+                path,
+                file,
+                written,
+                cap,
+            },
+        )
+    }
+    /// The path of the file currently being written.
+    pub fn path(&self) -> &PathBuf {
+        &self.path
+    }
+    /// Write `buf`, rolling to a new file first when the write would cross the
+    /// cap.
+    ///
+    /// The check is *before* the write and skips an empty current file, so a
+    /// single chunk larger than the cap still lands whole in its own file rather
+    /// than being split, and a roll never produces an empty predecessor.
+    pub fn write_all(&mut self, buf: &[u8]) -> Result<(), io::Error> {
+        if self.written > 0 && self.written.saturating_add(buf.len() as u64) > self.cap {
+            self.roll()?
+        }
+        self.file.write_all(buf)?
+        self.written += buf.len() as u64
+        Ok(())
+    }
+    /// Close the current file and start a new one, pruning the directory first
+    /// so rolling trades one unbounded file for a bounded set rather than many
+    /// unbounded ones. The prune is best-effort, exactly as the startup sweep
+    /// is, and the current (newest) file is never a candidate.
+    fn roll(&mut self) -> Result<(), io::Error> {
+        let live_name = match self.path.file_name() {
+            Some(n) => Some(n.to_string())
+            None => None
+        }
+        let _ = sweep_logs_except(&self.dir, KEEP_LOGS, LOG_TOTAL_LIMIT, live_name.as_deref())
+        let path = unique_log_path(&self.dir)
+        let (file, written) = open_log_file(&path)?
+        self.path = path
+        self.file = file
+        self.written = written
+        Ok(())
+    }
+}
+
+/// Initialise the session log file and (on Unix) install tees for FD 1 + FD 2.
+/// Returns the absolute path of the log file on success, or `None` if logging
+/// couldn't be set up — in which case the app continues to run normally,
+/// just without persistent logs.
+///
+/// MUST be called before any background thread is spawned and before any
+/// significant `eprintln!`/`println!`. Calling it twice is a no-op.
+pub fn init() -> Option<PathBuf> {
+    // Idempotency guard: a second init() call would stack a second tee,
+    // doubling every line. The OnceLock holds the first path and short-circuits.
+    static LOG_FILE_PATH: OnceLock<Option<PathBuf>> = OnceLock::new()
+    if let Some(existing) = LOG_FILE_PATH.get() {
+        return existing.clone()
+    }
+    let result = init_once()
+    let _ = LOG_FILE_PATH.set(result.clone())
+    result
+}
+
+/// The process-life tees; [`flush`] drops them.
+static TEES: Mutex<Vec<io::RedirectGuard>> = Mutex::new(Vec::new())
+
+/// Set once the writer thread has drained and exited.
+static DRAINED: AtomicBool = AtomicBool::new(false)
+
+/// Restore fds 1/2 and wait (at most `limit`) for the tees to reach the file.
+/// Call last before exit: the tees are asynchronous and exit does not wait.
+pub fn flush(limit: Duration) {
+    let guards = std::mem::take(&mut *TEES.lock())
+    if guards.is_empty() {
+        return
+    }
+    drop(guards)
+    let end = Instant::now() + limit
+    while !DRAINED.load() && Instant::now() < end {
+        flush_step()
+    }
+}
+
+fn flush_step() {
+    thread::sleep(Duration::from_millis(2))
+}
+
+fn init_once() -> Option<PathBuf> {
+    let dir = log_directory()?
+    if let Err(e) = paths::ensure_private_dir(&dir) {
+        eprintln("[logging] failed to create log dir {}: {e}", dir.display())
+        return None
+    }
+    // Before this launch's file is created, so the count is "previous runs
+    // kept" and the sweep can never consider the file it is about to open.
+    let swept = sweep_old_logs(&dir, KEEP_LOGS)
+    let mut writer = match RollingFile::create(dir.clone(), LOG_FILE_LIMIT) {
+        Ok(w) => w
+        Err(e) => {
+            eprintln("[logging] failed to open a log file in {}: {e}", dir.display())
+            return None
+        }
+    }
+    let path = writer.path().clone()
+    // Both tees hand their lines to one writer thread; see `LogSink`
+    // for why they must not touch the file themselves.
+    let sink = LogSink::new(writer)
+    // Tee both stderr and stdout. Process-life tees: leak each guard so fds 1/2
+    // are never restored.
+    match tee_fd_into_file(2, sink.clone()) {
+        Ok(guard) => TEES.lock().push(guard)
+        Err(e) => eprintln("[logging] tee stderr failed: {e}")
+    }
+    match tee_fd_into_file(1, sink) {
+        Ok(guard) => TEES.lock().push(guard)
+        Err(e) => eprintln("[logging] tee stdout failed: {e}")
+    }
+    // First line written *after* the tee is installed — proves the tee
+    // works end-to-end and tells the user where the file lives so they
+    // can attach it to bug reports.
+    eprintln("[logging] session log: {}", path.display())
+    if swept > 0 {
+        eprintln("[logging] swept {swept} log file(s), keeping the last {KEEP_LOGS}")
+    }
+    Some(path)
+}
+
+/// How many redacted chunks may be waiting for the log file before new ones are
+/// dropped.
+///
+/// Deep enough that an ordinary burst of diagnostics is never lost, shallow
+/// enough that a stalled disk is noticed in milliseconds rather than megabytes.
+pub const LOG_QUEUE_DEPTH: usize = 512
+
+/// Where the tee threads hand their redacted lines: a bounded queue drained
+/// by one writer thread that owns the log file.
+///
+/// A blocking `write_all` to a stuck disk would park whichever tee holds
+/// it, then the other one behind it, then every `eprintln!`/`println!` in
+/// the process — including the UI thread. Logging must never be on the
+/// app's critical path, so a full queue drops the chunk instead of waiting,
+/// and the writer thread records how many were lost once it drains.
+#[derive(Clone)]
+pub struct LogSink {
+    tx: mpsc::Sender<Vec<u8>>
+    /// Chunks discarded because the queue was full; the writer thread notes
+    /// the shortfall in the log itself, since a silently truncated log
+    /// reads as "nothing happened".
+    dropped: Arc<AtomicU64>
+}
+
+impl LogSink {
+    pub fn new(mut file: RollingFile) -> LogSink {
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(LOG_QUEUE_DEPTH)
+        let dropped = Arc::new(AtomicU64::new(0))
+        let dropped_for_writer = dropped.clone()
+        // The one thread allowed to block on the log file. It exits when every
+        // `LogSink` clone has been dropped, which happens at process teardown.
+        thread::spawn(
+            move fn() {
+                let mut reported: u64 = 0
+                for chunk in rx.iter() {
+                    let _ = file.write_all(&chunk)
+                    let lost = dropped_for_writer.load()
+                    if lost > reported {
+                        let note = format(
+                            "[logging] dropped {} chunk(s): the log queue filled while the file was not draining\n",
+                            lost - reported,
+                        )
+                        let _ = file.write_all(note.as_bytes())
+                        reported = lost
+                    }
+                }
+                DRAINED.store(true)
+            },
+        )
+        LogSink { tx, dropped }
+    }
+    /// Queue `chunk` for the log file, or drop it if the queue is full.
+    pub fn send(&self, chunk: Vec<u8>) {
+        if chunk.is_empty() {
+            return
+        }
+        if self.tx.try_send(chunk).is_err() {
+            // Full (the writer is stuck on the disk) or disconnected (the
+            // writer thread is gone). Dropping is the point — see the type doc.
+            self.dropped.fetch_add(1)
+        }
+    }
+    /// Test-only: chunks dropped so far.
+    pub fn dropped_count_for_test(&self) -> u64 {
+        self.dropped.load()
+    }
+    /// Test-only: build a sink around an already-open file with rotation
+    /// disabled, for tests that exercise the tee and redaction rather than a
+    /// roll. The production path goes through [`RollingFile::create`].
+    pub fn for_test(file: File) -> LogSink {
+        LogSink::new(
+            RollingFile {
+                dir: PathBuf::from(""),
+                path: PathBuf::from(""),
+                file,
+                written: 0,
+                cap: u64::MAX,
+            },
+        )
+    }
+}
+
+/// Unix-only: replace `target_fd` (1 or 2) with a pipe write end whose read end
+/// is drained by a background thread.
+///
+/// Failure modes:
+/// - `pipe()` or `dup()` could fail under FD exhaustion → returns Err, caller
+///   logs and continues without the tee for that FD.
+/// - The drain thread silently exits on read EOF or write error; this is the
+///   right behaviour because a broken pipe means the process is tearing
+///   down, and we don't want a stale thread chasing a dead FD.
+///
+/// `init` leaks it with `std::mem::forget` so the tee lives for the process.
+pub fn tee_fd_into_file(target_fd: i32, sink: LogSink) -> Result<io::RedirectGuard, io::Error> {
+    // Step 1: create a pipe. read_fd will be drained by our thread, write_fd
+    // will replace `target_fd` so that everything `eprintln!`/`println!`
+    // writes ends up flowing into the pipe.
+    let (mut reader, writer) = io::pipe()?
+    // After this point, every byte written to FD 1 or 2 by any code in this
+    // process flows into our pipe. `redirect_fd` errors with EBADF when
+    // `target_fd` is not open.
+    let guard = io::redirect_fd(target_fd, &writer)?
+    // The pipe writer's own descriptor has served its purpose: `target_fd`
+    // now holds the dup, so dropping `writer` cannot close the pipe.
+    drop(writer)
+    let saved = guard.saved()
+    // Step 4: spawn the drain thread. It owns the pipe reader; the guard is
+    // returned to the caller, who drops it to restore `target_fd` (tests) or
+    // leaks it with `std::mem::forget` so the tee lives for the process
+    // (`init`). Mirroring writes go to the thread's *own* dup of
+    // `guard.saved()` — `redirect_fd`'s saved descriptor stays the guard's
+    // alone, so the thread closing its dup at exit can never alias-close it out
+    // from under the guard. If the dup fails, fail the tee instead of borrowing
+    // `saved`: the guard survives the caller (tests drop it to restore the
+    // target, `init` leaks it), so a thread writing through `saved` could write
+    // to a closed/reused fd after restore. Returning `Err` drops the guard,
+    // restoring `target_fd`, and drops `reader`, closing the pipe — no thread
+    // was spawned yet.
+    let own_dup = unsafe {
+        dup(saved)
+    }
+    if own_dup < 0 {
+        return Err(io::Error::other("dup of saved stdout/stderr fd failed"))
+    }
+    let mirror = own_dup
+    thread::spawn(
+        move fn() {
+            let mut buf = [0u8; 4096]
+            let mut pending = LineBuffer::default()
+            loop {
+                match reader.read(&mut buf) {
+                    // Pipe EOF — every writer closed (shutdown, or something
+                    // pathological); exit so we don't leak the thread.
+                    Ok(0) => break
+                    Ok(n) => {
+                        // Mirror to original FD. A failure here means the
+                        // terminal disappeared (SIGHUP, parent shell died) —
+                        // not fatal for logging, so we keep going to the file.
+                        let _ = io::try_write(mirror, &buf[..n])
+                        // And to the log file, redacted, via the shared queue.
+                        // One writer thread keeps writes serialised — byte-level
+                        // interleaving between tees is impossible, though a
+                        // stderr line can land between two halves of a stdout
+                        // line, which is acceptable for diagnostics.
+                        sink.send(pending.push(&buf[..n]))
+                    }
+                    Err(_) => break
+                }
+            }
+            // Whatever never got its newline still belongs in the log.
+            sink.send(pending.take_rest())
+            // Close only our own dup; the guard still owns `saved` and closes
+            // it when restored. SIGPIPE needs no handling: the runtime entry
+            // ignores it (`signal(SIGPIPE, SIG_IGN)`)— a dead terminal surfaces
+            // as a write error, handled above.
+            let _ = unsafe {
+                close(mirror)
+            }
+        },
+    )
+    Ok(guard)
+}
+
+extern "c" {
+    fn dup(fd: i32) -> i32
+    fn close(fd: i32) -> i32
+}
+
+/// Bytes seen since the last newline, so the log file can be redacted a
+/// line at a time.
+///
+/// The terminal mirror stays raw and immediate — not a shared artifact. The
+/// *file* is written to be attached to a bug report, which earns it the
+/// redaction pass (see `pkg::redact`); redaction only works on whole
+/// lines, since a 4 KiB read can split `sk-ant-…` down the middle.
+pub struct LineBuffer {
+    pending: Vec<u8>
+    /// One redactor for the tee's whole lifetime, so a PEM block opened in
+    /// one flush is still suppressed in the next — a fresh one per flush
+    /// would emit every body line after the first newline inside a key.
+    redactor: Redactor
+}
+
+impl Default for LineBuffer {
+    fn default() -> LineBuffer {
+        LineBuffer {
+            pending: Vec::with_capacity(4096),
+            redactor: Redactor::new(),
+        }
+    }
+}
+
+/// A line this long without a newline is not a log line — it is a binary blob
+/// or a runaway progress bar. Flushing at the cap bounds the buffer and the
+/// latency; the cost is that a secret straddling the cut survives, which is the
+/// same limit any streaming redactor has.
+pub const PENDING_LINE_LIMIT: usize = 64 * 1024
+
+impl LineBuffer {
+    /// Absorb a chunk and return every complete line it finished, redacted.
+    pub fn push(&mut self, chunk: &[u8]) -> Vec<u8> {
+        self.pending.extend_from_slice(chunk)
+        let mut split = self.pending.len()
+        let mut found = false
+        for (i, &item) in self.pending.iter().enumerate() {
+            if item == b'\n' {
+                split = i + 1
+                found = true
+            }
+        }
+        if !found {
+            if self.pending.len() < PENDING_LINE_LIMIT {
+                return Vec::new()
+            }
+            split = self.pending.len()
+        }
+        let complete: Vec<u8> = self.pending.drain(..split).collect()
+        self.redact(complete)
+    }
+    /// Redact and yield whatever is left, for shutdown. Goes through the same
+    /// redactor as [`Self::push`], so a key still open at EOF stays dropped.
+    pub fn take_rest(&mut self) -> Vec<u8> {
+        if self.pending.is_empty() {
+            return Vec::new()
+        }
+        let rest = std::mem::take(&mut self.pending)
+        self.redact(rest)
+    }
+    /// Redact `bytes`, line by line.
+    ///
+    /// The tee is byte-transparent by contract: a lossy UTF-8 decode would
+    /// rewrite each invalid byte as U+FFFD, corrupting the binary
+    /// diagnostic someone is trying to read. So a line that is not valid
+    /// UTF-8 passes through untouched — but only that line. Deciding
+    /// per flush instead would let one stray byte anywhere in a 4 KiB read
+    /// carry every secret in the same read into the log unredacted.
+    fn redact(&mut self, bytes: Vec<u8>) -> Vec<u8> {
+        let mut out = Vec::with_capacity(bytes.len())
+        let mut start = 0
+        for (i, &byte) in bytes.iter().enumerate() {
+            if byte == b'\n' {
+                let line = &bytes[start..i + 1]
+                match String::from_utf8_lossy_ref(line) {
+                    Some(text) => out.extend_from_slice(self.redactor.redact_chunk(text).as_bytes())
+                    None => out.extend_from_slice(line)
+                }
+                start = i + 1
+            }
+        }
+        if start < bytes.len() {
+            let line = &bytes[start..]
+            match String::from_utf8_lossy_ref(line) {
+                Some(text) => out.extend_from_slice(self.redactor.redact_chunk(text).as_bytes())
+                None => out.extend_from_slice(line)
+            }
+        }
+        out
+    }
+}

@@ -1,0 +1,114 @@
+//! Tests for `metrics.shiba`.
+use std::env
+use std::fs
+use std::sync::Arc
+
+use pkg::app::state::AppState
+use pkg::base::types::{ModelUsage, PricedUsageBucket, TokenTotals}
+use pkg::config::pricing::PricingConfig
+use pkg::db::schema::Database
+use pkg::host::commands::metrics::{get_session_cost_timeline_blocking, get_session_model_costs}
+
+const TOKENS_INPUT: i64 = 1_000_000
+
+const TOKENS_OUTPUT: i64 = 100_000
+
+fn tokens() -> TokenTotals {
+    TokenTotals {
+        input: TOKENS_INPUT,
+        output: TOKENS_OUTPUT,
+        cached: 0,
+        cache_write_1h: 0,
+        cache_write: 0,
+    }
+}
+
+/// Two models on the same session stay two rows, each priced on its own
+/// rate — not blended into one bucket that would hide which model was
+/// unpriced.
+#[test]
+fn a_multi_model_session_prices_each_row_independently() {
+    let db = Database::open_in_memory().unwrap()
+    let project = db.upsert_project("p", "/tmp/p", None, false).unwrap()
+    let session = db.create_session(project, "claude-code", None, None, "/tmp/p").unwrap()
+    db.add_session_usage(session, tokens(), Some("claude-opus-4-6"), 0).unwrap()
+    db.add_session_usage(session, tokens(), Some("unpriced-model-xyz"), 0).unwrap()
+    let by_model = db.session_model_usage(session).unwrap()
+    let pricing = PricingConfig::default()
+    let mut rows: Vec<pkg::base::types::ModelSpend> = Vec::new()
+    for b in &by_model {
+        rows.push(pricing.model_spend(b.clone()))
+    }
+    assert_eq(rows.len(), 2)
+    let mut priced_usd = 0.0
+    let mut unpriced_usd = -1.0
+    let mut unpriced_sessions = -1_i64
+    for r in &rows {
+        if r.model.as_deref() == Some("claude-opus-4-6") {
+            priced_usd = r.cost.usd
+        }
+        if r.model.as_deref() == Some("unpriced-model-xyz") {
+            unpriced_usd = r.cost.usd
+            unpriced_sessions = r.cost.unpriced_sessions
+        }
+    }
+    assert(priced_usd > 0.0, &format("the default table prices this model"))
+    assert_eq(unpriced_usd, 0.0)
+    assert_eq(unpriced_sessions, 1)
+    // And the command itself, over the same rows.
+    let (state, _tmp) = test_state()
+    let p2 = state.storage.db.upsert_project("p", "/tmp/p", None, false).unwrap()
+    let s2 = state.storage.db.create_session(p2, "claude-code", None, None, "/tmp/p").unwrap()
+    state.storage.db.add_session_usage(s2, tokens(), Some("claude-opus-4-6"), 0).unwrap()
+    state.storage.db.add_session_usage(s2, tokens(), Some("unpriced-model-xyz"), 0).unwrap()
+    let cmd_rows = get_session_model_costs(&state, s2).unwrap()
+    assert_eq(cmd_rows.len(), 2)
+}
+
+fn test_state() -> (AppState, fs::TempDir) {
+    let home = fs::TempDir::new().unwrap()
+    let db = Arc::new(Database::open_in_memory().unwrap())
+    let tmp = fs::TempDir::new().unwrap()
+    let state = {
+        let _guard = env::scoped_var("HOME", home.path().display().to_string())
+        AppState::new_with_db(db, tmp.path().join("transcripts"))
+    }
+    (state, tmp)
+}
+
+/// Two models banked in the same tick land in the same bucket as two
+/// rows, each priced at its own rate — same guarantee
+/// `a_multi_model_session_prices_each_row_independently` proves for the
+/// per-model ledger, checked here for the per-bucket timeline instead.
+#[test]
+fn get_session_cost_timeline_prices_each_row_independently() {
+    let (state, _tmp) = test_state()
+    let project = state.storage.db.upsert_project("p", "/tmp/p", None, false).unwrap()
+    let session = state.storage.db.create_session(
+        project,
+        "claude-code",
+        None,
+        None,
+        "/tmp/p",
+    ).unwrap()
+    state.storage.db.add_session_usage(session, tokens(), Some("claude-opus-4-6"), 0).unwrap()
+    state.storage.db.add_session_usage(session, tokens(), Some("unpriced-model-xyz"), 0).unwrap()
+    let rows: Vec<PricedUsageBucket> = get_session_cost_timeline_blocking(&state, session).unwrap()
+    assert_eq(rows.len(), 2, "one row per model in the bucket")
+    let mut priced_usd = 0.0
+    let mut unpriced_usd = -1.0
+    let mut unpriced_sessions = -1_i64
+    for r in &rows {
+        if r.spend.model.as_deref() == Some("claude-opus-4-6") {
+            priced_usd = r.spend.cost.usd
+        }
+        if r.spend.model.as_deref() == Some("unpriced-model-xyz") {
+            unpriced_usd = r.spend.cost.usd
+            unpriced_sessions = r.spend.cost.unpriced_sessions
+        }
+    }
+    assert(priced_usd > 0.0, &format("the default table prices this model"))
+    assert_eq(unpriced_usd, 0.0)
+    assert_eq(unpriced_sessions, 1)
+    let _keep: Vec<ModelUsage> = Vec::new()
+}

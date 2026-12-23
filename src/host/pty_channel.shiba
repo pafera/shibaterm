@@ -1,0 +1,199 @@
+//! The channel sink and the renderer-bound [`ChunkSink`] the host installs for
+//! `OutputPump`s.
+//!
+//! Two halves of one path:
+//!
+//! - [`make_pty_sink`] builds the `pty::routes::PtySink` one
+//!   `set_pty_subscriptions` claim carries: a send closure that looks the
+//!   claiming window's socket up in the ctx registry **at send time** (a
+//!   page reload replaces the entry, and the closure must follow it) and
+//!   writes the binary channel frame (`ws_conn::channel_frame`: tag 0x01,
+//!   channel id u32 LE, then the `routes::frame` payload verbatim). The
+//!   lookup is one short-held registry lock, released before the socket
+//!   write — reader threads call this ~125x/s/session.
+//! - [`HostChunkSink`] is the `ChunkSink` impl `OutputPump` threads call.
+//!
+//! `Emitter::emit` returns `()` and drops dead sockets itself. A sink-less
+//! claimed target is targeted to that window's socket when the socket registry
+//! is wired ([`chunk_sink`]); a claimed window with no live socket drops the
+//! chunk. Only an unclaimed tab broadcasts.
+//!
+//! Neither half holds the `Arc<GuiCtx>` strongly — the factory closure
+//! downgrades it, so the ctx and its factory do not keep each other alive in a
+//! cycle.
+use std::collections::Map
+use std::encoding::base64::Engine
+use std::json::Value
+use std::sync::{Arc, Mutex, Weak}
+
+use pkg::base::lock_ext::MutexExt
+use pkg::host::ctx::GuiCtx
+use pkg::host::emit::{Emitter, WsSink}
+use pkg::host::ws_conn
+use pkg::pty::manager::SessionId
+use pkg::pty::reader::ChunkSink
+use pkg::pty::routes::{frame, PtySink, TabRoutes}
+
+/// Why a channel send refused: the claiming window's socket is gone (or the ctx
+/// is). Free text — `routes` only ever logs it.
+const SOCKET_CLOSED: &str = "window socket closed"
+
+/// The `PtySink` for one window's channel marker: each send looks the
+/// window's socket up fresh, so a reload's replacement socket (same label)
+/// receives the frames without the claim being re-sent.
+pub fn make_pty_sink(ctx: &Arc<GuiCtx>, label: &str, channel_id: u32) -> PtySink {
+    let weak = Arc::downgrade(ctx)
+    let who = label.to_string()
+    PtySink::new(
+        channel_id,
+        Arc::new(
+            move fn(frame: Vec<u8>) -> Result<(), String> {
+                let Some(ctx) = weak.upgrade() else {
+                    return Err(SOCKET_CLOSED.to_string())
+                }
+                match ctx.socket_for(&who) {
+                    Some(sock) => {
+                        let wire = ws_conn::channel_frame(channel_id, frame.as_slice())
+                        if sock.send_binary(wire.as_slice()) {
+                            Ok(())
+                        } else {
+                            Err(SOCKET_CLOSED.to_string())
+                        }
+                    }
+                    None => Err(SOCKET_CLOSED.to_string())
+                }
+            },
+        ),
+    )
+}
+
+/// Wire the ctx for claims: the factory `ws_conn` builds marker sinks
+/// through becomes [`make_pty_sink`]. The `ChunkSink` half is
+/// [`chunk_sink`], set on the ctx at construction (before the `Arc`, the
+/// only place a plain field can be written) — see `pty_channel_tests`.
+pub fn install(ctx: &Arc<GuiCtx>) {
+    let weak = Arc::downgrade(ctx)
+    ctx.set_pty_sink_factory(
+        Arc::new(
+            move fn(label: &str, channel_id: u32) -> PtySink {
+                match weak.upgrade() {
+                    Some(ctx) => make_pty_sink(&ctx, label, channel_id)
+                    None => PtySink::new(
+                        channel_id,
+                        Arc::new(
+                            fn(_frame: Vec<u8>) -> Result<(), String> {
+                                Err(SOCKET_CLOSED.to_string())
+                            },
+                        ),
+                    )
+                }
+            },
+        ),
+    )
+}
+
+/// The `ChunkSink` for `ctx`'s routes and sockets, as the router's spawn
+/// handlers expect it (`seams.sink`): construct it from the ctx's own fields
+/// and store it on `ctx.sink` before the ctx is `Arc`d.
+pub fn chunk_sink(ctx: &GuiCtx) -> Arc<dyn ChunkSink> {
+    Arc::new(
+        HostChunkSink::with_sockets(ctx.routes.clone(), ctx.events.clone(), ctx.sockets_handle()),
+    )
+}
+
+/// The host's `ChunkSink`: routes each coalesced chunk by tab claim.
+pub struct HostChunkSink {
+    routes: Arc<TabRoutes>
+    emitter: Emitter
+    sockets: Option<Arc<Mutex<Map<String, Arc<dyn WsSink + Send + Sync>>>>>
+}
+
+impl HostChunkSink {
+    /// A sink with no socket registry: sink-less claims drop (no window to
+    /// target), unclaimed tabs broadcast. Tests use this shape.
+    pub fn new(routes: Arc<TabRoutes>, emitter: Emitter) -> HostChunkSink {
+        HostChunkSink { routes, emitter, sockets: None }
+    }
+    /// A sink that targets sink-less claims at the claiming window's
+    /// registered socket (the production wiring, [`chunk_sink`]).
+    pub fn with_sockets(
+        routes: Arc<TabRoutes>,
+        emitter: Emitter,
+        sockets: Arc<Mutex<Map<String, Arc<dyn WsSink + Send + Sync>>>>,
+    ) -> HostChunkSink {
+        HostChunkSink { routes, emitter, sockets: Some(sockets) }
+    }
+    /// One chunk as a base64 `pty_output` event. A claimed window
+    /// (`Some(label)`) receives it on its own socket only; an unclaimed
+    /// tab (`None`) broadcasts to every live socket.
+    fn emit_encoded(
+        &self,
+        label: Option<&str>,
+        scratch: &mut String,
+        bytes: &[u8],
+        sid: SessionId,
+    ) {
+        *scratch = Engine::Standard.encode(bytes)
+        let mut payload = std::json::Object::new()
+        let _ = payload.insert("session_id".to_string(), sid.to_json())
+        let _ = payload.insert("data".to_string(), Value::text(scratch))
+        let payload = Value::object(payload)
+        match label {
+            Some(who) => {
+                let target = self.sockets.as_ref().and_then(
+                    fn(m) { m.lock_ignore_poison().get(who).cloned() },
+                )
+                if let Some(sock) = target {
+                    let _ = self.emitter.emit_to(&sock, "pty_output", payload)
+                }
+            }
+            None => self.emitter.emit("pty_output", payload)
+        }
+    }
+}
+
+impl ChunkSink for HostChunkSink {
+    fn send(&self, sid: SessionId, bytes: &[u8], scratch: &mut String) {
+        let Some(targets) = self.routes.targets(sid) else {
+            self.emit_encoded(None, scratch, bytes, sid)
+            return
+        }
+        // Framed once for every window; the last sink takes it by move.
+        let mut sinks_left = targets.iter().filter(fn(t) { t.sink.is_some() }).count()
+        let mut framed: Option<Vec<u8>> = if sinks_left > 0 {
+            Some(frame(sid, bytes))
+        } else {
+            None
+        }
+        for target in targets.iter() {
+            if let Some(sink) = &target.sink {
+                if let Some(frame_buf) = &mut framed {
+                    sinks_left -= 1
+                    let payload = if sinks_left == 0 {
+                        std::mem::take(frame_buf)
+                    } else {
+                        frame_buf.clone()
+                    }
+                    if let Err(e) = sink.send(payload) {
+                        eprintln(
+                            "[pty] channel send failed for session {sid} to {}: {e}",
+                            target.label.as_str(),
+                        )
+                    }
+                    continue
+                }
+            }
+            // Claimed but no channel yet: the event path still reaches it.
+            self.emit_encoded(Some(target.label.as_str()), scratch, bytes, sid)
+        }
+    }
+    fn ended(&self, sid: SessionId) {
+        let mut payload = std::json::Object::new()
+        let _ = payload.insert("session_id".to_string(), sid.to_json())
+        let _ = payload.insert("status".to_string(), Value::text("ended"))
+        let _ = payload.insert("pending_approval".to_string(), Value::Null)
+        // `Emitter::emit` cannot fail here (module doc), so there is no line to
+        // write.
+        self.emitter.emit("session_status_changed", Value::object(payload))
+    }
+}

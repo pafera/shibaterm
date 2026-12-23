@@ -1,0 +1,376 @@
+//! IPC wrappers over `pkg::registry::resume`, plus the tool-capability matrix
+//! the picker reads.
+//!
+//! Plain synchronous fns (see `appearance.shiba`'s header for why there is no
+//! `offload` hop here).
+//!
+//! `list_tool_capabilities` takes `&AppState` like its siblings and ignores
+//! it; the matrix itself is pure.
+use std::fs
+use std::io
+use std::path::Path
+use std::process::{Command, Stdio}
+use std::time::Duration
+
+use pkg::app::state::AppState
+use pkg::base::error::ShibatermError
+use pkg::base::limits::{REMOTE_UPLOAD_MAX_BYTES, REMOTE_UPLOAD_TIMEOUT_MS}
+use pkg::base::lock_ext::RwLockExt
+use pkg::base::remote::{RemoteHostProfile, RemoteProcess, UPLOAD_DIR_PREFIX, occupancy_command, parse_occupancy, upload_command, validate_host, validate_profile}
+use pkg::base::types::{Tool, ToolCapabilities}
+use pkg::discovery::has_source_for
+use pkg::host::commands::helpers::{db_error, save_config_section}
+use pkg::monitor::conversation::can_follow_conversation
+use pkg::monitor::state_watcher::{extracts_usage, has_authoritative_source}
+use pkg::registry::resume::{exe_on_path, resume_command_for}
+use pkg::registry::tool_registry::{ToolSpec, builtin_specs, ordered_specs, set_exclude_dynamic_system_prompt_sections}
+
+/// IPC: the exact shell command that would resume this session elsewhere.
+///
+/// The argv is the one `resume_session` spawns — same function, same
+/// validation, same auto-accept resolution — so it can't drift from what the
+/// button does. Shell-quoted, since the point is pasting it somewhere.
+///
+/// `auto_accept_override` mirrors `resume_session`: `None` inherits the
+/// project setting, so what's copied matches what Enter would launch.
+///
+/// Wire args: `sessionId`, `autoAcceptOverride`.
+pub fn get_session_resume_command(
+    state: &AppState,
+    session_id: i64,
+    auto_accept_override: Option<bool>,
+) -> Result<String, ShibatermError> {
+    // `Arc` has no unsizing coercion here, so deref the Arc to the `Database`.
+    resume_command_for(&*state.storage.db, session_id, auto_accept_override)
+}
+
+/// IPC: whether claude-code launches currently carry
+/// `--exclude-dynamic-system-prompt-sections`. Off unless the user opted in.
+pub fn get_exclude_dynamic_system_prompt_sections(state: &AppState) -> Result<
+    bool,
+    ShibatermError,
+> {
+    Ok(state.config.current.read_ignore_poison().claude_code.exclude_dynamic_system_prompt_sections)
+}
+
+/// IPC: flip the opt-in. Persisted to config and applied to the live
+/// registry in the same call, so the next launch — no restart needed —
+/// reflects it either direction.
+///
+/// Wire args: `enabled`.
+pub fn save_exclude_dynamic_system_prompt_sections(state: &AppState, enabled: bool) -> Result<
+    (),
+    ShibatermError,
+> {
+    save_config_section(
+        &state.config,
+        fn(c) { c.claude_code.exclude_dynamic_system_prompt_sections = enabled },
+    )?
+    set_exclude_dynamic_system_prompt_sections(enabled)
+    Ok(())
+}
+
+/// IPC: saved `[[remote_hosts]]` profiles, in config order.
+pub fn list_remote_host_profiles(state: &AppState) -> Result<
+    Vec<RemoteHostProfile>,
+    ShibatermError,
+> {
+    Ok(state.config.current.read_ignore_poison().remote_hosts.clone())
+}
+
+/// IPC: add or replace one saved host profile, keyed by nickname — same
+/// replace-by-key shape as `save_declared_tool`.
+///
+/// Validated and refused rather than saved-and-warned: `host` goes through
+/// `validate_profile` (the same `validate_host` every remote session's argv
+/// is built from) before it ever reaches disk, so a saved profile can't
+/// carry a host that would only fail later, at launch, inside a running
+/// spawn.
+///
+/// Wire args: `profile`.
+pub fn save_remote_host_profile(state: &AppState, profile: RemoteHostProfile) -> Result<
+    (),
+    ShibatermError,
+> {
+    validate_profile(&profile).map_err(fn(message) { ShibatermError::Config { message } })?
+    save_config_section(
+        &state.config,
+        fn(c) {
+            let mut kept: Vec<RemoteHostProfile> = Vec::new()
+            for p in c.remote_hosts.iter() {
+                if p.nickname != profile.nickname {
+                    kept.push(p.clone())
+                }
+            }
+            kept.push(profile.clone())
+            c.remote_hosts = kept
+        },
+    )
+}
+
+/// IPC: remove one saved host profile by nickname.
+///
+/// A session already using it keeps its `remote_host` string (history, not
+/// rewritten) and simply loses the picker shortcut — same as removing a
+/// declared tool.
+///
+/// Wire args: `nickname`.
+pub fn remove_remote_host_profile(state: &AppState, nickname: String) -> Result<
+    (),
+    ShibatermError,
+> {
+    save_config_section(
+        &state.config,
+        fn(c) {
+            let mut kept: Vec<RemoteHostProfile> = Vec::new()
+            for p in c.remote_hosts.iter() {
+                if p.nickname != nickname {
+                    kept.push(p.clone())
+                }
+            }
+            c.remote_hosts = kept
+        },
+    )
+}
+
+/// Who is already working in `cwd` on `host`.
+///
+/// `Ok(None)` means the question was not asked — the setting is off, or the
+/// host could not be reached. `Ok(Some(vec![]))` means it was asked and the
+/// answer was nobody. The two are different and the UI must not merge them:
+/// one is silence, the other is an all-clear.
+///
+/// A timeout reports "could not ask", a third answer distinct from "nobody
+/// there".
+///
+/// Wire args: `host`, `cwd`.
+pub fn check_remote_occupancy(state: &AppState, host: &str, cwd: &str) -> Result<
+    Option<Vec<RemoteProcess>>,
+    ShibatermError,
+> {
+    if !state.config.current.read_ignore_poison().warn_when_remote_dir_is_busy {
+        return Ok(None)
+    }
+    // The same validator every argv-bound host goes through: a saved
+    // profile is a label on a host string, not an exemption.
+    if validate_host(host).is_err() {
+        return Ok(None)
+    }
+    let argv = occupancy_command(host, cwd)
+    let Some(output) = run_with_timeout(&argv, Duration::from_secs(6)) else {
+        return Ok(None)
+    }
+    Ok(Some(parse_occupancy(&output, cwd)))
+}
+
+/// IPC: the path a session's own machine knows `path` by. Local sessions get
+/// it back unchanged; for a remote one the file is copied over ssh first.
+///
+/// Wire args: `sessionId`, `path`.
+pub fn place_session_file(state: &AppState, session_id: i64, path: &str) -> Result<
+    String,
+    ShibatermError,
+> {
+    let session = state.storage.db.get_session(session_id).map_err(db_error)?
+    let Some(host) = session.remote_host else {
+        return Ok(path.to_string())
+    }
+    copy_to_host(
+        &host,
+        path,
+        REMOTE_UPLOAD_MAX_BYTES,
+        Duration::from_millis(REMOTE_UPLOAD_TIMEOUT_MS),
+    ).map_err(fn(message) { ShibatermError::Other { message } })
+}
+
+/// Copy the regular file `from` to `host` and return its path there.
+pub fn copy_to_host(host: &str, from: &str, max: usize, limit: Duration) -> Result<String, String> {
+    validate_host(host)?
+    let source = Path::new(from)
+    let name = source.file_name().map(fn(n) { n.to_string() }).unwrap_or_default()
+    if !source.is_absolute() || name.is_empty() || name.chars().any(fn(c) { c.is_control() }) {
+        return Err(
+            format(
+                "file refused: not an absolute path to a plainly named file, not copied to {host}",
+            ),
+        )
+    }
+    // One handle, type-checked and bounded: what is checked is what is sent.
+    let data = fs::read_limited(source, max).map_err(
+        fn(e) {
+            if e.kind() == io::ErrorKind::InvalidData {
+                return format("file refused: {name} is over the {} MiB limit", max / (1024 * 1024))
+            }
+            format("file refused: cannot read {name} as a regular file: {e}")
+        },
+    )?
+    let argv = upload_command(host, data.len(), max)
+    let mut input: Vec<u8> = format("{name}\n").into_bytes()
+    input.extend_from_slice(&data)
+    let mut command = Command::new(&argv[0])
+    for arg in &argv[1..] {
+        command.arg(arg)
+    }
+    command.stdin(Stdio::piped())
+    command.stdout(Stdio::piped())
+    command.stderr(Stdio::piped())
+    // Its own group, so a timeout takes ssh's helpers (ProxyCommand) with it.
+    command.setsid(true)
+    let mut child = command.spawn().map_err(fn(e) { format("could not run ssh: {}", e.message()) })?
+    let pid = child.id()
+    if let Some(mut stdin) = child.stdin.take() {
+        let _writer = std::thread::spawn(
+            move fn() {
+                let _ = stdin.write_all(&input)
+            },
+        )
+    }
+    let (tx, rx) = std::sync::mpsc::channel()
+    let _waiter = std::thread::spawn(
+        move fn() {
+            let _ = tx.send(child.wait_with_output())
+        },
+    )
+    let out = match rx.recv_timeout(limit) {
+        Ok(Ok(o)) => o
+        Ok(Err(e)) => return Err(format("could not run ssh: {}", e.message()))
+        Err(_) => {
+            let _ = std::process::kill_group(pid, 9)
+            return Err(format("copying {name} to {host} timed out"))
+        }
+    }
+    if !out.status.success() {
+        let complaint = String::from_utf8_lossy(&out.stderr)
+        return Err(
+            match out.status.code() {
+                Some(65) => format("file refused: {name} is over the size limit on {host}")
+                Some(255) if complaint.contains("Permission denied") ||
+                    complaint.contains("Host key verification failed") => {
+                    format(
+                        "no key login to {host}: it needs ssh key access and a known host key, without a prompt",
+                    )
+                }
+                Some(255) => format("could not connect to {host}")
+                _ => format("file refused: {host} could not store {name}")
+            },
+        )
+    }
+    // The reply is typed into a terminal.
+    let unusable = format("bad reply from {host}: nothing was typed")
+    let Ok(reply) = String::from_utf8(out.stdout) else {
+        return Err(unusable)
+    }
+    if !is_upload_path(&reply, &name) {
+        return Err(unusable)
+    }
+    Ok(reply)
+}
+
+/// One absolute path, no control characters, `…/<upload dir>/<name>`.
+fn is_upload_path(reply: &str, name: &str) -> bool {
+    if !reply.starts_with("/") || reply.chars().any(fn(c) { c.is_control() }) {
+        return false
+    }
+    let Some(dir) = reply.strip_suffix(&format("/{name}")) else {
+        return false
+    }
+    dir.rsplit("/").next().is_some_and(fn(d) { d.starts_with(UPLOAD_DIR_PREFIX) })
+}
+
+/// Run `argv`, returning its stdout, or `None` on any failure at all.
+///
+/// Every failure is one answer here — unreachable host, refused key, timeout,
+/// missing `pgrep` — because the caller does the same thing with all of them:
+/// says it could not ask.
+pub fn run_with_timeout(argv: &[String], timeout: Duration) -> Option<String> {
+    let Some(first) = argv.first() else {
+        return None
+    }
+    let mut command = Command::new(first)
+    for arg in &argv[1..] {
+        command.arg(arg)
+    }
+    command.stdin(Stdio::null())
+    command.stdout(Stdio::piped())
+    command.stderr(Stdio::null())
+    let Ok(Some(out)) = command.output_timeout(timeout) else {
+        return None
+    }
+    String::from_utf8(out.stdout).ok()
+}
+
+/// What this build can do for one tool, assembled from the three places that
+/// know: the registry, the monitor's per-tool dispatch, and a PATH probe.
+///
+/// Deliberately derived rather than stored as a table — a hand-maintained
+/// list would go stale silently, the failure this surface exists to fix —
+/// so each field is read from the code that implements the capability.
+pub fn capabilities_for(spec: &ToolSpec, builtin_ids: &[String]) -> ToolCapabilities {
+    let tool = Tool::from_sql(&spec.id)
+    let mut builtin = false
+    for id in builtin_ids {
+        if id.as_str() == spec.id.as_str() {
+            builtin = true
+        }
+    }
+    ToolCapabilities {
+        available: exe_on_path(&spec.exe),
+        builtin,
+        can_resume: !spec.resume_args.is_empty(),
+        can_fork: spec.supports_fork(),
+        has_auto_accept: spec.auto_accept_flag.is_some(),
+        // Read from the monitor's own dispatch, not restated: a tool whose
+        // `StateWatcher` falls through to `NullStateSource` reports `false`
+        // automatically, and adding a source flips it with no edit here.
+        authoritative_state: has_authoritative_source(&tool),
+        tracks_usage: extracts_usage(&tool),
+        auto_titles: can_follow_conversation(&tool),
+        discoverable: has_source_for(&tool),
+        id: spec.id.clone(),
+        display_name: spec.display_name.clone(),
+    }
+}
+
+/// IPC: every launchable tool and what ShibaTerm can actually do with it.
+///
+/// Replaces the picker's per-tool `check_tool_available` fan-out (N IPC
+/// round trips answering one bit each) and surfaces the rest of the matrix,
+/// previously true-or-false in the code and invisible elsewhere.
+///
+/// Includes `shell`, which has no spec: a first-class picker choice that
+/// resolves to `$SHELL` at spawn time, always available, capable of nothing
+/// else.
+pub fn list_tool_capabilities(state: &AppState) -> Result<Vec<ToolCapabilities>, ShibatermError> {
+    let _ = state
+    Ok(list_tool_capabilities_blocking())
+}
+
+pub fn list_tool_capabilities_blocking() -> Vec<ToolCapabilities> {
+    let mut builtin_ids: Vec<String> = Vec::new()
+    for s in builtin_specs() {
+        builtin_ids.push(s.id)
+    }
+    let mut out: Vec<ToolCapabilities> = Vec::new()
+    for spec in ordered_specs().iter() {
+        out.push(capabilities_for(spec, &builtin_ids))
+    }
+    out.push(
+        ToolCapabilities {
+            id: Tool::Shell.as_str().to_string(),
+            display_name: "Shell".to_string(),
+            // `resolve_shell` falls back to `/bin/sh`, so no machine is false
+            // here; reporting unavailable would grey out the one option that
+            // always works.
+            available: true,
+            builtin: true,
+            can_resume: false,
+            can_fork: false,
+            has_auto_accept: false,
+            authoritative_state: false,
+            tracks_usage: false,
+            auto_titles: false,
+            discoverable: false,
+        },
+    )
+    out
+}

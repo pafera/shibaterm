@@ -1,0 +1,28 @@
+use std::env
+use std::fs
+use std::json
+
+use pkg::backup::{build_envelope, normalize_import_path}
+use pkg::config::loader::Config
+use pkg::db::schema::Database
+use pkg::host::commands::backup::prepare_import
+
+#[test]
+fn a_backup_with_a_home_directory_project_imports() {
+    let home = fs::TempDir::new().unwrap()
+    let _g = env::scoped_var("HOME", home.path().to_string_lossy().as_str())
+    let db = Database::open_in_memory().unwrap()
+    let dir = home.path().to_string_lossy()
+    let p = db.upsert_project("home", &dir, None, true).unwrap()
+    db.create_session(p, "claude-code", None, None, &dir).unwrap()
+    let text = json::to_string(&build_envelope(&db, &Config::default(), false).unwrap())
+    assert(prepare_import(&text, "replace").is_ok())
+}
+
+#[test]
+fn a_directory_containing_the_home_is_refused() {
+    let home = fs::TempDir::new().unwrap()
+    let _g = env::scoped_var("HOME", home.path().to_string_lossy().as_str())
+    let above = home.path().parent().unwrap().to_string_lossy()
+    assert(normalize_import_path(&above, "path").is_err())
+}

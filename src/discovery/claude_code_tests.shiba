@@ -1,0 +1,368 @@
+//! Tests for `claude_code.shiba`.
+use std::fs
+use std::path::PathBuf
+use std::time::{Duration, SystemTime}
+
+use pkg::db::schema::Database
+use pkg::discovery::SessionSource
+use pkg::discovery::claude_code::{ClaudeCodeSource, decode_project_path, usage_from_transcript}
+use pkg::monitor::title_watcher::encode_claude_project_dir
+
+fn open_db() -> Database {
+    Database::open_in_memory().unwrap()
+}
+
+/// (root, proj_dir, real_dir_string) with the encoded project dir created.
+fn make_proj(tmp: &fs::TempDir) -> (PathBuf, PathBuf, String) {
+    let root = tmp.path().clone()
+    let real_dir = tmp.path().to_string_lossy()
+    let encoded = real_dir.replace('/', "-")
+    let proj_dir = root.join(&encoded)
+    fs::create_dir_all(&proj_dir).unwrap()
+    (root, proj_dir, real_dir)
+}
+
+fn later_stamp(path: &PathBuf, secs: u64) {
+    let later = SystemTime::now() + Duration::from_secs(secs)
+    fs::set_modified(path, later).unwrap()
+}
+
+#[test]
+fn test_decode_project_path() {
+    assert_eq(decode_project_path("-Users-sam-projects-foo"), "/Users/sam/projects/foo")
+    assert_eq(decode_project_path("-home-user-work"), "/home/user/work")
+}
+
+#[test]
+fn test_scan_discovers_sessions() {
+    let tmp = fs::TempDir::new().unwrap()
+    let (root, proj_dir, _) = make_proj(&tmp)
+    fs::write(
+        proj_dir.join("a1b2c3d4-e5f6-0000-0000-000000000001.jsonl"),
+        "{\"type\":\"human\",\"message\":\"hello\"}\n",
+    ).unwrap()
+    fs::write(
+        proj_dir.join("a1b2c3d4-e5f6-0000-0000-000000000002.jsonl"),
+        "{\"type\":\"human\",\"message\":\"world\"}\n",
+    ).unwrap()
+    let source = ClaudeCodeSource { root }
+    let db = open_db()
+    let count = source.scan(&db).unwrap().imported
+    assert_eq(count, 2, "should import 2 sessions")
+    let projects = db.list_projects().unwrap()
+    assert_eq(projects.len(), 1, "should create exactly 1 project")
+}
+
+#[test]
+fn test_scan_idempotent() {
+    let tmp = fs::TempDir::new().unwrap()
+    let (root, proj_dir, _) = make_proj(&tmp)
+    fs::write(proj_dir.join("session-uuid-0000.jsonl"), "{\"type\":\"human\"}\n").unwrap()
+    let source = ClaudeCodeSource { root }
+    let db = open_db()
+    let count1 = source.scan(&db).unwrap().imported
+    let count2 = source.scan(&db).unwrap().imported
+    assert_eq(count1, 1)
+    assert_eq(count2, 0, "second scan must be idempotent")
+}
+
+#[test]
+fn a_rescan_picks_up_a_grown_transcripts_tokens() {
+    let tmp = fs::TempDir::new().unwrap()
+    let (root, proj_dir, real_dir) = make_proj(&tmp)
+    let file = proj_dir.join("session-uuid-0000.jsonl")
+    let line = fn(input: i64) -> String {
+        "{\"type\":\"assistant\",\"cwd\":\"__DIR__\",\"message\":{\"id\":\"msg_A\",\"model\":\"m\",\"usage\":{\"input_tokens\":__IN__,\"output_tokens\":1}}}".replace(
+            "__DIR__",
+            &real_dir,
+        ).replace("__IN__", &input.to_string())
+    }
+    fs::write(&file, format("{}\n", line(10))).unwrap()
+    let source = ClaudeCodeSource { root }
+    let db = open_db()
+    assert_eq(source.scan(&db).unwrap().imported, 1)
+    assert_eq(db.dump_all_sessions().unwrap()[0].usage().input, 10)
+    fs::write(&file, format("{}\n", line(999))).unwrap()
+    later_stamp(&file, 30)
+    assert_eq(source.scan(&db).unwrap().imported, 0, "already present")
+    assert_eq(
+        db.dump_all_sessions().unwrap()[0].usage().input,
+        999,
+        "a grown transcript must update the row's tokens",
+    )
+}
+
+#[test]
+fn re_tallying_a_large_transcript_is_the_cost_a_tallied_rescan_skips() {
+    let dir = fs::TempDir::new().unwrap()
+    let path = dir.path().join("big.jsonl")
+    let mut body = String::new()
+    let mut i: i64 = 0
+    while i < 20000 {
+        let line = "{\"type\":\"assistant\",\"message\":{\"id\":\"msg___I__\",\"model\":\"m\",\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}".replace(
+            "__I__",
+            &i.to_string(),
+        )
+        body.push_str(&line)
+        body.push('\n')
+        i += 1
+    }
+    fs::write(&path, body.clone()).unwrap()
+    let (usage, _) = usage_from_transcript(&path)
+    let usage = usage.unwrap()
+    assert_eq(usage.totals.input, 200000)
+}
+
+#[test]
+fn a_rescan_skips_an_unchanged_files_reparse() {
+    let tmp = fs::TempDir::new().unwrap()
+    let (root, proj_dir, real_dir) = make_proj(&tmp)
+    let file = proj_dir.join("session-uuid-0000.jsonl")
+    let body = "{\"type\":\"assistant\",\"cwd\":\"__DIR__\",\"message\":{\"id\":\"m\",\"model\":\"m\",\"usage\":{\"input_tokens\":10}}}".replace(
+        "__DIR__",
+        &real_dir,
+    )
+    fs::write(&file, format("{body}\n")).unwrap()
+    let source = ClaudeCodeSource { root }
+    let db = open_db()
+    assert_eq(source.scan(&db).unwrap().imported, 1)
+    later_stamp(&file, 30)
+    let tally = source.scan(&db).unwrap()
+    assert_eq(tally.imported, 0)
+    assert_eq(tally.skipped, 1, "an unchanged file must be skipped, not re-parsed")
+}
+
+#[test]
+fn test_scan_nonexistent_root_returns_zero() {
+    let source = ClaudeCodeSource { root: PathBuf::from("/nonexistent/path/that/does/not/exist") }
+    let db = open_db()
+    let count = source.scan(&db).unwrap().imported
+    assert_eq(count, 0)
+}
+
+#[test]
+fn test_decode_project_path_with_hyphens_in_name() {
+    let decoded = decode_project_path("-Users-sam-my-project")
+    assert_eq(decoded, "/Users/sam/my/project")
+}
+
+#[test]
+fn test_decode_resolves_hyphenated_real_dir() {
+    let tmp = fs::TempDir::new().unwrap()
+    let real = tmp.path().join("work").join("my-project")
+    fs::create_dir_all(&real).unwrap()
+    let encoded = encode_claude_project_dir(&real.to_string_lossy())
+    let decoded = decode_project_path(&encoded)
+    assert_eq(
+        decoded,
+        real.to_string_lossy(),
+        "hyphenated real dir must round-trip via filesystem probing",
+    )
+}
+
+#[test]
+fn test_decode_rejects_case_mismatched_dir_on_case_insensitive_fs() {
+    let tmp = fs::TempDir::new().unwrap()
+    let real = tmp.path().join("jim").join("myapp")
+    fs::create_dir_all(&real).unwrap()
+    let wrong_case = tmp.path().join("jim").join("MyApp")
+    let encoded = wrong_case.to_string_lossy().replace('/', "-")
+    let decoded = decode_project_path(&encoded)
+    assert_ne(
+        decoded,
+        real.to_string_lossy(),
+        "a differently-cased candidate must not be accepted as the real dir",
+    )
+    assert_eq(
+        decoded,
+        wrong_case.to_string_lossy(),
+        "no matching entry on disk \u{2192} naive fallback, not the wrongly-cased path",
+    )
+}
+
+#[test]
+fn test_decode_falls_back_to_naive_when_absent() {
+    let encoded = "-this-dir-definitely-does-not-exist-myproject"
+    assert_eq(decode_project_path(encoded), "/this/dir/definitely/does/not/exist/myproject")
+}
+
+#[test]
+fn test_scan_fallback_project_name_from_decoded_path() {
+    let tmp = fs::TempDir::new().unwrap()
+    let root = tmp.path().clone()
+    let encoded = "-nonexistent-path-that-does-not-exist-myproject"
+    let proj_dir = root.join(encoded)
+    fs::create_dir_all(&proj_dir).unwrap()
+    fs::write(proj_dir.join("session-aaa.jsonl"), "{\"type\":\"human\"}\n").unwrap()
+    let source = ClaudeCodeSource { root }
+    let db = open_db()
+    let count = source.scan(&db).unwrap().imported
+    assert_eq(count, 1)
+    let projects = db.list_projects().unwrap()
+    assert_eq(projects.len(), 1)
+    assert_eq(
+        projects[0].name,
+        "myproject",
+        "fallback project_name should be last segment of decoded path",
+    )
+}
+
+#[test]
+fn test_scan_skips_non_jsonl_files() {
+    let tmp = fs::TempDir::new().unwrap()
+    let (root, proj_dir, _) = make_proj(&tmp)
+    fs::write(proj_dir.join("valid-session.jsonl"), "{}\n").unwrap()
+    fs::write(proj_dir.join("readme.txt"), "notes").unwrap()
+    fs::write(proj_dir.join("config.json"), "{}").unwrap()
+    let source = ClaudeCodeSource { root }
+    let db = open_db()
+    let count = source.scan(&db).unwrap().imported
+    assert_eq(count, 1, "only .jsonl files should be imported")
+}
+
+#[test]
+fn test_scan_empty_project_directory() {
+    let tmp = fs::TempDir::new().unwrap()
+    let (root, _, _) = make_proj(&tmp)
+    let source = ClaudeCodeSource { root }
+    let db = open_db()
+    let count = source.scan(&db).unwrap().imported
+    assert_eq(count, 0, "empty project directory should return 0")
+}
+
+#[test]
+fn project_path_reads_cwd_from_transcript() {
+    let cases: Vec<(&str, &str)> = vec![
+        ("dots", "/Users/sam/projects/smart.widgets"),
+        ("underscores", "/Users/sam/projects/my_project"),
+        ("spaces", "/Users/sam/projects/My Project"),
+        ("parens", "/Users/sam/projects/foo (v2)"),
+        ("mixed-case", "/Users/sam/projects/MyProject"),
+    ]
+    for (label, real_cwd) in &cases {
+        let tmp = fs::TempDir::new().unwrap()
+        let root = tmp.path().clone()
+        let mut encoded = String::new()
+        for c in real_cwd.chars() {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '_' {
+                encoded.push(c)
+            } else {
+                encoded.push('-')
+            }
+        }
+        let proj_dir = root.join(&encoded)
+        fs::create_dir_all(&proj_dir).unwrap()
+        let jsonl = format(
+            "{{\"type\":\"mode\",\"mode\":\"normal\"}}\n{{\"type\":\"user\",\"cwd\":\"{real_cwd}\",\"sessionId\":\"a-{label}\"}}\n",
+        )
+        fs::write(proj_dir.join(format("s-{label}.jsonl")), jsonl.clone()).unwrap()
+        let source = ClaudeCodeSource { root }
+        let db = open_db()
+        source.scan(&db).unwrap()
+        let projects = db.list_projects().unwrap()
+        assert_eq(projects.len(), 1, "one project expected")
+        assert_eq(
+            projects[0].path,
+            *real_cwd,
+            "project path must come from transcript cwd, not the encoded name",
+        )
+        let want_name = PathBuf::from(*real_cwd).file_name().unwrap().to_string()
+        assert_eq(projects[0].name, want_name, "project name")
+    }
+}
+
+#[test]
+fn project_path_falls_back_to_decoded_name_when_transcript_lacks_cwd() {
+    let tmp = fs::TempDir::new().unwrap()
+    let root = tmp.path().clone()
+    let encoded = "-nowhere-projects-noname"
+    let proj_dir = root.join(encoded)
+    fs::create_dir_all(&proj_dir).unwrap()
+    fs::write(proj_dir.join("s-nocwd.jsonl"), "{\"type\":\"mode\",\"mode\":\"normal\"}\n").unwrap()
+    let source = ClaudeCodeSource { root }
+    let db = open_db()
+    source.scan(&db).unwrap()
+    let projects = db.list_projects().unwrap()
+    assert_eq(projects.len(), 1)
+    assert_eq(projects[0].path, "/nowhere/projects/noname")
+    assert_eq(projects[0].name, "noname")
+}
+
+#[test]
+fn scan_ignores_a_directory_named_like_a_session_file() {
+    let tmp = fs::TempDir::new().unwrap()
+    let (root, proj_dir, _) = make_proj(&tmp)
+    fs::write(proj_dir.join("real.jsonl"), "{\"type\":\"user\",\"cwd\":\"/x\"}\n").unwrap()
+    fs::create_dir(proj_dir.join("decoy.jsonl")).unwrap()
+    let source = ClaudeCodeSource { root }
+    let db = open_db()
+    let tally = source.scan(&db).unwrap()
+    assert_eq(
+        tally.imported,
+        1,
+        "only the real .jsonl file must import; the directory must be skipped",
+    )
+    assert_eq(tally.failed, 0)
+}
+
+#[test]
+fn test_scan_populates_title_from_jsonl() {
+    let tmp = fs::TempDir::new().unwrap()
+    let (root, proj_dir, _) = make_proj(&tmp)
+    let body = "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"implement the retry logic\"}}\n{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":\"done\"}}\n{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"now add tests too\"}}\n"
+    fs::write(proj_dir.join("session-uuid-title.jsonl"), body).unwrap()
+    let source = ClaudeCodeSource { root }
+    let db = open_db()
+    source.scan(&db).unwrap()
+    let projects = db.list_projects().unwrap()
+    let sessions = db.list_sessions_for_project(projects[0].id, true, 10).unwrap()
+    assert_eq(sessions.len(), 1)
+    assert_eq(sessions[0].title, Some("now add tests too".to_string()))
+}
+
+#[test]
+fn a_resumed_transcript_does_not_re_bank_the_history_it_copied() {
+    let tmp = fs::TempDir::new().unwrap()
+    let (root, proj_dir, real_dir) = make_proj(&tmp)
+    let line = fn(id: &str, output: i64) -> String {
+        "{\"type\":\"assistant\",\"cwd\":\"__DIR__\",\"message\":{\"id\":\"__ID__\",\"model\":\"m\",\"usage\":{\"output_tokens\":__OUT__}}}".replace(
+            "__DIR__",
+            &real_dir,
+        ).replace("__ID__", id).replace("__OUT__", &output.to_string())
+    }
+    fs::write(
+        proj_dir.join("orig.jsonl"),
+        format("{}\n{}\n", line("msg_A", 2000), line("msg_B", 1000)),
+    ).unwrap()
+    fs::write(
+        proj_dir.join("resumed.jsonl"),
+        format("{}\n{}\n{}\n", line("msg_A", 2000), line("msg_B", 1000), line("msg_C", 500)),
+    ).unwrap()
+    let source = ClaudeCodeSource { root }
+    let db = open_db()
+    assert_eq(source.scan(&db).unwrap().imported, 2)
+    let mut total: i64 = 0
+    for s in db.dump_all_sessions().unwrap() {
+        total += s.usage().output
+    }
+    assert_eq(total, 3500, "the shared history is banked once (2000+1000+500), not once per copy")
+}
+
+#[test]
+fn a_filtered_transcript_is_counted_filtered_on_every_scan() {
+    let tmp = fs::TempDir::new().unwrap()
+    let proj = tmp.path().join("-x-bench-p")
+    fs::create_dir_all(&proj).unwrap()
+    fs::write(
+        proj.join("s.jsonl"),
+        "{\"type\":\"user\",\"cwd\":\"/x/bench/p\",\"message\":{\"content\":\"hi\"}}\n",
+    ).unwrap()
+    let db = open_db()
+    db.set_ignored_path_components(vec!["bench"])
+    let source = ClaudeCodeSource { root: tmp.path().clone() }
+    for _ in 0..2 {
+        let tally = source.scan(&db).unwrap()
+        assert_eq(tally.filtered, 1)
+        assert_eq(tally.imported, 0)
+    }
+}

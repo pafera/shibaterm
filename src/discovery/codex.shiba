@@ -1,0 +1,241 @@
+//! Codex session discovery.
+//!
+//! Root: `~/.codex/sessions/YYYY/MM/DD/rollout-<timestamp>-<uuid>.jsonl`.
+//! An empty rollout is a create-before-write race (skipped, not failed);
+//! an unchanged corrupt file fails once, then `FailureMemory` remembers it.
+use std::collections::Map
+use std::fs
+use std::io
+use std::io::{BufReader}
+use std::json
+use std::path::PathBuf
+use std::time::DateTime
+
+use pkg::base::types::{TokenTotals, Tool}
+use pkg::db::metrics::usage_bucket_start
+use pkg::db::r#import::{BucketUsage, ExternalSession, ImportedUsage}
+use pkg::db::schema::Database
+use pkg::discovery::title::extract_codex_title
+use pkg::discovery::{FailureMemory, ScanTally, ScanWatermark, SessionSource, home_fallback, mtime_unix, project_name_of, unparseable_log}
+use pkg::monitor::title_helpers
+use pkg::monitor::usage::{CumulativeUsageTracker, UsageSample, codex_usage}
+
+pub struct CodexSource { pub root: PathBuf }
+
+impl CodexSource {
+    pub fn new_default() -> CodexSource {
+        CodexSource { root: home_fallback().join(".codex").join("sessions") }
+    }
+}
+
+/// Parse the session_meta payload from the first line of a Codex JSONL file.
+/// Thin wrapper over `monitor::title_helpers::parse_session_meta`.
+pub fn parse_session_meta(path: &PathBuf) -> Option<(String, String, Option<DateTime>)> {
+    title_helpers::parse_session_meta(path)
+}
+
+/// The `cli_version` a Codex session_meta records, best-effort.
+pub fn extract_cli_version(path: &PathBuf) -> Option<String> {
+    let first = title_helpers::read_first_line(path)?
+    let value: json::Value = json::from_str(&first).ok()?
+    match value.pointer("/payload/cli_version").and_then(fn(v) { v.as_str() }) {
+        Some(s) => Some(s.to_string())
+        None => None
+    }
+}
+
+/// Whether Codex still holds a rollout file for this session id, or `None`
+/// when its store cannot answer.
+pub fn session_exists(uuid: &str) -> Option<bool> {
+    session_exists_in(&CodexSource::new_default().root, uuid)
+}
+
+pub fn session_exists_in(root: &PathBuf, uuid: &str) -> Option<bool> {
+    if !root.exists() {
+        return None
+    }
+    let exact = format("{uuid}.jsonl")
+    let suffix = format("-{uuid}.jsonl")
+    let mut on_unreadable = fn(_dir: &PathBuf, _e: &io::Error) {}
+    let files = title_helpers::codex_session_files(root, &mut on_unreadable)
+    for (_, path) in &files {
+        let name = match path.file_name() {
+            Some(n) => n.to_string()
+            None => String::new()
+        }
+        if name == exact || name.ends_with(suffix.as_str()) {
+            return Some(true)
+        }
+    }
+    Some(false)
+}
+
+/// The `timestamp` a Codex rollout line records (RFC 3339).
+fn line_timestamp(line: &str) -> Option<DateTime> {
+    let value: json::Value = json::from_str(line).ok()?
+    let raw = value.get("timestamp")?.as_str()?
+    match DateTime::parse_rfc3339(raw) {
+        Ok(dt) => Some(dt.to_utc())
+        Err(_) => None
+    }
+}
+
+fn bucket_index(per_bucket: &Vec<BucketUsage>, bucket: i64, model: &str) -> Option<usize> {
+    for (i, item) in per_bucket.iter().enumerate() {
+        if item.bucket == bucket && item.model == model {
+            return Some(i)
+        }
+    }
+    None
+}
+
+/// Token totals a Codex rollout already carries, and when it last had
+/// activity. Streamed through `codex_usage` + `CumulativeUsageTracker`,
+/// each sample stamped with the model last seen on a `turn_context`.
+fn usage_from_rollout(path: &PathBuf) -> (Option<ImportedUsage>, Option<DateTime>) {
+    let Ok(file) = fs::File::open(path) else {
+        return (None, None)
+    }
+    let mut tracker = CumulativeUsageTracker::default()
+    let mut totals = TokenTotals::default()
+    let mut per_model: Map<String, TokenTotals> = Map::new()
+    let mut per_bucket: Vec<BucketUsage> = Vec::new()
+    let mut current_model: Option<String> = None
+    let mut last_ts: Option<DateTime> = None
+    let reader = BufReader::new(file)
+    for line_result in reader.lines() {
+        let Ok(line) = line_result else {
+            break
+        }
+        if let Some(ts) = line_timestamp(&line) {
+            last_ts = Some(ts)
+        }
+        let Some(mut sample) = codex_usage(&line) else {
+            continue
+        }
+        match &sample.model {
+            Some(m) => current_model = Some(m.clone())
+            None => sample.model = current_model.clone()
+        }
+        let Some(delta) = tracker.advance(sample) else {
+            continue
+        }
+        if delta.tokens == TokenTotals::default() {
+            continue
+        }
+        totals.add(delta.tokens)
+        if let Some(model) = &delta.model {
+            let cur = match per_model.get(model) {
+                Some(t) => *t
+                None => TokenTotals::default()
+            }
+            let mut next = cur
+            next.add(delta.tokens)
+            per_model.insert(model.clone(), next)
+        }
+        if let Some(ts) = line_timestamp(&line) {
+            let bucket = usage_bucket_start(ts.unix_seconds())
+            let model_name = match &delta.model {
+                Some(m) => m.clone()
+                None => String::new()
+            }
+            match bucket_index(&per_bucket, bucket, &model_name) {
+                Some(idx) => per_bucket[idx].totals.add(delta.tokens)
+                None => per_bucket.push(
+                    BucketUsage {
+                        bucket,
+                        model: model_name,
+                        totals: delta.tokens,
+                    },
+                )
+            }
+        }
+    }
+    if totals == TokenTotals::default() {
+        return (None, last_ts)
+    }
+    (
+        Some(
+            ImportedUsage {
+                totals,
+                per_model,
+                per_bucket,
+            },
+        ),
+        last_ts,
+    )
+}
+
+impl SessionSource for CodexSource {
+    fn name(&self) -> &str {
+        "OpenAI Codex"
+    }
+    fn id_prefix(&self) -> &'static str {
+        "codex::"
+    }
+    fn scan(&self, db: &Database) -> Result<ScanTally, io::Error> {
+        if !self.root.exists() {
+            return Ok(ScanTally::default())
+        }
+        let mut tally = ScanTally::default()
+        let mut watermark = ScanWatermark::load(db, self.name(), self.id_prefix())
+        let mut failures = FailureMemory::load(db, self.name())
+        let mut on_unreadable = fn(dir: &PathBuf, e: &io::Error) {
+            eprintln("[codex] cannot read {}: {e}", dir.to_string_lossy())
+        }
+        let files = title_helpers::codex_session_files(&self.root, &mut on_unreadable)
+        for (_, file_path) in &files {
+            let Some((id, cwd, timestamp)) = parse_session_meta(file_path) else {
+                let empty = match fs::metadata(file_path) {
+                    Ok(m) => m.len() == 0
+                    Err(_) => false
+                }
+                if empty {
+                    continue
+                }
+                let mtime = mtime_unix(file_path.as_path())
+                if failures.already_known(file_path.as_path(), mtime) {
+                    continue
+                }
+                failures.record(file_path.as_path(), mtime)
+                let version = extract_cli_version(file_path)
+                eprintln("{}", unparseable_log("codex", file_path.as_path(), version.as_deref()))
+                tally.failed += 1
+                continue
+            }
+            let external_id = format("codex::{id}")
+            let Some(file_mtime) = watermark.must_process(file_path.as_path(), &external_id) else {
+                continue
+            }
+            let project_path = cwd.clone()
+            let project_name = project_name_of(&project_path)
+            let started_at = match timestamp {
+                Some(t) => t
+                None => file_mtime.clone()
+            }
+            let title = extract_codex_title(file_path)
+            let (usage, ended_at) = usage_from_rollout(file_path)
+            let ended = match ended_at {
+                Some(e) => Some(e)
+                None => Some(file_mtime.clone())
+            }
+            tally.record(
+                self.name(),
+                &external_id,
+                db.insert_external_session(
+                    ExternalSession::new(
+                        &project_path,
+                        &project_name,
+                        Tool::Codex,
+                        &cwd,
+                        started_at,
+                        &external_id,
+                    ).title(title.as_deref()).ended_at(ended).usage(usage),
+                ),
+            )
+        }
+        watermark.commit(db, &tally)
+        failures.commit(db)
+        Ok(tally)
+    }
+}

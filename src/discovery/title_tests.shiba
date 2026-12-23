@@ -1,0 +1,150 @@
+//! Tests for `title.shiba`.
+use std::fs
+use std::io::Write
+use std::path::PathBuf
+
+use pkg::discovery::title::{SHIBACODE_DOC_LIMIT, claude_code_tail, extract_codex_title, extract_pi_title, extract_shibacode_title, last_pi_prompt_in_str, read_tail}
+
+#[test]
+fn read_tail_returns_last_bytes() {
+    let dir = fs::TempDir::new().unwrap()
+    let p = dir.path().join("x")
+    let mut f = fs::File::create(&p).unwrap()
+    f.write_all(b"hello, world, this is a longer string than the cap").unwrap()
+    let got = read_tail(&p, 5).unwrap()
+    assert_eq(got, "e cap")  // last 5 bytes
+}
+
+#[test]
+fn extract_claude_code_title_reads_user_prompt() {
+    let dir = fs::TempDir::new().unwrap()
+    let p = dir.path().join("session.jsonl")
+    let body = "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"first prompt\"}}\n{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":\"reply\"}}\n{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"second prompt\"}}\n"
+    fs::write(&p, body).unwrap()
+    let title = claude_code_tail(&p).0.unwrap()
+    assert_eq(title, "second prompt")
+}
+
+#[test]
+fn extract_pi_title_picks_last_user_message() {
+    let dir = fs::TempDir::new().unwrap()
+    let p = dir.path().join("pi.jsonl")
+    let body = "{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"earlier\"}}\n{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"content\":\"reply\"}}\n{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"later\"}}\n"
+    fs::write(&p, body).unwrap()
+    assert_eq(extract_pi_title(&p).as_deref(), Some("later"))
+}
+
+/// A large JSONL whose 64 KiB tail lands mid-codepoint used to lose its
+/// title entirely — `read_to_string` refused the whole read on the
+/// broken UTF-8 prefix. `from_utf8_lossy` keeps the last complete
+/// records instead.
+#[test]
+fn extract_claude_code_title_survives_a_split_codepoint_at_the_tail_boundary() {
+    let dir = fs::TempDir::new().unwrap()
+    let p = dir.path().join("split.jsonl")
+    // 65 KiB of ASCII padding, then a multi-byte char landing across the
+    // 64 KiB tail boundary, then a valid user record.
+    let padding = "a".repeat(65 * 1024)
+    let mut body = padding
+    body.push('€')
+    body.push('\n')
+    body.push_str(r#"{"type":"user","message":{"role":"user","content":"the last prompt"}}"#)
+    body.push('\n')
+    fs::write(&p, body.clone()).unwrap()
+    let title = claude_code_tail(&p).0
+    assert_eq(
+        title.as_deref(),
+        Some("the last prompt"),
+        "a split codepoint at the tail boundary must not drop the whole title",
+    )
+}
+
+#[test]
+fn read_tail_returns_full_file_when_smaller_than_cap() {
+    let dir = fs::TempDir::new().unwrap()
+    let p = dir.path().join("short")
+    fs::write(&p, "abc").unwrap()
+    let got = read_tail(&p, 100).unwrap()
+    assert_eq(got, "abc")
+}
+
+#[test]
+fn extract_codex_title_reads_last_user_prompt() {
+    let dir = fs::TempDir::new().unwrap()
+    let p = dir.path().join("rollout.jsonl")
+    let body = "{\"role\":\"user\",\"content\":\"first\"}\n{\"role\":\"assistant\",\"content\":\"reply\"}\n{\"payload\":{\"role\":\"user\",\"content\":\"second\"}}\n"
+    fs::write(&p, body.clone()).unwrap()
+    assert_eq(extract_codex_title(&p), Some("second".to_string()))
+}
+
+#[test]
+fn last_pi_prompt_in_str_skips_other_roles_and_bad_lines() {
+    let s = "not json\n{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"content\":\"no\"}}\n{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"yes\"}}\n"
+    assert_eq(last_pi_prompt_in_str(s), Some("yes".to_string()))
+}
+
+#[test]
+fn claude_code_tail_reads_last_record_timestamp() {
+    let dir = fs::TempDir::new().unwrap()
+    let p = dir.path().join("ts.jsonl")
+    let body = "{\"type\":\"user\",\"timestamp\":\"2025-01-01T00:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"a\"}}\n{\"type\":\"assistant\",\"timestamp\":\"2025-01-02T03:04:05Z\",\"message\":{\"role\":\"assistant\",\"content\":\"b\"}}\n"
+    fs::write(&p, body.clone()).unwrap()
+    let (title, end) = claude_code_tail(&p)
+    assert_eq(title.as_deref(), Some("a"))
+    let Some(t) = end else {
+        panic("expected a timestamp")
+    }
+    assert_eq(t.unix_seconds(), 1735787045)
+}
+
+#[test]
+fn read_tail_missing_file_is_none() {
+    let p = PathBuf::from("/nonexistent/discovery/title.jsonl")
+    assert(read_tail(&p, 100).is_none(), "missing file reads as None")
+}
+
+#[test]
+fn extract_shibacode_title_picks_last_user_message() {
+    let dir = fs::TempDir::new().unwrap()
+    let p = dir.path().join("conv.json")
+    let body = "{\"messages\":[{\"role\":\"user\",\"content\":\"first\"},{\"role\":\"assistant\",\"content\":\"hi\"},{\"role\":\"user\",\"content\":\"second\"}]}"
+    fs::write(&p, body).unwrap()
+    assert_eq(extract_shibacode_title(&p).as_deref(), Some("second"))
+}
+
+#[test]
+fn extract_shibacode_title_returns_none_for_invalid_json() {
+    let dir = fs::TempDir::new().unwrap()
+    let p = dir.path().join("bad.json")
+    fs::write(&p, "not json").unwrap()
+    assert_eq(extract_shibacode_title(&p), None)
+}
+
+#[test]
+fn extract_shibacode_title_skips_oversized_file() {
+    let dir = fs::TempDir::new().unwrap()
+    let p = dir.path().join("huge.json")
+    let mut body = String::from(
+        "{\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"pad\":\"",
+    )
+    body.push_str(&"x".repeat(SHIBACODE_DOC_LIMIT as usize + 1))
+    body.push_str("\"}")
+    fs::write(&p, body.clone()).unwrap()
+    assert(
+        fs::metadata(&p).unwrap().len() > SHIBACODE_DOC_LIMIT,
+        "test fixture must exceed the cap",
+    )
+    assert_eq(
+        extract_shibacode_title(&p),
+        None,
+        "oversized shibacode files must be skipped, not parsed",
+    )
+}
+
+#[test]
+fn extract_shibacode_title_reads_normal_sized_file() {
+    let dir = fs::TempDir::new().unwrap()
+    let p = dir.path().join("ok.json")
+    fs::write(&p, "{\"messages\":[{\"role\":\"user\",\"content\":\"under the cap\"}]}").unwrap()
+    assert_eq(extract_shibacode_title(&p).as_deref(), Some("under the cap"))
+}

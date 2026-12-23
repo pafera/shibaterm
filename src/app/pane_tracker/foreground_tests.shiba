@@ -1,0 +1,43 @@
+//! Tests for `foreground.shiba`.
+use std::collections::Map
+
+use pkg::app::pane_tracker::foreground::{foreground_labels, label_changes}
+
+fn name_of(pg: u32) -> Option<String> {
+    if pg == 77 {
+        Some("npm test".to_string())
+    } else {
+        None
+    }
+}
+
+#[test]
+fn a_shell_at_its_prompt_has_no_label() {
+    let labels = foreground_labels(&[(1, None), (2, Some(77))], name_of)
+    assert_eq(labels.get(&1).cloned(), Some(None))
+    assert_eq(labels.get(&2).cloned(), Some(Some("npm test".to_string())))
+}
+
+fn no_name(_pg: u32) -> Option<String> {
+    None
+}
+
+#[test]
+fn an_unnamed_job_is_still_busy() {
+    let labels = foreground_labels(&[(3, Some(88))], no_name)
+    assert_eq(labels.get(&3).cloned(), Some(Some("process group 88".to_string())))
+}
+
+#[test]
+fn only_changes_and_departures_are_emitted() {
+    let mut prev: Map<i64, Option<String>> = Map::new()
+    let _ = prev.insert(1, Some("vim".to_string()))
+    let _ = prev.insert(2, None)
+    let _ = prev.insert(3, Some("make".to_string()))
+    let mut current: Map<i64, Option<String>> = Map::new()
+    let _ = current.insert(1, Some("vim".to_string()))
+    let _ = current.insert(2, Some("npm test".to_string()))
+    let mut changes = label_changes(&prev, &current)
+    changes.sort()
+    assert_eq(changes, vec![(2, Some("npm test".to_string())), (3, None)])
+}

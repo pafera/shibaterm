@@ -1,0 +1,613 @@
+//! PTY-direct IPC handlers: write, resize, spawn/resume shell terminals, list
+//! and label them, plus the clipboard-image encode helper that feeds image
+//! attachments into the PTY.
+//!
+//! Except `write_pty`, which must be sync.** There is no async runtime here, so
+//! every command is a plain fn; `write_pty` stays a direct fn because keystroke
+//! order depends on call order.
+//!
+//! Notes:
+//!
+//! * `write_pty` / `save_clipboard_image` take plain arguments: the router
+//!   extracts the raw bytes and the `x-session-id` / `x-image-width` /
+//!   `x-image-height` headers and passes them in (see each fn's doc).
+//! * PNG encoding is hand-rolled (stored DEFLATE blocks), because the `image`
+//!   package decodes but does not encode.
+//! * `current_euid` calls libc `geteuid` through an extern decl (as
+//!   `pkg::base::paths` does for `getuid`).
+use std::encoding::base64::Engine
+use std::env
+use std::fs
+use std::io
+use std::io::Write
+use std::path::{Path, PathBuf}
+use std::sync::Arc
+use std::sync::atomic::AtomicU64
+use std::time::SystemTime
+
+use flate::crc32::{adler32, crc32}
+
+use pkg::app::state::AppState
+use pkg::base::error::ShibatermError
+use pkg::base::limits::{MAX_CLIPBOARD_IMAGE_DIM, MAX_PTY_WRITE_BYTES, MAX_TERMINAL_DIM}
+use pkg::base::types::SupportingTerminal
+use pkg::host::commands::helpers::{check_terminal_limit, cleanup_old_clipboard_pastes, db_error, spawn_options}
+use pkg::monitor::process::ProcessMonitor
+use pkg::pty::manager::SpawnError
+use pkg::pty::reader::{ChunkSink, PtyDiagnostics}
+use pkg::registry::resume::resolve_shell_for_ipc
+
+/// Process-local tie-breaker appended to clipboard paste filenames. Combined
+/// with sub-second nanos it makes two pastes in the same instant land on
+/// distinct paths without consulting the filesystem.
+static CLIPBOARD_PASTE_COUNTER: AtomicU64 = AtomicU64::new(0)
+
+/// Close a supporting terminal's PTY and delete its row.
+///
+/// Wire args: `terminalId`.
+pub fn close_supporting_terminal(state: &AppState, terminal_id: i64) -> Result<(), ShibatermError> {
+    state.terminals.pty.close(-terminal_id)
+    state.terminals.capture.remove(-terminal_id)
+    match state.storage.db.delete_supporting_terminal(terminal_id) {
+        Ok(()) => Ok(())
+        Err(e) => Err(db_error(e))
+    }
+}
+
+/// A shell tab's foreground job, named for the close confirmation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TerminalForegroundJob {
+    pub terminal_id: i64
+    pub command: String
+}
+
+/// Which of `terminal_ids` have a foreground job running right now. Read
+/// fresh rather than from the monitor's last tick, because a close decided
+/// on a label up to a tick old can kill a job started since.
+///
+/// Wire args: `terminalIds`.
+pub fn get_terminal_foreground_jobs(state: &AppState, terminal_ids: &[i64]) -> Result<
+    Vec<TerminalForegroundJob>,
+    ShibatermError,
+> {
+    let mut jobs: Vec<(i64, u32)> = Vec::new()
+    for (tid, pgid) in state.terminals.pty.shell_foreground_jobs() {
+        let wanted = {
+            let mut found = false
+            for id in terminal_ids {
+                if *id == tid {
+                    found = true
+                }
+            }
+            found
+        }
+        if !wanted {
+            continue
+        }
+        if let Some(pg) = pgid {
+            jobs.push((tid, pg))
+        }
+    }
+    let mut pgids: Vec<u32> = Vec::new()
+    for (_, pg) in &jobs {
+        pgids.push(*pg)
+    }
+    let names = ProcessMonitor::for_pids(&pgids)
+    let mut out: Vec<TerminalForegroundJob> = Vec::new()
+    for (terminal_id, pg) in jobs {
+        let command = names.command_line(pg).unwrap_or_else(fn() { format("process group {pg}") })
+        out.push(TerminalForegroundJob { terminal_id, command })
+    }
+    Ok(out)
+}
+
+/// A live PTY's output-path counters, or `None` without one.
+///
+/// Wire args: `sessionId`.
+pub fn get_pty_diagnostics(state: &AppState, session_id: i64) -> Result<
+    Option<PtyDiagnostics>,
+    ShibatermError,
+> {
+    Ok(state.terminals.pty.diagnostics(session_id))
+}
+
+/// Set a supporting terminal's tab label.
+///
+/// Wire args: `terminalId`, `label`.
+pub fn set_terminal_label(state: &AppState, terminal_id: i64, label: &str) -> Result<
+    (),
+    ShibatermError,
+> {
+    match state.storage.db.update_supporting_terminal_label(terminal_id, label) {
+        Ok(()) => Ok(())
+        Err(e) => Err(db_error(e))
+    }
+}
+
+/// Write bytes to a session's PTY.
+///
+/// The router reads the header and the body, and this fn takes them as arguments:
+/// `session_id` is the parsed `x-session-id` header, `data` the raw body. A
+/// JSON body at the wire is refused by the router with "write_pty payload must
+/// be raw bytes" — the host seam, since a plain fn cannot observe the body's
+/// framing.
+///
+/// Deliberately a direct (non-offloaded) fn: `writeBytesToPty` is
+/// fire-and-forget, so keystroke order depends on `invoke` dispatch order —
+/// main-thread dispatch makes that a total order; the runtime could
+/// schedule two writes onto different workers and transpose characters.
+///
+/// Safe on the UI thread only because `PtyManager::write` appends to a
+/// per-session queue a writer thread drains — that's where the indefinite
+/// park on a wedged child now happens.
+///
+/// Wire args: raw body + `x-session-id` header (see above).
+pub fn write_pty(state: &AppState, session_id: i64, data: &[u8]) -> Result<(), ShibatermError> {
+    // Bound the body before it is queued. See MAX_PTY_WRITE_BYTES.
+    if data.len() > MAX_PTY_WRITE_BYTES {
+        return Err(
+            ShibatermError::Other { message: format(
+                "write_pty payload of {} bytes exceeds the {MAX_PTY_WRITE_BYTES} byte maximum",
+                data.len(),
+            ) },
+        )
+    }
+    match state.terminals.pty.write(session_id, data) {
+        Ok(()) => Ok(())
+        Err(message) => Err(ShibatermError::Pty { message })
+    }
+}
+
+/// Acknowledge `bytes` of prior `pty_output` for `session_id` — the renderer
+/// side of the outstanding-credit ceiling that keeps a slow xterm from
+/// drowning in emits.
+///
+/// Sync: the whole body is a map entry write and a notify, and this command
+/// runs on every processed PTY chunk. A task hop per chunk would burn a
+/// full round trip on the same schedule as the emit it is meant to keep
+/// flowing.
+///
+/// Wire args: `sessionId`, `bytes`.
+pub fn grant_pty_credit(state: &AppState, session_id: i64, bytes: u64) -> Result<
+    (),
+    ShibatermError,
+> {
+    state.terminals.pty.grant_credit(session_id, bytes)
+    Ok(())
+}
+
+/// Resize a session's PTY and its capture emulator.
+///
+/// Wire args: `sessionId`, `cols`, `rows`.
+pub fn resize_pty(state: &AppState, session_id: i64, cols: u16, rows: u16) -> Result<
+    (),
+    ShibatermError,
+> {
+    // Clamp before reaching the emulator's grid allocation or the PTY ioctl.
+    // See MAX_TERMINAL_DIM.
+    let cols = cols.clamp(1, MAX_TERMINAL_DIM)
+    let rows = rows.clamp(1, MAX_TERMINAL_DIM)
+    // Keeps the capture emulator's grid in sync so the sidebar progress line
+    // reads correctly (see OutputCapture). First resize after a resume replays
+    // a 256 KiB ring.
+    state.terminals.capture.resize_screen(session_id, rows, cols)
+    match state.terminals.pty.resize(session_id, cols, rows) {
+        Ok(()) => Ok(())
+        Err(message) => Err(ShibatermError::Pty { message })
+    }
+}
+
+/// Escape sequences that repaint `session_id`'s current screen, base64-encoded,
+/// or `None` when there is nothing to repaint.
+///
+/// A pane holds content only in its own `xterm.js` buffer, so one that mounts
+/// against an already-running process (webview reload, LRU eviction,
+/// reattach) starts blank and stays blank until the process writes again — an
+/// idle AI CLI can look like a rendering bug. This hands it the screen the
+/// backend has been tracking. See `OutputCapture::screen_replay`.
+///
+/// `cols`/`rows` clamped exactly as `resize_pty` does, so the replay matches
+/// the terminal that renders it.
+///
+/// Base64 like `pty_output` (see `PtyOutputPayload`): a `Vec<u8>` would cross
+/// the wire as an N-element JSON array.
+///
+/// Wire args: `sessionId`, `cols`, `rows`.
+pub fn get_pty_replay(state: &AppState, session_id: i64, cols: u16, rows: u16) -> Result<
+    Option<String>,
+    ShibatermError,
+> {
+    let cols = cols.clamp(1, MAX_TERMINAL_DIM)
+    let rows = rows.clamp(1, MAX_TERMINAL_DIM)
+    Ok(
+        state.terminals.capture.screen_replay(session_id, rows, cols).map(
+            fn(bytes) { Engine::Standard.encode(bytes.as_slice()) },
+        ),
+    )
+}
+
+/// Encode RGBA pixel data to a PNG in a temp file and return its path.
+/// `readImage()` returns raw RGBA; the frontend sends pixels + dimensions,
+/// this encodes, and the path is written to the PTY as an image attachment.
+///
+/// The router reads the headers and the body: `rgba` is the raw body, `width`/`height` the
+/// parsed headers. A JSON body at the wire is refused by the router with
+/// "clipboard image payload must be raw pixel bytes" (see `write_pty`).
+///
+/// Wire args: raw body + `x-image-width`/`x-image-height` headers (see above).
+pub fn save_clipboard_image(rgba: &[u8], width: u32, height: u32) -> Result<
+    String,
+    ShibatermError,
+> {
+    // Validate before the copy-sized work.
+    validate_clipboard_image(rgba.len(), width, height)?
+    encode_clipboard_image(rgba, width, height)
+}
+
+/// Refuse dimensions that don't describe the buffer, before any allocation
+/// is sized from them. See `MAX_CLIPBOARD_IMAGE_DIM`.
+pub fn validate_clipboard_image(rgba_len: usize, width: u32, height: u32) -> Result<
+    (),
+    ShibatermError,
+> {
+    if width == 0 || height == 0 {
+        return Err(
+            ShibatermError::Other { message: "image dimensions must be non-zero".to_string() },
+        )
+    }
+    if width > MAX_CLIPBOARD_IMAGE_DIM || height > MAX_CLIPBOARD_IMAGE_DIM {
+        return Err(
+            ShibatermError::Other { message: format(
+                "image dimensions {width}x{height} exceed maximum {MAX_CLIPBOARD_IMAGE_DIM}",
+            ) },
+        )
+    }
+    let Some(n) = usize::checked_mul(width as usize, height as usize) else {
+        return Err(other_error("image dimensions overflow"))
+    }
+    let expected = usize::checked_mul(n, 4).ok_or_else(
+        fn() { other_error("image dimensions overflow") },
+    )?
+    if rgba_len != expected {
+        return Err(
+            ShibatermError::Other { message: format(
+                "rgba length {rgba_len} does not match {width}x{height}x4 = {expected}",
+            ) },
+        )
+    }
+    Ok(())
+}
+
+fn other_error(message: &str) -> ShibatermError {
+    ShibatermError::Other { message: message.to_string() }
+}
+
+fn io_error(path: Path, e: &io::Error) -> ShibatermError {
+    ShibatermError::Io {
+        path: Some(path.display().to_string()),
+        message: format("{e}"),
+    }
+}
+
+/// This process's uid, via libc (see the module header for why).
+fn current_euid() -> u32 {
+    // SAFETY: `geteuid` takes no arguments and cannot fail.
+    unsafe {
+        geteuid()
+    }
+}
+
+extern "c" {
+    fn geteuid() -> u32
+}
+
+/// One PNG `tEXt`-free file: signature, IHDR (RGBA8), one IDAT holding a zlib
+/// stream of stored (uncompressed) DEFLATE blocks, IEND. Stored blocks cap at
+/// 65535 bytes each; the zlib trailer is Adler-32 of the raw scanlines. Shiba's
+/// `image` package cannot encode, so the bytes differ but decode to the
+/// identical image in every PNG reader.
+fn encode_png_rgba(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new()
+    // PNG signature.
+    out.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10])
+    // IHDR: width, height, bit depth 8, color type 6 (RGBA), compression,
+    // filter, interlace — all fixed but the dimensions.
+    let mut ihdr: Vec<u8> = Vec::new()
+    ihdr.extend_from_slice(&width.to_be_bytes())
+    ihdr.extend_from_slice(&height.to_be_bytes())
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0])
+    write_png_chunk(&mut out, "IHDR", &ihdr)
+    // Raw scanlines: filter byte 0 (None) before each row.
+    let row_len = width as usize * 4
+    let mut raw: Vec<u8> = Vec::with_capacity((row_len + 1) * height as usize)
+    for y in 0..height {
+        raw.push(0)
+        let start = y as usize * row_len
+        raw.extend_from_slice(rgba.slice(start, start + row_len))
+    }
+    // zlib stream: header 0x78 0x01 (no/low compression window), stored
+    // blocks, Adler-32 trailer.
+    let mut zlib: Vec<u8> = Vec::new()
+    zlib.push(0x78)
+    zlib.push(0x01)
+    let mut blocks: Vec<Vec<u8>> = Vec::new()
+    let mut at = 0
+    while at < raw.len() {
+        let end = if raw.len() - at > 65535 {
+            at + 65535
+        } else {
+            raw.len()
+        }
+        blocks.push(raw.slice(at, end).to_vec())
+        at = end
+    }
+    if blocks.is_empty() {
+        blocks.push(Vec::new())
+    }
+    let block_count = blocks.len()
+    let mut i = 0
+    for block in &blocks {
+        zlib.push(
+            if i + 1 == block_count {
+                1
+            } else {
+                0
+            },
+        )
+        let len = u16::saturating_from(block.len())
+        zlib.extend_from_slice(&len.to_le_bytes())
+        zlib.extend_from_slice(&(!len).to_le_bytes())
+        zlib.extend_from_slice(block.as_slice())
+        i += 1
+    }
+    zlib.extend_from_slice(&adler32(raw.as_slice()).to_be_bytes())
+    write_png_chunk(&mut out, "IDAT", &zlib)
+    write_png_chunk(&mut out, "IEND", &[])
+    out
+}
+
+fn write_png_chunk(out: &mut Vec<u8>, kind: &str, data: &[u8]) {
+    out.extend_from_slice(&u32::saturating_from(data.len()).to_be_bytes())
+    out.extend_from_slice(kind.as_bytes())
+    out.extend_from_slice(data)
+    let mut crc_data: Vec<u8> = Vec::with_capacity(4 + data.len())
+    crc_data.extend_from_slice(kind.as_bytes())
+    crc_data.extend_from_slice(data)
+    out.extend_from_slice(&crc32(crc_data.as_slice()).to_be_bytes())
+}
+
+/// Validate dimensions against the raw pixel buffer, then encode a PNG to a
+/// unique temp path and return it. Split out so unit tests can exercise the
+/// encode path without a request.
+pub fn encode_clipboard_image(rgba: &[u8], width: u32, height: u32) -> Result<
+    String,
+    ShibatermError,
+> {
+    // Re-checked, not trusted from the caller: this sizes the PNG header.
+    validate_clipboard_image(rgba.len(), width, height)?
+    write_clipboard_file(&encode_png_rgba(rgba, width, height), "png")
+}
+
+/// Store an already-encoded clipboard PNG or JPEG and return its path. As
+/// RGBA a full-screen screenshot is over the 8 MiB body cap.
+pub fn save_clipboard_file(image: &[u8]) -> Result<String, ShibatermError> {
+    if image.len() > 3 && &image[..3] == &[255u8, 216, 255] {
+        return write_clipboard_file(image, "jpg")
+    }
+    if image.len() < 24 || &image[..8] != &[137u8, 80, 78, 71, 13, 10, 26, 10] ||
+        &image[12..16] != b"IHDR" {
+        return Err(other_error("clipboard image is neither a PNG nor a JPEG"))
+    }
+    let width = u32::from_be_bytes([image[16], image[17], image[18], image[19]])
+    let height = u32::from_be_bytes([image[20], image[21], image[22], image[23]])
+    if width == 0 || height == 0 || width > MAX_CLIPBOARD_IMAGE_DIM ||
+        height > MAX_CLIPBOARD_IMAGE_DIM {
+        return Err(
+            ShibatermError::Other { message: format(
+                "image dimensions {width}x{height} are outside 1..={MAX_CLIPBOARD_IMAGE_DIM}",
+            ) },
+        )
+    }
+    write_clipboard_file(image, "png")
+}
+
+fn write_clipboard_file(image: &[u8], ext: &str) -> Result<String, ShibatermError> {
+    let dir = env::temp_dir().join("shibaterm-clipboard")
+    // 0700 so no other local user can pre-seed a symlink at a predictable
+    // paste path. `create_dir_with_mode` applies only to a directory this
+    // call creates (first use in a world-writable temp root); an
+    // already-exists race falls through to the ownership check below.
+    if let Err(e) = fs::create_dir_with_mode(&dir, 0o700) {
+        if e.kind() != io::ErrorKind::AlreadyExists {
+            // A failure on the way down (a missing intermediate it could not
+            // create) still errors.
+            if !dir.is_dir() {
+                return Err(io_error(&dir, &e))
+            }
+        }
+    }
+    // `mode` applies only to a directory this call created, so a
+    // pre-existing one must be checked: on Linux `$TMPDIR` is shared, and
+    // another local account can create this path first, own it, and swap a
+    // paste after we write it and before the agent reads the path.
+    let meta = match fs::symlink_metadata(&dir) {
+        Ok(m) => m
+        Err(e) => return Err(io_error(&dir, &e))
+    }
+    if !meta.is_dir() || meta.uid() != current_euid() {
+        return Err(
+            ShibatermError::Other { message: format(
+                "{} is not a private directory owned by this user",
+                dir.display(),
+            ) },
+        )
+    }
+    if (meta.mode() & 0o077) != 0 {
+        if let Err(e) = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)) {
+            return Err(io_error(&dir, &e))
+        }
+    }
+    // Best-effort sweep of paste files older than 24 hours, or the temp dir
+    // grows unbounded. Errors swallowed so a permissions glitch doesn't
+    // block the paste.
+    cleanup_old_clipboard_pastes(&dir)
+    // `create_new` (`O_CREAT|O_EXCL`) refuses to follow a symlink and fails
+    // with AlreadyExists, so a pre-seeded symlink can't trick us into
+    // overwriting a victim-owned file. Filename carries nanos + a
+    // process-local counter to avoid same-second collisions; on
+    // AlreadyExists, bump the counter and retry a bounded number of times.
+    let nanos = SystemTime::now().duration_since_epoch().as_nanos()
+    let stamp = std::time::DateTime::from_system_time_utc(SystemTime::now()).format("%Y%m%d-%H%M%S")
+    let mut created: Option<PathBuf> = None
+    let mut last_path = dir.join("paste.png")
+    let mut attempt = 0
+    while attempt < 16 {
+        let counter = CLIPBOARD_PASTE_COUNTER.fetch_add(1)
+        let filename = format("paste-{stamp}-{nanos}-{counter}.{ext}")
+        let path = dir.join(&filename)
+        let mut opts = fs::OpenOptions::new()
+        opts.write(true).create_new(true).mode(0o600)
+        match opts.open(&path) {
+            Ok(mut file) => match file.write_all(image) {
+                Ok(()) => created = Some(path)
+                Err(e) => return Err(io_error(&path, &e))
+            }
+            Err(e) => {
+                if e.kind() == io::ErrorKind::AlreadyExists {
+                    last_path = path
+                    attempt += 1
+                    continue
+                }
+                return Err(io_error(&path, &e))
+            }
+        }
+        break
+    }
+    match created {
+        Some(path) => Ok(path.display().to_string())
+        None => Err(
+            ShibatermError::Io {
+                path: Some(last_path.display().to_string()),
+                message: "could not create a unique clipboard paste file after 16 attempts".to_string(),
+            },
+        )
+    }
+}
+
+/// Login shell on Unix, matching Terminal.app/iTerm2: profile files are
+/// sourced. zsh, bash, fish, sh and dash all accept `-l`; Windows shells must
+/// not get it, but the app is macOS-only, so the
+/// flag is unconditional.
+pub fn shell_argv(shell: String) -> Vec<String> {
+    vec![shell, "-l".to_string()]
+}
+
+/// Spawn a supporting shell for `session_id` and return its terminal id.
+///
+/// Wire args: `sessionId`.
+pub fn spawn_shell(state: &AppState, sink: Arc<dyn ChunkSink>, session_id: i64) -> Result<
+    i64,
+    ShibatermError,
+> {
+    // Before the DB insert: a refused spawn must not leave an orphan
+    // supporting_terminals row that looks like a dead tab.
+    check_terminal_limit(state)?
+    let session = state.storage.db.get_session(session_id).map_err(db_error)?
+    let shell = resolve_shell_for_ipc()?
+    // Catch a renamed/deleted cwd before the insert — same as
+    // `start_new_session` — or the spawn fails with an opaque "chdir failed".
+    if !Path::new(&session.cwd).is_dir() {
+        return Err(
+            ShibatermError::Other { message: format(
+                "session directory no longer exists: {}",
+                session.cwd,
+            ) },
+        )
+    }
+    // Empty label: the shell's first-prompt OSC title gets persisted via
+    // `set_terminal_label`. A placeholder would race that and leak into
+    // sibling terminals' tabs, since the DB is the label source of truth.
+    let key = format("pty-shell-{session_id}")
+    let terminal_id = state.storage.db.insert_supporting_terminal(session_id, &key, "").map_err(
+        db_error,
+    )?
+    // Use negative terminal_id as PTY key to avoid collision with session IDs.
+    // permissive_opencode=false: shell PTYs are not opencode invocations.
+    let spawned = state.terminals.pty.spawn(
+        -terminal_id,
+        shell_argv(shell),
+        session.cwd.clone(),
+        state.terminals.capture.clone(),
+        sink,
+        spawn_options(state, false),
+    )
+    if let Err(e) = spawned {
+        // Roll back rather than `?`-ing out: a committed row with no PTY is
+        // a permanent dead tab. Best-effort — if delete also fails, the
+        // spawn error is the one worth reporting.
+        if let Err(rollback) = state.storage.db.delete_supporting_terminal(terminal_id) {
+            eprintln("[pty] failed to roll back supporting terminal {terminal_id}: {rollback}")
+        }
+        return Err(ShibatermError::from(e))
+    }
+    Ok(terminal_id)
+}
+
+/// List a session's supporting terminals.
+///
+/// Wire args: `sessionId`.
+pub fn list_supporting_terminals(state: &AppState, session_id: i64) -> Result<
+    Vec<SupportingTerminal>,
+    ShibatermError,
+> {
+    match state.storage.db.list_supporting_terminals_for_session(session_id) {
+        Ok(rows) => Ok(rows)
+        Err(e) => Err(db_error(e))
+    }
+}
+
+/// List every supporting terminal.
+///
+/// Wire args: none.
+pub fn list_all_supporting_terminals(state: &AppState) -> Result<
+    Vec<SupportingTerminal>,
+    ShibatermError,
+> {
+    match state.storage.db.list_all_supporting_terminals() {
+        Ok(rows) => Ok(rows)
+        Err(e) => Err(db_error(e))
+    }
+}
+
+/// Re-spawn a shell PTY for an existing supporting terminal record.
+/// Unlike spawn_shell, this does NOT create a new DB record — it reuses
+/// the existing terminal_id. No-ops if a PTY is already running for this terminal.
+///
+/// Wire args: `terminalId`, `sessionId`.
+pub fn resume_supporting_terminal(
+    state: &AppState,
+    sink: Arc<dyn ChunkSink>,
+    terminal_id: i64,
+    session_id: i64,
+) -> Result<(), ShibatermError> {
+    // Idempotent: skip if already live. Ahead of the limit check on
+    // purpose — re-attaching adds no PTY.
+    if state.terminals.pty.has_session(-terminal_id) {
+        return Ok(())
+    }
+    check_terminal_limit(state)?
+    let session = state.storage.db.get_session(session_id).map_err(db_error)?
+    let shell = resolve_shell_for_ipc()?
+    // permissive_opencode=false: supporting terminals are shells, never opencode.
+    match state.terminals.pty.spawn(
+        -terminal_id,
+        shell_argv(shell),
+        session.cwd.clone(),
+        state.terminals.capture.clone(),
+        sink,
+        spawn_options(state, false),
+    ) {
+        Ok(()) => Ok(())
+        Err(e) => Err(ShibatermError::from(e))
+    }
+}

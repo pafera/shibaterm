@@ -1,0 +1,78 @@
+/*
+ * Two forms of one readout: a status-bar line and a digest row. They share the
+ * bar and the figure and differ only in whether the caveat is shown, because a
+ * status bar has one line and the caveat is a sentence.
+ */
+.meter {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--fs-10);
+  color: var(--ui-text-muted);
+}
+
+.compact {
+  composes: meter;
+  font-size: var(--fs-9);
+  flex-wrap: nowrap;
+}
+
+.label {
+  flex-shrink: 0;
+}
+
+.track {
+  position: relative;
+  display: inline-block;
+  width: 60px;
+  height: 5px;
+  border-radius: 3px;
+  background: var(--ui-control-surface);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.fill {
+  position: absolute;
+  inset: 0 auto 0 0;
+  background: var(--ui-accent-primary);
+}
+
+/* Colour *and* the figure, never colour alone: the number beside the bar is
+   what a colour-blind reader has, and it is the honest one past the ceiling —
+   the bar pins at 100% and the figure keeps counting. */
+.meter[data-state='warn'] .fill,
+.compact[data-state='warn'] .fill {
+  background: var(--ui-status-waiting);
+}
+
+.meter[data-state='over'] .fill,
+.compact[data-state='over'] .fill {
+  background: var(--ui-status-error);
+}
+
+.meter[data-state='over'] .figure,
+.compact[data-state='over'] .figure {
+  color: var(--ui-status-error);
+}
+
+.figure {
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+
+.caveat {
+  flex-basis: 100%;
+  color: var(--ui-text-dim);
+  font-size: var(--fs-8);
+  line-height: 1.4;
+}
+
+/* The status-bar form's terse forecast: one line, no wrap, beside the figure. */
+.compactForecast {
+  color: var(--ui-text-dim);
+  font-size: var(--fs-8);
+  white-space: nowrap;
+  flex-shrink: 0;
+}

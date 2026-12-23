@@ -1,0 +1,138 @@
+//! The mailbox between an out-of-process client (the MCP server, or a Claude
+//! Code hook via `shibaterm-cli hook`) and the running app.
+//!
+//! Only two operations, and the asymmetry is the point: the MCP server may
+//! *append* an intent, and the desktop process is the only thing that takes one
+//! out and acts on it. Nothing outside the app writes a session row, so every
+//! state change still goes through the call the UI makes and emits the event
+//! the UI already listens on. See `Database::ensure_mcp_requests_table` for why
+//! the table has no foreign key.
+use pkg::db::schema::Database
+use pkg::db::schema::query_all
+
+/// What an intent asks for. A closed set: the drain has to know how to apply
+/// each one, so an unrecognised `kind` read back from the table is discarded
+/// rather than guessed at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum McpRequestKind {
+    /// Replace a session's tags with the payload's comma-joined list.
+    Tag
+    /// Add the payload to a session's prompt queue.
+    Prompt
+    /// A Claude Code hook report; the payload is a `claude_hooks::HookReport`.
+    Hook
+}
+
+impl McpRequestKind {
+    /// The stored form. One function so the column, the enqueue and the drain
+    /// cannot disagree about the spelling.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            McpRequestKind::Tag => "tag"
+            McpRequestKind::Prompt => "prompt"
+            McpRequestKind::Hook => "hook"
+        }
+    }
+    pub fn parse(s: &str) -> Option<McpRequestKind> {
+        match s {
+            "tag" => Some(McpRequestKind::Tag)
+            "prompt" => Some(McpRequestKind::Prompt)
+            "hook" => Some(McpRequestKind::Hook)
+            _ => None
+        }
+    }
+}
+
+/// One intent, as the drain reads it back.
+#[derive(Clone, Debug)]
+pub struct McpRequest {
+    pub id: i64
+    pub kind: McpRequestKind
+    pub session_id: i64
+    pub payload: String
+    /// When the intent was written, as stored text. The drain compares it
+    /// against now for the kinds that go stale — a prompt queued before the
+    /// app started belongs to a conversation that has moved on.
+    pub created_at: String
+}
+
+/// Most intents one drain pass takes. A bound rather than politeness: the
+/// table is written by another process, so its length is not this one's to
+/// assume. Whatever is left is taken on the next pass.
+pub const DRAIN_BATCH: u32 = 32
+
+impl Database {
+    /// Append an intent. The only write the MCP server makes.
+    ///
+    /// Returns the row id, so a caller can say which request it filed without
+    /// reading the table back.
+    pub fn enqueue_mcp_request(
+        &self,
+        kind: McpRequestKind,
+        session_id: i64,
+        payload: &str,
+    ) -> Result<i64, sqlite::Error> {
+        let conn = self.conn()?
+        let result = conn.execute(
+            "INSERT INTO mcp_requests (kind, session_id, payload) VALUES (?1, ?2, ?3)",
+            &[
+                sqlite::Value::Text(kind.as_str().to_string()),
+                sqlite::Value::Integer(session_id),
+                sqlite::Value::Text(payload.to_string()),
+            ],
+        )
+        let id = conn.last_insert_rowid()
+        self.pool.put(conn)
+        result?
+        Ok(id)
+    }
+    /// Take up to [`DRAIN_BATCH`] intents, removing them as they are read.
+    ///
+    /// Read and delete share one transaction, so an intent is handed to
+    /// exactly one drain pass. It is deleted *before* it is applied: a
+    /// request that panics the applier would otherwise be retried on every
+    /// pass forever, which for a queued prompt means typing it into the
+    /// session again on each one.
+    ///
+    /// A row whose `kind` this build does not know is dropped here — taken
+    /// out of the table and not returned — since leaving it would make the
+    /// mailbox grow without bound against a client that keeps writing them.
+    pub fn take_mcp_requests(&self) -> Result<Vec<McpRequest>, sqlite::Error> {
+        self.with_tx(
+            fn(conn) -> Result<Vec<McpRequest>, sqlite::Error> {
+                let rows = query_all(
+                    conn,
+                    "SELECT id, kind, session_id, payload, created_at
+                       FROM mcp_requests
+                      ORDER BY id ASC
+                      LIMIT ?1",
+                    &[sqlite::Value::Integer(DRAIN_BATCH as i64)],
+                    fn(r) -> Result<(i64, String, i64, String, String), sqlite::Error> {
+                        Ok((r.i64(0), r.text(1)?, r.i64(2), r.text(3)?, r.text(4)?))
+                    },
+                )?
+                for row in rows.iter() {
+                    conn.execute(
+                        "DELETE FROM mcp_requests WHERE id = ?1",
+                        &[sqlite::Value::Integer(row.0)],
+                    )?
+                }
+                let mut out: Vec<McpRequest> = Vec::new()
+                for (id, kind, session_id, payload, created_at) in rows.into_iter() {
+                    if let Some(parsed) = McpRequestKind::parse(&kind) {
+                        out.push(
+                            McpRequest {
+                                id,
+                                kind: parsed,
+                                session_id,
+                                payload,
+                                created_at,
+                            },
+                        )
+                    }
+                }
+                Ok(out)
+            },
+        )
+    }
+}

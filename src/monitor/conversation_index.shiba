@@ -1,0 +1,662 @@
+//! Full-text index over the *structured* conversation, beside the
+//! transcript index's index over terminal output.
+//!
+//! It stores the body text itself (`MAX_BODY_CHARS`-capped), because the tool's
+//! JSONL can be rotated or deleted out from under us and is the only copy; the
+//! grain is a turn, not a session, so a hit names the turn and the caller
+//! groups by session; `role`, `tool_name`, `file_path` are structured filter
+//! columns, not text.
+//!
+//! The cursor `(byte_offset, next_seq)` is persisted per session because
+//! `JsonlTailFollower` seeks to EOF on first poll — persisting makes the pass
+//! resumable across restarts. A file that *shrank* is a rotation: it resets
+//! the cursor and drops that session's rows rather than interleaving two
+//! conversations under one id.
+use std::collections::Set
+use std::path::PathBuf
+use std::sync::Mutex
+
+use pkg::base::limits::{MAX_BODY_CHARS, MIN_INDEXED_CHARS}
+use pkg::base::lock_ext::MutexExt
+use pkg::base::paths::harden_database_files
+use pkg::db::schema::query_all
+use pkg::monitor::conversation_turns::{Turn, TurnRole}
+use pkg::redact::redact::redact_secrets
+
+type SqlResult<T> = Result<T, sqlite::Error>
+
+/// Filename of this index, inside the transcripts directory.
+pub const FILE_NAME: &str = "conversation-index.db"
+
+/// Ceiling on hits returned for one query, before the caller's own limit.
+///
+/// A bound on the SQL rather than on the loop that reads it: `LIMIT` lets
+/// SQLite stop, while a bound applied afterwards makes it materialise every
+/// match in a corpus that grows without end.
+const HIT_LIMIT: usize = 500
+
+/// `conversation_turns` holds the rows and searchable columns;
+/// `conversation_fts` is the trigram index over their bodies, keyed by the same
+/// rowid; `conversation_cursor` is where the incremental reader left off.
+///
+/// `content = ''` even though the body is stored: external-content form needs
+/// a content table with a matching rowid and buys nothing since the body is
+/// one column away. `contentless_delete = 1` lets a rotation delete rows.
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS conversation_turns (
+    id         INTEGER PRIMARY KEY,
+    session_id INTEGER NOT NULL,
+    seq        INTEGER NOT NULL,
+    role       TEXT    NOT NULL,
+    tool_name  TEXT,
+    file_path  TEXT,
+    body       TEXT    NOT NULL,
+    UNIQUE(session_id, seq)
+);
+CREATE INDEX IF NOT EXISTS idx_conversation_turns_session
+    ON conversation_turns(session_id);
+CREATE INDEX IF NOT EXISTS idx_conversation_turns_file
+    ON conversation_turns(file_path) WHERE file_path IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_conversation_turns_tool
+    ON conversation_turns(tool_name) WHERE tool_name IS NOT NULL;
+CREATE VIRTUAL TABLE IF NOT EXISTS conversation_fts USING fts5(
+    body,
+    tokenize = 'trigram case_sensitive 0',
+    content = '',
+    contentless_delete = 1
+);
+CREATE TABLE IF NOT EXISTS conversation_cursor (
+    session_id  INTEGER PRIMARY KEY,
+    byte_offset INTEGER NOT NULL,
+    next_seq    INTEGER NOT NULL,
+    source_path TEXT
+);
+"
+
+/// Added after `conversation_cursor` first shipped, so `CREATE TABLE IF NOT
+/// EXISTS` alone would leave an existing index without it.
+const ADD_SOURCE_PATH: &str = "ALTER TABLE conversation_cursor ADD COLUMN source_path TEXT"
+
+/// Where the incremental reader stopped for one session.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Cursor {
+    pub byte_offset: u64
+    pub next_seq: i64
+    /// The file `byte_offset` counts into. `None` for a cursor written
+    /// before the column existed, which is indistinguishable from a cursor
+    /// for the wrong file and is treated as one.
+    pub source_path: Option<String>
+}
+
+/// One indexed turn, with the session it belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnHit {
+    pub session_id: i64
+    pub seq: i64
+    pub role: TurnRole
+    pub tool_name: Option<String>
+    pub file_path: Option<String>
+    pub body: String
+}
+
+/// What a caller is asking for.
+///
+/// A struct rather than a parameter list: the filters are independent and
+/// optional, so four positional `None`s would invite an argument-order bug.
+#[derive(Debug, Clone, Default)]
+pub struct TurnQuery {
+    /// Free text. Empty means no text filter — useful only alongside another
+    /// filter, since a query with none returns nothing rather than everything.
+    pub needle: String
+    /// Restrict to turns of this role.
+    pub role: Option<TurnRole>
+    /// Substring (not equality) match on `file_path`.
+    pub file: Option<String>
+    /// Restrict to turns invoking this tool, matched exactly.
+    pub tool: Option<String>
+    /// Restrict to these sessions. Empty means every session.
+    pub sessions: Option<Set<i64>>
+}
+
+fn iv(v: i64) -> sqlite::Value {
+    sqlite::Value::Integer(v)
+}
+
+fn tv(v: &str) -> sqlite::Value {
+    sqlite::Value::Text(v.to_string())
+}
+
+fn nv(v: &Option<String>) -> sqlite::Value {
+    match v {
+        Some(s) => sqlite::Value::Text(s.clone())
+        None => sqlite::Value::Null
+    }
+}
+
+fn ivn(v: Option<i64>) -> sqlite::Value {
+    match v {
+        Some(x) => sqlite::Value::Integer(x)
+        None => sqlite::Value::Null
+    }
+}
+
+fn col_opt_text(row: &sqlite::Row, index: i64) -> Option<String> {
+    match row.value(index) {
+        Ok(sqlite::Value::Text(s)) => Some(s)
+        _ => None
+    }
+}
+
+pub struct ConversationIndex { conn: Mutex<sqlite::Connection> }
+
+impl ConversationIndex {
+    /// Open (or create) the index at `path`.
+    ///
+    /// A file that will not open or apply its schema is deleted and recreated
+    /// once — same recovery as the transcript index, at a heavier cost since
+    /// these rows aren't rederivable. Still right: the alternative is search
+    /// staying broken until a user finds and removes a file they were never
+    /// told about, and a corrupt SQLite file yields nothing either way.
+    pub fn open(path: &PathBuf) -> SqlResult<ConversationIndex> {
+        match ConversationIndex::try_open(path) {
+            Ok(index) => Ok(index)
+            Err((_at_open, e)) => {
+                // Only a damaged file (CORRUPT, NOTADB) is worth destroying;
+                // BUSY, FULL, CANTOPEN are not damage.
+                let primary = e.extended_code & 0xff
+                if primary != 11 && primary != 26 {
+                    return Err(e)
+                }
+                // Shiba's sqlite Display prefixes the numeric codes instead.
+                // Shiba's open is lazy, so CANTOPEN can surface at the PRAGMA
+                // or schema step rather than the open call itself — any
+                // CANTOPEN (primary code 14; extended codes count via their
+                // primary code) earns the suffix, untagged.
+                let shown = if e.code == 14 || (e.extended_code & 0xff) == 14 {
+                    format("{}: {}", e.message, path.display())
+                } else {
+                    e.to_string()
+                }
+                eprintln(
+                    "[conversation] index at {} is unusable ({shown}); rebuilding — turns from log files the tools have since rotated are lost",
+                    path.display(),
+                )
+                let _ = std::fs::remove_file(path)
+                // WAL sidecars belong to the file just removed; leaving them
+                // would have the retry reopen the state that failed.
+                for suffix in ["-wal", "-shm"] {
+                    let mut sidecar = path.as_os_str().to_os_string()
+                    sidecar.push(suffix)
+                    let _ = std::fs::remove_file(std::path::PathBuf::from_os(sidecar))
+                }
+                match ConversationIndex::try_open(path) {
+                    Ok(index) => Ok(index)
+                    Err((_at_open, e)) => {
+                        if e.code == 14 || (e.extended_code & 0xff) == 14 {
+                            Err(
+                                sqlite::Error {
+                                    code: e.code,
+                                    extended_code: e.extended_code,
+                                    message: format("{}: {}", e.message, path.display()),
+                                },
+                            )
+                        } else {
+                            Err(e)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    fn try_open(path: &PathBuf) -> Result<ConversationIndex, (bool, sqlite::Error)> {
+        let conn = sqlite::Connection::open(
+            &path.to_string_lossy(),
+            sqlite::Flags::create(),
+        ).map_err(fn(e) { (true, e) })?
+        conn.busy_timeout(std::time::Duration::from_secs(5)).map_err(fn(e) { (true, e) })?
+        // NORMAL, not the transcript index's OFF: that one can afford a torn
+        // write since a rebuild is free; this can't, since the source line
+        // may be gone.
+        //
+        // `journal_size_limit` and `auto_vacuum` are what keep the file from
+        // settling at its high-water mark: this index holds whole transcripts
+        // and a rotation or a re-index frees most of it at once.
+        if let Err(e) = conn.exec(
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA journal_size_limit=33554432; PRAGMA auto_vacuum=INCREMENTAL;",
+        ) {
+            return Err((false, e))
+        }
+        // This file holds the text of every conversation, so it gets the
+        // same mode as `sessions.db` rather than the process umask.
+        let _ = harden_database_files(path)
+        ConversationIndex::from_conn(conn).map_err(fn(e) { (false, e) })
+    }
+    /// Open an in-memory index (tests).
+    pub fn open_in_memory() -> SqlResult<ConversationIndex> {
+        ConversationIndex::from_conn(sqlite::Connection::open_in_memory()?)
+    }
+    /// Reclaim what deletions freed and truncate the write-ahead log.
+    ///
+    /// Run on a slow timer, never inline: both wait for readers.
+    pub fn reclaim(&self) -> SqlResult<()> {
+        let conn = self.conn.lock_ignore_poison()
+        conn.exec("PRAGMA incremental_vacuum; PRAGMA wal_checkpoint(TRUNCATE);")
+    }
+    fn from_conn(conn: sqlite::Connection) -> SqlResult<ConversationIndex> {
+        conn.exec(SCHEMA)?
+        // Idempotent by outcome, not by syntax: SQLite has no `ADD COLUMN IF
+        // NOT EXISTS`, and the only error a second run can raise is "duplicate
+        // column name" — tolerated.
+        let _ = conn.execute(ADD_SOURCE_PATH, &[])
+        let this = ConversationIndex { conn: Mutex::new(conn) }
+        this.redact_stored_bodies()?
+        Ok(this)
+    }
+    /// Redact bodies written before redaction happened at index time.
+    ///
+    /// Rewritten in place rather than rebuilt: a rebuild would lose turns whose
+    /// source log has since rotated. Guarded by `PRAGMA user_version`, which is
+    /// this file's own SQLite file, so it cannot collide with the schema's
+    /// migration list.
+    fn redact_stored_bodies(&self) -> SqlResult<()> {
+        let v: i64 = self.conn.lock_ignore_poison().user_version()?
+        if v >= 1 {
+            return Ok(())
+        }
+        self.with_tx(
+            fn(tx) -> SqlResult<()> {
+                let rows: Vec<(i64, String)> = query_all(
+                    tx,
+                    "SELECT id, body FROM conversation_turns",
+                    &[],
+                    fn(r) -> SqlResult<(i64, String)> { Ok((r.i64(0), r.text(1)?)) },
+                )?
+                for (id, body) in rows.iter() {
+                    let red = redact_secrets(body)
+                    if red != *body {
+                        tx.execute(
+                            "UPDATE conversation_turns SET body = ?1 WHERE id = ?2",
+                            &[tv(&red), iv(*id)],
+                        )?
+                        tx.execute("DELETE FROM conversation_fts WHERE rowid = ?1", &[iv(*id)])?
+                        tx.execute(
+                            "INSERT INTO conversation_fts(rowid, body) VALUES (?1, ?2)",
+                            &[iv(*id), tv(&red.to_lowercase())],
+                        )?
+                    }
+                }
+                tx.execute("PRAGMA user_version = 1", &[])?
+                Ok(())
+            },
+        )
+    }
+    /// Run `f` inside one transaction.
+    ///
+    /// One opener so "no path nests a transaction" is checkable by reading a
+    /// single body. Atomicity matters: turn rows, FTS rows and cursor are one
+    /// fact, and a crash between them would advance the cursor past lines
+    /// whose rows were never written, losing them for good.
+    fn with_tx<T, F>(
+        &self,
+        f: F,
+    ) -> SqlResult<T> where F: FnOnce(&sqlite::Connection) -> SqlResult<T> {
+        let conn = self.conn.lock_ignore_poison()
+        if let Err(e) = conn.exec("BEGIN IMMEDIATE") {
+            return Err(e)
+        }
+        let out = f(&conn)
+        match out {
+            Ok(value) => match conn.exec("COMMIT;") {
+                Ok(()) => Ok(value)
+                Err(e) => {
+                    let _ = conn.exec("ROLLBACK;")
+                    Err(e)
+                }
+            }
+            Err(e) => {
+                let _ = conn.exec("ROLLBACK;")
+                Err(e)
+            }
+        }
+    }
+    /// Sessions with a turn on a path containing `file`, newest first, each
+    /// with its number of such turns. Grouped in SQL so one long session
+    /// cannot fill the answer.
+    pub fn sessions_touching(&self, file: &str, limit: usize) -> SqlResult<Vec<(i64, i64)>> {
+        let conn = self.conn.lock_ignore_poison()
+        query_all(
+            &conn,
+            "SELECT session_id, COUNT(*) FROM conversation_turns WHERE file_path IS NOT NULL AND instr(lower(file_path), ?1) > 0 GROUP BY session_id ORDER BY session_id DESC LIMIT ?2",
+            &[tv(&file.to_lowercase()), iv(i64::saturating_from(limit))],
+            fn(r) { Ok((r.i64(0), r.i64(1))) },
+        )
+    }
+    /// Where the reader stopped for `session_id`.
+    pub fn cursor(&self, session_id: i64) -> SqlResult<Cursor> {
+        let conn = self.conn.lock_ignore_poison()
+        // Only "no such row" (sqlite `SQLITE_DONE`, code 101 — the shape
+        // shiba's `query_row` returns) maps to the default cursor. Any real DB
+        // error propagates: swallowing it as `(0, 0, None)` would rewind the
+        // reader and silently drop later turns on seq reuse.
+        let queried = conn.query_row(
+            "SELECT byte_offset, next_seq, source_path FROM conversation_cursor WHERE session_id = ?1",
+            &[iv(session_id)],
+            fn(r) -> SqlResult<Option<(i64, i64, Option<String>)>> {
+                if r.column_type(0) == sqlite::ColumnType::Null ||
+                    r.column_type(1) == sqlite::ColumnType::Null {
+                    return Err(
+                        sqlite::Error {
+                            code: 21,
+                            extended_code: 21,
+                            message: "conversation_cursor has a NULL offset/seq column".to_string(),
+                        },
+                    )
+                }
+                Ok(Some((r.i64(0), r.i64(1), col_opt_text(r, 2))))
+            },
+        )
+        let row: Option<(i64, i64, Option<String>)> = match queried {
+            Ok(r) => r
+            Err(e) => {
+                if e.code == 101 {
+                    None
+                } else {
+                    return Err(e)
+                }
+            }
+        }
+        match row {
+            Some((byte_offset, next_seq, source_path)) => Ok(
+                Cursor {
+                    byte_offset: if byte_offset < 0 {
+                        0u64
+                    } else {
+                        byte_offset as u64
+                    },
+                    next_seq,
+                    source_path,
+                },
+            )
+            None => Ok(Cursor::default())
+        }
+    }
+    /// Append `turns` for `session_id` and advance its cursor to `byte_offset`.
+    ///
+    /// Both in one transaction. `INSERT OR IGNORE` on `(session_id, seq)` makes
+    /// a replayed batch a no-op, letting a caller retry a pass it is unsure
+    /// completed.
+    pub fn append(
+        &self,
+        session_id: i64,
+        first_seq: i64,
+        turns: &[Turn],
+        byte_offset: u64,
+        source_path: &str,
+    ) -> SqlResult<()> {
+        self.with_tx(
+            fn(tx) -> SqlResult<()> {
+                for (n, turn) in turns.iter().enumerate() {
+                    let seq = first_seq + i64::saturating_from(n)
+                    // Redacted before it is stored or indexed.
+                    let body = redact_secrets(&turn.body)
+                    // FTS rowid is conversation_turns.id, so this row must exist first.
+                    let changed = tx.execute(
+                        "INSERT OR IGNORE INTO conversation_turns (session_id, seq, role, tool_name, file_path, body) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        &[
+                            iv(session_id),
+                            iv(seq),
+                            tv(turn.role.as_str()),
+                            nv(&turn.tool_name),
+                            nv(&turn.file_path),
+                            tv(&body),
+                        ],
+                    )?
+                    if changed == 0 {
+                        // Already indexed — its FTS row exists too, same transaction.
+                        continue
+                    }
+                    let id = tx.last_insert_rowid()
+                    // Lowercased on the way in: the tokenizer's folding is
+                    // ASCII-only, so this is what makes non-ASCII case-insensitive
+                    // too. Same rule as the transcript index.
+                    tx.execute(
+                        "INSERT INTO conversation_fts(rowid, body) VALUES (?1, ?2)",
+                        &[iv(id), tv(&body.to_lowercase())],
+                    )?
+                }
+                tx.execute(
+                    "INSERT INTO conversation_cursor(session_id, byte_offset, next_seq, source_path) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(session_id) DO UPDATE SET byte_offset = excluded.byte_offset, next_seq = excluded.next_seq, source_path = excluded.source_path",
+                    &[
+                        iv(session_id),
+                        iv(i64::saturating_from(byte_offset)),
+                        iv(first_seq + turns.len() as i64),
+                        tv(source_path),
+                    ],
+                )?
+                Ok(())
+            },
+        )
+    }
+    /// Drop one session's turns and its cursor.
+    ///
+    /// Called on a rotation (file shrank, offsets meaningless) and on session
+    /// deletion. FTS rows are deleted explicitly since FTS5 has no foreign
+    /// keys — nothing else would remove them.
+    pub fn forget(&self, session_id: i64) -> SqlResult<()> {
+        self.with_tx(
+            fn(tx) -> SqlResult<()> {
+                tx.execute(
+                    "DELETE FROM conversation_fts WHERE rowid IN (SELECT id FROM conversation_turns WHERE session_id = ?1)",
+                    &[iv(session_id)],
+                )?
+                tx.execute(
+                    "DELETE FROM conversation_turns WHERE session_id = ?1",
+                    &[iv(session_id)],
+                )?
+                tx.execute(
+                    "DELETE FROM conversation_cursor WHERE session_id = ?1",
+                    &[iv(session_id)],
+                )?
+                Ok(())
+            },
+        )
+    }
+    /// Newest sessions with a turn on a path containing `file`.
+    pub fn session_ids_touching(&self, file: &str, limit: usize) -> SqlResult<Vec<i64>> {
+        let conn = self.conn.lock_ignore_poison()
+        query_all(
+            &conn,
+            "SELECT DISTINCT session_id FROM conversation_turns WHERE file_path IS NOT NULL AND instr(lower(file_path), ?1) > 0 ORDER BY session_id DESC LIMIT ?2",
+            &[tv(&file.to_lowercase()), iv(i64::saturating_from(limit))],
+            fn(r) { Ok(r.i64(0)) },
+        )
+    }
+    /// Drop every session not in `keep`.
+    ///
+    /// One transaction for the whole sweep, not one per orphan: this runs at
+    /// startup and a commit apiece would be thousands of fsyncs on one
+    /// connection.
+    pub fn retain(&self, keep: &Set<i64>) -> SqlResult<()> {
+        let stale: Vec<i64> = {
+            let conn = self.conn.lock_ignore_poison()
+            let rows: Vec<i64> = query_all(
+                &conn,
+                "SELECT DISTINCT session_id FROM conversation_cursor",
+                &[],
+                fn(r) -> SqlResult<i64> { Ok(r.i64(0)) },
+            )?
+            let mut out: Vec<i64> = Vec::new()
+            for id in rows.iter() {
+                if !keep.contains(id) {
+                    out.push(*id)
+                }
+            }
+            out
+        }
+        if stale.is_empty() {
+            return Ok(())
+        }
+        self.with_tx(
+            fn(tx) -> SqlResult<()> {
+                for id in stale.iter() {
+                    tx.execute(
+                        "DELETE FROM conversation_fts WHERE rowid IN (SELECT id FROM conversation_turns WHERE session_id = ?1)",
+                        &[iv(*id)],
+                    )?
+                    tx.execute("DELETE FROM conversation_turns WHERE session_id = ?1", &[iv(*id)])?
+                    tx.execute("DELETE FROM conversation_cursor WHERE session_id = ?1", &[iv(*id)])?
+                }
+                Ok(())
+            },
+        )
+    }
+    /// Turns matching `query`, newest session first and in turn order within a
+    /// session.
+    ///
+    /// Returns nothing for a query with no filter at all: an unfiltered read
+    /// of an unbounded index isn't a search, and returning everything would
+    /// look like one.
+    pub fn search(&self, query: &TurnQuery, limit: usize) -> SqlResult<Vec<TurnHit>> {
+        let needle = query.needle.trim().to_string()
+        let has_text = is_indexable(&needle)
+        if !has_text && query.file.is_none() && query.tool.is_none() {
+            return Ok(Vec::new())
+        }
+        let mut sql = String::from(
+            "SELECT t.session_id, t.seq, t.role, t.tool_name, t.file_path, t.body FROM conversation_turns t",
+        )
+        let mut binds: Vec<sqlite::Value> = Vec::new()
+        let mut wheres: Vec<String> = Vec::new()
+        if has_text {
+            // JOIN, not `id IN (SELECT …)`: drives the planner from the
+            // (small) match set instead of scanning turns and probing.
+            sql.push_str(" JOIN conversation_fts f ON f.rowid = t.id")
+            wheres.push("conversation_fts MATCH ?")
+            // Quoted phrase so every char is literal — unquoted, FTS5 MATCH
+            // reads `-`, `*`, `:`, `"` as operators.
+            binds.push(tv(&fts_phrase(&needle.to_lowercase())))
+        }
+        if let Some(role) = &query.role {
+            wheres.push("t.role = ?")
+            binds.push(tv(role.as_str()))
+        }
+        if let Some(file) = &query.file {
+            // instr, not LIKE: no wildcards to escape.
+            wheres.push("t.file_path IS NOT NULL AND instr(lower(t.file_path), ?) > 0")
+            binds.push(tv(&file.to_lowercase()))
+        }
+        if let Some(tool) = &query.tool {
+            wheres.push("t.tool_name = ?")
+            binds.push(tv(tool))
+        }
+        if let Some(sessions) = &query.sessions {
+            if sessions.is_empty() {
+                return Ok(Vec::new())
+            }
+            let mut parts: Vec<String> = Vec::new()
+            for id in sessions.iter() {
+                parts.push(id.to_string())
+            }
+            let list = parts.join(",")
+            wheres.push(format("t.session_id IN ({list})"))
+        }
+        if !wheres.is_empty() {
+            sql.push_str(" WHERE ")
+            sql.push_str(&wheres.join(" AND "))
+        }
+        sql.push_str(" ORDER BY t.session_id DESC, t.seq ASC LIMIT ?")
+        let capped = if limit < HIT_LIMIT {
+            limit
+        } else {
+            HIT_LIMIT
+        }
+        binds.push(iv(i64::saturating_from(capped)))
+        let conn = self.conn.lock_ignore_poison()
+        query_all(
+            &conn,
+            &sql,
+            &binds,
+            fn(row) {
+                let role_text = row.text(2)?
+                Ok(
+                    TurnHit {
+                        session_id: row.i64(0),
+                        seq: row.i64(1),
+                        // Unknown role reads as Assistant rather than failing the
+                        // whole query — it's a display label, and one row newer than
+                        // this binary shouldn't lose every hit.
+                        role: TurnRole::parse(&role_text).unwrap_or(TurnRole::Assistant),
+                        tool_name: col_opt_text(row, 3),
+                        file_path: col_opt_text(row, 4),
+                        body: row.text(5)?,
+                    },
+                )
+            },
+        )
+    }
+    /// Distinct tool names, most-used first — for one session, or across every
+    /// session when `session_id` is `None`.
+    pub fn tool_names(&self, session_id: Option<i64>, limit: usize) -> SqlResult<Vec<(
+        String,
+        i64,
+    )>> {
+        let conn = self.conn.lock_ignore_poison()
+        // `?1 IS NULL OR session_id = ?1`: one query, one mapper, no chance
+        // of the two forms drifting in ordering or cap.
+        query_all(
+            &conn,
+            "SELECT tool_name, COUNT(*) FROM conversation_turns WHERE tool_name IS NOT NULL AND (?1 IS NULL OR session_id = ?1) GROUP BY tool_name ORDER BY COUNT(*) DESC, tool_name ASC LIMIT ?2",
+            &[ivn(session_id), iv(i64::saturating_from(limit))],
+            fn(r) { Ok((r.text(0)?, r.i64(1))) },
+        )
+    }
+    /// Tool-call counts across a *given set* of sessions, most-called first.
+    ///
+    /// The window-scoped sibling of `tool_names`. The index is a separate
+    /// database from `sessions`, so a "last 30 days" query can't be one
+    /// statement — the caller resolves the window and hands the ids here.
+    ///
+    /// Empty `session_ids` returns an empty list, not everything: unlike
+    /// `tool_names`, unscoped here would silently answer a different question.
+    pub fn tool_names_for_sessions(&self, session_ids: &[i64], limit: usize) -> SqlResult<Vec<(
+        String,
+        i64,
+    )>> {
+        if session_ids.is_empty() {
+            return Ok(Vec::new())
+        }
+        // Built, not bound — SQLite has no array parameter.
+        let mut parts: Vec<String> = Vec::new()
+        for id in session_ids.iter() {
+            parts.push(id.to_string())
+        }
+        let placeholders = parts.join(",")
+        let sql = format(
+            "SELECT tool_name, COUNT(*) FROM conversation_turns WHERE tool_name IS NOT NULL AND session_id IN ({placeholders}) GROUP BY tool_name ORDER BY COUNT(*) DESC, tool_name ASC LIMIT ?1",
+        )
+        let conn = self.conn.lock_ignore_poison()
+        query_all(
+            &conn,
+            &sql,
+            &[iv(i64::saturating_from(limit))],
+            fn(r) { Ok((r.text(0)?, r.i64(1))) },
+        )
+    }
+}
+
+/// Wrap a needle as an FTS5 phrase so every character in it is literal.
+///
+/// FTS5 reads `-`, `*`, `:`, `(`, `)`, `"` as operators, so an unquoted needle
+/// is not a substring search. A double quote is escaped by doubling it, the
+/// syntax's only escape.
+fn fts_phrase(needle: &str) -> String {
+    format("\"{}\"", needle.replace('"', "\"\""))
+}
+
+/// Whether the index can answer for `needle` at all.
+///
+/// Below the trigram size the index matches nothing rather than everything
+/// containing it, so a caller must not treat an empty result as authoritative.
+pub fn is_indexable(needle: &str) -> bool {
+    needle.chars().count() >= MIN_INDEXED_CHARS && needle.chars().count() <= MAX_BODY_CHARS
+}

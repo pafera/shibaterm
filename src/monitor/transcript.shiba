@@ -1,0 +1,1885 @@
+//! Durable per-session transcripts: the record of what a session did, surviving
+//! tab close (until this module, output lived only in xterm's buffer and the
+//! capture ring, both discarded on close/eviction).
+//!
+//! Keeps its own 1 MiB ring per session, fed from the same output capture,
+//! written gzipped under the app data dir — a *second* ring rather than a
+//! bigger shared one, since the capture ring is sized for the screen-stability
+//! heuristic and replayed into a terminal emulator on demand; growing it
+//! would cost every lazy emulator build more for a reader that only wants the
+//! bottom few rows.
+//!
+//! Notes:
+//!
+//! - Search is sequential.
+//! - `Matcher::compile` makes a regex case-insensitive with a `(?i)` prefix.
+//! - Gzip members are written whole-file with `flate::gzip::compress` (level 6)
+//!   after copying the earlier members' bytes verbatim.
+//! - `decode_members` caps decompression at `DECODE_LIMIT`: a transcript whose
+//!   decompressed size exceeds 64 MiB fails to decode. The tolerant paths stay
+//!   tolerant: `read_prefix_text` swallows a decode failure to empty (live
+//!   `read` joins priors through it) and search's `scan_one` logs and misses.
+//!   64 MiB is 64x the 1 MiB ring cap (`base::limits::TRANSCRIPT_MAX_BYTES`);
+//!   the cap is a zip-bomb guard, not a size policy.
+use std::collections::{Map, Set, VecDeque}
+use std::fs
+use std::io
+use std::io::{Read, Write}
+use std::path::{Path, PathBuf}
+use std::sync::atomic::{AtomicBool, AtomicUsize}
+use std::sync::{Arc, Mutex, OnceLock, RwLock}
+use std::time::{DateTime, Duration, Instant, SystemTime}
+
+use flate::gzip
+use regex::{Regex, RegexBuilder}
+
+use pkg::base::fmt::human_bytes
+use pkg::base::limits::{MAX_SEARCH_REGEX_BYTES, TRANSCRIPT_MAX_BYTES}
+use pkg::base::lock_ext::{MutexExt, RwLockExt}
+use pkg::base::notifications::StuckKind
+use pkg::base::paths::{create_private_file, ensure_private_dir, transcripts_dir}
+use pkg::config::loader::TranscriptsConfig
+use pkg::monitor::ansi::strip_ansi
+use pkg::monitor::transcript_index::{TranscriptIndex, is_indexable}
+use pkg::redact::redact::redact_secrets
+
+/// Name of the search index inside the transcripts directory. Not a
+/// `<id>.txt.gz`, so every sweep in this module already ignores it.
+const INDEX_FILE: &str = "index.db"
+
+/// Floor on a configured cap: a ring smaller than one chunk can't enforce its
+/// own bound (the newest chunk is always kept), so a smaller value wouldn't
+/// mean what it says.
+pub const TRANSCRIPT_MIN_LIMIT: usize = RECORD_CHUNK_LIMIT
+
+/// How often dirty buffers are spilled to disk. Persist-on-end is the primary
+/// write; this is the crash/kill backstop, deliberately far slower than the 2 s
+/// monitor tick since each flush gzips up to 1 MiB per dirty session.
+pub const FLUSH_INTERVAL: Duration = Duration::from_secs(60)
+
+/// A backstop flush is skipped when fewer than this many bytes have arrived
+/// since the last write *and* the ring is larger than this — see
+/// [`should_flush`]. The `*_BYTES` spelling is banned outside `limits.shiba`).
+pub const MIN_FLUSH_LIMIT: usize = 16 * 1024
+
+/// Longest a session may hold unwritten output before the size thresholds are
+/// overridden and it is flushed anyway — the bound on "how much of the last
+/// hour would a crash cost me?", vs. [`MIN_FLUSH_LIMIT`] which bounds wasted
+/// work. Far longer than [`FLUSH_INTERVAL`], so a chatty session never reaches
+/// it and a quiet one pays one gzip per ten minutes.
+pub const FLUSH_DELAY_LIMIT: Duration = Duration::from_secs(10 * 60)
+
+/// Maximum snippets returned per session by `TranscriptStore::search`. A
+/// palette row shows a couple of lines; the total match count carries the rest.
+pub const SNIPPETS_PER_SESSION_LIMIT: usize = 3
+
+/// Largest chunk the ring stores as one unit. The ring evicts whole chunks, so
+/// this is the cap's granularity: it holds between `TRANSCRIPT_MAX_BYTES -
+/// RECORD_CHUNK_LIMIT` and `+ RECORD_CHUNK_LIMIT`. Splitting here rather than
+/// trusting the caller makes that bound independent of the PTY's write size.
+pub const RECORD_CHUNK_LIMIT: usize = 64 * 1024
+
+/// Candidates examined per sequential round by `TranscriptStore::search`: small
+/// enough that an early match limit doesn't decompress hundreds to discover it.
+pub const SEARCH_BATCH: usize = 32
+
+/// How long a completed scan stays reusable by an extending query.
+///
+/// Sound only while the corpus hasn't moved, and a live session's transcript
+/// grows continuously — so a cached "did not match" has a shelf life. Ten
+/// seconds spans a burst of typing (the case worth optimising) and expires
+/// long before a user who wandered off could be shown a stale miss.
+const SEARCH_CACHE_TTL: Duration = Duration::from_secs(10)
+
+/// Ceiling on decompressed bytes `decode_members` accepts. Pinned by
+/// `transcript_tests::decode_limit_boundary_is_pinned`.
+pub const DECODE_LIMIT: usize = 64 * 1024 * 1024
+
+/// One matching line inside a session transcript.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TranscriptSnippet {
+    /// 1-based line number within the rendered transcript.
+    pub line: usize
+    /// The matching line, trimmed to a readable width around the match.
+    pub text: String
+}
+
+/// Every match found in one session's transcript.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TranscriptMatch {
+    pub session_id: i64
+    /// Total matching lines, which can exceed `snippets.len()`.
+    pub match_count: usize
+    pub snippets: Vec<TranscriptSnippet>
+}
+
+/// A session's in-memory transcript ring plus how many bytes have arrived since
+/// it was last written out. Zero unflushed means clean.
+///
+/// Chunks rather than one flat buffer: `record` runs on the PTY reader thread
+/// for every chunk of every session, and a byte-at-a-time extend is the one
+/// part of that path that scales with the payload — one `to_vec` is a single
+/// memcpy, and trimming becomes `pop_front`. Cost: the cap is enforced in
+/// whole chunks, so the ring can sit up to one [`RECORD_CHUNK_LIMIT`] either
+/// side of the cap.
+pub struct Live {
+    pub chunks: VecDeque<Vec<u8>>
+    /// Sum of `chunks`' lengths, maintained on every push and pop so the cap
+    /// check stays O(1).
+    pub bytes: usize
+    pub unflushed: usize
+    /// Raw bytes evicted off the front of the ring over this session's life.
+    ///
+    /// The loss is exactly the *start* of the session — for an AI tool, the
+    /// task statement: the prompt, the plan, the file list. So a truncated
+    /// transcript must say so rather than present as a whole record. See
+    /// [`truncation_notice`].
+    pub dropped: u64
+    /// When the oldest currently-unflushed byte arrived; `None` means clean.
+    /// Read by [`should_flush`] so a quiet session still reaches disk — see
+    /// [`FLUSH_DELAY_LIMIT`].
+    pub dirty_since: Option<Instant>
+    /// On-disk length of the completed earlier runs when this run began, and
+    /// the divider line this run's stored member opens with (empty for a
+    /// session's first run).
+    ///
+    /// Each run is one gzip member appended after the ones before it, so a
+    /// flush rewrites only this run's member: it copies `base_len` bytes of
+    /// already-compressed earlier members verbatim and appends a fresh member
+    /// for the ring. The earlier runs are therefore never re-read into memory
+    /// and never re-rendered — a rewrite cannot un-redact one.
+    pub base_len: u64
+    pub run_header: String
+    /// Serializes this session's snapshot-and-write against every other
+    /// writer of the same file. Held across the gzip and rename, which the
+    /// ring lock deliberately is not.
+    ///
+    /// Its own mutex, taken *before* the ring lock and never the other way
+    /// round: a flush's snapshot is a strict prefix of a concurrent finish's,
+    /// and the file is published by rename, so a flush landing after a finish
+    /// used to truncate the transcript by whatever arrived in between — a
+    /// milliseconds-wide window on every session close that coincided with
+    /// the flush timer.
+    pub writer: Arc<Mutex<()>>
+}
+
+impl Live {
+    /// A clean ring for a first run. `pub` here for the sibling tests (see
+    /// module header).
+    pub fn new() -> Self {
+        Self::for_run(0, String::new())
+    }
+    /// A ring for a run whose earlier runs already occupy `base_len` bytes of
+    /// the file, opening its stored member with `run_header`.
+    pub fn for_run(base_len: u64, run_header: String) -> Self {
+        Live {
+            chunks: VecDeque::new(),
+            bytes: 0,
+            unflushed: 0,
+            dropped: 0,
+            dirty_since: None,
+            base_len,
+            run_header,
+            writer: Arc::new(Mutex::new(())),
+        }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.bytes == 0
+    }
+    /// How long this ring has held unwritten bytes. Zero when clean.
+    pub fn dirty_for(&self) -> Duration {
+        match self.dirty_since {
+            Some(t) => t.elapsed()
+            None => Duration::zero()
+        }
+    }
+    /// Mark everything currently buffered as written out.
+    pub fn mark_flushed(&mut self) -> usize {
+        self.dirty_since = None
+        std::mem::take(&mut self.unflushed)
+    }
+    /// Hand back bytes a failed write did not persist, so the next flush
+    /// retries them. The dirty clock restarts rather than resuming:
+    /// [`FLUSH_DELAY_LIMIT`] bounds time since the last *successful* write, and
+    /// an immediate retry would just re-fail.
+    pub fn restore_unflushed(&mut self, taken: usize) {
+        self.unflushed = self.unflushed.saturating_add(taken)
+        if self.unflushed > 0 && self.dirty_since.is_none() {
+            self.dirty_since = Some(Instant::now())
+        }
+    }
+    /// Append an already-copied chunk and drop whole chunks off the front until
+    /// the ring is back under `max_bytes`. The newest chunk is always kept
+    /// (`> 1` guard) — dropping the only chunk would lose the bytes just
+    /// handed to us; only matters for a cap smaller than one chunk.
+    pub fn push(&mut self, chunk: Vec<u8>, max_bytes: usize) {
+        if self.unflushed == 0 {
+            self.dirty_since = Some(Instant::now())
+        }
+        self.unflushed = self.unflushed.saturating_add(chunk.len())
+        self.bytes += chunk.len()
+        self.chunks.push_back(chunk)
+        while self.bytes > max_bytes && self.chunks.len() > 1 {
+            let evicted = match self.chunks.pop_front() {
+                Some(c) => c.len()
+                None => 0
+            }
+            self.bytes -= evicted
+            self.dropped = self.dropped.saturating_add(evicted as u64)
+        }
+    }
+    /// Copy the ring out as one flat buffer. Runs on read, on flush, and on
+    /// finish — one of which holds the lock the PTY reader threads contend on,
+    /// so it is a concat of whole chunks and nothing more.
+    pub fn snapshot(&self) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::with_capacity(self.bytes)
+        for chunk in self.chunks.iter() {
+            out.extend_from_slice(chunk)
+        }
+        out
+    }
+}
+
+/// Is a backstop flush of this session worth its cost?
+///
+/// A flush re-renders and re-gzips the *whole* ring, so cost tracks `buf_len`
+/// while value tracks `unflushed`. Flush when there's anything new *and*
+/// either the new bytes justify the work or the whole ring is small enough
+/// that skipping risks losing a short session's transcript for no saving.
+///
+/// The `dirty_for` arm is what makes [`FLUSH_INTERVAL`] an actual bound: on
+/// size alone, a ring past [`MIN_FLUSH_LIMIT`] that now trickles (an idling
+/// AI tool, someone reading rather than running things) could wait hours for
+/// 16 KiB of new output — exactly the sessions left running unattended.
+pub fn should_flush(buf_len: usize, unflushed: usize, dirty_for: Duration) -> bool {
+    unflushed > 0 &&
+        (unflushed >= MIN_FLUSH_LIMIT || buf_len <= MIN_FLUSH_LIMIT ||
+            dirty_for >= FLUSH_DELAY_LIMIT)
+}
+
+/// Stored-transcript count and compressed on-disk size. See
+/// `TranscriptStore::usage`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TranscriptUsage {
+    pub count: u64
+    pub bytes: u64
+}
+
+/// Ceiling on the compiled size of a user-supplied search pattern, in bytes.
+const SEARCH_REGEX_LIMIT: usize = MAX_SEARCH_REGEX_BYTES
+
+/// What a transcript search matches with.
+///
+/// In-terminal search (`Cmd+F`) rides xterm's `SearchAddon`, which offers
+/// regex, case sensitivity, and whole-word matching; cross-session search had
+/// none of them. The case against *fuzzy* matching doesn't extend to these —
+/// exactly what corpus search wants.
+///
+/// An enum rather than a pair of flags because the variants aren't
+/// interchangeable to the machinery around them: only the case-insensitive
+/// substring can be narrowed by the full-text index and reused by the
+/// extend-a-query cache. See `index_needle` and `reuse_key`.
+pub enum Matcher {
+    /// Case-insensitive substring — the default, and the fast path.
+    Insensitive(String)
+    /// Case-sensitive substring.
+    Sensitive(String)
+    Regex(Box<Regex>)
+}
+
+impl Matcher {
+    /// Build a matcher from the palette's flags, or explain why the pattern is
+    /// not usable.
+    pub fn compile(query: &str, regex: bool, case_sensitive: bool) -> Result<Self, String> {
+        let query = query.trim()
+        if regex {
+            // Shiba's `RegexBuilder` has no `case_insensitive` setter (the
+            // landed API is `new`/`size_limit`/`nest_limit`/`build`), so the
+            // flag is spelled as a `(?i)` prefix.
+            let pattern = if case_sensitive {
+                query.to_string()
+            } else {
+                format("(?i){query}")
+            }
+            let built = RegexBuilder::new(&pattern).size_limit(SEARCH_REGEX_LIMIT).build()
+            return match built {
+                Ok(re) => Ok(Matcher::Regex(Box::new(re)))
+                Err(e) => Err(e.message().to_string())
+            }
+        }
+        if case_sensitive {
+            return Ok(Matcher::Sensitive(query.to_string()))
+        }
+        Ok(Matcher::Insensitive(query.to_lowercase()))
+    }
+    /// True when there is nothing to search for.
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Matcher::Insensitive(n) => n.is_empty()
+            Matcher::Sensitive(n) => n.is_empty()
+            // An empty pattern matches every line, which is a real (if useless)
+            // answer rather than an absent query.
+            Matcher::Regex(_) => false
+        }
+    }
+    /// The term the full-text index may be consulted with, or `None` when it
+    /// cannot answer.
+    ///
+    /// A case-*sensitive* substring still narrows correctly through the
+    /// lowercased index: every case-sensitive hit is also case-insensitive, so
+    /// the index's answer is a safe superset. A regex has no such term — the
+    /// index stores tokens, not languages.
+    pub fn index_needle(&self) -> Option<String> {
+        match self {
+            Matcher::Insensitive(n) => Some(n.clone())
+            Matcher::Sensitive(n) => Some(n.to_lowercase())
+            Matcher::Regex(_) => None
+        }
+    }
+    /// `(needle, case_sensitive)` for the extend-a-query cache, or `None` when
+    /// the query cannot participate.
+    ///
+    /// The cache's soundness rests on "a transcript without `wal p` cannot
+    /// contain `wal pr`" — substring containment. That says nothing about
+    /// regex languages (`a+` vs. `a+b`), so a regex neither reads nor writes it.
+    pub fn reuse_key(&self) -> Option<(&str, bool)> {
+        match self {
+            Matcher::Insensitive(n) => Some((n.as_str(), false))
+            Matcher::Sensitive(n) => Some((n.as_str(), true))
+            Matcher::Regex(_) => None
+        }
+    }
+    /// Byte offset and length of the first match in `line`. `lowered` is the
+    /// same line lowercased, supplied only for `Matcher::Insensitive`.
+    pub fn find(&self, line: &str, lowered: Option<&str>) -> Option<(usize, usize)> {
+        match self {
+            Matcher::Insensitive(n) => {
+                let lowered = lowered?
+                match lowered.find(n.as_str()) {
+                    Some(p) => Some((p, n.len()))
+                    None => None
+                }
+            }
+            Matcher::Sensitive(n) => {
+                match line.find(n.as_str()) {
+                    Some(p) => Some((p, n.len()))
+                    None => None
+                }
+            }
+            Matcher::Regex(re) => {
+                match re.find(line) {
+                    Some(m) => Some((m.start, m.end - m.start))
+                    None => None
+                }
+            }
+        }
+    }
+}
+
+/// The last completed `TranscriptStore::search`, kept so that the next
+/// keystroke does not re-decompress the corpus.
+///
+/// The reuse rule is a property of substring matching: a transcript without
+/// `"wal p"` cannot contain `"wal pr"`. So for any query that *extends* the
+/// cached one, the part of the candidate list the cached scan examined
+/// collapses to its hit list. Everything past `scanned` was never looked at
+/// and is still scanned from scratch.
+///
+/// `matched` carries candidate indices, not just ids, so a scan that stops
+/// early inside the reused prefix can still say exactly how far it got.
+struct SearchCache {
+    /// The trimmed needle this scan ran with, and whether it matched
+    /// case-sensitively. Both are part of the identity — `"Wal"` sensitive and
+    /// `"wal"` insensitive are different questions — reusing one for the
+    /// other would drop real hits.
+    needle: String
+    case_sensitive: bool
+    /// The candidate list it ran against. Reuse requires an exact match: a
+    /// different list means different filters, so the indices below wouldn't
+    /// line up.
+    candidates: Vec<i64>
+    /// How many of `candidates` were examined; the scan stops once `limit`
+    /// sessions match, so anything at or past this index is unknown.
+    scanned: usize
+    /// Every `(index, session_id)` in `candidates[..scanned]` that matched, in
+    /// candidate order.
+    matched: Vec<(usize, i64)>
+    stored_at: Instant
+}
+
+pub struct TranscriptStore {
+    pub dir: PathBuf
+    /// Per-session output rings, each behind its own lock.
+    ///
+    /// The outer `RwLock` guards only map *membership*; the inner `Mutex`
+    /// guards one session's bytes. `record` runs on every PTY reader thread
+    /// on every chunk, so a single lock over the whole map made unrelated
+    /// sessions wait on each other — sharding leaves contention only where
+    /// two threads touch the same ring.
+    ///
+    /// **Lock order is map-then-ring, never the reverse.** `record` holds the
+    /// read guard across its ring lock deliberately: that's what stops
+    /// `finish` — which takes the write guard, waiting for every in-flight
+    /// `record` — from orphaning a ring a reader thread is about to push
+    /// into. Every other caller clones the `Arc`s it needs, drops the map
+    /// guard, and locks rings individually, so no path holds a ring while
+    /// asking for the map.
+    pub live: RwLock<Map<i64, Arc<Mutex<Live>>>>
+    /// Per-session ring cap. Read on every `record`, so it's stored rather
+    /// than looked up through the config lock on the hot path — a cap changed
+    /// mid-session takes effect on the next launch, same deal
+    /// `scrollback_lines` offers.
+    pub max_bytes: usize
+    /// Whether a session with no explicit decision is recorded, i.e.
+    /// `[transcripts] enabled`. Atomic rather than behind the config lock for
+    /// the same reason `max_bytes` is copied here: `record` runs on every PTY
+    /// reader thread on every chunk.
+    pub enabled: AtomicBool
+    /// Sessions launched in a project carrying an explicit
+    /// `projects.transcripts_enabled` override. Absent means "follow
+    /// `enabled`" — every undecided project.
+    ///
+    /// The split makes both settings behave the way their UI implies:
+    ///
+    /// - **The global flag is live** — it decides whether terminal output
+    ///   reaches disk at all, and a privacy control that keeps recording until
+    ///   the next launch is worse than no control.
+    /// - **A project override is pinned at spawn**, keyed by session:
+    ///   flipping the project setting afterwards must not retroactively
+    ///   record a session started under the off setting. Same reasoning as
+    ///   `sessions.auto_accept`.
+    ///
+    /// `RwLock`, gated behind `pinned_sessions`, because
+    /// `records` is asked once per flushed chunk on every PTY reader thread —
+    /// an exclusive lock there would serialise unrelated sessions' readers
+    /// against each other.
+    pub session_recording: RwLock<Map<i64, bool>>
+    /// `session_recording.len()`, readable without the lock. Overrides are
+    /// rare, so the usual answer — "no session is pinned" — must not cost a
+    /// lock; kept in step by only ever being written under the
+    /// `session_recording` write guard.
+    pub pinned_sessions: AtomicUsize
+    /// Guarded separately from `live` and never held across a decompress —
+    /// this lock is taken twice per search, not once per candidate.
+    pub search_cache: Mutex<Option<SearchCache>>
+    /// The full-text index that turns search from "decompress the candidate
+    /// list" into "decompress the sessions that matched". `None` when it
+    /// couldn't be opened, which costs speed and never results.
+    ///
+    /// Opened on first use rather than in the constructor: a run that never
+    /// records or searches a transcript never creates the file, and the
+    /// directory is only guaranteed to exist once something has been written.
+    pub index: OnceLock<Option<TranscriptIndex>>
+}
+
+/// The last `max_bytes` of `text`, cut forward to the next line boundary.
+/// Cutting at a raw byte offset would start the restored scrollback mid-line,
+/// reading as corrupted output rather than truncated history; advancing to
+/// the next `\n` costs at most one line. A free function so the rule is
+/// testable without a store, filesystem, or session.
+pub fn tail_at_line_boundary(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string()
+    }
+    // Advance to a char boundary *before* slicing: `max_bytes` is a byte
+    // count over arbitrary terminal output, so the offset often lands inside
+    // a UTF-8 sequence, and slicing there panics — taking down the blocking
+    // task behind a terminal mount. (Shiba has no `is_char_boundary` probe in
+    // the landed `str` surface, so the boundary is found by walking
+    // `char_indices` to the first index at or past the cut — the same offset.)
+    let raw_start = text.len() - max_bytes
+    let mut start = text.len()
+    for (i, _) in text.char_indices() {
+        if i >= raw_start {
+            start = i
+            break
+        }
+    }
+    // Forward to the next line break so the first restored line is whole. No
+    // newline in the tail leaves the char-boundary cut — the best available
+    // answer, not a failure.
+    let boundary = match text[start..].find('\n') {
+        Some(i) => start + i + 1
+        None => start
+    }
+    // A boundary at text.len() means the newline we found terminates the
+    // transcript's final line; advancing past it would return "". Fall back
+    // to the previous line's start so that last line is included whole.
+    let boundary = if boundary >= text.len() {
+        match text[..start].rfind('\n') {
+            Some(i) => i + 1
+            None => 0
+        }
+    } else {
+        boundary
+    }
+    text[boundary..].to_string()
+}
+
+impl TranscriptStore {
+    /// The directory this store writes into. Exposed so the conversation
+    /// index can sit beside the transcript index rather than resolving a
+    /// path of its own.
+    pub fn dir(&self) -> Path {
+        &self.dir
+    }
+    pub fn new(dir: PathBuf) -> Self {
+        TranscriptStore {
+            dir,
+            live: RwLock::new(Map::new()),
+            max_bytes: TRANSCRIPT_MAX_BYTES,
+            enabled: AtomicBool::new(true),
+            session_recording: RwLock::new(Map::new()),
+            pinned_sessions: AtomicUsize::new(0),
+            search_cache: Mutex::new(None),
+            index: OnceLock::new(),
+        }
+    }
+    /// The full-text index, opened on first use. `None` once opening has failed
+    /// — the failure is reported once, and every caller falls back to a scan.
+    pub fn index(&self) -> Option<&TranscriptIndex> {
+        let cell = self.index.get_or_init(
+            fn() {
+                if ensure_private_dir(&self.dir).is_err() {
+                    eprintln("[transcript] index directory unavailable")
+                    return None
+                }
+                match TranscriptIndex::open(&self.dir.join(INDEX_FILE)) {
+                    Ok(index) => Some(index)
+                    Err(e) => {
+                        eprintln(
+                            "[transcript] search index unavailable, falling back to full scans: {}",
+                            e.message,
+                        )
+                        None
+                    }
+                }
+            },
+        )
+        match cell {
+            Some(index) => Some(index)
+            None => None
+        }
+    }
+    /// Reclaim the index's free pages and truncate its write-ahead log.
+    ///
+    /// No-op when the index could not be opened: the app runs without it.
+    pub fn reclaim_index(&self) -> Result<(), sqlite::Error> {
+        match self.index() {
+            Some(index) => index.reclaim()
+            None => Ok(())
+        }
+    }
+    /// Apply `[transcripts] enabled` — the default for any session with no
+    /// per-project decision of its own.
+    pub fn with_enabled(self, enabled: bool) -> Self {
+        self.enabled.store(enabled)
+        self
+    }
+    /// Update `[transcripts] enabled` on a running app, so the settings toggle
+    /// does not need a relaunch.
+    pub fn set_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled)
+    }
+    /// Called once at spawn — see the `session_recording` field for why an
+    /// override is pinned while the global flag is not.
+    pub fn set_session_recording(&self, session_id: i64, enabled: Option<bool>) {
+        let mut map = self.session_recording.write_ignore_poison()
+        match enabled {
+            Some(v) => {
+                let _ = map.insert(session_id, v)
+            }
+            None => {
+                let _ = map.remove(&session_id)
+            }
+        }
+        // Under the write guard, so the hint can never describe a map state
+        // that no longer exists.
+        self.pinned_sessions.store(map.len())
+    }
+    /// Whether bytes for `session_id` are recorded at all.
+    pub fn records(&self, session_id: i64) -> bool {
+        // With nothing pinned there is no map to consult, and this is asked on
+        // every PTY reader thread once per flushed chunk.
+        if self.pinned_sessions.load() == 0 {
+            return self.enabled.load()
+        }
+        match self.session_recording.read_ignore_poison().get(&session_id) {
+            Some(decided) => *decided
+            None => self.enabled.load()
+        }
+    }
+    /// Drop a finished session's recording decision. Called from `finish`, so
+    /// the map tracks live sessions rather than growing for the life of the
+    /// process — same lifetime as the `live` ring.
+    fn forget_session_recording(&self, session_id: i64) {
+        let mut map = self.session_recording.write_ignore_poison()
+        let _ = map.remove(&session_id)
+        self.pinned_sessions.store(map.len())
+    }
+    /// Override the per-session ring cap from `[transcripts] max_bytes`,
+    /// clamped up to [`TRANSCRIPT_MIN_LIMIT`] and logged when it is: a cap
+    /// the ring can't enforce would make transcripts disagree with the number
+    /// the user typed, and silently meaning something else is worse than
+    /// being refused out loud.
+    pub fn with_max_bytes(mut self, max_bytes: usize) -> Self {
+        if max_bytes < TRANSCRIPT_MIN_LIMIT {
+            eprintln(
+                "[transcript] [transcripts] max_bytes = {max_bytes} is below the {TRANSCRIPT_MIN_LIMIT}-byte floor; using the floor",
+            )
+        }
+        self.max_bytes = max_bytes.max(TRANSCRIPT_MIN_LIMIT)
+        self
+    }
+    /// Take the recording settings from `[transcripts]` the way the app's
+    /// wiring does: `enabled` into `with_enabled`, `max_bytes` (clamped to the
+    /// floor) into `with_max_bytes`. A one-line composition of the two.
+    pub fn with_transcripts_config(self, cfg: &TranscriptsConfig) -> Self {
+        let store = self.with_max_bytes(cfg.max_bytes)
+        store.with_enabled(cfg.enabled)
+    }
+    /// `<data root>/transcripts`, alongside `sessions.db`. Both resolve through
+    /// `pkg::base::paths`, so an unresolvable data dir fails identically — and
+    /// fatally — in either place.
+    pub fn default_dir() -> Result<PathBuf, io::Error> {
+        transcripts_dir()
+    }
+    pub fn path_for(&self, session_id: i64) -> PathBuf {
+        self.dir.join(format("{session_id}.txt.gz"))
+    }
+    /// One session's ring, or `None` when it has never produced output. The
+    /// map guard is dropped before the caller sees the `Arc`, so a reader
+    /// that decompresses or renders holds nothing that could block an
+    /// append — the property the whole per-ring split exists for. (`pub`
+    /// here for the sibling tests.)
+    pub fn ring(&self, session_id: i64) -> Option<Arc<Mutex<Live>>> {
+        let map = self.live.read_ignore_poison()
+        match map.get(&session_id) {
+            Some(entry) => Some(entry.clone())
+            None => None
+        }
+    }
+    /// Every live ring, paired with its session id. Same contract as
+    /// `ring`: the map guard is gone by the time this returns.
+    pub fn rings(&self) -> Vec<(i64, Arc<Mutex<Live>>)> {
+        let map = self.live.read_ignore_poison()
+        let mut out: Vec<(i64, Arc<Mutex<Live>>)> = Vec::new()
+        for (id, ring) in map.iter() {
+            out.push((*id, ring.clone()))
+        }
+        out
+    }
+    /// Append PTY bytes to the session's ring.
+    ///
+    /// Negative ids are supporting-terminal tabs (see the TabId convention)
+    /// and are skipped: a transcript records a *session*, and shells opened
+    /// beside it are scratch space with no row to hang a record off. Runs on
+    /// the PTY reader thread, so it does nothing but copy — rendering and
+    /// compression happen at flush time.
+    ///
+    /// A session the user opted out of records nothing — see
+    /// `set_session_recording`.
+    pub fn record(&self, session_id: i64, data: &[u8]) {
+        if session_id <= 0 || data.is_empty() || !self.records(session_id) {
+            return
+        }
+        // Copied before either lock, not under one: this is the allocation
+        // and memcpy on the path, keeping both critical sections a pointer
+        // move.
+        let mut chunks: Vec<Vec<u8>> = Vec::new()
+        let mut at = 0
+        while at < data.len() {
+            let end = (at + RECORD_CHUNK_LIMIT).min(data.len())
+            let mut chunk: Vec<u8> = Vec::new()
+            for b in &data[at..end] {
+                chunk.push(*b)
+            }
+            chunks.push(chunk)
+            at = end
+        }
+        let max_bytes = self.max_bytes
+        // The map guard is held across the ring lock, which is what orders this
+        // against `finish`'s removal — see the note on `live`.
+        {
+            let map = self.live.read_ignore_poison()
+            if let Some(entry) = map.get(&session_id) {
+                let mut ring = entry.lock_ignore_poison()
+                for chunk in chunks {
+                    ring.push(chunk, max_bytes)
+                }
+                return
+            }
+        }
+        // First chunk this session has produced. The write guard is taken only
+        // here, so the cost is once per session rather than once per chunk.
+        //
+        // A resumed session — or a relaunch that restores an open tab — spawns
+        // its PTY under the same id. Its earlier runs are left on disk as their
+        // own gzip members, so this run records only the offset the new member
+        // starts at and a divider naming the resume; nothing is read back into
+        // the ring, and the earlier members are copied byte-for-byte on write.
+        let base_len = file_len(&self.path_for(session_id))
+        let run_header = self.resumed_header(session_id, base_len)
+        let entry: Arc<Mutex<Live>> = {
+            let mut map = self.live.write_ignore_poison()
+            match map.get(&session_id) {
+                Some(existing) => existing.clone()
+                None => {
+                    let created = Arc::new(Mutex::new(Live::for_run(base_len, run_header)))
+                    let _ = map.insert(session_id, created.clone())
+                    created
+                }
+            }
+        }
+        let mut ring = entry.lock_ignore_poison()
+        for chunk in chunks {
+            ring.push(chunk, max_bytes)
+        }
+    }
+    /// The divider line a resumed run's stored member opens with, or empty for
+    /// a session's first run.
+    ///
+    /// The run number is one past the dividers the earlier members already
+    /// carry, so the stored text reads `[run 2: resumed …]` with no
+    /// out-of-band counter a restart would lose. Computed once, when the run's
+    /// ring is created, so every flush of the run writes the same bytes.
+    fn resumed_header(&self, session_id: i64, base_len: u64) -> String {
+        if base_len == 0 {
+            return String::new()
+        }
+        let prior = self.read_prefix_text(session_id, base_len).unwrap_or_default()
+        let run = count_run_dividers(&prior) + 2
+        format(
+            "\n[run {run}: resumed {}]\n",
+            DateTime::from_system_time_local(SystemTime::now()).format("%Y-%m-%d %H:%M"),
+        )
+    }
+    /// The rendered text of the transcript's first `upto` bytes — the whole
+    /// gzip members of the completed earlier runs. Empty when `upto` is zero
+    /// or the bytes do not decode.
+    fn read_prefix_text(&self, session_id: i64, upto: u64) -> Result<String, io::Error> {
+        let bytes = self.read_prefix_bytes(session_id, upto)?
+        Ok(decode_members(&bytes).unwrap_or_default())
+    }
+    /// The raw bytes of the transcript's first `upto` bytes, for copying the
+    /// earlier gzip members verbatim into a rewrite. Empty (not an error) when
+    /// the file is not there — a first run has `upto == 0` anyway.
+    fn read_prefix_bytes(&self, session_id: i64, upto: u64) -> Result<Vec<u8>, io::Error> {
+        if upto == 0 {
+            return Ok(Vec::new())
+        }
+        let path = self.path_for(session_id)
+        // Bounded read: never allocate the whole compressed file when only the
+        // prior members are needed.
+        let mut file = match fs::File::open(&path) {
+            Ok(f) => f
+            Err(e) => {
+                if e.kind() == io::ErrorKind::NotFound {
+                    return Ok(Vec::new())
+                }
+                return Err(e)
+            }
+        }
+        let mut out: Vec<u8> = Vec::new()
+        let mut remaining = upto
+        let mut chunk = vec![0u8; 65536]
+        while remaining > 0 {
+            let want = usize::saturating_from(remaining).min(chunk.len())
+            match file.read(&mut chunk[..want]) {
+                Ok(0) => break
+                Ok(n) => {
+                    out.extend_from_slice(&chunk[..n])
+                    remaining -= n as u64
+                }
+                Err(e) => return Err(e)
+            }
+        }
+        Ok(out)
+    }
+    /// The session is over (or its capture buffer is being released): write the
+    /// transcript out and drop the ring. Idempotent — a session with no
+    /// buffered bytes leaves whatever is already on disk alone.
+    pub fn finish(&self, session_id: i64) {
+        self.forget_session_recording(session_id)
+        let taken: Option<Arc<Mutex<Live>>> = {
+            let mut map = self.live.write_ignore_poison()
+            map.remove(&session_id)
+        }
+        let Some(taken) = taken else {
+            return
+        }
+        // Out of the map, so no new `record` can reach this ring — but a
+        // flush that collected it before the removal still can. See
+        // `Live::writer`: taken before the ring lock, held across the write.
+        let writer = {
+            let g = taken.lock_ignore_poison()
+            g.writer.clone()
+        }
+        let _writing = writer.lock_ignore_poison()
+        let snapshot: Option<(Vec<u8>, u64, usize, u64, String)> = {
+            let mut entry = taken.lock_ignore_poison()
+            if entry.is_empty() {
+                None
+            } else {
+                // Marked flushed under this lock so a flush queued behind us finds
+                // nothing due and skips the file entirely, rather than rewriting
+                // the same bytes.
+                let taken_unflushed = entry.mark_flushed()
+                Some(
+                    (
+                        entry.snapshot(),
+                        entry.dropped,
+                        taken_unflushed,
+                        entry.base_len,
+                        entry.run_header.clone(),
+                    ),
+                )
+            }
+        }
+        let Some(snapshot) = snapshot else {
+            return
+        }
+        if let Err(e) = self.write_file(
+            session_id,
+            &snapshot.0,
+            snapshot.1,
+            snapshot.3,
+            &snapshot.4,
+        ) {
+            eprintln("[transcript] write for session {session_id} failed: {}", e.message())
+            // Mirrors `flush`'s restore path: the bytes are still in the ring,
+            // so hand the unflushed marker back and re-insert the ring under
+            // the same session id so a later flush retries the write. Without
+            // this, a disk-full at `finish` silently dropped the whole
+            // session's transcript on the way out.
+            {
+                let mut g = taken.lock_ignore_poison()
+                g.restore_unflushed(snapshot.2)
+            }
+            drop(_writing)
+            let mut map = self.live.write_ignore_poison()
+            let _ = map.insert(session_id, taken)
+        }
+    }
+    /// Spill every ring worth writing to disk, keeping the sessions live.
+    /// The periodic backstop: called on [`FLUSH_INTERVAL`] by the flush task,
+    /// and skips sessions per [`should_flush`].
+    pub fn flush_dirty(&self) {
+        self.flush(false)
+    }
+    /// Spill every ring with anything unwritten, threshold or not.
+    ///
+    /// App shutdown's write, and for a session the user quit the app on it's
+    /// the *only* one — no teardown path runs, so there's no later flush to
+    /// carry skipped bytes. Deferring output is only sound while something is
+    /// still coming to collect it.
+    pub fn flush_all(&self) {
+        self.flush(true)
+    }
+    /// Buffers are snapshotted under each ring's own lock and compressed
+    /// after releasing it: gzipping a megabyte takes milliseconds, and
+    /// holding a ring across that would stall that session's PTY reader
+    /// thread. A failed write hands the session its unflushed count back, so
+    /// the next flush retries rather than dropping bytes.
+    ///
+    /// The map guard is released before any ring is locked, keeping a slow
+    /// flush of one session off every other session's append path.
+    fn flush(&self, force: bool) {
+        let rings = self.rings()
+        for (session_id, ring) in &rings {
+            // Per-session, so a slow gzip of one session blocks only that
+            // session's other writers — never another session's flush, and
+            // never its own PTY reader, which needs the ring lock alone.
+            let writer = {
+                let g = ring.lock_ignore_poison()
+                g.writer.clone()
+            }
+            let _writing = writer.lock_ignore_poison()
+            let snapshot: Option<(usize, u64, Vec<u8>, u64, String)> = {
+                let mut e = ring.lock_ignore_poison()
+                let due = if force {
+                    e.unflushed > 0
+                } else {
+                    should_flush(e.bytes, e.unflushed, e.dirty_for())
+                }
+                if !due {
+                    None
+                } else {
+                    let taken = e.mark_flushed()
+                    Some((taken, e.dropped, e.snapshot(), e.base_len, e.run_header.clone()))
+                }
+            }
+            let Some(snapshot) = snapshot else {
+                continue
+            }
+            let (taken, dropped, bytes, base_len, header) = snapshot
+            if let Err(e) = self.write_file(*session_id, &bytes, dropped, base_len, &header) {
+                eprintln("[transcript] flush for session {session_id} failed: {}", e.message())
+                let mut g = ring.lock_ignore_poison()
+                g.restore_unflushed(taken)
+            }
+        }
+    }
+    /// The session's transcript as rendered text, or `None` when it has none.
+    /// A live session is served from its ring so the viewer shows unflushed
+    /// output too.
+    ///
+    /// The snapshot is taken in its own block and `render` runs *outside* it,
+    /// same rule as `flush`.
+    pub fn read(&self, session_id: i64) -> Result<Option<String>, io::Error> {
+        let raw: Option<(Vec<u8>, u64, u64, String)> = match self.ring(session_id) {
+            Some(ring) => {
+                let e = ring.lock_ignore_poison()
+                if e.is_empty() {
+                    None
+                } else {
+                    Some((e.snapshot(), e.dropped, e.base_len, e.run_header.clone()))
+                }
+            }
+            None => None
+        }
+        match raw {
+            // A live run is served from its ring, joined to the earlier runs
+            // still on disk: the ring holds only this run, and each run is its
+            // own gzip member, so the earlier members are read back rather than
+            // carried in memory. `read_file` returns the same bytes once the
+            // session ends, so exporting a live session matches exporting it
+            // after it ends.
+            Some((raw, dropped, base_len, header)) => {
+                let prior = self.read_prefix_text(session_id, base_len)?
+                Ok(Some(format("{prior}{header}{}", render_with_notice(&raw, dropped))))
+            }
+            None => self.read_file(session_id)
+        }
+    }
+    /// The last `max_bytes` of the session's transcript, for repainting a
+    /// terminal's scrollback on mount.
+    ///
+    /// Distinct from `read` in purpose, hence a separate entry point rather
+    /// than a caller-side `.tail()`:
+    ///
+    /// - Bounded: `read` returns the whole transcript for the viewer; this
+    ///   feeds an xterm scrollback that trims to its own line cap anyway, so
+    ///   returning a megabyte to discard it would be pure IPC waste.
+    /// - No truncation notice: `read`'s notice explains a gap in a document;
+    ///   pasted above a live terminal's current screen it would read as
+    ///   program output that never happened.
+    /// - Cut at a line boundary, so the first restored line is whole.
+    ///
+    /// `None` when the session has no transcript — never produced output,
+    /// imported by discovery, or opted out of recording.
+    pub fn tail(&self, session_id: i64, max_bytes: usize) -> Result<Option<String>, io::Error> {
+        // The live ring first, same reason `read` does: a still-running
+        // session has unflushed output, and a restore stopped at the last
+        // flush would show a hole where the most recent activity is.
+        let live: Option<(Vec<u8>, u64, String)> = match self.ring(session_id) {
+            Some(ring) => {
+                let e = ring.lock_ignore_poison()
+                if e.is_empty() {
+                    None
+                } else {
+                    Some((e.snapshot(), e.base_len, e.run_header.clone()))
+                }
+            }
+            None => None
+        }
+        let raw = match live {
+            Some((raw, base_len, header)) => {
+                let prior = self.read_prefix_text(session_id, base_len)?
+                Some(format("{prior}{header}{}", render(&raw)))
+            }
+            None => self.read_file(session_id)?
+        }
+        match raw {
+            Some(text) => Ok(Some(tail_at_line_boundary(&text, max_bytes)))
+            None => Ok(None)
+        }
+    }
+    /// The whole transcript, every run's gzip member decoded in order. (`pub`
+    /// here for the sibling tests.)
+    pub fn read_file(&self, session_id: i64) -> Result<Option<String>, io::Error> {
+        let path = self.path_for(session_id)
+        match fs::read(&path) {
+            Ok(bytes) => Ok(Some(decode_members(&bytes)?))
+            Err(e) => {
+                if e.kind() == io::ErrorKind::NotFound {
+                    return Ok(None)
+                }
+                Err(e)
+            }
+        }
+    }
+    /// Rendered text is what lands on disk, not the raw byte stream. Doing the
+    /// ANSI strip and carriage-return collapse once at write time (rather than
+    /// on every read) is what makes search affordable; the same render redacts
+    /// credential-shaped values, so the stored file is already clean and every
+    /// reader that forgets to redact still cannot leak one.
+    ///
+    /// The file is written whole: the `base_len` bytes of earlier runs' members
+    /// are copied through verbatim and this run's member is appended, so the
+    /// rewrite is atomic (write-then-rename) and no earlier member is ever
+    /// re-rendered — a segment boundary is not a second place a transcript is
+    /// rendered or a place redaction could be skipped.
+    fn write_file(
+        &self,
+        session_id: i64,
+        raw: &[u8],
+        dropped: u64,
+        base_len: u64,
+        header: &str,
+    ) -> Result<(), io::Error> {
+        // Owner-only, not `create_dir_all`: this directory holds raw terminal
+        // output, the most sensitive text on a developer's machine.
+        ensure_private_dir(&self.dir)?
+        let body = render_with_notice(raw, dropped)
+        // The earlier members are already compressed, rendered and redacted;
+        // their bytes are copied as-is, and decoded once only to build the
+        // search index entry for the whole file.
+        let prior = self.read_prefix_bytes(session_id, base_len)?
+        let prior_text = decode_members(&prior).unwrap_or_default()
+        // Write-then-rename: a crash mid-write leaves the previous transcript
+        // intact rather than a truncated gzip `read` would reject. The rename
+        // preserves the temp file's mode, so creating it owner-only makes the
+        // published transcript owner-only.
+        //
+        // One member per flush of this run: header + body compressed whole
+        // (level 6, flate2's default) and appended after the verbatim prior
+        // members.
+        let tmp = self.dir.join(format("{session_id}.txt.gz.tmp"))
+        {
+            let mut file = create_private_file(&tmp)?
+            file.write_all(&prior)?
+            let mut member_text = String::new()
+            member_text.push_str(header)
+            member_text.push_str(&body)
+            let member = gzip::compress(member_text.as_bytes(), 6)
+            file.write_all(&member)?
+        }
+        let path = self.path_for(session_id)
+        fs::rename(&tmp, &path)?
+        // Index after the rename, so an entry only ever describes a file
+        // actually there — the reverse order could name a session whose
+        // transcript a crash never published. The body indexed is the whole
+        // file, every run, so search reaches the earlier runs too.
+        let mut whole = prior_text
+        whole.push_str(header)
+        whole.push_str(&body)
+        self.reindex(session_id, &whole, file_len(&path))
+        Ok(())
+    }
+    /// Record `text` in the search index, reporting a failure and carrying
+    /// on. Indexing must not fail a transcript write: the gzip is the record
+    /// of record and the index is derived, so refusing to persist output over
+    /// an index failure would trade the thing that matters for the thing
+    /// that doesn't.
+    fn reindex(&self, session_id: i64, text: &str, file_len_value: u64) {
+        if let Some(index) = self.index() {
+            if let Err(e) = index.index(session_id, text, file_len_value) {
+                eprintln("[transcript] indexing session {session_id} failed: {}", e.message)
+            }
+        }
+    }
+    /// Drop a session's transcript entirely — both the live ring and the file.
+    /// Called from every path that deletes the session row, since a transcript
+    /// with no session is unreachable in the UI and never collected otherwise.
+    pub fn delete(&self, session_id: i64) {
+        self.invalidate_search_cache()
+        if let Some(index) = self.index() {
+            if let Err(e) = index.forget(session_id) {
+                eprintln("[transcript] de-indexing session {session_id} failed: {}", e.message)
+            }
+        }
+        // Out of the map first, so no *new* flush can claim this ring; then
+        // wait on its writer for one already mid-gzip, which would otherwise
+        // rename a transcript back into place after the delete. See
+        // `Live::writer`.
+        let taken: Option<Arc<Mutex<Live>>> = {
+            let mut map = self.live.write_ignore_poison()
+            map.remove(&session_id)
+        }
+        if let Some(ring) = taken {
+            let writer = {
+                let g = ring.lock_ignore_poison()
+                g.writer.clone()
+            }
+            let _writing = writer.lock_ignore_poison()
+        }
+        let path = self.path_for(session_id)
+        if let Err(e) = fs::remove_file(&path) {
+            if e.kind() != io::ErrorKind::NotFound {
+                eprintln("[transcript] delete of {} failed: {}", path.display(), e.message())
+            }
+        }
+    }
+    pub fn delete_many(&self, session_ids: &[i64]) {
+        for id in session_ids {
+            self.delete(*id)
+        }
+    }
+    /// Delete every transcript whose session id is not in `keep`, and report
+    /// how many went.
+    ///
+    /// Exists because deletes are reversible: the undo trash defers
+    /// transcript removal until its window closes, so a crash inside that
+    /// window leaves a file whose session row is already gone — nothing else
+    /// would ever collect it, and (e.g. after a replace-mode import wipes the
+    /// sessions table) a reused id could later surface it under the wrong
+    /// session. `keep` is the set of session ids the database still has.
+    ///
+    /// Runs once at startup, deliberately not on a timer: a live session's
+    /// transcript is written lazily, so a mid-run sweep would race a session
+    /// created between the read of `keep` and the `remove_file`.
+    pub fn retain_sessions(&self, keep: &Set<i64>) -> usize {
+        let Ok(entries) = fs::read_dir(&self.dir) else {
+            return 0
+        }
+        self.invalidate_search_cache()
+        if let Some(index) = self.index() {
+            if let Err(e) = index.retain(keep) {
+                eprintln("[transcript] index sweep failed: {}", e.message)
+            }
+        }
+        let mut removed = 0
+        for entry in entries {
+            let Ok(entry) = entry else {
+                continue
+            }
+            let path = entry.path()
+            let Some(id) = transcript_session_id(&path) else {
+                continue
+            }
+            if keep.contains(&id) {
+                continue
+            }
+            match fs::remove_file(&path) {
+                Ok(()) => removed += 1
+                Err(e) => {
+                    eprintln("[transcript] sweep of {} failed: {}", path.display(), e.message())
+                }
+            }
+        }
+        removed
+    }
+    /// Delete every transcript last written before `cutoff`, and report how
+    /// many went. `max_bytes` bounds one transcript; this bounds the count.
+    ///
+    /// Age comes from the file's mtime, not the session row, so the sweep
+    /// still works for files whose row is already gone — the population
+    /// `retain_sessions` exists for.
+    ///
+    /// Runs at startup, sharper reason than `retain_sessions`: a live
+    /// session's file can be older than the in-memory ring that will replace
+    /// it, so a mid-run sweep could delete a running session's earlier
+    /// output. At startup nothing is live.
+    ///
+    /// A file whose mtime is unreadable is kept — treating unknown age as old
+    /// enough would delete user data on a `stat` failure.
+    pub fn retain_written_since(&self, cutoff: SystemTime) -> usize {
+        let Ok(entries) = fs::read_dir(&self.dir) else {
+            return 0
+        }
+        let mut swept: Vec<i64> = Vec::new()
+        for entry in entries {
+            let Ok(entry) = entry else {
+                continue
+            }
+            let path = entry.path()
+            let Some(id) = transcript_session_id(&path) else {
+                continue
+            }
+            let Ok(m) = entry.metadata() else {
+                continue
+            }
+            let modified = m.modified()
+            if modified >= cutoff {
+                continue
+            }
+            match fs::remove_file(&path) {
+                Ok(()) => swept.push(id)
+                Err(e) => {
+                    eprintln("[transcript] age sweep of {} failed: {}", path.display(), e.message())
+                }
+            }
+        }
+        if swept.is_empty() {
+            return 0
+        }
+        // After the unlinks, not before: an index entry for a file still
+        // there would be unsearchable yet counted on disk — the worse
+        // ordering to be interrupted in.
+        self.invalidate_search_cache()
+        if let Some(index) = self.index() {
+            for id in &swept {
+                if let Err(e) = index.forget(*id) {
+                    eprintln("[transcript] de-indexing session {id} failed: {}", e.message)
+                }
+            }
+        }
+        swept.len()
+    }
+    pub fn clear(&self) {
+        self.invalidate_search_cache()
+        if let Some(index) = self.index() {
+            if let Err(e) = index.clear() {
+                eprintln("[transcript] clearing the index failed: {}", e.message)
+            }
+        }
+        {
+            let mut map = self.live.write_ignore_poison()
+            map.clear()
+        }
+        let Ok(entries) = fs::read_dir(&self.dir) else {
+            return
+        }
+        for entry in entries {
+            let Ok(entry) = entry else {
+                continue
+            }
+            let path = entry.path()
+            if transcript_session_id(&path).is_some() {
+                let _ = fs::remove_file(path)
+            }
+        }
+    }
+    /// Index every stored transcript the index does not already describe, and
+    /// report how many were read.
+    ///
+    /// Correctness never waits on this: `search` scans any candidate with no
+    /// index entry, so a half-done (or not-started) backfill narrows less but
+    /// finds exactly as much — which is what lets it run on a background
+    /// worker after boot rather than blocking launch.
+    ///
+    /// Decompression is the cost, so a transcript whose gzip size matches
+    /// what the index already recorded is skipped without being opened.
+    pub fn backfill_index(&self) -> usize {
+        let Some(index) = self.index() else {
+            return 0
+        }
+        let Ok(entries) = fs::read_dir(&self.dir) else {
+            return 0
+        }
+        let mut indexed = 0
+        for entry in entries {
+            let Ok(entry) = entry else {
+                continue
+            }
+            let path = entry.path()
+            let Some(id) = transcript_session_id(&path) else {
+                continue
+            }
+            let len = file_len(&path)
+            let current = index.is_current(id, len).unwrap_or(false)
+            if current {
+                continue
+            }
+            match self.read_file(id) {
+                Ok(Some(text)) => {
+                    // A file older than the current rules must not leave a
+                    // secret for `narrow` to confirm by timing.
+                    self.reindex(id, &redact_secrets(&text), len)
+                    indexed += 1
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    eprintln("[transcript] backfill read of session {id} failed: {}", e.message())
+                }
+            }
+        }
+        indexed
+    }
+    /// How many transcripts are stored and what they occupy, optionally
+    /// restricted to `only`.
+    ///
+    /// Reports the *compressed* on-disk size: the number has to match what
+    /// deleting these files would actually reclaim, not what they'd
+    /// decompress to. Live rings are excluded for the same reason — their
+    /// bytes aren't on disk yet and can't be freed by a purge.
+    pub fn usage(&self, only: Option<&Set<i64>>) -> TranscriptUsage {
+        let mut usage = TranscriptUsage::default()
+        let Ok(entries) = fs::read_dir(&self.dir) else {
+            return usage
+        }
+        for entry in entries {
+            let Ok(entry) = entry else {
+                continue
+            }
+            let path = entry.path()
+            let Some(id) = transcript_session_id(&path) else {
+                continue
+            }
+            if let Some(set) = only {
+                if !set.contains(&id) {
+                    continue
+                }
+            }
+            usage.count += 1
+            // A file that vanished between the listing and the stat
+            // contributes nothing rather than aborting the walk — a
+            // half-answer beats an "unknown" error.
+            if let Ok(meta) = entry.metadata() {
+                usage.bytes = usage.bytes.saturating_add(meta.len())
+            }
+        }
+        usage
+    }
+    /// Session ids that have a transcript on disk or a non-empty live ring.
+    /// The caller intersects this with the DB's recency ordering rather than
+    /// the store guessing at one — the filesystem has no idea which session is
+    /// interesting.
+    pub fn session_ids_with_transcripts(&self) -> Vec<i64> {
+        let mut ids: Set<i64> = Set::new()
+        for (id, ring) in self.rings() {
+            let empty = {
+                let e = ring.lock_ignore_poison()
+                e.is_empty()
+            }
+            if !empty {
+                ids.insert(id)
+            }
+        }
+        if let Ok(entries) = fs::read_dir(&self.dir) {
+            for entry in entries {
+                if let Ok(entry) = entry {
+                    if let Some(id) = transcript_session_id(&entry.path()) {
+                        ids.insert(id)
+                    }
+                }
+            }
+        }
+        let mut out: Vec<i64> = Vec::new()
+        for id in ids.iter() {
+            out.push(*id)
+        }
+        out
+    }
+    /// Search `session_ids` (in the order given, already sorted by recency by
+    /// the caller) for `query`, stopping once `limit` sessions have matched.
+    /// Case-insensitive substring, not fuzzy: a fuzzy subsequence match
+    /// against a megabyte of terminal output matches essentially everything.
+    pub fn search(&self, query: &str, session_ids: &[i64], limit: usize) -> Vec<TranscriptMatch> {
+        let matcher = Matcher::Insensitive(query.trim().to_lowercase())
+        self.search_with(&matcher, session_ids, limit)
+    }
+    /// `search` with an explicit matcher — case-sensitive substring or regex
+    /// as well as the default.
+    ///
+    /// The two accelerations degrade rather than break for other modes: a
+    /// regex can't be narrowed by the index or reused by the cache (see
+    /// `Matcher::index_needle` and `Matcher::reuse_key`), falling back to the
+    /// scan — the same work the default did before the index existed.
+    pub fn search_with(
+        &self,
+        matcher: &Matcher,
+        session_ids: &[i64],
+        limit: usize,
+    ) -> Vec<TranscriptMatch> {
+        if matcher.is_empty() || limit == 0 || session_ids.is_empty() {
+            return Vec::new()
+        }
+        let candidates = self.narrow(matcher, session_ids)
+        // `(prefix that is already known, how far into `candidates` it covers)`.
+        let (known, covered) = self.reusable_prefix(matcher, &candidates)
+        let mut out: Vec<TranscriptMatch> = Vec::new()
+        let mut matched: Vec<(usize, i64)> = Vec::new()
+        // The reused prefix, narrowed to sessions that can still match.
+        // Stopping partway still leaves `matched` complete up to the candidate
+        // we stopped on.
+        let stopped_at = self.scan_span(&known, matcher, limit, &mut out, &mut matched)
+        let mut scanned = match stopped_at {
+            Some(i) => known[i].0 + 1
+            None => covered
+        }
+        // Everything the cached scan never looked at.
+        if out.len() < limit && covered < candidates.len() {
+            let mut rest: Vec<(usize, i64)> = Vec::new()
+            for i in covered..candidates.len() {
+                rest.push((i, candidates[i]))
+            }
+            scanned = match self.scan_span(&rest, matcher, limit, &mut out, &mut matched) {
+                Some(i) => rest[i].0 + 1
+                None => candidates.len()
+            }
+        }
+        if let Some((needle, case_sensitive)) = matcher.reuse_key() {
+            let mut cache = self.search_cache.lock_ignore_poison()
+            *cache = Some(
+                SearchCache {
+                    needle: needle.to_string(),
+                    case_sensitive,
+                    candidates,
+                    scanned,
+                    matched,
+                    stored_at: Instant::now(),
+                },
+            )
+        }
+        out
+    }
+    /// Drop the candidates the index can prove do not contain `needle`,
+    /// preserving the caller's order. (`pub` for the sibling tests.)
+    ///
+    /// A candidate survives when any of three things is true — the union is
+    /// what makes the index safe to consult before it's complete:
+    ///
+    /// - **the index says it matches**;
+    /// - **the index has no entry for it** — an older build's session, or one
+    ///   the backfill hasn't reached;
+    /// - **it has unflushed output in memory** — a live session's newest
+    ///   bytes aren't in the file the index describes, and "what did that
+    ///   tool just print?" is exactly the search users run against one.
+    ///
+    /// Returns the list unchanged whenever the index can't answer: no index,
+    /// a query error, or a needle shorter than the tokenizer's three
+    /// characters.
+    pub fn narrow(&self, matcher: &Matcher, candidates: &[i64]) -> Vec<i64> {
+        let Some(needle) = matcher.index_needle() else {
+            return candidates.to_vec()
+        }
+        if !is_indexable(&needle) {
+            return candidates.to_vec()
+        }
+        let Some(index) = self.index() else {
+            return candidates.to_vec()
+        }
+        let hits = match index.matching(&needle) {
+            Ok(h) => h
+            Err(e) => {
+                eprintln("[transcript] index query failed, scanning instead: {}", e.message)
+                return candidates.to_vec()
+            }
+        }
+        let known = match index.known() {
+            Ok(k) => k
+            Err(e) => {
+                eprintln("[transcript] index query failed, scanning instead: {}", e.message)
+                return candidates.to_vec()
+            }
+        }
+        let live = self.dirty_session_ids()
+        let mut out: Vec<i64> = Vec::new()
+        for id in candidates {
+            if hits.contains(id) || !known.contains(id) || live.contains(id) {
+                out.push(*id)
+            }
+        }
+        out
+    }
+    /// Sessions holding bytes that have not reached their file yet, and whose
+    /// indexed copy is therefore behind what `read` would return.
+    fn dirty_session_ids(&self) -> Set<i64> {
+        let mut out: Set<i64> = Set::new()
+        for (id, ring) in self.rings() {
+            let dirty = {
+                let e = ring.lock_ignore_poison()
+                e.unflushed > 0
+            }
+            if dirty {
+                out.insert(id)
+            }
+        }
+        out
+    }
+    /// What the cached scan still tells us about `needle`: the candidates that
+    /// can possibly match within the prefix it covered, and how long that
+    /// prefix was. `(&[], 0)` when nothing is reusable, which is the cold path.
+    fn reusable_prefix(&self, matcher: &Matcher, candidates: &[i64]) -> (Vec<(usize, i64)>, usize) {
+        let Some((needle, case_sensitive)) = matcher.reuse_key() else {
+            return (Vec::new(), 0)
+        }
+        let cache = self.search_cache.lock_ignore_poison()
+        match &*cache {
+            Some(c) if c.stored_at.elapsed() < SEARCH_CACHE_TTL &&
+                c.candidates.as_slice() == candidates &&
+                c.case_sensitive == case_sensitive &&
+                needle.starts_with(c.needle.as_str()) => {
+                (c.matched.clone(), c.scanned)
+            }
+            _ => (Vec::new(), 0)
+        }
+    }
+    /// Scan `items` in candidate order, appending hits to `out` and their
+    /// `(index, id)` to `matched`. Returns `Some(i)` if it stopped on `items[i]`
+    /// after reaching `limit`, or `None` if it consumed the whole span.
+    fn scan_span(
+        &self,
+        items: &[(usize, i64)],
+        matcher: &Matcher,
+        limit: usize,
+        out: &mut Vec<TranscriptMatch>,
+        matched: &mut Vec<(usize, i64)>,
+    ) -> Option<usize> {
+        let mut index = 0
+        let mut start = 0
+        while start < items.len() {
+            let end = (start + SEARCH_BATCH).min(items.len())
+            let hits = self.scan_round(&items[start..end], matcher)
+            for hit in hits {
+                if let Some(hit) = hit {
+                    out.push(hit)
+                    matched.push(items[index])
+                }
+                if out.len() >= limit {
+                    return Some(index)
+                }
+                index += 1
+            }
+            start = end
+        }
+        None
+    }
+    /// Decompress and scan one round of candidates, returning results in the
+    /// order given. The observable contract — order, early exit, cache
+    /// bookkeeping — is identical.
+    fn scan_round(
+        &self,
+        round: &[(usize, i64)],
+        matcher: &Matcher,
+    ) -> Vec<Option<TranscriptMatch>> {
+        let mut out: Vec<Option<TranscriptMatch>> = Vec::new()
+        for item in round {
+            out.push(self.scan_one(item.1, matcher))
+        }
+        out
+    }
+    /// One candidate: read it, match it, and treat an unreadable transcript as
+    /// a miss. A corrupt gzip must not abort a search across 500 sessions.
+    fn scan_one(&self, session_id: i64, matcher: &Matcher) -> Option<TranscriptMatch> {
+        match self.read(session_id) {
+            Ok(Some(text)) => match_in_text(session_id, &text, matcher)
+            Ok(None) => None
+            Err(e) => {
+                eprintln("[transcript] read for session {session_id} failed: {}", e.message())
+                None
+            }
+        }
+    }
+    /// Forget the last scan. Called from every path that changes what is on
+    /// disk, so a reused prefix can never resurrect a deleted transcript.
+    fn invalidate_search_cache(&self) {
+        let mut cache = self.search_cache.lock_ignore_poison()
+        *cache = None
+    }
+}
+
+/// Size of a stored transcript, or 0 when it cannot be stat'd. Zero is a
+/// value no gzip stream can actually have, so it's never mistaken for a real
+/// length by `TranscriptIndex::is_current` — an unstattable file re-indexes
+/// rather than being assumed current.
+fn file_len(path: Path) -> u64 {
+    match fs::metadata(path) {
+        Ok(m) => m.len()
+        Err(_) => 0
+    }
+}
+
+/// Decode every gzip member in `bytes` into one string. A transcript is one
+/// member per run, so this joins the runs back into the whole record.
+fn decode_members(bytes: &[u8]) -> Result<String, io::Error> {
+    match gzip::decompress(bytes, DECODE_LIMIT) {
+        Ok(out) => match String::from_utf8_lossy_ref(&out) {
+            Some(s) => Ok(s.to_string())
+            None => Ok(String::from_utf8_lossy(&out))
+        }
+        Err(e) => Err(io::Error::new(io::ErrorKind::InvalidData, &e.message))
+    }
+}
+
+/// How many run dividers a stored transcript already carries. The first run
+/// has none, so the next run's number is this plus two.
+fn count_run_dividers(text: &str) -> usize {
+    let mut n = 0
+    for line in text.lines() {
+        if line.starts_with("[run ") && line.contains(": resumed ") {
+            n += 1
+        }
+    }
+    n
+}
+
+/// `StuckKind` is the canonical enum in `base::notifications`. Fewest
+/// characters a repeated line needs before it counts as a stuck loop: a bare
+/// prompt or a blank redraw repeated is not progress-less work.
+const STUCK_MIN_LINE_CHARS: usize = 8
+
+/// Examine the last `k` non-blank lines of a transcript tail for a stuck loop.
+///
+/// Advisory only: the signal is a *repeat*, never mere idleness, so a session
+/// that is quietly waiting for the user produces nothing here — the caller must
+/// not invoke this for a session it knows is waiting. A caller decides whether
+/// to raise a notice and how often.
+pub fn detect_stuck(tail: &str, k: usize) -> Option<StuckKind> {
+    if k < 2 {
+        return None
+    }
+    let mut lines: Vec<&str> = Vec::new()
+    for line in tail.lines() {
+        let trimmed = line.trim()
+        if !trimmed.is_empty() {
+            lines.push(trimmed)
+        }
+    }
+    if lines.len() < k {
+        return None
+    }
+    let window = &lines[lines.len() - k..]
+    let first = window[0]
+    let mut all_same = true
+    for l in window.iter() {
+        if *l != first {
+            all_same = false
+            break
+        }
+    }
+    if first.chars().count() >= STUCK_MIN_LINE_CHARS && all_same {
+        return Some(StuckKind::RepeatedToolCall)
+    }
+    let mut all_errors = true
+    for l in window.iter() {
+        if !looks_like_error(l) {
+            all_errors = false
+            break
+        }
+    }
+    if all_errors {
+        let mut counts: Vec<usize> = Vec::new()
+        for l in window.iter() {
+            counts.push(l.split_whitespace().count())
+        }
+        let mut rising = true
+        for i in 1..counts.len() {
+            if !(counts[i - 1] < counts[i]) {
+                rising = false
+                break
+            }
+        }
+        if rising {
+            return Some(StuckKind::RisingErrorTokens)
+        }
+    }
+    None
+}
+
+/// Whether a line reads as an error, for `detect_stuck`'s rising-token arm.
+fn looks_like_error(line: &str) -> bool {
+    let lower = line.to_lowercase()
+    lower.starts_with("error") || lower.contains("error:") || lower.contains("traceback") ||
+        lower.contains("exception") ||
+        lower.contains("panicked")
+}
+
+/// `<dir>/<session_id>.txt.gz` → `session_id`. Returns `None` for anything else
+/// in the directory (including the `.tmp` files a crashed write leaves behind),
+/// so sweeps never touch a file this module did not write.
+fn transcript_session_id(path: Path) -> Option<i64> {
+    let name = path.file_name()?
+    let suffix = ".txt.gz"
+    if !name.ends_with(suffix) {
+        return None
+    }
+    let stem = &name[..name.len() - suffix.len()]
+    match stem.parse::<i64>() {
+        Ok(v) => Some(v)
+        Err(_) => None
+    }
+}
+
+/// Collect the matching lines of one transcript. Returns `None` when the
+/// query doesn't appear, so the caller can filter and count in one pass.
+/// (`pub` for the sibling tests.)
+///
+/// The whole transcript is lowercased once and checked before any line is
+/// looked at: most candidates don't match, and the per-line walk exists only
+/// to number and window the lines of ones that do — paying it to discover a
+/// miss meant one allocation per line across up to 500 transcripts per
+/// keystroke. Lowercasing never maps a character to or from `\n`, so the two
+/// line iterators stay in step.
+pub fn match_in_text(session_id: i64, text: &str, matcher: &Matcher) -> Option<TranscriptMatch> {
+    // Redact before matching, not after. Redaction preserves line structure
+    // exactly, so line numbers and byte offsets stay aligned with the lines
+    // below.
+    let redacted = redact_secrets(text)
+    let text: &str = &redacted
+    // One pass over the whole transcript to reject it before paying for the
+    // per-line loop. Only substring modes have a whole-text test this cheap;
+    // a regex goes straight to the loop.
+    let lowered_text: Option<String> = match matcher {
+        Matcher::Insensitive(needle) => {
+            let lowered = text.to_lowercase()
+            if !lowered.contains(needle.as_str()) {
+                return None
+            }
+            Some(lowered)
+        }
+        Matcher::Sensitive(needle) => {
+            if !text.contains(needle.as_str()) {
+                return None
+            }
+            None
+        }
+        Matcher::Regex(_) => None
+    }
+    let mut lowered_lines: Vec<&str> = Vec::new()
+    if let Some(lowered) = &lowered_text {
+        for line in lowered.lines() {
+            lowered_lines.push(line)
+        }
+    }
+    let has_lowered = lowered_text.is_some()
+    let mut match_count = 0usize
+    let mut snippets: Vec<TranscriptSnippet> = Vec::new()
+    let mut lowered_index = 0
+    for (idx, line) in text.lines().enumerate() {
+        // Advanced in lockstep with `text.lines()` so the two always describe
+        // the same line.
+        let lowered: Option<&str> = if has_lowered {
+            let got = lowered_lines.get(lowered_index)
+            lowered_index += 1
+            match got {
+                Some(l) => Some(*l)
+                None => None
+            }
+        } else {
+            None
+        }
+        let found = matcher.find(line, lowered)
+        let Some((pos, len)) = found else {
+            continue
+        }
+        match_count += 1
+        if snippets.len() < SNIPPETS_PER_SESSION_LIMIT {
+            snippets.push(
+                TranscriptSnippet {
+                    line: idx + 1,
+                    text: snippet_around(line, pos, len),
+                },
+            )
+        }
+    }
+    if match_count == 0 {
+        return None
+    }
+    Some(
+        TranscriptMatch {
+            session_id,
+            match_count,
+            snippets,
+        },
+    )
+}
+
+/// Window a long line down to something a palette row can show, keeping the
+/// match itself visible with a little context on each side.
+fn snippet_around(line: &str, match_start: usize, match_len: usize) -> String {
+    const CONTEXT: usize = 40
+    const LEN_LIMIT: usize = 160
+    if line.chars().count() <= LEN_LIMIT {
+        return line.trim().to_string()
+    }
+    // Byte offsets from `find` have to be moved to char boundaries before
+    // slicing — terminal output is full of multi-byte box-drawing and emoji.
+    let start = floor_char_boundary(line, match_start.saturating_sub(CONTEXT))
+    let end = ceil_char_boundary(line, (match_start + match_len + CONTEXT).min(line.len()))
+    let mut out = String::new()
+    if start > 0 {
+        out.push('…')
+    }
+    out.push_str(line[start..end].trim())
+    if end < line.len() {
+        out.push('…')
+    }
+    out
+}
+
+fn floor_char_boundary(s: &str, target: usize) -> usize {
+    if target >= s.len() {
+        return s.len()
+    }
+    let mut boundary = 0
+    for (i, _) in s.char_indices() {
+        if i > target {
+            break
+        }
+        boundary = i
+    }
+    boundary
+}
+
+fn ceil_char_boundary(s: &str, target: usize) -> usize {
+    let mut boundary = s.len()
+    for (i, _) in s.char_indices() {
+        if i >= target {
+            return i
+        }
+    }
+    boundary
+}
+
+/// The line that opens a transcript whose ring overflowed.
+///
+/// Without it, truncation is invisible where it matters: `get_session_transcript`
+/// hands the viewer a body with no marker, and `render_markdown` wraps that
+/// under a `## Transcript` heading beneath the session's real start time — an
+/// exported file presenting a partial record as complete, the kind of
+/// artifact that gets attached to a bug report. A transcript may be
+/// incomplete; it may not lie about being complete.
+fn truncation_notice(dropped: u64) -> String {
+    format(
+        "[… {} of earlier output was not retained: this session exceeded the transcript size limit, and the record begins mid-session. Raise `[transcripts] max_bytes` in config.toml to keep more. …]\n\n",
+        human_bytes(dropped),
+    )
+}
+
+/// `render` plus the truncation notice when the ring dropped anything.
+///
+/// Applied at write time and on the live-ring read path — every way a
+/// transcript reaches a user. Each flush re-renders the whole ring from
+/// scratch, so the notice is recomputed rather than accumulated: rewriting a
+/// file that already carries one cannot double it up.
+fn render_with_notice(raw: &[u8], dropped: u64) -> String {
+    let body = render(raw)
+    if dropped == 0 {
+        return body
+    }
+    let mut out = truncation_notice(dropped)
+    out.push_str(&body)
+    out
+}
+
+/// Turn raw PTY bytes into the plain text stored on disk: lossy UTF-8 (a
+/// 1 MiB ring can slice a multi-byte sequence in half), ANSI stripping shared
+/// with `OutputCapture`, carriage-return collapse (only text after the last
+/// `\r` per line survives), then credential redaction.
+///
+/// Redaction runs here — the one point every transcript passes through, the
+/// write path and a live ring read alike — so the stored file never holds a
+/// credential-shaped value and no reader has to remember to redact. It
+/// preserves line structure exactly, so search line numbers, the scrollback
+/// restore and export all stay aligned with the text a user saw.
+///
+/// The consequence, and the trade accepted for it: a credential the user
+/// printed is not recoverable from the stored transcript. There is no raw copy
+/// on disk — the only verbatim text is the live ring, in memory, dropped at
+/// `finish` — so `--raw` and a scrollback restore show `[redacted]` where a
+/// secret was. The alternative, a raw file beside the redacted one, would put
+/// the same secret back at rest for every reader to forget about.
+///
+/// The CR collapse is what makes an AI-CLI transcript readable: Claude Code
+/// and Codex redraw their spinner in place dozens of times a second, and
+/// without it a two-minute turn buries the real output under thousands of
+/// near-identical "Working (37s)" lines. Keeping only the final paint matches
+/// what the terminal shows the user — the thing they're searching for.
+fn render(raw: &[u8]) -> String {
+    let text = String::from_utf8_lossy(raw)
+    let stripped = strip_ansi(&text)
+    let normalised = stripped.replace("\r\n", "\n")
+    let mut out = String::with_capacity(normalised.len())
+    for line in normalised.split('\n') {
+        // `rsplit` always yields at least one element, so this never panics.
+        let last_paint = line.rsplit('\r').next().unwrap_or_else(fn() { line })
+        out.push_str(last_paint.trim_end())
+        out.push('\n')
+    }
+    // Whole-document, not per line: a PEM body is identified only by the BEGIN
+    // line before it, so the block state has to survive across lines.
+    redact_secrets(&out)
+}

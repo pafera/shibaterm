@@ -1,0 +1,325 @@
+//! OpenCode session discovery.
+//!
+//! Root: `~/.local/share/opencode/opencode.db`, opened read-only. The
+//! watermark is the max mtime of the db and its `-wal` sidecar (`-shm`
+//! excluded — a read-only open recreates it). Child sessions' spend is
+//! billed to the parent; children are not imported standalone.
+use std::fs
+use std::io
+use std::path::PathBuf
+use std::time::DateTime
+
+use pkg::base::types::Tool
+use pkg::db::metrics::usage_bucket_start
+use pkg::db::r#import::{BucketUsage, ExternalSession, ImportedUsage}
+use pkg::db::schema::Database
+use pkg::discovery::{ScanTally, ScanWatermark, SessionSource, home_fallback, project_name_of}
+use pkg::monitor::usage::{opencode_cost_cents, opencode_usage}
+
+pub struct OpenCodeSource { pub root: PathBuf }
+
+impl OpenCodeSource {
+    pub fn new_default() -> OpenCodeSource {
+        OpenCodeSource { root: home_fallback().join(".local").join("share").join("opencode") }
+    }
+}
+
+fn dt_after(a: &DateTime, b: &DateTime) -> bool {
+    a.unix_seconds() > b.unix_seconds() ||
+        (a.unix_seconds() == b.unix_seconds() && a.nanosecond() > b.nanosecond())
+}
+
+/// Inclusive bounds of `chrono::DateTime::from_timestamp_millis`'s range:
+/// 262143-01-01T00:00:00Z and 262142-12-31T23:59:59.999Z, in epoch millis.
+const MILLIS_LOWER: i64 = -8334601315200000
+
+const MILLIS_UPPER: i64 = 8210266876799999
+
+fn millis_dt(ms: i64) -> Option<DateTime> {
+    if ms < MILLIS_LOWER || ms > MILLIS_UPPER {
+        return None
+    }
+    let secs = ms.div_euclid(1000)
+    let nanos = u32::saturating_from(ms.rem_euclid(1000).saturating_mul(1_000_000))
+    Some(DateTime::from_unix(secs, nanos))
+}
+
+/// The newest mtime across `<db>` and `<db>-wal`, folded into the
+/// watermark. `-shm` is deliberately absent.
+pub fn newest_wal_mtime(db_path: &PathBuf, watermark: &mut ScanWatermark) -> Option<DateTime> {
+    let candidates = vec![db_path.clone(), db_path.with_extension("db-wal")]
+    let mut newest: Option<DateTime> = None
+    let mut carrier: Option<PathBuf> = None
+    for candidate in &candidates {
+        if let Ok(m) = fs::metadata(candidate) {
+            let mt = DateTime::from_system_time_utc(m.modified())
+            let better = match &newest {
+                Some(n) => dt_after(&mt, n)
+                None => true
+            }
+            if better {
+                newest = Some(mt)
+                carrier = Some(candidate.clone())
+            }
+        }
+    }
+    let chosen = carrier?
+    watermark.mtime_if_new(&chosen)
+}
+
+/// Is the write-ahead log empty (or absent)?
+fn wal_is_empty(db_path: &PathBuf) -> bool {
+    match fs::metadata(db_path.with_extension("db-wal")) {
+        Ok(m) => m.len() == 0
+        Err(_) => true
+    }
+}
+
+/// Open OpenCode's database for reading without disturbing it. With an
+/// empty WAL, `immutable=1` (no `-shm` created); otherwise a plain
+/// read-only open.
+fn open_read_only(db_path: &PathBuf) -> Result<sqlite::Connection, sqlite::Error> {
+    if wal_is_empty(db_path) {
+        let uri = format(
+            "file:{}?immutable=1",
+            db_path.to_string_lossy().replace('?', "%3f").replace('#', "%23"),
+        )
+        if let Ok(conn) = sqlite::Connection::open(
+            &uri,
+            sqlite::Flags::read_only().or(sqlite::Flags::no_mutex()).or(sqlite::Flags::uri()),
+        ) {
+            return Ok(conn)
+        }
+    }
+    sqlite::Connection::open(
+        &db_path.to_string_lossy(),
+        sqlite::Flags::read_only().or(sqlite::Flags::no_mutex()),
+    )
+}
+
+/// Whether OpenCode's database still has a row for this session.
+pub fn session_exists(id: &str) -> Option<bool> {
+    session_exists_in(&OpenCodeSource::new_default().root, id)
+}
+
+pub fn session_exists_in(root: &PathBuf, id: &str) -> Option<bool> {
+    let db_path = root.join("opencode.db")
+    if !db_path.exists() {
+        return None
+    }
+    let conn = open_read_only(&db_path).ok()?
+    match conn.query_row(
+        "SELECT 1 FROM session WHERE id = ?1",
+        &[sqlite::Value::Text(id.to_string())],
+        fn(r) { Ok(r.i64(0)) },
+    ) {
+        Ok(_) => Some(true)
+        Err(e) => {
+            if e.code == 101 {
+                Some(false)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// The tokens OpenCode recorded for `session_id`, folded with its child
+/// sessions, and the cost the tool reported in cents.
+fn session_usage(conn: &sqlite::Connection, session_id: &str, has_parent: bool) -> (
+    ImportedUsage,
+    i64,
+) {
+    let mut usage = ImportedUsage::default()
+    let mut reported_cents: i64 = 0
+    let sql = if has_parent {
+        "SELECT data, time_created FROM message WHERE session_id = ?1 OR session_id IN (SELECT id FROM session WHERE parent_id = ?1) ORDER BY time_created ASC"
+    } else {
+        "SELECT data, time_created FROM message WHERE session_id = ?1 ORDER BY time_created ASC"
+    }
+    // Rows are folded as they step (no materialised Vec): a bad *row* is
+    // skipped whole — cost included— and the rest still count. Break with the
+    // rows gathered so far.
+    let Ok(mut stmt) = conn.prepare(sql) else {
+        return (usage, reported_cents)
+    }
+    if stmt.bind_text(1, session_id).is_err() {
+        return (usage, reported_cents)
+    }
+    loop {
+        match stmt.step() {
+            Ok(true) => {}
+            Ok(false) => break
+            Err(_) => break
+        }
+        // Gate on the exact stored types, not just NULL.
+        if stmt.column_type(0) != sqlite::ColumnType::Text ||
+            stmt.column_type(1) != sqlite::ColumnType::Integer {
+            continue
+        }
+        let Ok(data) = stmt.column_text(0) else {
+            continue
+        }
+        let created = stmt.column_i64(1)
+        if let Some(cents) = opencode_cost_cents(&data) {
+            reported_cents = reported_cents.saturating_add(cents)
+        }
+        let Some((_, sample)) = opencode_usage(&data) else {
+            continue
+        }
+        usage.totals.add(sample.tokens)
+        if let Some(model) = &sample.model {
+            let cur = match usage.per_model.get(model) {
+                Some(t) => *t
+                None => Default::default()
+            }
+            let mut next = cur
+            next.add(sample.tokens)
+            usage.per_model.insert(model.clone(), next)
+        }
+        // The totals above count regardless.
+        if let Some(ts) = millis_dt(created) {
+            let bucket = usage_bucket_start(ts.unix_seconds())
+            let model_name = match &sample.model {
+                Some(m) => m.clone()
+                None => String::new()
+            }
+            let mut found: Option<usize> = None
+            for (i, item) in usage.per_bucket.iter().enumerate() {
+                if item.bucket == bucket && item.model == model_name {
+                    found = Some(i)
+                }
+            }
+            match found {
+                Some(idx) => usage.per_bucket[idx].totals.add(sample.tokens)
+                None => usage.per_bucket.push(
+                    BucketUsage {
+                        bucket,
+                        model: model_name,
+                        totals: sample.tokens,
+                    },
+                )
+            }
+        }
+    }
+    (usage, reported_cents)
+}
+
+impl SessionSource for OpenCodeSource {
+    fn name(&self) -> &str {
+        "OpenCode"
+    }
+    fn id_prefix(&self) -> &'static str {
+        "opencode::"
+    }
+    fn scan(&self, db: &Database) -> Result<ScanTally, io::Error> {
+        if !self.root.exists() {
+            return Ok(ScanTally::default())
+        }
+        let db_path = self.root.join("opencode.db")
+        if !db_path.exists() {
+            return Ok(ScanTally::default())
+        }
+        let mut watermark = ScanWatermark::load(db, self.name(), self.id_prefix())
+        let Some(db_mtime) = newest_wal_mtime(&db_path, &mut watermark) else {
+            return Ok(ScanTally::default())
+        }
+        let conn = match open_read_only(&db_path) {
+            Ok(c) => c
+            Err(e) => {
+                eprintln("[opencode] cannot open {}: {e}", db_path.to_string_lossy())
+                return Ok(ScanTally::default())
+            }
+        }
+        let has_parent = conn.prepare("SELECT parent_id FROM session LIMIT 0").is_ok()
+        let session_sql = if has_parent {
+            "SELECT id, directory, time_created, title FROM session WHERE parent_id IS NULL"
+        } else {
+            "SELECT id, directory, time_created, title FROM session"
+        }
+        let mut tally = ScanTally::default()
+        // Shiba's `query_map` aborts the whole query on the first bad row, so
+        // step the statement by hand: a NULL id/directory/time_created counts
+        // as failed without losing the rows after it.
+        let mut stmt = match conn.prepare(session_sql) {
+            Ok(s) => s
+            Err(e) => {
+                eprintln("[opencode] cannot prepare query: {e}")
+                return Ok(ScanTally::default())
+            }
+        }
+        let mut rows: Vec<(String, String, i64, String)> = Vec::new()
+        loop {
+            match stmt.step() {
+                Ok(true) => {}
+                Ok(false) => break
+                Err(e) => {
+                    eprintln("[opencode] query error: {e}")
+                    tally.failed = tally.failed.saturating_add(1)
+                    break
+                }
+            }
+            // Title falls back to "" for any non-TEXT.
+            if stmt.column_type(0) != sqlite::ColumnType::Text ||
+                stmt.column_type(1) != sqlite::ColumnType::Text ||
+                stmt.column_type(2) != sqlite::ColumnType::Integer {
+                eprintln("[opencode] row read error: session row has a non-TEXT/non-INTEGER column")
+                tally.failed = tally.failed.saturating_add(1)
+                continue
+            }
+            let id = match stmt.column_text(0) {
+                Ok(v) => v
+                Err(e) => {
+                    eprintln("[opencode] row read error: {e}")
+                    tally.failed = tally.failed.saturating_add(1)
+                    continue
+                }
+            }
+            let directory = match stmt.column_text(1) {
+                Ok(v) => v
+                Err(e) => {
+                    eprintln("[opencode] row read error: {e}")
+                    tally.failed = tally.failed.saturating_add(1)
+                    continue
+                }
+            }
+            let title = if stmt.column_type(3) == sqlite::ColumnType::Text {
+                stmt.column_text(3).unwrap_or_default()
+            } else {
+                String::new()
+            }
+            rows.push((id, directory, stmt.column_i64(2), title))
+        }
+        for (id, directory, time_created_ms, raw_title) in rows {
+            let project_path = directory.clone()
+            let project_name = project_name_of(&project_path)
+            let started_at = match millis_dt(time_created_ms) {
+                Some(dt) => dt
+                None => db_mtime.clone()
+            }
+            let external_id = format("opencode::{id}")
+            let title: Option<&str> = if raw_title.is_empty() {
+                None
+            } else {
+                Some(raw_title.as_str())
+            }
+            let (usage, reported_cents) = session_usage(&conn, &id, has_parent)
+            tally.record(
+                self.name(),
+                &external_id,
+                db.insert_external_session(
+                    ExternalSession::new(
+                        &project_path,
+                        &project_name,
+                        Tool::OpenCode,
+                        &directory,
+                        started_at,
+                        &external_id,
+                    ).title(title).usage(Some(usage)).reported_cost_cents(reported_cents),
+                ),
+            )
+        }
+        watermark.commit(db, &tally)
+        Ok(tally)
+    }
+}

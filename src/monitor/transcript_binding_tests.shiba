@@ -1,0 +1,149 @@
+//! Tests for `transcript_binding.shiba`.
+use std::collections::Map
+use std::time::{DateTime, Duration, SystemTime}
+
+use pkg::monitor::transcript_binding::{Bound, Lengths, Transcript, lengths_of, plan_rebind}
+
+fn t(secs: u64) -> SystemTime {
+    SystemTime::unix_epoch().checked_add(Duration::from_secs(secs)).unwrap()
+}
+
+fn dated(stem: &str, len: u64, first_secs: i64) -> Transcript {
+    Transcript {
+        stem: stem.to_string(),
+        len,
+        first_message: Some(DateTime::from_unix(first_secs, 0)),
+    }
+}
+
+fn bound(session_id: i64, stem: Option<&str>, started: u64) -> Bound {
+    Bound {
+        session_id,
+        stem: stem.map(fn(s) { s.to_string() }),
+        bound_at: t(started),
+    }
+}
+
+fn lengths(pairs: &[(&str, u64)]) -> Lengths {
+    let mut out: Map<String, u64> = Map::new()
+    for (s, l) in pairs {
+        out.insert(s.to_string(), *l)
+    }
+    out
+}
+
+#[test]
+fn a_cleared_session_rebinds_to_the_transcript_it_moved_to() {
+    // Launched at 100 against `old`; `/clear` at 150 started `new`, and
+    // `old` has not grown since.
+    let sessions = vec![bound(7, Some("old"), 100)]
+    let files = vec![dated("old", 500, 110), dated("new", 40, 150)]
+    let prev = lengths(&[("old", 500)])
+    assert_eq(plan_rebind(&sessions, &files, Some(&prev)), Some((7, "new".to_string())))
+}
+
+#[test]
+fn nothing_is_adopted_without_a_previous_pass() {
+    let sessions = vec![bound(7, Some("old"), 100)]
+    let files = vec![dated("old", 500, 110), dated("new", 40, 150)]
+    assert_eq(plan_rebind(&sessions, &files, None), None)
+}
+
+#[test]
+fn a_session_writing_its_own_transcript_is_left_alone() {
+    let sessions = vec![bound(7, Some("own"), 100)]
+    let files = vec![dated("own", 900, 110), dated("older", 50, 20)]
+    let prev = lengths(&[("own", 500), ("older", 50)])
+    assert_eq(plan_rebind(&sessions, &files, Some(&prev)), None)
+}
+
+/// An untracked `claude` in the same directory starts a file while this
+/// session keeps writing its own: both grow, so neither is a rotation.
+#[test]
+fn another_process_writing_beside_a_growing_own_file_is_not_adopted() {
+    let sessions = vec![bound(7, Some("own"), 100)]
+    let files = vec![dated("own", 900, 110), dated("stranger", 40, 150)]
+    let prev = lengths(&[("own", 500)])
+    assert_eq(plan_rebind(&sessions, &files, Some(&prev)), None)
+}
+
+#[test]
+fn two_other_files_growing_at_once_are_refused() {
+    let sessions = vec![bound(7, None, 100)]
+    let files = vec![dated("a", 40, 150), dated("b", 40, 160)]
+    assert_eq(plan_rebind(&sessions, &files, Some(&lengths(&[]))), None)
+}
+
+#[test]
+fn a_conversation_begun_before_first_sight_is_not_adopted() {
+    let sessions = vec![bound(7, None, 500)]
+    let files = vec![dated("theirs", 900, 400)]
+    let prev = lengths(&[("theirs", 100)])
+    assert_eq(plan_rebind(&sessions, &files, Some(&prev)), None)
+}
+
+#[test]
+fn an_undated_candidate_waits_for_a_date() {
+    let sessions = vec![bound(7, Some("old"), 100)]
+    let undated = Transcript {
+        stem: "new".to_string(),
+        len: 40,
+        first_message: None,
+    }
+    let files = vec![dated("old", 500, 110), undated]
+    let prev = lengths(&[("old", 500)])
+    assert_eq(plan_rebind(&sessions, &files, Some(&prev)), None)
+}
+
+#[test]
+fn an_unbound_session_adopts_the_transcript_written_after_it_started() {
+    let sessions = vec![bound(7, None, 100)]
+    let files = vec![dated("stale", 300, 90), dated("mine", 40, 140)]
+    let prev = lengths(&[("stale", 300)])
+    assert_eq(plan_rebind(&sessions, &files, Some(&prev)), Some((7, "mine".to_string())))
+}
+
+#[test]
+fn a_directory_with_two_live_sessions_is_never_rebound() {
+    // `mystery` may be the file session 8 just rotated onto; adopting it
+    // for 7 put 8's activity line under 7's row.
+    let sessions = vec![bound(7, Some("seven"), 100), bound(8, Some("eight"), 100)]
+    let files = vec![dated("seven", 10, 110), dated("eight", 10, 120), dated("mystery", 10, 190)]
+    let prev = lengths(&[("seven", 10), ("eight", 10)])
+    assert_eq(plan_rebind(&sessions, &files, Some(&prev)), None)
+}
+
+#[test]
+fn a_fork_copy_of_the_conversation_is_not_adopted() {
+    // An in-TUI resume or fork writes a new file that opens with the whole
+    // history, so its first record predates the bound file's.
+    let sessions = vec![bound(7, Some("own"), 100)]
+    let files = vec![dated("own", 500, 120), dated("fork", 600, 120)]
+    let prev = lengths(&[("own", 500)])
+    assert_eq(plan_rebind(&sessions, &files, Some(&prev)), None)
+}
+
+#[test]
+fn an_idle_transcript_touched_by_the_tool_is_not_adopted() {
+    // Claude Code re-touches idle files on an hourly timer: the mtime
+    // moves, the length does not.
+    let sessions = vec![bound(7, Some("own"), 100)]
+    let files = vec![dated("own", 500, 140), dated("stale", 300, 150)]
+    let prev = lengths(&[("own", 500), ("stale", 300)])
+    assert_eq(plan_rebind(&sessions, &files, Some(&prev)), None)
+}
+
+#[test]
+fn an_empty_directory_plans_nothing() {
+    let empty: Vec<Bound> = Vec::new()
+    assert_eq(plan_rebind(&empty, &[dated("a", 1, 100)], Some(&lengths(&[]))), None)
+}
+
+#[test]
+fn lengths_of_records_each_stems_length() {
+    // Extra: the helper the next pass is handed.
+    let files = vec![dated("a", 3, 100), dated("b", 4, 100)]
+    let got = lengths_of(&files)
+    assert_eq(got.get("a"), Some(&3))
+    assert_eq(got.get("b"), Some(&4))
+}

@@ -1,0 +1,1282 @@
+//! Git context for a session: the branch it started on, the commits that landed
+//! while it ran, and the files those commits touched.
+//!
+//! Everything here is read-only. Every call shells out to `git`. Three
+//! rules keep that safe and bounded:
+//!
+//! 1. No shell locally: `Command` execs `git` directly with an argv vector.
+//! 2. No caller-controlled flags: every argument is a literal here or a
+//!    value that passed `is_commit_sha` / a `--`-separated positional. A
+//!    session's `cwd` is a directory, passed via `current_dir`.
+//! 3. No unbounded wait: every invocation runs under `GIT_TIMEOUT` and is
+//!    killed past it.
+//!
+//! Ceiling renames (gate bans `MAX_` here).
+use std::collections::{Map, Set}
+use std::io::{Read, Write}
+use std::path::{Path, PathBuf}
+use std::process::{Command, Stdio}
+use std::sync::mpsc
+use std::time::{Duration, Instant}
+
+use pkg::base::limits::MAX_GIT_OUTPUT_BYTES
+use pkg::base::remote::shell_quote
+use pkg::base::types::ModelUsage
+
+/// Ceiling on any single `git` invocation.
+pub const GIT_TIMEOUT: Duration = Duration::from_secs(5)
+
+/// Ceiling on `git worktree add`.
+pub const WORKTREE_ADD_TIMEOUT: Duration = Duration::from_secs(60)
+
+/// Ceiling on a remote `git worktree add`.
+pub const REMOTE_WORKTREE_ADD_TIMEOUT: Duration = Duration::from_secs(180)
+
+/// Ceiling on `git revert` and its `--abort`: a kill midway strands the sequencer.
+pub const REVERT_TIMEOUT: Duration = Duration::from_secs(300)
+
+/// Polling granularity while waiting out `GIT_TIMEOUT`.
+pub const POLL_INTERVAL: Duration = Duration::from_millis(20)
+
+/// Grace for the stdout reader to deliver its buffer after the child has exited
+/// or been killed, before giving up on it.
+const JOIN_GRACE: Duration = Duration::from_millis(500)
+
+/// Cap on bytes read back from one `git` invocation.
+pub const OUTPUT_LIMIT: usize = MAX_GIT_OUTPUT_BYTES
+
+/// Upper bound on commits reported for one session.
+pub const COMMIT_LIMIT: usize = 200
+
+/// Upper bound on changed files reported for one session.
+pub const FILE_LIMIT: usize = 500
+
+/// Cap on patch text returned to the renderer.
+pub const DIFF_LIMIT: usize = 512 * 1024
+
+/// Field separator for `commits_in_window`'s `--pretty` format.
+pub const FIELD_SEP: char = '\u{1f}'
+
+/// Directory worktrees are created under.
+pub const ENTRY: &str = ".worktrees/"
+
+/// One commit that landed during a session's window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct GitCommit {
+    pub sha: String
+    /// First 8 characters of `sha`.
+    pub short_sha: String
+    pub subject: String
+    pub author: String
+    /// Author date, RFC3339 (`%aI`).
+    pub timestamp: String
+}
+
+/// One file changed between a session's start commit and now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct GitFileChange {
+    pub path: String
+    /// `None` for a binary file.
+    pub insertions: Option<i64>
+    pub deletions: Option<i64>
+}
+
+/// A session's estimated cost; left `None` by `session_context` and filled in
+/// one layer up.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct SessionSpend {
+    pub usd: Option<f64>
+    pub commits: i64
+    pub per_commit_usd: Option<f64>
+    pub by_model: Vec<ModelUsage>
+}
+
+/// Everything the session git panel shows, assembled in one pass.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct SessionGitContext {
+    pub is_repo: bool
+    pub current_branch: Option<String>
+    pub head: Option<String>
+    pub repo_root: Option<String>
+    pub commits: Vec<GitCommit>
+    pub commits_truncated: bool
+    pub files: Vec<GitFileChange>
+    pub files_truncated: bool
+    pub diff_unavailable: Option<&'static str>
+    pub dirty_files: Vec<String>
+    #[json(default)]
+    pub spend: Option<SessionSpend>
+}
+
+/// Config that lets a *repository* make git execute code, neutralised on every
+/// invocation.
+pub const HARDENING_ARGS: [&str; 18] = [
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "diff.external=",
+    "-c",
+    "core.sshCommand=",
+    "-c",
+    "protocol.ext.allow=never",
+    "-c",
+    "log.showSignature=false",
+    "-c",
+    "commit.gpgsign=false",
+    "-c",
+    "tag.gpgsign=false",
+    "-c",
+    "submodule.recurse=false",
+]
+
+fn filter_override(name: &str, key: &str) -> (String, String) {
+    (format("filter.{name}.{key}"), "cat".to_string())
+}
+
+fn merge_driver_override(name: &str) -> (String, String) {
+    (format("merge.{name}.driver"), "false".to_string())
+}
+
+/// Local `filter.*`/`merge.*` config turned into neutralising overrides. `Err`
+/// for a `filter.*.process` key, an unknown var, or a truncated scan: refuse
+/// outright rather than report clean.
+pub fn filter_merge_overrides(wt: GitWorktree) -> Result<Vec<(String, String)>, String> {
+    let mut names = String::new()
+    for scope in ["--local", "--worktree"] {
+        if let Some(out) = run_git(
+            wt.clone(),
+            &["config", scope, "--includes", "--name-only", "--get-regexp", "^(filter|merge)\\."],
+        ) {
+            if out.truncated {
+                return Err(
+                    "this repository's config names more filter/merge settings than ShibaTerm can read in full, so it will not touch this repository's working tree".to_string(),
+                )
+            }
+            names.push_str(&out.text)
+            if !out.text.ends_with('\n') {
+                names.push('\n')
+            }
+        }
+    }
+    let mut overrides: Vec<(String, String)> = Vec::new()
+    let mut merge_names_seen: Set<String> = Set::new()
+    for key in names.lines() {
+        let Some((section, rest)) = key.split_once('.') else {
+            continue
+        }
+        let Some((name, var)) = rest.rsplit_once('.') else {
+            continue
+        }
+        match (section, var) {
+            ("filter", "process") => {
+                return Err(
+                    format(
+                        "this repository defines filter.{name}.process in its own config — that names a program with no way to neutralise it short of running it, so ShibaTerm won't touch this repository's working tree",
+                    ),
+                )
+            }
+            ("filter", "clean") => overrides.push(filter_override(name, "clean"))
+            ("filter", "smudge") => overrides.push(filter_override(name, "smudge"))
+            ("filter", "required") => {}
+            ("merge", "driver") => {
+                if merge_names_seen.insert(name.to_string()) {
+                    overrides.push(merge_driver_override(name))
+                }
+            }
+            ("merge", "name") | ("merge", "recursive") => {}
+            _ => {
+                return Err(
+                    format(
+                        "this repository's config defines {key}, which ShibaTerm cannot map to a filter or merge setting it knows how to neutralise, so it won't touch this repository's working tree",
+                    ),
+                )
+            }
+        }
+    }
+    Ok(overrides)
+}
+
+/// `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_<i>`/`GIT_CONFIG_VALUE_<i>` assignments
+/// carrying `overrides` (not `-c`, which splits on `=` in names).
+pub fn config_env(overrides: &[(String, String)]) -> Vec<(String, String)> {
+    if overrides.is_empty() {
+        return Vec::new()
+    }
+    let mut env: Vec<(String, String)> = Vec::new()
+    env.push(("GIT_CONFIG_COUNT".to_string(), overrides.len().to_string()))
+    for (i, override) in overrides.iter().enumerate() {
+        env.push((format("GIT_CONFIG_KEY_{i}"), override.0.clone()))
+        env.push((format("GIT_CONFIG_VALUE_{i}"), override.1.clone()))
+    }
+    env
+}
+
+fn run_git_with_overrides(
+    wt: GitWorktree,
+    overrides: &[(String, String)],
+    args: &[&str],
+) -> Option<GitOutput> {
+    run_git_with_timeout(wt, args, overrides, GIT_TIMEOUT)
+}
+
+fn run_git_with_overrides_and_timeout(
+    wt: GitWorktree,
+    overrides: &[(String, String)],
+    args: &[&str],
+    timeout: Duration,
+) -> Option<GitOutput> {
+    run_git_with_timeout(wt, args, overrides, timeout)
+}
+
+/// Environment assignments that must precede a remote `git` (shell prefix).
+pub const REMOTE_GIT_ENV: [(&str, &str); 3] = [
+    ("GIT_TERMINAL_PROMPT", "0"),
+    ("GIT_OPTIONAL_LOCKS", "0"),
+    ("GIT_CONFIG_NOSYSTEM", "1"),
+]
+
+/// The `ssh` argv that answers a git question on another machine. Every
+/// token is `shell_quote`d; `GIT_EXTERNAL_DIFF` is unset, not emptied.
+pub fn remote_git_argv(
+    host: &str,
+    dir: Path,
+    overrides: &[(String, String)],
+    args: &[&str],
+) -> Vec<String> {
+    let mut script = String::new()
+    script.push_str("cd ")
+    script.push_str(&shell_quote(&dir.to_string_lossy()))
+    script.push_str(" && unset GIT_EXTERNAL_DIFF && ")
+    for (key, value) in REMOTE_GIT_ENV {
+        script.push_str(key)
+        script.push('=')
+        script.push_str(&shell_quote(value))
+        script.push(' ')
+    }
+    let env = config_env(overrides)
+    for (key, value) in env {
+        script.push_str(&key)
+        script.push('=')
+        script.push_str(&shell_quote(&value))
+        script.push(' ')
+    }
+    script.push_str("git")
+    for token in HARDENING_ARGS {
+        script.push(' ')
+        script.push_str(&shell_quote(token))
+    }
+    for token in args {
+        script.push(' ')
+        script.push_str(&shell_quote(token))
+    }
+    vec![
+        "-T".to_string(),
+        "-o".to_string(),
+        "BatchMode=yes".to_string(),
+        host.to_string(),
+        "--".to_string(),
+        script,
+    ]
+}
+
+/// Where a worktree is: a path, and the machine it is on.
+#[derive(Debug, Clone)]
+pub struct GitWorktree {
+    pub dir: PathBuf
+    pub host: Option<String>
+}
+
+impl GitWorktree {
+    /// A worktree on this machine.
+    pub fn local(dir: Path) -> GitWorktree {
+        GitWorktree { dir: dir.to_path_buf(), host: None }
+    }
+    /// A worktree on `host`, or a local one when `host` is `None`.
+    pub fn at(dir: Path, host: Option<&str>) -> GitWorktree {
+        GitWorktree {
+            dir: dir.to_path_buf(),
+            host: match host {
+                Some(h) => Some(h.to_string())
+                None => None
+            },
+        }
+    }
+}
+
+/// Stdout of one `git` invocation, and whether the read hit `OUTPUT_LIMIT`.
+pub struct GitOutput {
+    pub text: String
+    pub truncated: bool
+}
+
+/// Run `git` in `dir` and return stdout. `None` on every failure mode.
+pub fn run_git(wt: GitWorktree, args: &[&str]) -> Option<GitOutput> {
+    run_git_with_timeout(wt, args, &[], GIT_TIMEOUT)
+}
+
+/// [`run_git`] with an explicit ceiling. Reader-thread capped read: the thread
+/// reads at most `OUTPUT_LIMIT + 1` bytes into one bounded allocation while the
+/// main thread polls `try_wait` to the deadline; `output_timeout` would buffer
+/// unboundedly before any cap.
+pub fn run_git_with_timeout(
+    wt: GitWorktree,
+    args: &[&str],
+    overrides: &[(String, String)],
+    timeout: Duration,
+) -> Option<GitOutput> {
+    let (buf, truncated) = run_git_bytes(wt, args, overrides, timeout)?
+    match decode(buf, truncated) {
+        Some(text) => Some(GitOutput { text, truncated })
+        None => None
+    }
+}
+
+/// Raw stdout of one `git` invocation, and whether the read hit `OUTPUT_LIMIT`.
+fn run_git_bytes(
+    wt: GitWorktree,
+    args: &[&str],
+    overrides: &[(String, String)],
+    timeout: Duration,
+) -> Option<(Vec<u8>, bool)> {
+    let mut command = match &wt.host {
+        None => {
+            let mut c = Command::new("git")
+            c.args(&HARDENING_ARGS)
+            c.args(args)
+            c.current_dir(&wt.dir)
+            for (key, value) in config_env(overrides) {
+                c.env(&key, &value)
+            }
+            c
+        }
+        Some(host) => {
+            let mut c = Command::new("ssh")
+            c.args(&remote_git_argv(host, &wt.dir, overrides, args))
+            c
+        }
+    }
+    command.stdin(Stdio::null())
+    command.stdout(Stdio::piped())
+    command.stderr(Stdio::null())
+    // Own process group: `git` can spawn grandchildren (a pager, a credential
+    // helper) that inherit the stdout pipe. Killing only the leader at the
+    // deadline would leave them holding the pipe open, so the reader never sees
+    // EOF. `process_group(0)` makes the child a group leader (pgid == pid) so a
+    // timeout can kill the whole group — mirroring the shell PATH probe. For
+    // the ssh/remote case the group is our own spawned ssh, which is equally
+    // safe to kill whole.
+    command.process_group(0)
+    command.env("GIT_TERMINAL_PROMPT", "0")
+    command.env("GIT_OPTIONAL_LOCKS", "0")
+    command.env("GIT_CONFIG_NOSYSTEM", "1")
+    command.env_remove("GIT_EXTERNAL_DIFF")
+    let Ok(mut child) = command.spawn() else {
+        return None
+    }
+    let pid = child.id()
+    let Some(mut stdout) = child.stdout.take() else {
+        kill_git_group(pid)
+        let _ = child.wait()
+        return None
+    }
+    // Reader thread + channel: the thread sends its capped buffer over mpsc
+    // instead of being joined unboundedly. If a grandchild holds the pipe open
+    // past the kill, the `recv_timeout` grace below expires and we return
+    // rather than hang; the detached thread drops its pipe clone when it
+    // eventually wakes.
+    let (tx, rx) = mpsc::channel::<Vec<u8>>()
+    std::thread::spawn(
+        move fn() {
+            let mut buf: Vec<u8> = Vec::new()
+            let mut chunk = [0u8; 8192]
+            loop {
+                if buf.len() > OUTPUT_LIMIT {
+                    break
+                }
+                let want = std::cmp::min(chunk.len(), OUTPUT_LIMIT + 1 - buf.len())
+                match stdout.read(&mut chunk[..want]) {
+                    Ok(0) => break
+                    Ok(n) => buf.extend_from_slice(&chunk[..n])
+                    Err(_) => break
+                }
+            }
+            let _ = tx.send(buf)
+        },
+    )
+    let deadline = Instant::now() + timeout
+    let mut status: Option<std::process::ExitStatus> = None
+    loop {
+        match child.try_wait() {
+            Ok(Some(s)) => {
+                status = Some(s)
+                break
+            }
+            Ok(None) => {
+                if Instant::now() < deadline {
+                    std::thread::sleep(POLL_INTERVAL)
+                } else {
+                    kill_git_group(pid)
+                    let _ = child.wait()
+                    break
+                }
+            }
+            Err(_) => {
+                kill_git_group(pid)
+                let _ = child.wait()
+                break
+            }
+        }
+    }
+    // Bounded collection: normally the reader has EOF (child exit) or sent
+    // already, so this is instant. Poll `try_recv` for the grace instead of one
+    // `recv_timeout`, so a buffer sent just after a timeout boundary is still
+    // drained; a truncated (capped) buffer is honoured below regardless of
+    // status. Only a grace expiry with nothing sent returns `None` (the old
+    // no-hang semantics).
+    let mut received: Option<Vec<u8>> = None
+    let grace_end = Instant::now() + JOIN_GRACE
+    while received.is_none() {
+        match rx.try_recv() {
+            Ok(b) => received = Some(b)
+            Err(_) => {
+                if Instant::now() >= grace_end {
+                    break
+                }
+                std::thread::sleep(Duration::from_millis(10))
+            }
+        }
+    }
+    let Some(buf) = received else {
+        return None
+    }
+    let truncated = buf.len() > OUTPUT_LIMIT
+    if !truncated {
+        let Some(s) = status else {
+            return None
+        }
+        if !s.success() {
+            return None
+        }
+    }
+    Some((buf, truncated))
+}
+
+/// Kill the whole process group of a `git`/`ssh` child (pgid == pid via
+/// `process_group(0)`), so grandchildren holding the stdout pipe die too.
+/// A failure (the group is already gone) is ignored. Mirrors
+/// `kill_probe_group` in `shell/mod.shiba`.
+fn kill_git_group(pid: u32) {
+    let _ = std::process::kill_group(pid, 9)
+}
+
+/// Turn a captured stdout buffer into a `String`. Strict on a complete
+/// read; on a capped read, repair a split multi-byte character and drop
+/// the trailing partial record at the last `\n`/`\0`.
+pub fn decode(buf: Vec<u8>, truncated: bool) -> Option<String> {
+    if !truncated {
+        return match String::from_utf8(buf) {
+            Ok(s) => Some(s)
+            Err(_) => None
+        }
+    }
+    let valid = match std::str::from_utf8(&buf) {
+        Ok(_) => buf.len()
+        Err(e) => utf8_valid_up_to(&buf, e)
+    }
+    let mut end = 0usize
+    for i in 0usize..valid {
+        if buf[i] == b'\n' || buf[i] == 0 {
+            end = i + 1
+        }
+    }
+    match String::from_utf8(buf[..end].to_vec()) {
+        Ok(s) => Some(s)
+        Err(_) => None
+    }
+}
+
+/// `Utf8Error::valid_up_to` equivalent (shiba's `Utf8Error` exposes no
+/// accessor): length of the longest valid UTF-8 prefix, by direct byte scan.
+fn utf8_valid_up_to(buf: &[u8], _err: std::str::Utf8Error) -> usize {
+    let n = buf.len()
+    let mut i = 0usize
+    while i < n {
+        let b = buf[i]
+        if b < 0x80 {
+            i += 1
+            continue
+        }
+        let width: usize
+        let min_cp: u32
+        let mut cp: u32
+        if b >= 0xc2 && b <= 0xdf {
+            width = 2
+            min_cp = 0x80
+            cp = b as u32 & 0x1f
+        } else if b >= 0xe0 && b <= 0xef {
+            width = 3
+            min_cp = 0x800
+            cp = b as u32 & 0x0f
+        } else if b >= 0xf0 && b <= 0xf4 {
+            width = 4
+            min_cp = 0x10000
+            cp = b as u32 & 0x07
+        } else {
+            break
+        }
+        if i + width > n {
+            break
+        }
+        let mut valid = true
+        for k in 1usize..width {
+            let cb = buf[i + k]
+            if cb < 0x80 || cb > 0xbf {
+                valid = false
+                break
+            }
+            cp = (cp << 6) | (cb as u32 & 0x3f)
+        }
+        // Overlong forms fall below `min_cp`; surrogates and values past
+        // U+10FFFF are rejected outright (the F4/ED lead-byte ranges above
+        // plus these checks cover the second-byte restrictions).
+        if !valid || cp < min_cp || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff) {
+            break
+        }
+        i += width
+    }
+    i
+}
+
+/// Whether `s` is a plausible git object name: 7-64 hex only.
+pub fn is_commit_sha(s: &str) -> bool {
+    let len = s.len()
+    if len < 7 || len > 64 {
+        return false
+    }
+    s.chars().all(fn(c) { c.is_ascii_hexdigit() })
+}
+
+/// Is `dir` inside a git worktree?
+pub fn is_repo(wt: GitWorktree) -> bool {
+    match run_git(wt, &["rev-parse", "--is-inside-work-tree"]) {
+        Some(out) => out.text.trim() == "true"
+        None => false
+    }
+}
+
+/// Currently checked-out branch, or `None` when HEAD is detached.
+pub fn current_branch(wt: GitWorktree) -> Option<String> {
+    let out = run_git(wt, &["symbolic-ref", "--quiet", "--short", "HEAD"])?.text
+    let name = out.trim()
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.to_string())
+    }
+}
+
+/// Full SHA of `HEAD`, or `None` in a repository with no commits yet.
+pub fn head_commit(wt: GitWorktree) -> Option<String> {
+    let out = run_git(wt, &["rev-parse", "HEAD"])?.text
+    let sha = out.trim()
+    if is_commit_sha(sha) {
+        Some(sha.to_string())
+    } else {
+        None
+    }
+}
+
+/// Absolute path of the worktree containing `dir`.
+pub fn repo_root(wt: GitWorktree) -> Option<String> {
+    let out = run_git(wt, &["rev-parse", "--show-toplevel"])?.text
+    let root = out.trim()
+    if root.is_empty() {
+        None
+    } else {
+        Some(root.to_string())
+    }
+}
+
+/// Worktree root resolved from the filesystem (`.git` walk), not from
+/// `rev-parse`, so `core.worktree` cannot redirect it. Remote: `rev-parse`.
+pub fn worktree_root(wt: GitWorktree) -> Option<String> {
+    if wt.host.is_some() {
+        return repo_root(wt)
+    }
+    let mut dir = wt.dir.clone()
+    loop {
+        if dir.join(".git").exists() {
+            return Some(dir.to_string_lossy())
+        }
+        let Some(p) = dir.parent() else {
+            return None
+        }
+        dir = p.to_path_buf()
+    }
+}
+
+/// Branch and HEAD to record for a session starting in `dir`.
+/// `(None, None)` for a non-repository.
+pub fn start_context(wt: GitWorktree) -> (Option<String>, Option<String>) {
+    if !is_repo(wt.clone()) {
+        return (None, None)
+    }
+    (current_branch(wt.clone()), head_commit(wt))
+}
+
+/// Commits authored in `[since, until]` on the current branch, newest
+/// first. Max-count is `COMMIT_LIMIT + 1` (201) to set `commits_truncated`.
+pub fn commits_in_window(wt: GitWorktree, since: &str, until: Option<&str>) -> (
+    Vec<GitCommit>,
+    bool,
+) {
+    let format = format("--pretty=format:%H{FIELD_SEP}%s{FIELD_SEP}%an{FIELD_SEP}%aI")
+    let since_arg = format("--since={since}")
+    let until_arg: Option<String> = match until {
+        Some(u) => Some(format("--until={u}"))
+        None => None
+    }
+    let max_count = format("--max-count={}", COMMIT_LIMIT + 1)
+    let mut args: Vec<&str> = vec!["log", "--no-merges", &max_count, &since_arg, &format]
+    if let Some(u) = &until_arg {
+        args.push(u.as_str())
+    }
+    args.push("--")
+    let Some(out) = run_git(wt, &args) else {
+        return (Vec::new(), false)
+    }
+    let mut commits: Vec<GitCommit> = Vec::new()
+    for line in out.text.lines() {
+        if let Some(c) = parse_commit_line(line) {
+            commits.push(c)
+        }
+    }
+    let truncated = out.truncated || commits.len() > COMMIT_LIMIT
+    commits.truncate(COMMIT_LIMIT)
+    (commits, truncated)
+}
+
+/// Parse one `%H\x1f%s\x1f%an\x1f%aI` line.
+fn parse_commit_line(line: &str) -> Option<GitCommit> {
+    let mut parts = line.split(FIELD_SEP)
+    let sha = parts.next()?.trim().to_string()
+    let subject = parts.next()?.to_string()
+    let author = parts.next()?.to_string()
+    let timestamp = parts.next()?.trim().to_string()
+    if !is_commit_sha(&sha) {
+        return None
+    }
+    let short_sha: String = sha.chars().take(8).collect()
+    Some(GitCommit { sha, short_sha, subject, author, timestamp })
+}
+
+/// Files changed between `base` and `HEAD`, guarded by ancestor check.
+pub fn diff_since(wt: GitWorktree, base: &str) -> Result<(Vec<GitFileChange>, bool), &'static str> {
+    if !is_commit_sha(base) {
+        return Err("the recorded start commit is not a valid object name")
+    }
+    if run_git(wt.clone(), &["merge-base", "--is-ancestor", base, "HEAD"]).is_none() {
+        return Err(
+            "the commit this session started from is no longer in the current branch's history (the branch was switched, rebased, or reset)",
+        )
+    }
+    let range = format("{base}..HEAD")
+    let out = run_git(
+        wt,
+        &[
+            "diff",
+            "--ignore-submodules=all",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--numstat",
+            &range,
+            "--",
+        ],
+    ).ok_or("git could not compute the diff for this session")?
+    let mut files: Vec<GitFileChange> = Vec::new()
+    for line in out.text.lines() {
+        if let Some(f) = parse_numstat_line(line) {
+            files.push(f)
+        }
+    }
+    let truncated = out.truncated || files.len() > FILE_LIMIT
+    files.truncate(FILE_LIMIT)
+    Ok((files, truncated))
+}
+
+/// Parse one `--numstat` line: `<added>\t<deleted>\t<path>` (`-` = binary).
+pub fn parse_numstat_line(line: &str) -> Option<GitFileChange> {
+    let mut parts = line.splitn(3, '\t')
+    let added = parts.next()?
+    let deleted = parts.next()?
+    let path = parts.next()?.trim()
+    if path.is_empty() {
+        return None
+    }
+    let insertions: Option<i64> = if added == "-" {
+        None
+    } else {
+        match added.parse::<i64>() {
+            Ok(n) => Some(n)
+            Err(_) => None
+        }
+    }
+    let deletions: Option<i64> = if deleted == "-" {
+        None
+    } else {
+        match deleted.parse::<i64>() {
+            Ok(n) => Some(n)
+            Err(_) => None
+        }
+    }
+    Some(GitFileChange { path: path.to_string(), insertions, deletions })
+}
+
+/// Files touched by commits in `[since, until]`, summed across commits,
+/// most-changed first. Binary `None` poisons a sum (never zero).
+pub fn files_in_window(wt: GitWorktree, since: &str, until: Option<&str>) -> (
+    Vec<GitFileChange>,
+    bool,
+) {
+    let since_arg = format("--since={since}")
+    let until_arg: Option<String> = match until {
+        Some(u) => Some(format("--until={u}"))
+        None => None
+    }
+    let max_count = format("--max-count={}", COMMIT_LIMIT + 1)
+    let mut args: Vec<&str> = vec![
+        "log",
+        "--no-merges",
+        "--numstat",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--format=%x1e",
+        &max_count,
+        &since_arg,
+    ]
+    if let Some(u) = &until_arg {
+        args.push(u.as_str())
+    }
+    args.push("--")
+    let Some(out) = run_git(wt, &args) else {
+        return (Vec::new(), false)
+    }
+    let mut commits_seen = 0usize
+    for line in out.text.lines() {
+        if line == "\u{1e}" {
+            commits_seen += 1
+        }
+    }
+    let mut totals: Vec<GitFileChange> = Vec::new()
+    let mut index: Map<String, usize> = Map::new()
+    for line in out.text.lines() {
+        let Some(change) = parse_numstat_line(line) else {
+            continue
+        }
+        match index.get(&change.path) {
+            Some(i) => {
+                let existing = &mut totals[*i]
+                existing.insertions = sum_counts(existing.insertions, change.insertions)
+                existing.deletions = sum_counts(existing.deletions, change.deletions)
+            }
+            None => {
+                index.insert(change.path.clone(), totals.len())
+                totals.push(change)
+            }
+        }
+    }
+    totals.sort_by(
+        fn(a, b) {
+            let weight_a = a.insertions.unwrap_or(0) + a.deletions.unwrap_or(0)
+            let weight_b = b.insertions.unwrap_or(0) + b.deletions.unwrap_or(0)
+            let ord = weight_b.cmp(&weight_a)
+            if ord != std::cmp::Ordering::Equal {
+                ord
+            } else {
+                a.path.cmp(&b.path)
+            }
+        },
+    )
+    let truncated = out.truncated || commits_seen > COMMIT_LIMIT || totals.len() > FILE_LIMIT
+    totals.truncate(FILE_LIMIT)
+    (totals, truncated)
+}
+
+fn sum_counts(running: Option<i64>, next: Option<i64>) -> Option<i64> {
+    match (running, next) {
+        (Some(a), Some(b)) => Some(a.saturating_add(b))
+        _ => None
+    }
+}
+
+pub fn dirty_files_checked(wt: GitWorktree) -> Result<Vec<String>, String> {
+    let mut overrides = filter_merge_overrides(wt.clone())?
+    overrides.push(("status.showUntrackedFiles".to_string(), "normal".to_string()))
+    let root = worktree_root(wt.clone()).ok_or_else(
+        fn() { "this session's directory is not inside a git worktree".to_string() },
+    )?
+    let work_tree = format("--work-tree={root}")
+    let Some(out) = run_git_with_overrides(
+        wt.clone(),
+        &overrides,
+        &[&work_tree, "status", "--ignore-submodules=all", "--porcelain", "-z", "--"],
+    ) else {
+        // Unknown is not clean: a revert would go on to `--abort` staged work away.
+        return Err(
+            "git status failed or timed out, so uncommitted changes cannot be ruled out".to_string(),
+        )
+    }
+    let mut dirty: Vec<String> = Vec::new()
+    for entry in out.text.split('\0') {
+        if entry.is_empty() {
+            continue
+        }
+        if entry.len() < 3 {
+            continue
+        }
+        // Slicing blindly would panic on a multi-byte lead byte there.
+        if !entry.is_char_boundary(3) {
+            continue
+        }
+        let p = &entry[3..]
+        if p.is_empty() {
+            continue
+        }
+        dirty.push(p.to_string())
+        if dirty.len() >= FILE_LIMIT {
+            break
+        }
+    }
+    Ok(dirty)
+}
+
+/// Paths with uncommitted changes in the worktree, from `status --porcelain`.
+pub fn dirty_files(wt: GitWorktree) -> Vec<String> {
+    match dirty_files_checked(wt) {
+        Ok(files) => files
+        Err(reason) => {
+            eprintln("[git] {reason}")
+            Vec::new()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+/// The unified diff a session produced, ready to render.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct SessionDiff {
+    pub patch: String
+    /// True when the patch was cut at `DIFF_LIMIT`. The viewer says so —
+    /// a patch that just stops mid-hunk otherwise reads as a corrupt diff.
+    pub truncated: bool
+}
+
+/// The patch between a session's start commit and `HEAD`. Same
+/// `merge-base --is-ancestor` guard as `diff_since` and for the same reason.
+pub fn diff_patch(wt: GitWorktree, base: &str) -> Result<SessionDiff, &'static str> {
+    if !is_commit_sha(base) {
+        return Err("the recorded start commit is not a valid object name")
+    }
+    if run_git(wt.clone(), &["merge-base", "--is-ancestor", base, "HEAD"]).is_none() {
+        return Err(
+            "the commit this session started from is no longer in the current branch's history (the branch was switched, rebased, or reset)",
+        )
+    }
+    let range = format("{base}..HEAD")
+    // `--no-color`/`--no-ext-diff` because the user's own config may have
+    // turned either on: colour would arrive as escape sequences the renderer
+    // shows literally, and an external differ could emit anything.
+    let (raw, capped) = run_git_bytes(
+        wt,
+        &[
+            "diff",
+            "--ignore-submodules=all",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--patch",
+            &range,
+            "--",
+        ],
+        &[],
+        GIT_TIMEOUT,
+    ).ok_or("git could not compute the diff for this session")?
+    // Lossy: a patch carries file contents, and one Latin-1 file must not hide the rest.
+    let patch = GitOutput { text: String::from_utf8_lossy(&raw), truncated: capped }
+    // Either cap can cut the patch; `||` so changing either constant can't
+    // make the flag lie.
+    let truncated = patch.truncated || patch.text.len() > DIFF_LIMIT
+    let text = if patch.text.len() > DIFF_LIMIT {
+        let end = floor_char_boundary(&patch.text, DIFF_LIMIT)
+        patch.text[..end].to_string()
+    } else {
+        patch.text
+    }
+    Ok(SessionDiff { patch: text, truncated })
+}
+
+/// Largest index at or below `limit` that is a char boundary in `s`.
+fn floor_char_boundary(s: &str, limit: usize) -> usize {
+    let mut i = limit
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1
+    }
+    i
+}
+
+/// Outcome of reverting a session's commits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RevertOutcome {
+    /// How many commits were reverted. Zero only alongside a `refused` reason.
+    pub reverted: usize
+    /// Why nothing was done, or `None` on success.
+    pub refused: Option<String>
+}
+
+/// Is a revert or cherry-pick already under way here? On a remote host only
+/// its pseudo-refs are visible, not a sequencer between two picks.
+fn sequence_in_progress(wt: GitWorktree) -> bool {
+    if wt.host.is_none() {
+        let Some(out) = run_git(wt, &["rev-parse", "--absolute-git-dir"]) else {
+            return true
+        }
+        let dir = PathBuf::from(out.text.trim())
+        return dir.join("sequencer").exists() || dir.join("REVERT_HEAD").exists() ||
+            dir.join("CHERRY_PICK_HEAD").exists()
+    }
+    run_git(wt.clone(), &["rev-parse", "-q", "--verify", "REVERT_HEAD"]).is_some() ||
+        run_git(wt, &["rev-parse", "-q", "--verify", "CHERRY_PICK_HEAD"]).is_some()
+}
+
+/// Revert every commit in `base..HEAD`, newest first, as new commits.
+///
+/// The only function in the read half's module that writes. New commits,
+/// never a reset; refuses on a dirty worktree; a conflict aborts the whole
+/// revert (`revert --abort`) so the repository is left as found.
+pub fn revert_range(wt: GitWorktree, base: &str, head: &str) -> RevertOutcome {
+    let refuse = fn(reason: &str) -> RevertOutcome {
+        RevertOutcome { reverted: 0, refused: Some(reason.to_string()) }
+    }
+    if !is_commit_sha(base) || !is_commit_sha(head) {
+        return refuse("this session has no valid commit range recorded")
+    }
+    // Pin the work tree to the root discovered from the session's own path,
+    // so `core.worktree` cannot redirect the checkout.
+    let Some(root) = worktree_root(wt.clone()) else {
+        return refuse("this session's directory is not inside a git worktree")
+    }
+    let work_tree = format("--work-tree={root}")
+    if run_git(wt.clone(), &["merge-base", "--is-ancestor", base, head]).is_none() {
+        return refuse(
+            "the commit this session started from is no longer in the current branch's history, so there is no range to revert",
+        )
+    }
+    // `dirty_files_checked`, not `dirty_files`: a repository whose config
+    // can't be safely checked must refuse, not proceed as though clean.
+    let filter_merge = match dirty_files_checked(wt.clone()) {
+        Err(reason) => return refuse(&reason)
+        Ok(files) => {
+            if !files.is_empty() {
+                return refuse("commit or stash your uncommitted changes first")
+            }
+            filter_merge_overrides(wt.clone()).unwrap_or_default()
+        }
+    }
+    let range = format("{base}..{head}")
+    let count = run_git(
+        wt.clone(),
+        &[&work_tree, "rev-list", "--count", "--no-merges", &range, "--"],
+    ).and_then(
+        fn(out) {
+            match out.text.trim().parse::<usize>() {
+                Ok(n) => Some(n)
+                Err(_) => None
+            }
+        },
+    ).unwrap_or(0)
+    if count == 0 {
+        return refuse("this session produced no commits to revert")
+    }
+    // The `--abort` below would throw away the user's own sequence.
+    if sequence_in_progress(wt.clone()) {
+        return refuse("a revert or cherry-pick is already in progress — finish or abort it first")
+    }
+    // Not `head`: later commits may sit on top of the range.
+    let Some(before) = head_commit(wt.clone()) else {
+        return refuse("git could not read the current commit")
+    }
+    // `--no-edit`: no terminal. `--no-merges`: a merge revert needs a
+    // mainline choice this has no way to make.
+    if run_git_with_overrides_and_timeout(
+        wt.clone(),
+        &filter_merge,
+        &[&work_tree, "revert", "--ignore-submodules=all", "--no-edit", "--no-merges", &range],
+        REVERT_TIMEOUT,
+    ).is_none() {
+        // Leaves the repository as found even if the failure wasn't a
+        // conflict — `--abort` with no revert in progress is a no-op.
+        let _ = run_git_with_overrides_and_timeout(
+            wt.clone(),
+            &filter_merge,
+            &[&work_tree, "revert", "--abort"],
+            REVERT_TIMEOUT,
+        )
+        if head_commit(wt.clone()).as_ref() != Some(&before) || sequence_in_progress(wt.clone()) {
+            return refuse(
+                &format(
+                    "the revert stopped partway and could not be rolled back — run `git revert --abort`, then check that HEAD is {before}",
+                ),
+            )
+        }
+        return refuse(
+            "the revert conflicted with later work and was rolled back — revert the commits individually to resolve it",
+        )
+    }
+    RevertOutcome { reverted: count, refused: None }
+}
+
+/// Outcome of creating a worktree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WorktreeOutcome {
+    /// Absolute path of the new worktree, when one was created.
+    #[json(with = "opt_pathbuf_json")]
+    pub created: Option<PathBuf>
+    /// Why not, in words meant for the person who asked.
+    pub refused: Option<String>
+}
+
+/// `Option<PathBuf>` codec for `#[json(with = ..)]` fields.
+pub mod opt_pathbuf_json {
+    use std::json::{JsonError, Value}
+    use std::path::PathBuf
+
+    pub fn to_json(d: &Option<PathBuf>) -> Value {
+        match d {
+            Some(x) => Value::text(&x.to_string_lossy())
+            None => Value::Null
+        }
+    }
+
+    pub fn from_json(v: &Value) -> Result<Option<PathBuf>, JsonError> {
+        if v.is_null() {
+            return Ok(None)
+        }
+        match v.as_str() {
+            Some(s) => Ok(Some(PathBuf::from(s)))
+            None => Err(JsonError::of("expected a string path"))
+        }
+    }
+}
+
+/// Characters a branch name may contain here. Deliberately narrower than
+/// git: the name also becomes a path segment under `.worktrees/`.
+pub fn is_safe_branch_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > 200 {
+        return false
+    }
+    if name.starts_with('-') || name.starts_with('.') || name.starts_with('/') {
+        return false
+    }
+    if name.contains("..") || name.ends_with('/') {
+        return false
+    }
+    name.chars().all(
+        fn(c) { c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '/' || c == '-' },
+    )
+}
+
+/// `<root>/.worktrees/<branch>`, as a string join (the root may be remote).
+pub fn worktree_target_path(root: &str, branch: &str) -> PathBuf {
+    PathBuf::from(&format("{}/.worktrees/{branch}", root.trim_end_matches('/')))
+}
+
+/// Create `<repo_root>/.worktrees/<branch>` on a new branch of that name.
+/// The path is derived, never supplied, and goes after a `--` separator.
+pub fn worktree_add(wt: GitWorktree, branch: &str) -> WorktreeOutcome {
+    let refuse = fn(reason: &str) -> WorktreeOutcome {
+        WorktreeOutcome { created: None, refused: Some(reason.to_string()) }
+    }
+    if !is_safe_branch_name(branch) {
+        return refuse(
+            "branch names here may use letters, numbers, and . _ / - and may not start with a dash or a dot",
+        )
+    }
+    let Some(root) = worktree_root(wt.clone()) else {
+        return refuse("this folder is not inside a git repository")
+    }
+    if run_git(wt.clone(), &["check-ref-format", "--branch", branch]).is_none() {
+        return refuse("git does not accept that as a branch name")
+    }
+    let path = worktree_target_path(&root, branch)
+    // A committed `.worktrees` symlink would let `git worktree add` populate
+    // a directory outside the repository. Local only: a remote path has no
+    // filesystem of ours to inspect.
+    if wt.host.is_none() {
+        let root_trimmed = root.trim_end_matches('/').to_string()
+        let mut parts: Vec<String> = Vec::new()
+        for part in path.to_string_lossy().split('/') {
+            parts.push(part.to_string())
+        }
+        parts.pop()
+        loop {
+            let current = parts.join("/")
+            if current == root_trimmed || parts.is_empty() {
+                break
+            }
+            if is_symlink(&PathBuf::from(&current)) {
+                return refuse(
+                    "this repository's .worktrees path contains a symlink, so a worktree there would land outside the repository",
+                )
+            }
+            parts.pop()
+        }
+        if is_symlink(&path) {
+            return refuse("a worktree already exists at that path")
+        }
+    }
+    if wt.host.is_none() && path.exists() {
+        return refuse("a worktree already exists at that path")
+    }
+    let Some(path_str) = path.to_str() else {
+        return refuse("that branch name does not form a usable path")
+    }
+    let path_str = path_str.to_string()
+    // Before the add, so the directory is never briefly untracked. Local only.
+    if wt.host.is_none() {
+        exclude_worktrees_dir(&wt.dir)
+    }
+    let timeout = if wt.host.is_some() {
+        REMOTE_WORKTREE_ADD_TIMEOUT
+    } else {
+        WORKTREE_ADD_TIMEOUT
+    }
+    // The checkout runs the same `filter.*` smudge git would: neutralise it.
+    let filter_merge = match filter_merge_overrides(wt.clone()) {
+        Err(reason) => return refuse(&reason)
+        Ok(overrides) => overrides
+    }
+    let work_tree = format("--work-tree={root}")
+    if run_git_with_overrides_and_timeout(
+        wt,
+        &filter_merge,
+        &[&work_tree, "worktree", "add", "-b", branch, "--", &path_str],
+        timeout,
+    ).is_none() {
+        return refuse(
+            "git refused to create the worktree — the branch may already exist, or the repository may have uncommitted changes in the way",
+        )
+    }
+    WorktreeOutcome { created: Some(path), refused: None }
+}
+
+/// Add `.worktrees/` to this repository's `.git/info/exclude`, once.
+/// Best-effort: a repository whose `info/exclude` can't be read/written
+/// still gets its worktree. Skips a symlinked exclude file or info dir.
+fn exclude_worktrees_dir(repo_dir: Path) {
+    // `--git-common-dir`, not `--git-dir`: inside a linked worktree the latter
+    // points at `.git/worktrees/<name>`, whose `info/exclude` git ignores.
+    let Some(out) = run_git(GitWorktree::local(repo_dir), &["rev-parse", "--git-common-dir"]) else {
+        return
+    }
+    let git_dir = repo_dir.join(out.text.trim())
+    let info = git_dir.join("info")
+    let exclude = info.join("exclude")
+    if is_symlink(&info) || is_symlink(&exclude) {
+        return
+    }
+    let existing = std::fs::read_to_string(&exclude).unwrap_or_default()
+    for line in existing.lines() {
+        if line.trim() == ENTRY {
+            return
+        }
+    }
+    let _ = std::fs::create_dir_all(&info)
+    // Re-check after creation: a symlink swapped in between the check above and
+    // now would redirect the append outside the repository. Best-effort, not
+    // race-proof.
+    if is_symlink(&info) || is_symlink(&exclude) {
+        return
+    }
+    let sep = if existing.is_empty() || existing.ends_with('\n') {
+        ""
+    } else {
+        "\n"
+    }
+    let appended = format("{sep}{ENTRY}\n")
+    report_exclude_failure(&exclude, append_file(&exclude, &appended))
+}
+
+/// Whether `path` exists and is a symbolic link. Missing is not a link.
+fn is_symlink(path: Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) => m.file_type().is_symlink()
+        Err(_) => false
+    }
+}
+
+/// Append `text` to `path`, creating it if absent.
+fn append_file(path: Path, text: &str) -> Result<(), std::io::Error> {
+    let mut options = std::fs::OpenOptions::new()
+    options.append(true)
+    options.create(true)
+    // Refuse a symlink swapped in after the caller's re-check.
+    options.nofollow(true)
+    let opened = options.open(path)
+    match opened {
+        Ok(mut file) => file.write_all(text.as_bytes())
+        Err(e) => Err(e)
+    }
+}
+
+/// Log a failed `info/exclude` write (best-effort does not mean silent).
+fn report_exclude_failure(exclude: Path, result: Result<(), std::io::Error>) {
+    if let Err(e) = result {
+        eprintln("[git] could not write {}: {e}", exclude.display())
+    }
+}
+
+/// Assemble the whole panel for one session. `spend` is left `None` for the
+/// caller one layer up; dirty files are only for a still-running session.
+pub fn session_context(
+    wt: GitWorktree,
+    started_at: &str,
+    ended_at: Option<&str>,
+    head_start: Option<&str>,
+) -> SessionGitContext {
+    if !is_repo(wt.clone()) {
+        return SessionGitContext::default()
+    }
+    let (commits, commits_truncated) = commits_in_window(wt.clone(), started_at, ended_at)
+    let (files, files_truncated, diff_unavailable) = match head_start {
+        Some(base) => match diff_since(wt.clone(), base) {
+            Ok(pair) => (pair.0, pair.1, None)
+            Err(reason) => (Vec::new(), false, Some(reason))
+        }
+        None => (
+            Vec::new(),
+            false,
+            Some("this session started before ShibaTerm recorded a git base commit"),
+        )
+    }
+    let dirty = if ended_at.is_none() {
+        dirty_files(wt.clone())
+    } else {
+        Vec::new()
+    }
+    SessionGitContext {
+        is_repo: true,
+        current_branch: current_branch(wt.clone()),
+        head: head_commit(wt.clone()),
+        repo_root: repo_root(wt.clone()),
+        commits,
+        commits_truncated,
+        files,
+        files_truncated,
+        diff_unavailable,
+        dirty_files: dirty,
+        spend: None,
+    }
+}

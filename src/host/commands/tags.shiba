@@ -1,0 +1,31 @@
+//! IPC surface for tags that act across sessions, not on one. The
+//! single-session editor (`set_session_tags`) lives in the sessions commands;
+//! this module is only the bulk action the sidebar's selection bar drives.
+//!
+//! Announces each changed session with the same `session_tags_updated` event
+//! `set_session_tags` emits (via the `emit_tags` seam), so the one listener
+//! updates every affected row.
+use std::collections::Map
+
+use pkg::app::state::AppState
+use pkg::base::error::ShibatermError
+use pkg::host::commands::helpers::db_error
+use pkg::host::commands::sessions::EmitTagsFn
+
+/// Add `tags` to every session in `session_ids`, in one transaction — the
+/// point of the command, not a loop of `set_session_tags` calls from the
+/// frontend.
+///
+/// Wire args: `sessionIds`, `tags`.
+pub fn set_sessions_tags(
+    state: &AppState,
+    emit_tags: EmitTagsFn,
+    session_ids: Vec<i64>,
+    tags: Vec<String>,
+) -> Result<Map<i64, Vec<String>>, ShibatermError> {
+    let result = state.storage.db.set_sessions_tags(&session_ids, &tags).map_err(db_error)?
+    for (session_id, stored) in result.iter() {
+        emit_tags(*session_id, stored.clone())
+    }
+    Ok(result)
+}

@@ -1,0 +1,43 @@
+//! Tests for `storage.shiba`.
+use std::time::SystemTime
+
+use pkg::base::error::ShibatermError
+use pkg::host::commands::storage::{MIN_PURGE_AGE_DAYS, purge_cutoff}
+
+fn now_secs() -> i64 {
+    SystemTime::now().unix_seconds()
+}
+
+fn is_other(err: &ShibatermError) -> bool {
+    match err {
+        ShibatermError::Other { .. } => true
+        _ => false
+    }
+}
+
+#[test]
+fn a_zero_day_retention_is_refused() {
+    let err = purge_cutoff(0, now_secs()).expect_err("0 days would purge everything")
+    assert(is_other(&err), &format("expected Other, got {err:?}"))
+    assert_eq(MIN_PURGE_AGE_DAYS, 1)
+}
+
+#[test]
+fn a_cutoff_sits_the_requested_number_of_days_in_the_past() {
+    let now = now_secs()
+    let cutoff = purge_cutoff(30, now).expect("30 days is valid")
+    let elapsed_days = (now - cutoff.unix_seconds()) / 86_400
+    assert_eq(elapsed_days, 30)
+}
+
+/// A retention far past the date range must return `Err`, not panic out of
+/// the async IPC command and leave the frontend promise unsettled.
+#[test]
+fn an_out_of_range_retention_is_refused_rather_than_panicking() {
+    assert(purge_cutoff(36_500, now_secs()).is_ok(), &format("a century is valid"))
+    assert(purge_cutoff(100_000_000, now_secs()).is_err(), &format("must not overflow the date"))
+    assert(
+        purge_cutoff(u32::MAX, now_secs()).is_err(),
+        "assertion failed: purge_cutoff(u32::MAX, now_secs()).is_err()",
+    )
+}

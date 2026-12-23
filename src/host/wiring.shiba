@@ -1,0 +1,499 @@
+//! The router seams `emit_title`/`emit_tags`/`show_dialog`/`fonts`/`reveal`/
+//! `open_window` are plain `fn` pointers (see `HostSeams`), and the task
+//! seams (`PromptDialogFn`, `WindowLabelsFn`, `ReloadFn`) and the ctx hooks
+//! (`LastWindowFn`, `HelperExitFn`, `FocusMainFn`, shutdown's `ExitFn`) are
+//! too — none of them can capture the ctx. So the ctx lives in a `OnceLock`
+//! ([`install_host_seams`], called by `main` before `tasks::spawn_all`) and
+//! every impl here is a named fn reading its needs out of the statics, the
+//! same shape `app::state::bind_transcript_store` uses.
+use std::collections::Map
+use std::json::Value
+use std::path::Path
+use std::sync::atomic::{AtomicU64, Ordering}
+use std::sync::{Arc, Notify, OnceLock}
+use std::time::Duration
+
+use pkg::app::shutdown
+use pkg::app::shutdown::{DialogButtons, DialogKind, DialogResult, MidTurnInputs}
+use pkg::base::error::ShibatermError
+use pkg::base::limits::GUI_HELPER_TIMEOUT_SECS
+use pkg::host::commands::appearance::{reveal_app_file_blocking, AppFile}
+use pkg::host::commands::sessions::ImportedToolDialog
+use pkg::host::commands::window
+use pkg::host::ctx::GuiCtx
+use pkg::host::emit::Emitter
+use pkg::host::error::not_found
+use pkg::host::helper
+use pkg::host::plugins
+
+/// The ctx every plain-fn seam reads: installed once by `main`.
+static HOST_CTX: OnceLock<Arc<GuiCtx>> = OnceLock::new()
+
+/// The emitter `emit_title`/`emit_tags` publish through. The ctx's own
+/// emitter, cloned at install (it is a handle, so later socket attaches
+/// are seen).
+static EMITTER: OnceLock<Emitter> = OnceLock::new()
+
+/// `(origin, token)` of the running server, for secondary-window URLs.
+/// The token only exists once the server has bound, which is after the
+/// seams are installed, so it lands here separately (`main` calls
+/// [`set_server_info`] right after `server::start`).
+static SERVER_INFO: OnceLock<(String, String)> = OnceLock::new()
+
+/// Bumped on every shutdown request; the generation `main` consumed when
+/// it cleared a declined request. A request arriving while the prompt is
+/// up bumps past the consumed generation, so the clear cannot erase it.
+static SHUTDOWN_REQUEST_GEN: AtomicU64 = AtomicU64::new(0)
+
+static SHUTDOWN_CONSUMED_GEN: AtomicU64 = AtomicU64::new(0)
+
+/// Wakes `main`'s wait loop when a shutdown is requested, so it parks on
+/// `notified_timeout` instead of sleeping in a poll loop.
+static SHUTDOWN_WAKE: OnceLock<Notify> = OnceLock::new()
+
+fn shutdown_wake() -> &'static Notify {
+    SHUTDOWN_WAKE.get_or_init(fn() { Notify::new() })
+}
+
+/// The ctx and emitter the plain-fn seams read. Called once, before
+/// `tasks::spawn_all` (the tasks use these seams from their first tick).
+/// A second call is ignored (`OnceLock`), like every install here.
+pub fn install_host_seams(ctx: &Arc<GuiCtx>) {
+    let _ = HOST_CTX.set(ctx.clone())
+    let _ = EMITTER.set(ctx.events.clone())
+}
+
+/// Record the bound server's origin and token, for [`open_window_fn`].
+pub fn set_server_info(origin: String, token: String) {
+    let _ = SERVER_INFO.set((origin, token))
+}
+
+/// Ask the wait loop to run the shutdown sequence. Signal-context safe in
+/// shape (one atomic store, no locks, no allocation) — the prompt and the
+/// drain all happen later, on `main`'s thread.
+pub fn request_shutdown() {
+    let _ = SHUTDOWN_REQUEST_GEN.fetch_add(1)
+    shutdown_wake().notify_one()
+}
+
+/// Park until a shutdown is requested or `timeout` elapses (the wait loop's
+/// backstop poll for helper-child exit and signal arrival).
+pub fn wait_for_shutdown(timeout: Duration) {
+    let _ = shutdown_wake().notified_timeout(timeout)
+}
+
+/// Whether a shutdown has been requested (signal, last window, helper exit).
+pub fn shutdown_requested() -> bool {
+    // The generation is the truth: any request not yet consumed counts.
+    // There is deliberately no mirrored bool for readers to trust.
+    SHUTDOWN_REQUEST_GEN.load() != SHUTDOWN_CONSUMED_GEN.load()
+}
+
+/// The current shutdown-request generation (snapshot before prompting).
+pub fn shutdown_generation() -> u64 {
+    SHUTDOWN_REQUEST_GEN.load()
+}
+
+/// Clear a declined shutdown request, so the wait loop resumes waiting.
+/// A request that arrived after `expected` (generation moved) is kept.
+pub fn clear_shutdown_request() {
+    let _ = clear_shutdown_request_if(shutdown_generation())
+}
+
+/// Clear the declined request only when no newer request arrived while
+/// its prompt was up. True when the clear happened. The consumed
+/// generation only ever moves forward (`fetch_max`), so a request racing
+/// this clear bumps the request generation past `expected` and stays
+/// unconsumed — no check-then-store window can swallow it.
+pub fn clear_shutdown_request_if(expected: u64) -> bool {
+    if SHUTDOWN_REQUEST_GEN.load() != expected {
+        return false
+    }
+    SHUTDOWN_CONSUMED_GEN.fetch_max(expected)
+    let _ = shutdown_wake().notified_timeout(Duration::from_millis(0))
+    true
+}
+
+/// `shutdown::install_signal_handlers`' exit fn: record the request and
+/// return; `main`'s loop does the prompt and the drain.
+pub fn signal_exit_fn() {
+    request_shutdown()
+}
+
+/// The ctx's `on_last_closed` hook: the pump has already run the mid-turn
+/// prompt (accepted, or nothing was mid-turn); the host's part is to start
+/// the shutdown sequence. `was_last` false (survivors remain) is not a
+/// shutdown.
+pub fn on_last_closed_hook(_ctx: &GuiCtx, _window: &str, was_last: bool) {
+    if was_last {
+        request_shutdown()
+    }
+}
+
+/// Menu Cmd+Q exits the helper directly, bypassing any prompt, so the host owns
+/// the drain from here.
+pub fn on_helper_exit_hook(_ctx: &GuiCtx) {
+    request_shutdown()
+}
+
+/// Quit/settings/new window/ reveal-config/reveal-logs handled host-side,
+/// renderer ids relayed to the front end as `menu-command`, anything else
+/// dropped.
+pub fn handle_menu_command(ctx: &GuiCtx, id: &str) {
+    match id {
+        "quit" => request_shutdown()
+        "settings" => ctx.events.emit("open-settings", Value::Null)
+        "new_window" => {
+            // Spawned, not run inline: building a window inside the event
+            // handler stalls the helper pump. The seam reads the installed ctx,
+            // so only the count crosses threads; the failure surfaces wrapped.
+            let count = ctx.open_window_count()
+            let _ = std::thread::spawn(
+                move fn() {
+                    if let Err(e) = window::open_new_window(count, None, open_window_fn) {
+                        eprintln("[menu] open_new_window failed: {e}")
+                    }
+                },
+            )
+        }
+        "reveal_config" => reveal_menu_file(ctx, id, AppFile::Config)
+        "reveal_logs" => reveal_menu_file(ctx, id, AppFile::LogDir)
+        _ => {
+            if is_renderer_menu_id(id) {
+                ctx.events.emit("menu-command", Value::text(id))
+            }
+        }
+    }
+}
+
+/// The ids the renderer answers (every table except the host-global
+/// settings/new_window/quit), spelled out because the host cannot import the
+/// helper's menu spec. A click whose id is not one of these is dropped, never
+/// relayed — the front end trusts the `menu-command` payload, so a stray or
+/// hostile helper id must not reach it.
+pub fn is_renderer_menu_id(id: &str) -> bool {
+    match id {
+        "font_bigger" | "font_smaller" | "font_reset" => true
+        "new_session" | "new_shell_tab" | "fan_out" | "close_tab" | "reopen_closed_tab" | "rescan_external" | "find_in_terminal" | "search_history" | "search_failed_this_week" | "open_palette" | "toggle_sidebar" | "toggle_overview" | "toggle_mission_control" | "toggle_attention_inbox" | "toggle_digest" | "toggle_trends" | "show_notification_centre" | "insert_prompt_template" | "manage_prompt_templates" | "broadcast_prompt" | "split_pane_right" | "split_pane_down" | "unsplit_panes" | "focus_next_pane" | "focus_prev_pane" | "zoom_pane" | "toggle_broadcast_input" | "next_tab" | "prev_tab" | "show_tutorial" | "start_tour" | "show_shortcuts" | "show_integrations" | "reveal_config" | "reveal_logs" => true
+        "next_waiting" => true
+        _ => false
+    }
+}
+
+fn reveal_menu_file(ctx: &GuiCtx, id: &str, which: AppFile) {
+    match ctx.reveal {
+        Some(reveal) => {
+            if let Err(e) = reveal_app_file_blocking(which, reveal) {
+                eprintln("[menu] reveal {id} failed: {e}")
+            }
+        }
+        None => eprintln("[menu] reveal {id} failed: no reveal seam installed")
+    }
+}
+
+/// The notifier's focus fn: bring the main window forward through the
+/// helper link.
+pub fn focus_main_fn() {
+    if let Some(ctx) = HOST_CTX.get() {
+        if ctx.is_registered("main") {
+            helper::focus_window(&ctx.helper, "main")
+            return
+        }
+        // Main was closed while another window stayed open: a notification
+        // click brings it back. Off-thread: the open waits on the helper.
+        let _ = std::thread::spawn(
+            fn() {
+                if let Err(e) = open_window_fn("main", "index.html") {
+                    eprintln("[gui] could not reopen the main window: {e}")
+                }
+            },
+        )
+    }
+}
+
+/// `renderer_watchdog`'s label fn: the ctx's live window registry.
+pub fn labels_fn() -> Vec<String> {
+    match HOST_CTX.get() {
+        Some(ctx) => ctx.window_labels()
+        None => vec!["main".to_string()]
+    }
+}
+
+/// `renderer_watchdog`'s reload fn: one helper `window.reload` (the pkg
+/// re-navigates; there is no true reload).
+pub fn reload_fn(label: &str) -> Result<(), String> {
+    match HOST_CTX.get() {
+        Some(ctx) => {
+            helper::reload_window(&ctx.helper, label)
+            Ok(())
+        }
+        None => Err("host context not installed".to_string())
+    }
+}
+
+pub fn emit_title_fn(session_id: i64, title: Option<String>) {
+    let Some(emitter) = EMITTER.get() else {
+        return
+    }
+    let mut payload = std::json::Object::new()
+    let _ = payload.insert("session_id".to_string(), session_id.to_json())
+    let _ = payload.insert(
+        "title".to_string(),
+        match title {
+            Some(t) => Value::text(&t)
+            None => Value::Null
+        },
+    )
+    emitter.emit("session_title_updated", Value::object(payload))
+}
+
+pub fn emit_tags_fn(session_id: i64, tags: Vec<String>) {
+    let Some(emitter) = EMITTER.get() else {
+        return
+    }
+    let mut listed: Vec<Value> = Vec::new()
+    for tag in tags.iter() {
+        listed.push(Value::text(tag))
+    }
+    let mut payload = std::json::Object::new()
+    let _ = payload.insert("session_id".to_string(), session_id.to_json())
+    let _ = payload.insert("tags".to_string(), Value::array(listed))
+    emitter.emit("session_tags_updated", Value::object(payload))
+}
+
+/// The absolute URL a secondary window loads: the server origin, the path
+/// the router built (`index.html` / `index.html?session=<id>`), and the
+/// launch fragment (`#token=..&label=..`) the shim reads. An already-
+/// absolute URL passes through with only the fragment appended.
+pub fn server_url(origin: &str, token: &str, label: &str, path: &str) -> String {
+    let base = if path.starts_with("http://") || path.starts_with("https://") {
+        path.to_string()
+    } else {
+        let trimmed = path.trim_start_matches('/')
+        format("{origin}/{trimmed}")
+    }
+    format("{base}#token={token}&label={label}")
+}
+
+/// The router's `open_window` seam: ask the helper to build the window, then
+/// register its label so the watchdog and the close policy see it. A refused
+/// build registers nothing.
+pub fn open_window_fn(label: &str, url: &str) -> Result<(), String> {
+    let Some(ctx) = HOST_CTX.get() else {
+        return Err("host context not installed".to_string())
+    }
+    let Some((origin, server_token)) = SERVER_INFO.get() else {
+        return Err("GUI server not started".to_string())
+    }
+    // `main` is gated on the server token, every other window on its own.
+    let window_token = if label == "main" {
+        server_token.clone()
+    } else {
+        ctx.mint_window_token(label)
+    }
+    // Register BEFORE asking the helper to navigate: the page's handshake can
+    // land before the `window.open` reply, and entering it first 403s. A
+    // refused build unregisters again.
+    ctx.add_window(label)
+    let absolute = server_url(origin, &window_token, label, url)
+    match helper::open_window(
+        &ctx.helper,
+        label,
+        &absolute,
+        Duration::from_secs(GUI_HELPER_TIMEOUT_SECS),
+    ) {
+        Ok(_) => Ok(())
+        Err(e) => {
+            let _ = ctx.remove_window(label)
+            ctx.forget_window_token(label)
+            Err(e)
+        }
+    }
+}
+
+/// Merge the `fonts` package's two lists into the picker's
+/// `(family, monospaced)` pairs: sorted by family (both inputs already
+/// are; the sort here is defensive) and deduplicated (a family listed
+/// twice keeps its monospaced flag when any listing's family owns a
+/// fixed-pitch face). Pure, so the merge is testable without AppKit.
+pub fn font_faces(families: &[String], monospace: &[String]) -> Vec<(String, bool)> {
+    let mut out: Vec<(String, bool)> = Vec::new()
+    for family in families.iter() {
+        let mono = monospace.iter().any(fn(m) { m == family })
+        match out.iter_mut().find(fn(pair) { pair.0 == *family }) {
+            Some(pair) => {
+                if mono {
+                    pair.1 = true
+                }
+            }
+            None => out.push((family.clone(), mono))
+        }
+    }
+    out.sort_by(fn(a, b) { a.0.cmp(&b.0) })
+    out
+}
+
+/// The router's `fonts` seam: enumerate through the `fonts` package
+/// (AppKit's `NSFontManager`, dlopen'ed by the package). A failed
+/// families list is an empty enumeration (the picker then shows no faces,
+/// rather than an error it cannot act on); a failed monospace list still
+/// shows the families, unflagged.
+pub fn fonts_fn() -> Vec<(String, bool)> {
+    match fonts::families() {
+        Ok(families) => match fonts::monospace_families() {
+            Ok(monospace) => font_faces(&families, &monospace)
+            Err(_) => font_faces(&families, &[])
+        }
+        Err(_) => Vec::new()
+    }
+}
+
+/// The argv [`reveal_fn`] runs: `/usr/bin/open -R <path>` (argv, no shell).
+pub fn reveal_argv(path: Path) -> Vec<String> {
+    vec!["/usr/bin/open".to_string(), "-R".to_string(), path.display().to_string()]
+}
+
+/// The router's `reveal` seam: reveal `path` in the OS file manager.
+pub fn reveal_fn(path: Path) -> Result<(), String> {
+    let _ = plugins::run_os_helper(
+        reveal_argv(&path),
+        None,
+        Duration::from_secs(GUI_HELPER_TIMEOUT_SECS),
+    )?
+    Ok(())
+}
+
+/// The dialog kind as the helper wire spells it (the pkg enum has the one
+/// variant today; `plugins::show_dialog_impl` takes the text).
+fn kind_text(kind: &DialogKind) -> &'static str {
+    match kind {
+        DialogKind::Warning => "warning"
+    }
+}
+
+fn button_pair(buttons: &DialogButtons) -> (String, String) {
+    match buttons {
+        DialogButtons::OkCancelCustom(first, second) => (first.clone(), second.clone())
+    }
+}
+
+/// The ctx's installed `show_dialog` fn (the `ShowDialogFn` seam for
+/// imported-tool launches and the quit confirmation): the helper's
+/// `dialog.alert` first, the osascript fallback second, and on any failure
+/// the decline (first) button — never the destructive default. With no
+/// host installed there is nothing to ask, so the answer is the decline.
+pub fn show_dialog_fn(dialog: &ImportedToolDialog) -> DialogResult {
+    let (decline, destructive) = button_pair(&dialog.buttons)
+    match HOST_CTX.get() {
+        Some(ctx) => DialogResult::Custom(
+            plugins::show_dialog_impl(
+                &ctx.helper,
+                dialog.title,
+                &dialog.message,
+                kind_text(&dialog.kind),
+                &[decline.clone(), destructive],
+                &decline,
+                &decline,
+            ),
+        )
+        None => DialogResult::Custom(decline)
+    }
+}
+
+/// `tasks::spawn_all`'s MCP prompt dialog (`PromptDialogFn`): the same
+/// seam, unpacked. The first button is the decline (`mcp_inbox` builds
+/// `OkCancelCustom(decline, accept)`), so it is the safe default answer.
+pub fn prompt_dialog_fn(title: &str, message: &str, buttons: DialogButtons) -> DialogResult {
+    let (decline, destructive) = button_pair(&buttons)
+    match HOST_CTX.get() {
+        Some(ctx) => DialogResult::Custom(
+            plugins::show_dialog_impl(
+                &ctx.helper,
+                title,
+                message,
+                "info",
+                &[decline.clone(), destructive],
+                &decline,
+                &decline,
+            ),
+        )
+        None => DialogResult::Custom(decline)
+    }
+}
+
+/// The helper pump builds the same inputs for its close policy; this one serves
+/// the signal/helper-exit triggers in `main`.
+pub fn mid_turn_for(ctx: &GuiCtx) -> Vec<shutdown::MidTurnSession> {
+    let activity = ctx.state.monitor.session_activity.lock()
+    let active = shutdown::mid_turn_active_ids(&activity)
+    drop(activity)
+    let jobs = ctx.state.terminals.pty.shell_foreground_jobs()
+    let inputs = MidTurnInputs {
+        active_ids: &active,
+        db: ctx.state.storage.db.as_ref(),
+        shell_jobs: &jobs,
+    }
+    shutdown::mid_turn_sessions(&inputs)
+}
+
+/// The ExitRequested decision for a host-initiated quit (signal, helper
+/// exit): nothing mid-turn (or a quit already confirmed through the pump's
+/// prompt) goes through unprompted; otherwise show the quit dialog through
+/// the dialog seam and report its answer. `true` means drain now; `false`
+/// means the user declined and the host stays up.
+///
+/// The `session_activity` snapshot is taken and released BEFORE any dialog is
+/// shown.
+pub fn quit_prompt_accepted(ctx: &GuiCtx) -> bool {
+    let Some(mid) = exit_mid_turn(ctx) else {
+        return true
+    }
+    let dialog = shutdown::quit_dialog(&mid)
+    // `quit_dialog_buttons` is `(CANCEL, QUIT)` — decline first, the
+    // destructive label second (the `prompt_dialog_fn` seam shape).
+    let (ok, cancel) = button_pair(&dialog.buttons)
+    let imported = ImportedToolDialog {
+        title: dialog.title,
+        kind: dialog.kind,
+        message: dialog.message,
+        buttons: DialogButtons::OkCancelCustom(ok, cancel),
+    }
+    let result = ctx.dialog.show(&imported)
+    shutdown::on_quit_dialog_result(&result)
+}
+
+/// The sessions an exit must ask about, decided under the snapshot locks and
+/// returned with every lock released. `None` when the quit goes through
+/// unprompted (nothing mid-turn, or a quit already confirmed).
+fn exit_mid_turn(ctx: &GuiCtx) -> Option<Vec<shutdown::MidTurnSession>> {
+    let activity = ctx.state.monitor.session_activity.lock()
+    let active = shutdown::mid_turn_active_ids(&activity)
+    drop(activity)
+    let jobs = ctx.state.terminals.pty.shell_foreground_jobs()
+    let inputs = MidTurnInputs {
+        active_ids: &active,
+        db: ctx.state.storage.db.as_ref(),
+        shell_jobs: &jobs,
+    }
+    shutdown::on_exit_requested(&inputs)
+}
+
+/// Install the plugin/host dispatcher on `ctx`. The source window label
+/// arrives per invoke (widened `PluginDispatchFn`), so `host:emit`'s
+/// except-source is exact for every window, not just `main`.
+pub fn install_plugin_dispatch(ctx: &Arc<GuiCtx>) {
+    let weak = Arc::downgrade(ctx)
+    ctx.set_plugin_dispatch(
+        Arc::new(
+            move fn(cmd: &str, label: &str, args: &Map<String, Value>) -> Result<
+                Value,
+                ShibatermError,
+            > {
+                match weak.upgrade() {
+                    Some(ctx) => plugins::dispatch(&ctx, cmd, args, label)
+                    None => Err(not_found(cmd))
+                }
+            },
+        ),
+    )
+}

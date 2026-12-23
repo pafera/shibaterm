@@ -1,0 +1,6 @@
+# rg-only; keep scratch and build output out of searches
+target/
+tests/vectors/
+tests/data/
+gui/node_modules/
+gui/dist/

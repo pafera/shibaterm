@@ -1,0 +1,175 @@
+//! Where the companion binaries (`shibaterm-mcp`, `shibaterm-cli`) are, so the
+//! Integrations settings section can render a copy-pasteable registration line
+//! rather than a placeholder path.
+//!
+//! The app is macOS-only, so `locate` names the bare binary.
+use std::env
+use std::path::{Path, PathBuf}
+
+use pkg::app::state::AppState
+use pkg::base::error::ShibatermError
+use pkg::registry::claude_hooks
+use pkg::registry::claude_hooks::{HookStatus}
+
+/// One companion binary: its name, and where it was found if it was.
+#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct CompanionBinary {
+    pub name: String
+    /// Absolute path, or `None` if not built / not on `PATH`. UI shows build
+    /// instructions instead of a fabricated path — a registration line
+    /// naming a nonexistent file fails inside the *other* tool's config,
+    /// opaquely.
+    pub path: Option<String>
+}
+
+#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct Integrations {
+    pub mcp: CompanionBinary
+    pub cli: CompanionBinary
+}
+
+/// Locate a companion binary: beside the running executable (where the
+/// build puts all three), then `PATH`. Never a guessed build directory: a wrong
+/// guess is exactly the fabricated path this refuses to produce.
+pub fn locate(name: &str, path_var: Option<&str>, exe_dir: Option<Path>) -> Option<String> {
+    if let Some(dir) = exe_dir {
+        let candidate = dir.join(name)
+        if candidate.is_file() {
+            return Some(candidate.display().to_string())
+        }
+    }
+    let Some(path_var) = path_var else {
+        return None
+    }
+    for dir in path_var.split(':') {
+        if dir.is_empty() {
+            continue
+        }
+        let candidate = PathBuf::from(dir).join(name)
+        if candidate.is_file() {
+            return Some(candidate.display().to_string())
+        }
+    }
+    None
+}
+
+fn resolve() -> Integrations {
+    // `PathBuf::parent` hands back `Option<&PathBuf>` here, so keep the
+    // exe itself and let `locate` take the parent option directly.
+    let exe: Option<PathBuf> = match env::current_exe() {
+        Ok(p) => Some(p)
+        Err(_) => None
+    }
+    let exe_dir: Option<Path> = match &exe {
+        Some(p) => p.parent()
+        None => None
+    }
+    let path_var: Option<String> = match env::var("PATH") {
+        Ok(v) => Some(v)
+        Err(_) => None
+    }
+    Integrations {
+        mcp: CompanionBinary {
+            name: "shibaterm-mcp".to_string(),
+            path: locate("shibaterm-mcp", path_var.as_deref(), exe_dir),
+        },
+        cli: CompanionBinary {
+            name: "shibaterm-cli".to_string(),
+            path: locate("shibaterm-cli", path_var.as_deref(), exe_dir),
+        },
+    }
+}
+
+/// Whether ShibaTerm's Claude Code hooks are installed, and what installing
+/// them would write where.
+#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct ClaudeHooksStatus {
+    pub settings_path: String
+    /// The hook command an install writes; `None` when the CLI is not found,
+    /// which is also when install is refused.
+    pub command: Option<String>
+    /// `None` when the settings file could not be read; `error` says why.
+    pub status: Option<HookStatus>
+    pub error: Option<String>
+}
+
+pub fn hooks_status_at(path: Path, cli_path: Option<&str>) -> ClaudeHooksStatus {
+    let settings_path = path.display().to_string()
+    let command = cli_path.map(claude_hooks::hook_command)
+    let (status, error) = match claude_hooks::read_settings(path) {
+        Ok(settings) => (
+            Some(claude_hooks::status(&settings, command.as_deref().unwrap_or_default())),
+            None,
+        )
+        Err(e) => (None, Some(e))
+    }
+    ClaudeHooksStatus {
+        settings_path,
+        command,
+        status,
+        error,
+    }
+}
+
+/// Install (`true`) or remove (`false`) the hooks in the settings file at
+/// `path`, then report the result. Refuses rather than rewrites a file it
+/// cannot parse.
+pub fn change_hooks_at(path: Path, cli_path: Option<&str>, install: bool) -> Result<
+    ClaudeHooksStatus,
+    String,
+> {
+    let mut settings = claude_hooks::read_settings(path)?
+    if install {
+        let Some(cli) = cli_path else {
+            return Err("shibaterm-cli was not found, so there is nothing to install".to_string())
+        }
+        claude_hooks::install(&mut settings, &claude_hooks::hook_command(cli))?
+    } else if !claude_hooks::uninstall(&mut settings) {
+        return Ok(hooks_status_at(path, cli_path))
+    }
+    claude_hooks::write_settings(path, &settings)?
+    Ok(hooks_status_at(path, cli_path))
+}
+
+fn claude_settings_path() -> Result<PathBuf, ShibatermError> {
+    match claude_hooks::settings_path() {
+        Some(p) => Ok(p)
+        None => Err(
+            ShibatermError::Other { message: "no home directory, so no Claude Code settings file".to_string() },
+        )
+    }
+}
+
+/// IPC: whether ShibaTerm's Claude Code hooks are installed.
+pub fn get_claude_hooks_status(state: &AppState) -> Result<ClaudeHooksStatus, ShibatermError> {
+    let _ = state
+    let path = claude_settings_path()?
+    Ok(hooks_status_at(&path, resolve().cli.path.as_deref()))
+}
+
+/// IPC: add ShibaTerm's `Notification` and `Stop` hooks to
+/// `~/.claude/settings.json`. Only ever called from the Settings button,
+/// after the user has confirmed the exact change.
+pub fn install_claude_hooks(state: &AppState) -> Result<ClaudeHooksStatus, ShibatermError> {
+    let _ = state
+    let path = claude_settings_path()?
+    change_hooks_at(&path, resolve().cli.path.as_deref(), true).map_err(
+        fn(message) { ShibatermError::Other { message } },
+    )
+}
+
+/// IPC: remove ShibaTerm's hooks, leaving every other entry alone.
+pub fn uninstall_claude_hooks(state: &AppState) -> Result<ClaudeHooksStatus, ShibatermError> {
+    let _ = state
+    let path = claude_settings_path()?
+    change_hooks_at(&path, resolve().cli.path.as_deref(), false).map_err(
+        fn(message) { ShibatermError::Other { message } },
+    )
+}
+
+/// IPC: where the companion binaries are, for the Integrations settings
+/// section.
+pub fn get_integrations(state: &AppState) -> Result<Integrations, ShibatermError> {
+    let _ = state
+    Ok(resolve())
+}

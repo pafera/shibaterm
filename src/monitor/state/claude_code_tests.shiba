@@ -1,0 +1,728 @@
+//! Tests for `claude_code.shiba`.
+//!
+//! Shiba's equivalent is `std::fs::set_modified` (see
+//! `jsonl_tail_tests.shiba`).
+use std::fs
+use std::io::Write
+use std::path::PathBuf
+use std::time::{DateTime, Duration, SystemTime}
+
+use pkg::base::types::{TokenTotals, Tool}
+use pkg::db::test_support::session_fixture
+use pkg::monitor::state::claude_code::{ClaudeCodeSource, approval_prompt_question, classify_claude_code_activity, classify_claude_code_line}
+use pkg::monitor::state_watcher::{ACTIVITY_DETAIL_MAX_CHARS, Activity, ActivityKind, StateSource, ToolState}
+use pkg::monitor::usage::ResponseEntry
+
+fn activity(line: &str) -> Activity {
+    classify_claude_code_activity(line).unwrap()
+}
+
+/// Bank `entries` through the per-response ledger on a fresh session and
+/// return `(input, output, subagent_output)` actually charged.
+fn banked(entries: &[ResponseEntry]) -> (i64, i64, i64) {
+    let (db, sid) = session_fixture().unwrap()
+    let mut db_entries: Vec<pkg::db::metrics::ResponseEntry> = Vec::new()
+    for e in entries {
+        let at = match &e.at {
+            Some(d) => Some(d.clone().unix_seconds())
+            None => None
+        }
+        db_entries.push(
+            pkg::db::metrics::ResponseEntry {
+                id: e.id.clone(),
+                totals: e.totals,
+                model: e.model.clone(),
+                at,
+                subagent: e.subagent,
+            },
+        )
+    }
+    let deltas = db.bank_responses(sid, &db_entries).unwrap()
+    let mut input: i64 = 0
+    let mut output: i64 = 0
+    let mut subagent: i64 = 0
+    for (i, entry) in entries.iter().enumerate() {
+        input += deltas[i].input
+        output += deltas[i].output
+        if entry.subagent {
+            subagent += deltas[i].output
+        }
+    }
+    (input, output, subagent)
+}
+
+fn bump_mtime_forward(path: &PathBuf, secs: u64) {
+    let t = SystemTime::now().checked_add(Duration::from_secs(secs)).unwrap()
+    fs::set_modified(path, t).unwrap()
+}
+
+fn append_text(path: &PathBuf, text: &str) {
+    let mut file = fs::OpenOptions::new().append(true).open(path).unwrap()
+    file.write_all(text.as_bytes()).unwrap()
+}
+
+fn append_line(path: &PathBuf, line: &str, secs: u64) {
+    append_text(path, &format("{line}\n"))
+    bump_mtime_forward(path, secs)
+}
+
+/// `(keep_dir_alive, file_path)` — the TempDir handle must outlive the test.
+fn temp_jsonl(contents: &str) -> (fs::TempDir, PathBuf) {
+    let tmp = fs::TempDir::new().unwrap()
+    let path = tmp.path().join("session.jsonl")
+    fs::write(&path, contents).unwrap()
+    (tmp, path)
+}
+
+fn block(id: &str, output: i64) -> String {
+    format(
+        "{{\"type\":\"assistant\",\"message\":{{\"id\":\"{id}\",\"model\":\"m\",\"usage\":{{\"input_tokens\":4,\"output_tokens\":{output}}}}}}}",
+    )
+}
+
+// ---- activity tests (10) ----
+/// Waiting must say what it's waiting about — the last assistant text.
+#[test]
+fn an_end_of_turn_message_reports_what_the_tool_last_said() {
+    let line = "{\"type\":\"assistant\",\"message\":{\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"text\",\"text\":\"Shall I delete the old migration?\"}]}}"
+    assert_eq(
+        activity(line),
+        Activity {
+            kind: ActivityKind::AwaitingInput,
+            detail: Some("Shall I delete the old migration?".to_string()),
+        },
+    )
+}
+
+#[test]
+fn a_tool_call_reports_the_tool_and_what_it_was_given() {
+    let line = "{\"type\":\"assistant\",\"message\":{\"stop_reason\":\"tool_use\",\"content\":[{\"type\":\"tool_use\",\"name\":\"Bash\",\"input\":{\"command\":\"cargo test\",\"description\":\"Run the test suite\"}}]}}"
+    assert_eq(
+        activity(line),
+        Activity {
+            kind: ActivityKind::RunningTool,
+            detail: Some("Bash: Run the test suite".to_string()),
+        },
+    )
+}
+
+/// No `description`: falls back to another input field rather than just the name.
+#[test]
+fn a_tool_call_falls_back_through_the_input_fields() {
+    let line = "{\"type\":\"assistant\",\"message\":{\"stop_reason\":\"tool_use\",\"content\":[{\"type\":\"tool_use\",\"name\":\"Edit\",\"input\":{\"file_path\":\"src/lib.rs\"}}]}}"
+    assert_eq(activity(line).detail, Some("Edit: src/lib.rs".to_string()))
+}
+
+/// Unknown tool (MCP): name alone still beats "running something".
+#[test]
+fn an_unrecognised_tool_contributes_its_name() {
+    let line = "{\"type\":\"assistant\",\"message\":{\"stop_reason\":\"tool_use\",\"content\":[{\"type\":\"tool_use\",\"name\":\"mcp__db__migrate\",\"input\":{\"target\":\"head\"}}]}}"
+    assert_eq(activity(line).detail, Some("mcp__db__migrate".to_string()))
+}
+
+#[test]
+fn a_whitespace_only_hint_yields_the_bare_tool_name() {
+    let line = "{\"type\":\"assistant\",\"message\":{\"stop_reason\":\"tool_use\",\"content\":[{\"type\":\"tool_use\",\"name\":\"Bash\",\"input\":{\"description\":\"   \",\"command\":\"cargo test\"}}]}}"
+    assert_eq(activity(line).detail, Some("Bash".to_string()))
+}
+
+/// Batched parallel calls: the row shows the last one, matching the terminal.
+#[test]
+fn the_last_tool_call_in_a_batched_message_wins() {
+    let line = "{\"type\":\"assistant\",\"message\":{\"stop_reason\":\"tool_use\",\"content\":[{\"type\":\"tool_use\",\"name\":\"Read\",\"input\":{\"file_path\":\"a.rs\"}},{\"type\":\"tool_use\",\"name\":\"Read\",\"input\":{\"file_path\":\"b.rs\"}}]}}"
+    assert_eq(activity(line).detail, Some("Read: b.rs".to_string()))
+}
+
+/// Text + tool call in one message reads as the tool call.
+#[test]
+fn a_tool_call_outranks_the_text_beside_it() {
+    let line = "{\"type\":\"assistant\",\"message\":{\"stop_reason\":\"tool_use\",\"content\":[{\"type\":\"text\",\"text\":\"Let me check the tests.\"},{\"type\":\"tool_use\",\"name\":\"Bash\",\"input\":{\"command\":\"cargo test\"}}]}}"
+    assert_eq(activity(line).kind, ActivityKind::RunningTool)
+}
+
+/// Unknown `stop_reason` must not read as Waiting — it's mid-turn work.
+#[test]
+fn an_unknown_stop_reason_reports_thinking_not_waiting() {
+    let line = "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Working on it\"}]}}"
+    assert_eq(activity(line).kind, ActivityKind::Thinking)
+}
+
+#[test]
+fn a_user_turn_reports_thinking_with_nothing_to_add() {
+    let line = "{\"type\":\"user\",\"message\":{\"content\":\"go\"}}"
+    assert_eq(activity(line), Activity { kind: ActivityKind::Thinking, detail: None })
+}
+
+/// Meta lines are bookkeeping, not a turn — must be skipped like the state classifier does.
+#[test]
+fn meta_and_unparseable_lines_contribute_nothing() {
+    assert_eq(
+        classify_claude_code_activity("{\"type\":\"user\",\"isMeta\":true,\"message\":{}}"),
+        None,
+    )
+    assert_eq(classify_claude_code_activity("not json"), None)
+    assert_eq(classify_claude_code_activity("{\"type\":\"system\"}"), None)
+}
+
+/// A sidebar row is one line, and a model's prose is not.
+#[test]
+fn long_multiline_text_is_collapsed_and_trimmed() {
+    let mut long = String::new()
+    for i in 0..400 {
+        long.push_str("a ")
+    }
+    let line = format(
+        "{}{long}{}",
+        "{\"type\":\"assistant\",\"message\":{\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"text\",\"text\":\"first line\\n\\n  second   line ",
+        "\"}]}}",
+    )
+    let detail = activity(&line).detail.unwrap()
+    assert(!detail.contains('\n'), &format("{detail}"))
+    assert(!detail.contains("  "), &format("{detail}"))
+    assert(detail.starts_with("first line second line"), &format("{detail}"))
+    assert(detail.chars().count() <= ACTIVITY_DETAIL_MAX_CHARS + 1, &format("{detail}"))
+}
+
+// ---- classifier tests (14) ----
+#[test]
+fn claude_code_assistant_end_turn_is_waiting() {
+    let line = "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":\"hello\",\"stop_reason\":\"end_turn\"}}"
+    assert_eq(classify_claude_code_line(line), Some(ToolState::Waiting))
+}
+
+#[test]
+fn claude_code_assistant_tool_use_stays_active() {
+    // Mid-turn tool_use must not flip Waiting (regression: bogus ding on every tool call).
+    let line = "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"toolu_x\",\"name\":\"Read\"}],\"stop_reason\":\"tool_use\"}}"
+    assert_eq(classify_claude_code_line(line), Some(ToolState::Active))
+}
+
+#[test]
+fn claude_code_assistant_max_tokens_is_waiting() {
+    let line = "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":\"hello\",\"stop_reason\":\"max_tokens\"}}"
+    assert_eq(classify_claude_code_line(line), Some(ToolState::Waiting))
+}
+
+#[test]
+fn claude_code_assistant_pause_turn_is_active() {
+    let line = "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":\"hello\",\"stop_reason\":\"pause_turn\"}}"
+    assert_eq(classify_claude_code_line(line), Some(ToolState::Active))
+}
+
+#[test]
+fn claude_code_assistant_missing_stop_reason_is_skipped() {
+    let line = "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":\"hello\"}}"
+    assert_eq(classify_claude_code_line(line), None)
+}
+
+#[test]
+fn claude_code_user_line_is_active() {
+    let line = "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"write tests\"}}"
+    assert_eq(classify_claude_code_line(line), Some(ToolState::Active))
+}
+
+#[test]
+fn an_approval_dialog_on_screen_is_recognised() {
+    let boxed = "╭────────────────────╮\n│ Bash command       │\n│   rm -rf build     │\n│ Do you want to proceed? │\n│ ❯ 1. Yes           │\n│   2. Yes, and don't ask again │\n│   3. No, and tell Claude what to do differently (esc) │\n╰────────────────────╯"
+    assert_eq(approval_prompt_question(boxed), Some("Do you want to proceed?".to_string()))
+    let bare = " Do you want to make this edit to lib.rs?\n ❯ 1. Yes\n   2. No"
+    assert_eq(
+        approval_prompt_question(bare),
+        Some("Do you want to make this edit to lib.rs?".to_string()),
+    )
+}
+
+#[test]
+fn prose_or_a_menu_alone_is_not_an_approval_dialog() {
+    assert(
+        approval_prompt_question("Do you want to proceed?\nI can also run the tests.").is_none(),
+        "prose question alone is not a dialog",
+    )
+    assert(approval_prompt_question("❯ 1. Yes\n  2. No").is_none(), "menu alone is not a dialog")
+    assert(
+        approval_prompt_question("❯ 1. Yes\nDo you want to proceed?").is_none(),
+        "yes row before the question is not a dialog",
+    )
+}
+
+#[test]
+fn claude_code_interrupted_turn_is_waiting() {
+    let blocks = "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"[Request interrupted by user]\"}]}}"
+    let tool_use = "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"[Request interrupted by user for tool use]\"}]}}"
+    let plain = "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"[Request interrupted by user]\"}}"
+    for line in [blocks, tool_use, plain] {
+        assert_eq(classify_claude_code_line(line), Some(ToolState::Waiting))
+        let kind = match classify_claude_code_activity(line) {
+            Some(a) => Some(a.kind)
+            None => None
+        }
+        assert_eq(kind, Some(ActivityKind::AwaitingInput))
+    }
+}
+
+#[test]
+fn claude_code_is_meta_user_line_is_skipped() {
+    let line = "{\"type\":\"user\",\"isMeta\":true,\"message\":{\"role\":\"user\",\"content\":\"internal\"}}"
+    assert_eq(classify_claude_code_line(line), None)
+}
+
+#[test]
+fn claude_code_tool_result_user_line_is_active() {
+    let line = "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"x\",\"content\":\"done\"}]}}"
+    assert_eq(classify_claude_code_line(line), Some(ToolState::Active))
+}
+
+#[test]
+fn claude_code_last_prompt_line_is_skipped() {
+    let line = "{\"type\":\"last-prompt\",\"lastPrompt\":\"summary\",\"sessionId\":\"abc\"}"
+    assert_eq(classify_claude_code_line(line), None)
+}
+
+#[test]
+fn claude_code_malformed_json_is_skipped() {
+    assert_eq(classify_claude_code_line("not json at all"), None)
+}
+
+#[test]
+fn claude_code_unknown_type_is_skipped() {
+    let line = "{\"type\":\"system\",\"payload\":\"x\"}"
+    assert_eq(classify_claude_code_line(line), None)
+}
+
+// ---- source tests (14) ----
+#[test]
+fn claude_code_source_emits_waiting_when_assistant_line_appended() {
+    let (_keep, path) = temp_jsonl("")
+    let mut src = ClaudeCodeSource::new_with_path(
+        Tool::ClaudeCode,
+        "/some/cwd".to_string(),
+        path.clone(),
+    )
+    append_line(&path, "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}", 2)
+    assert(src.try_find(), "path-bound source finds immediately")
+    // First poll seeks to EOF; pre-existing content is ignored.
+    assert_eq(src.poll_state(), None)
+    append_line(
+        &path,
+        "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":\"hello\",\"stop_reason\":\"end_turn\"}}",
+        4,
+    )
+    assert_eq(src.poll_state(), Some(ToolState::Waiting))
+}
+
+#[test]
+fn claude_code_source_stays_active_through_tool_use_lines() {
+    // Mid-turn tool-call lines must not transition the session into Waiting.
+    let (_keep, path) = temp_jsonl("")
+    let mut src = ClaudeCodeSource::new_with_path(
+        Tool::ClaudeCode,
+        "/some/cwd".to_string(),
+        path.clone(),
+    )
+    assert(src.try_find(), "finds")
+    // Burn the seek-to-end first-poll.
+    assert_eq(src.poll_state(), None)
+    append_line(
+        &path,
+        "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"do something\"}}",
+        2,
+    )
+    append_line(
+        &path,
+        "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"toolu_a\",\"name\":\"Read\"}],\"stop_reason\":\"tool_use\"}}",
+        2,
+    )
+    append_line(
+        &path,
+        "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_a\",\"content\":\"ok\"}]}}",
+        2,
+    )
+    append_line(
+        &path,
+        "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"toolu_b\",\"name\":\"Edit\"}],\"stop_reason\":\"tool_use\"}}",
+        2,
+    )
+    assert_eq(src.poll_state(), Some(ToolState::Active))
+}
+
+#[test]
+fn claude_code_source_returns_none_on_no_new_bytes() {
+    let (_keep, path) = temp_jsonl(
+        "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":\"x\",\"stop_reason\":\"end_turn\"}}\n",
+    )
+    let mut src = ClaudeCodeSource::new_with_path(
+        Tool::ClaudeCode,
+        "/some/cwd".to_string(),
+        path.clone(),
+    )
+    assert(src.try_find(), "finds")
+    let _first = src.poll_state()
+    assert_eq(src.poll_state(), None, "no new bytes means no new state signal")
+}
+
+#[test]
+fn claude_code_source_first_poll_ignores_pre_existing_waiting_line() {
+    // Regression: reusing a JSONL path must not inherit the prior session's
+    // terminal Waiting state — first poll seeks to EOF.
+    let (_keep, path) = temp_jsonl(
+        "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":\"prev\",\"stop_reason\":\"end_turn\"}}\n",
+    )
+    let mut src = ClaudeCodeSource::new_with_path(
+        Tool::ClaudeCode,
+        "/some/cwd".to_string(),
+        path.clone(),
+    )
+    assert(src.try_find(), "finds")
+    assert_eq(src.poll_state(), None, "pre-existing Waiting line must be ignored")
+    // Now append a NEW Active line — the watcher must emit it.
+    bump_mtime_forward(&path, 2)
+    append_line(&path, "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"new\"}}", 4)
+    assert_eq(src.poll_state(), Some(ToolState::Active))
+}
+
+#[test]
+fn claude_code_source_handles_partial_line_across_polls() {
+    let (_keep, path) = temp_jsonl("")
+    let mut src = ClaudeCodeSource::new_with_path(
+        Tool::ClaudeCode,
+        "/some/cwd".to_string(),
+        path.clone(),
+    )
+    assert(src.try_find(), "finds")
+    // First poll initialises the seek-to-end cursor at offset 0.
+    assert_eq(src.poll_state(), None)
+    append_text(&path, "{\"type\":\"assistant\"")
+    bump_mtime_forward(&path, 2)
+    assert_eq(src.poll_state(), None, "partial line must not classify")
+    append_text(
+        &path,
+        ",\"message\":{\"role\":\"assistant\",\"content\":\"h\",\"stop_reason\":\"end_turn\"}}\n",
+    )
+    bump_mtime_forward(&path, 4)
+    assert_eq(src.poll_state(), Some(ToolState::Waiting))
+}
+
+#[test]
+fn claude_code_source_skips_unchanged_file_via_mtime_cache() {
+    // Regression: unchanged file must not be re-read — mtime is cached
+    // after a successful poll.
+    let (_keep, path) = temp_jsonl("")
+    let mut src = ClaudeCodeSource::new_with_path(
+        Tool::ClaudeCode,
+        "/some/cwd".to_string(),
+        path.clone(),
+    )
+    assert(src.try_find(), "finds")
+    // Burn the seek-to-end first-poll.
+    assert_eq(src.poll_state(), None)
+    // Append + bump mtime to force a real read.
+    bump_mtime_forward(&path, 2)
+    append_line(&path, "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}", 4)
+    assert_eq(src.poll_state(), Some(ToolState::Active))
+    assert(src.tail.last_seen_mtime.is_some(), "mtime must be cached after a successful poll")
+    let cached = src.tail.last_seen_mtime
+    // Second poll without touching the file — fast-path skip.
+    assert_eq(src.poll_state(), None)
+    assert_eq(src.tail.last_seen_mtime, cached)
+}
+
+#[test]
+fn claude_code_source_repolls_after_file_modified() {
+    let (_keep, path) = temp_jsonl("")
+    let mut src = ClaudeCodeSource::new_with_path(
+        Tool::ClaudeCode,
+        "/some/cwd".to_string(),
+        path.clone(),
+    )
+    assert(src.try_find(), "finds")
+    // Burn the seek-to-end first-poll.
+    assert_eq(src.poll_state(), None)
+    // Bump mtime forward past any low-res filesystem and append.
+    bump_mtime_forward(&path, 2)
+    append_line(
+        &path,
+        "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":\"x\",\"stop_reason\":\"end_turn\"}}",
+        4,
+    )
+    assert_eq(src.poll_state(), Some(ToolState::Waiting), "must re-read after mtime change")
+}
+
+/// Both halves of the Claude Code accounting fix, through the source:
+/// one response written as three blocks is banked once at its maximum,
+/// and the subagent transcript one directory down is billed at all.
+#[test]
+fn a_three_block_response_and_its_subagent_are_each_counted_once() {
+    let dir = fs::TempDir::new().unwrap()
+    let main = dir.path().join("11111111-2222-3333-4444-555555555555.jsonl")
+    fs::write(&main, "").unwrap()
+    let sub_dir = dir.path().join("11111111-2222-3333-4444-555555555555").join("subagents")
+    fs::create_dir_all(&sub_dir).unwrap()
+    let sub = sub_dir.join("agent-abc.jsonl")
+    fs::write(&sub, "").unwrap()
+    let mut src = ClaudeCodeSource::new_with_path(
+        Tool::ClaudeCode,
+        "/some/cwd".to_string(),
+        main.clone(),
+    )
+    // First poll seeks both files to EOF and binds the subagent follower.
+    assert_eq(src.poll_state(), None)
+    assert_eq(src.subagents.len(), 1, "the subagent file must be tailed")
+    append_line(&main, &block("msg_X", 2), 2)
+    append_line(&main, &block("msg_X", 2), 2)
+    append_line(&main, &block("msg_X", 1940), 2)
+    append_line(&sub, &block("msg_S", 5), 2)
+    append_line(&sub, &block("msg_S", 700), 2)
+    let _polled = src.poll_state()
+    let entries = src.take_responses()
+    let (input, output, subagent) = banked(&entries)
+    assert_eq(output, 1940 + 700, "each response banked once at its maximum, subagent included")
+    assert_eq(input, 4 + 4, "one input charge per response")
+    // The subagent's tokens are inside the total, and also named.
+    assert_eq(subagent, 700, "the subagent share is the subagent's tokens, not the parent's")
+    assert(subagent < output, "the share is part of the total")
+}
+
+/// A fork subagent opens with a verbatim copy of the parent's whole
+/// conversation, repeating its message ids. Only the fork's own work charges.
+#[test]
+fn a_fork_subagent_copying_the_parents_history_is_not_billed_twice() {
+    let dir = fs::TempDir::new().unwrap()
+    let main = dir.path().join("11111111-2222-3333-4444-555555555555.jsonl")
+    fs::write(&main, "").unwrap()
+    let sub_dir = dir.path().join("11111111-2222-3333-4444-555555555555").join("subagents")
+    fs::create_dir_all(&sub_dir).unwrap()
+    let sub = sub_dir.join("agent-fork.jsonl")
+    fs::write(&sub, "").unwrap()
+    let mut src = ClaudeCodeSource::new_with_path(
+        Tool::ClaudeCode,
+        "/some/cwd".to_string(),
+        main.clone(),
+    )
+    // First poll seeks both files to EOF and binds the subagent follower.
+    assert_eq(src.poll_state(), None)
+    // The parent writes two responses, and the fork copies both of them
+    // before adding one of its own.
+    append_line(&main, &block("msg_A", 100), 2)
+    append_line(&main, &block("msg_B", 200), 2)
+    append_line(&sub, &block("msg_A", 100), 2)
+    append_line(&sub, &block("msg_B", 200), 2)
+    append_line(&sub, &block("msg_S", 50), 2)
+    let _polled = src.poll_state()
+    let entries = src.take_responses()
+    let (_input, output, subagent) = banked(&entries)
+    assert_eq(output, 100 + 200 + 50, "the copied history is banked once, the fork's own work once")
+    assert_eq(subagent, 50, "only the fork's own response is subagent spend")
+}
+
+/// Regression: a subagent transcript that appears after the first scan must
+/// be read from byte 0, not seeked to EOF.
+#[test]
+fn a_subagent_found_after_the_first_scan_is_billed_from_its_start() {
+    let dir = fs::TempDir::new().unwrap()
+    let main = dir.path().join("11111111-2222-3333-4444-555555555555.jsonl")
+    fs::write(&main, "").unwrap()
+    let mut src = ClaudeCodeSource::new_with_path(
+        Tool::ClaudeCode,
+        "/some/cwd".to_string(),
+        main.clone(),
+    )
+    // Poll 1: seeks the main file to EOF; no subagent directory yet.
+    assert_eq(src.poll_state(), None)
+    assert_eq(src.subagents.len(), 0)
+    // The subagent runs to completion, entirely between the first scan and
+    // the next one, and writes its whole transcript before anyone looks.
+    let sub_dir = dir.path().join("11111111-2222-3333-4444-555555555555").join("subagents")
+    fs::create_dir_all(&sub_dir).unwrap()
+    let sub = sub_dir.join("agent-abc.jsonl")
+    fs::write(
+        &sub,
+        "{\"type\":\"assistant\",\"message\":{\"id\":\"msg_S\",\"model\":\"m\",\"usage\":{\"input_tokens\":4,\"output_tokens\":53000}}}\n",
+    ).unwrap()
+    // Polls 2..30: no new main content, nothing scans for subagents yet.
+    for i in 0..28 {
+        assert_eq(src.poll_state(), None)
+    }
+    // Poll 30: the periodic rescan finds the subagent file.
+    assert_eq(src.poll_state(), None)
+    assert_eq(src.subagents.len(), 1, "the subagent file must be found")
+    let usage = src.take_responses()
+    let (_input, output, _subagent) = banked(&usage)
+    assert_eq(output, 53000, "tokens written before discovery must not be lost")
+}
+
+#[test]
+fn claude_code_source_uses_exponential_backoff_no_permanent_giveup() {
+    // Regression: must never permanently give up retrying.
+    let mut src = ClaudeCodeSource::new(
+        Tool::ClaudeCode,
+        "/nonexistent/path/for/cc".to_string(),
+        None,
+    )
+    // First call: attempts, misses, schedules 1-tick backoff.
+    assert(!src.try_find(), "first attempt misses")
+    assert_eq(src.backoff.consecutive_misses, 1)
+    // Second call: backoff drains, no attempt yet -> false (skipped).
+    assert(!src.try_find(), "backoff tick")
+    // Third call: attempt resumes, misses again, schedules 2-tick backoff.
+    assert(!src.try_find(), "second attempt misses")
+    assert_eq(src.backoff.consecutive_misses, 2)
+    // Drain those 2 ticks.
+    assert(!src.try_find(), "drain 1")
+    assert(!src.try_find(), "drain 2")
+    // Next call attempts again — proves we never "give up".
+    assert(!src.try_find(), "third attempt misses")
+    assert_eq(src.backoff.consecutive_misses, 3)
+}
+
+#[test]
+fn claude_code_source_resets_on_file_shrink() {
+    let (_keep, path) = temp_jsonl("")
+    let mut src = ClaudeCodeSource::new_with_path(
+        Tool::ClaudeCode,
+        "/some/cwd".to_string(),
+        path.clone(),
+    )
+    assert(src.try_find(), "finds")
+    // First poll: seek-to-end.
+    assert_eq(src.poll_state(), None)
+    // Bump mtime so the second poll re-reads.
+    bump_mtime_forward(&path, 2)
+    append_line(
+        &path,
+        "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":\"x\",\"stop_reason\":\"end_turn\"}}",
+        2,
+    )
+    let _polled = src.poll_state()
+    fs::write(&path, "").unwrap()
+    bump_mtime_forward(&path, 4)
+    // Post-truncate, no complete line yet.
+    assert_eq(src.poll_state(), None, "post-truncate, no complete line yet")
+    bump_mtime_forward(&path, 6)
+    append_line(&path, "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"y\"}}", 6)
+    assert_eq(src.poll_state(), Some(ToolState::Active))
+}
+
+/// After a `/clear` rotation, the new transcript's contents are entirely
+/// new; a seek-to-EOF would lose up to a tick's worth of usage. The rebind is
+/// driven at the field level.
+#[test]
+fn rotation_reads_from_start_and_bills_pre_rebind_usage() {
+    let dir = fs::TempDir::new().unwrap()
+    let original = dir.path().join("original.jsonl")
+    fs::write(&original, "").unwrap()
+    let rotated = dir.path().join("rotated.jsonl")
+    // Rotated file already has one full response's worth of usage.
+    let usage_line = "{\"type\":\"assistant\",\"message\":{\"id\":\"msg_R\",\"model\":\"m\",\"usage\":{\"input_tokens\":10,\"output_tokens\":42}}}"
+    fs::write(&rotated, format("{usage_line}\n")).unwrap()
+    let mut src = ClaudeCodeSource::new_with_path(
+        Tool::ClaudeCode,
+        "/some/cwd".to_string(),
+        original.clone(),
+    )
+    assert_eq(src.poll_state(), None)
+    // The rotation: nothing has been billed, so the boundary is now and the
+    // rotated file's bytes are all new.
+    src.path = Some(rotated.clone())
+    src.bill_after = Some(
+        match src.last_billed_at {
+            Some(t) => t
+            None => DateTime::from_system_time_utc(SystemTime::now())
+        },
+    )
+    src.tail.rearm_from_start()
+    // Poll after the rebind: the pre-rebind bytes must be read.
+    let _polled = src.poll_state()
+    let entries = src.take_responses()
+    let (input, output, _subagent) = banked(&entries)
+    assert_eq(input, 10)
+    assert_eq(output, 42)
+}
+
+/// Claude Code's in-TUI resume and fork write a new transcript that opens
+/// with a full copy of the conversation so far. Reading it from byte 0 must
+/// bill the new turns and nothing else.
+#[test]
+fn a_rotation_onto_a_copy_of_the_conversation_bills_only_what_is_new() {
+    let dir = fs::TempDir::new().unwrap()
+    let dated = fn(ts: &str, id: &str, out: i64) -> String {
+        format(
+            "{{\"timestamp\":\"{ts}\",\"type\":\"assistant\",\"message\":{{\"id\":\"{id}\",\"model\":\"m\",\"usage\":{{\"input_tokens\":0,\"output_tokens\":{out}}}}}}}",
+        )
+    }
+    let history = format(
+        "{}\n{}\n",
+        dated("2026-09-01T10:00:00Z", "msg_A", 100),
+        dated("2026-09-01T10:05:00Z", "msg_B", 200),
+    )
+    let original = dir.path().join("original.jsonl")
+    fs::write(&original, &history).unwrap()
+    // The copy: the same two turns, plus one written after the fork.
+    let forked = dir.path().join("forked.jsonl")
+    fs::write(&forked, format("{history}{}\n", dated("2026-09-01T10:10:00Z", "msg_C", 7))).unwrap()
+    let mut src = ClaudeCodeSource::new_with_path(
+        Tool::ClaudeCode,
+        "/some/cwd".to_string(),
+        original.clone(),
+    )
+    // Seek to EOF, then re-read the two turns from the start the way a live
+    // tail would: what this test pins is that the *rotation* adds only the
+    // new turn.
+    assert_eq(src.poll_state(), None)
+    fs::write(&original, &history).unwrap()
+    src.tail.rearm_from_start()
+    let _polled = src.poll_state()
+    let entries = src.take_responses()
+    let (_input, before, _subagent) = banked(&entries)
+    assert_eq(before, 300, "the original's two turns should bill once")
+    // A rotation onto the copy: bound by the newest turn already billed, so
+    // the copied history is skipped and only the fork's own turn bills.
+    src.path = Some(forked.clone())
+    src.bill_after = src.last_billed_at
+    src.tail.rearm_from_start()
+    let _polled2 = src.poll_state()
+    let entries2 = src.take_responses()
+    let (_input2, after, _subagent2) = banked(&entries2)
+    assert_eq(after, 7, "the copied history was billed a second time on rotation")
+}
+
+#[test]
+fn context_tokens_follow_the_newest_main_agent_response() {
+    let line = fn(ts: &str, id: &str, n: i64) -> String {
+        format(
+            "{{\"timestamp\":\"{ts}\",\"type\":\"assistant\",\"message\":{{\"id\":\"{id}\",\"usage\":{{\"input_tokens\":{},\"cache_read_input_tokens\":{},\"cache_creation_input_tokens\":{}}}}}}}\n",
+            n * 10,
+            n * 100,
+            n * 1000,
+        )
+    }
+    let dir = fs::TempDir::new().unwrap()
+    let main = dir.path().join("main.jsonl")
+    let subagents = dir.path().join("main").join("subagents")
+    fs::create_dir_all(&subagents).unwrap()
+    let sub = subagents.join("agent-1.jsonl")
+    fs::write(&main, "").unwrap()
+    fs::write(&sub, "").unwrap()
+    let mut src = ClaudeCodeSource::new_with_path(
+        Tool::ClaudeCode,
+        "/some/cwd".to_string(),
+        main.clone(),
+    )
+    let _ = src.poll_state()
+    assert_eq(src.take_context_tokens(), None)
+    let two = format(
+        "{}{}",
+        line("2026-09-01T10:00:00Z", "a", 1),
+        line("2026-09-01T10:01:00Z", "b", 2),
+    )
+    fs::write(&main, &two).unwrap()
+    let _ = src.poll_state()
+    assert_eq(src.take_context_tokens(), Some(2220))
+    assert_eq(src.take_context_tokens(), None)
+    fs::write(&sub, line("2026-09-01T10:02:00Z", "c", 3)).unwrap()
+    let _ = src.poll_state()
+    assert_eq(src.take_context_tokens(), None)
+    src.bill_after = src.last_billed_at
+    fs::append(&main, line("2026-09-01T09:00:00Z", "d", 4)).unwrap()
+    let _ = src.poll_state()
+    assert_eq(src.take_context_tokens(), None)
+}

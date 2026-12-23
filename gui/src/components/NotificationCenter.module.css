@@ -1,0 +1,172 @@
+/*
+ * A popover over the status bar, not a dialog: it holds a list and is dismissed
+ * by Escape or a click away. Anchored bottom-right because the bell that opens
+ * it lives at the right end of the status bar.
+ */
+.panel {
+  position: absolute;
+  right: 8px;
+  bottom: 100%;
+  margin-bottom: 4px;
+  width: min(380px, 90vw);
+  max-height: 60vh;
+  display: flex;
+  flex-direction: column;
+  background: var(--chrome-bg-surface);
+  border: 1px solid var(--chrome-border);
+  border-radius: 6px;
+  box-shadow: 0 6px 24px #00000060;
+  z-index: 60;
+}
+
+.header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--chrome-border);
+  flex-shrink: 0;
+}
+
+.title {
+  color: var(--ui-text-secondary);
+  font-size: var(--fs-10);
+  font-weight: 600;
+}
+
+.clear {
+  background: transparent;
+  border: 1px solid var(--chrome-border);
+  border-radius: 3px;
+  color: var(--ui-text-dim);
+  font-size: var(--fs-8);
+  padding: 1px 6px;
+  cursor: pointer;
+}
+
+.clear:hover:not(:disabled) {
+  background: var(--ui-hover-bg);
+  color: var(--ui-hover-text);
+}
+
+.clear:disabled {
+  cursor: default;
+  opacity: 0.4;
+}
+
+.empty {
+  padding: 14px 10px;
+  color: var(--ui-text-dim);
+  font-size: var(--fs-9);
+}
+
+.mutedRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--chrome-border);
+  flex-shrink: 0;
+}
+
+.mutedLabel {
+  color: var(--ui-text-dim);
+  font-size: var(--fs-8);
+}
+
+.unmute {
+  background: transparent;
+  border: 1px solid var(--chrome-border);
+  border-radius: 3px;
+  color: var(--ui-text-dim);
+  font-size: var(--fs-8);
+  padding: 1px 6px;
+  cursor: pointer;
+}
+
+.unmute:hover {
+  background: var(--ui-hover-bg);
+  color: var(--ui-hover-text);
+}
+
+.list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  min-height: 0;
+}
+
+.row {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  padding: 7px 10px;
+  /* The accent is the kind, same as the banner's left edge. */
+  border-left: 3px solid transparent;
+  border-bottom: 1px solid var(--chrome-border);
+}
+
+.row:last-child {
+  border-bottom: none;
+}
+
+.row[data-interactive='true'] {
+  cursor: pointer;
+}
+
+.row[data-interactive='true']:hover {
+  background: var(--ui-hover-bg);
+}
+
+.icon {
+  color: var(--ui-text-dim);
+  font-size: var(--fs-10);
+  line-height: 1.4;
+  flex-shrink: 0;
+}
+
+.text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  flex: 1;
+}
+
+.rowTitle {
+  color: var(--ui-text-primary);
+  font-size: var(--fs-10);
+  overflow-wrap: anywhere;
+}
+
+/* Preserves the newlines the config-warning and storage bodies are written
+   with; the banner does the same. */
+.body {
+  color: var(--ui-text-muted);
+  font-size: var(--fs-8);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.meta {
+  color: var(--ui-text-dim);
+  font-size: var(--fs-8);
+}
+
+.action {
+  background: var(--ui-control-surface);
+  border: 1px solid var(--chrome-border);
+  border-radius: 3px;
+  color: var(--ui-text-secondary);
+  font-size: var(--fs-8);
+  padding: 2px 6px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.action:hover {
+  background: var(--ui-hover-bg);
+  color: var(--ui-hover-text);
+}

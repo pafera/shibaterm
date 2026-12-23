@@ -1,0 +1,10 @@
+//! Tests for `trash.shiba`.
+use pkg::app::tasks::trash::format_join_error
+
+#[test]
+fn join_error_log_line_names_the_task_and_the_error() {
+    let line = format_join_error("live")
+    assert(line.starts_with("[trash] "), &format("prefix names the task: {line}"))
+    assert(line.contains("commit task join failed"))
+    assert(line.contains("live"), &format("the underlying error must survive: {line}"))
+}

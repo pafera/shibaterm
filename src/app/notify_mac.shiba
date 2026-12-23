@@ -1,0 +1,224 @@
+//! macOS desktop notifications via UNUserNotificationCenter.
+//!
+//! UNUserNotificationCenter requires a real `.app` bundle and a turning run
+//! loop: in an unbundled (dev/test) process `init` installs nothing and `send`
+//! answers "not delivered", so callers take their fallback.
+use std::env
+use std::sync::atomic::AtomicBool
+use std::sync::{Arc, OnceLock}
+
+use pkg::app::notifications::{NotificationKind, NotificationSink, bring_main_window_to_front, emit_notification_clicked, reply_bytes, write_to_session_pty}
+
+/// Identifier prefix; also the namespace macOS uses to coalesce replacements.
+pub const ID_PREFIX: &str = "shiba."
+
+pub fn make_identifier(session_id: i64, kind: NotificationKind) -> String {
+    format("{ID_PREFIX}{}.{session_id}", kind.as_str())
+}
+
+/// Parse "shiba.<kind>.<session_id>" back into (session_id, kind). Returns None
+/// for foreign/malformed identifiers — the click handler then degrades to
+/// window-to-front only.
+pub fn parse_identifier(identifier: &str) -> Option<(i64, &str)> {
+    let rest = identifier.strip_prefix(ID_PREFIX)?
+    let (kind, id) = rest.split_once('.')?
+    let session_id: i64 = id.parse().ok()?
+    if session_id <= 0 {
+        return None
+    }
+    Some((session_id, kind))
+}
+
+/// Category carrying the action buttons, attached only to "waiting"
+/// notifications. Not attached to "finished": its actions write into the
+/// session's PTY, and a finished session has none.
+pub const WAITING_CATEGORY: &str = "shiba.waiting.actions"
+
+/// Action that answers the prompt with its default choice.
+pub const ACTION_APPROVE: &str = "shiba.action.approve"
+
+/// Action that opens an inline reply field.
+pub const ACTION_REPLY: &str = "shiba.action.reply"
+
+/// The button titles `register_categories` gives those actions.
+pub const ACTION_APPROVE_TITLE: &str = "Approve"
+
+pub const ACTION_REPLY_TITLE: &str = "Reply"
+
+pub const ACTION_REPLY_SEND_TITLE: &str = "Send"
+
+pub const ACTION_REPLY_PLACEHOLDER: &str = "Reply to this session…"
+
+/// True when `action` should write into the session's live PTY. Only the
+/// typed Reply does — Approve routes to focusing the pane instead, since it
+/// cannot show the user what it would be answering.
+pub fn action_writes_to_pty(action: &str) -> bool {
+    action == ACTION_REPLY
+}
+
+/// Set once init() has installed the response handler and registered the
+/// categories; gates send(). False in unbundled (dev) processes — see `init`.
+static UN_ACTIVE: AtomicBool = AtomicBool::new(false)
+
+/// Strong reference to the sink the response closure routes into, claimed first
+/// by `init` so a second init is harmless: `usernotify` leaks the closure it is
+/// handed, so the clone it captures keeps this sink alive for the process's
+/// life.
+static DELEGATE: OnceLock<Arc<dyn NotificationSink>> = OnceLock::new()
+
+/// UNUserNotificationCenter requires a real bundle context; calling it from
+/// a bare binary raises NSInternalInconsistencyException.
+pub fn is_bundled() -> bool {
+    match env::current_exe() {
+        Ok(p) => p.to_string_lossy().contains(".app/Contents/MacOS/")
+        Err(_) => false
+    }
+}
+
+/// Install the UN response handler, register `WAITING_CATEGORY`, and
+/// request `Alert | Sound` authorization. Call exactly once from the
+/// setup hook — before the run loop starts, so a notification clicked
+/// while the app was quit is delivered at relaunch.
+///
+/// The DELEGATE slot is claimed first. Every failure before the last step
+/// returns without setting `UN_ACTIVE`, so `send` keeps answering false and
+/// callers fall back to the sink: no handler installed, or category
+/// registration refused. Authorization is the exception: denied or failed is
+/// logged, but `UN_ACTIVE` is still set — deliveries are then dropped by the OS
+/// with no fallback, which is the desired "sends become no-ops". The request
+/// itself runs on a spawned thread (the package call blocks up to 10 s awaiting
+/// the user, and `init` runs on the startup thread): `UN_ACTIVE` is set there
+/// once the decision lands, and until then `send` keeps answering false so
+/// callers fall back to the sink rather than handing a not-yet-authorized
+/// centre a request it would drop.
+pub fn init(app: Arc<dyn NotificationSink>) {
+    if !is_bundled() {
+        eprintln(
+            "[notifications] unbundled process (run from the build tree) — UN click routing disabled, using plugin fallback",
+        )
+        return
+    }
+    if DELEGATE.set(app).is_err() {
+        return
+    }
+    // `set` just succeeded on this call, so the slot is occupied.
+    let Some(held) = DELEGATE.get() else {
+        return
+    }
+    let sink = held.clone()
+    // Every response routes through `did_receive_notification_response`, the
+    // system default/dismiss actions included.
+    if !usernotify::on_response(
+        move fn(r) {
+            did_receive_notification_response(
+                sink.as_ref(),
+                &r.identifier,
+                &r.action_identifier,
+                r.user_text.as_deref(),
+            )
+        },
+    ) {
+        eprintln(
+            "[notifications] UNUserNotificationCenter delivery is unavailable in this build — desktop notifications fall back to the sink",
+        )
+        return
+    }
+    // Before the first send, and before authorization returns: a
+    // notification renders whichever actions its category has at delivery
+    // time.
+    if let Err(e) = usernotify::set_categories(
+        &[
+            usernotify::CategorySpec {
+                identifier: WAITING_CATEGORY.to_string(),
+                actions: vec![
+                    usernotify::ActionSpec::new(ACTION_APPROVE, ACTION_APPROVE_TITLE),
+                    usernotify::ActionSpec::text_input(
+                        ACTION_REPLY,
+                        ACTION_REPLY_TITLE,
+                        ACTION_REPLY_SEND_TITLE,
+                        ACTION_REPLY_PLACEHOLDER,
+                    ),
+                ],
+            },
+        ],
+    ) {
+        eprintln("[notifications] UN category registration failed: {e}")
+        return
+    }
+    // Off-thread: `request_authorization` blocks the calling thread up to 10 s
+    // awaiting the user, and init runs on the startup thread. UN_ACTIVE lands
+    // with the decision.
+    let _ = std::thread::spawn(
+        move fn() {
+            match usernotify::request_authorization() {
+                Ok(true) => {}
+                Ok(false) => eprintln(
+                    "[notifications] UN authorization denied — desktop notifications disabled",
+                )
+                Err(e) => eprintln("[notifications] UN authorization failed: {e}")
+            }
+            UN_ACTIVE.store(true)
+        },
+    )
+}
+
+/// Deliver a desktop notification through UNUserNotificationCenter. Returns
+/// false when UN is inactive (unbundled dev process, or an `init` that stopped
+/// before the handler/categories landed) — the caller falls back to the sink's
+/// platform path. Once active it answers true even when the centre refuses the
+/// add.
+pub fn send(summary: &str, body: &str, session_id: i64, kind: NotificationKind) -> bool {
+    // make_identifier would happily encode a non-positive id, but
+    // parse_identifier rejects it on the way back — refuse at the encode end
+    // too so the invariant is explicit at both ends of the cycle.
+    if session_id <= 0 {
+        return false
+    }
+    if !UN_ACTIVE.load() {
+        return false
+    }
+    // Only "waiting" gets the action buttons — see `WAITING_CATEGORY`.
+    let request = usernotify::RequestSpec {
+        identifier: make_identifier(session_id, kind),
+        title: summary.to_string(),
+        body: body.to_string(),
+        category: match kind {
+            NotificationKind::Waiting => Some(WAITING_CATEGORY.to_string())
+            _ => None
+        },
+        sound: false,
+    }
+    match usernotify::add(&request) {
+        Ok(()) => true
+        Err(_) => true
+    }
+}
+
+/// The delegate's `didReceiveNotificationResponse` decision, minus the ObjC
+/// call: `reply_text` is the text-input response's `userText` when the
+/// response was a `UNTextInputNotificationResponse`, else `None`.
+pub fn did_receive_notification_response(
+    sink: &dyn NotificationSink,
+    identifier: &str,
+    action: &str,
+    reply_text: Option<&str>,
+) {
+    // Reply answers with text the user actually typed; every other action —
+    // Approve included — cannot show the user what it would be answering, so
+    // it routes to the window instead of submitting a keystroke blind.
+    if action_writes_to_pty(action) {
+        if let Some((session_id, _kind)) = parse_identifier(identifier) {
+            if let Some(text) = reply_text {
+                if let Some(bytes) = reply_bytes(text) {
+                    write_to_session_pty(session_id, bytes.as_slice())
+                }
+            }
+        }
+        return
+    }
+    bring_main_window_to_front(sink)
+    if let Some((session_id, kind)) = parse_identifier(identifier) {
+        emit_notification_clicked(sink, session_id, kind)
+    }
+    // Unparseable identifier: window-to-front only.
+}

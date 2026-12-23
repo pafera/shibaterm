@@ -1,0 +1,102 @@
+.scrim {
+  position: fixed;
+  inset: 0;
+  background: #00000066;
+  z-index: 210;
+}
+
+.panel {
+  position: fixed;
+  top: 8vh;
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(1000px, 94vw);
+  height: 80vh;
+  background: var(--chrome-bg-surface);
+  border: 1px solid var(--chrome-border);
+  border-radius: 6px;
+  box-shadow: 0 12px 48px #00000080;
+  z-index: 211;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--chrome-border);
+}
+
+.headerText {
+  flex: 1;
+  min-width: 0;
+}
+
+.heading {
+  color: var(--ui-text-primary);
+  font-size: var(--fs-12);
+}
+
+.subheading {
+  color: var(--ui-text-dim);
+  font-size: var(--fs-10);
+}
+
+.chip {
+  background: var(--ui-control-surface);
+  border: 1px solid var(--chrome-border);
+  border-radius: 4px;
+  color: var(--ui-text-secondary);
+  cursor: pointer;
+  font-size: var(--fs-10);
+  padding: 3px 8px;
+}
+
+.chip:hover {
+  color: var(--ui-hover-text);
+  background: var(--ui-hover-bg);
+}
+
+.body {
+  flex: 1;
+  overflow: auto;
+  padding: 8px 12px;
+}
+
+.patch {
+  margin: 0;
+  font-family: var(--ui-mono);
+  font-size: var(--fs-11);
+  line-height: 1.45;
+  white-space: pre;
+  color: var(--ui-text-secondary);
+}
+
+/* Added and removed lines carry the whole readability of a patch, so they are
+   coloured even though nothing else in this viewer is. */
+.add {
+  color: var(--ui-status-ok, #4b7d5a);
+}
+
+.del {
+  color: var(--ui-status-error);
+}
+
+.hunk {
+  color: var(--ui-accent-primary);
+}
+
+.meta {
+  color: var(--ui-text-primary);
+  font-weight: 600;
+}
+
+.notice {
+  color: var(--ui-text-dim);
+  font-size: var(--fs-10);
+  padding: 8px 12px;
+  border-top: 1px solid var(--chrome-border);
+}

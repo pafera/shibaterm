@@ -1,0 +1,124 @@
+//! Tests for `presets.shiba`.
+use pkg::db::presets::{NewSessionPreset, PRESET_LIMIT_PER_SCOPE, PRESET_PROMPT_LEN_LIMIT, SCOPE_FANOUT, SCOPE_NEW, signature}
+use pkg::db::schema::Database
+
+fn test_db() -> Database {
+    Database::open_in_memory().unwrap()
+}
+
+fn preset(path: &str, tools: &str) -> NewSessionPreset {
+    NewSessionPreset {
+        scope: SCOPE_NEW.to_string(),
+        path: path.to_string(),
+        tools: tools.to_string(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn records_and_lists_most_recent_first() {
+    let db = test_db()
+    db.record_session_preset(&preset("/a", "claude-code")).unwrap()
+    db.record_session_preset(&preset("/b", "codex")).unwrap()
+    let listed = db.list_session_presets(SCOPE_NEW).unwrap()
+    assert_eq(listed.len(), 2)
+    assert_eq(listed[0].path, "/b")
+}
+
+/// The dedup is what keeps the dropdown a list of distinct workflows
+/// rather than a log of every launch.
+#[test]
+fn identical_configuration_updates_instead_of_duplicating() {
+    let db = test_db()
+    db.record_session_preset(&preset("/a", "claude-code")).unwrap()
+    db.record_session_preset(&preset("/a", "claude-code")).unwrap()
+    assert_eq(db.list_session_presets(SCOPE_NEW).unwrap().len(), 1)
+}
+
+/// The unit separator matters: with a printable joiner, `path="a\u{1f}b"`
+/// and `path="a", tools="b"` would sign identically.
+#[test]
+fn signature_covers_every_field() {
+    let mut a = preset("/a", "claude-code")
+    let mut b = a.clone()
+    b.branch = Some("fix/auth".to_string())
+    assert_ne(signature(&a), signature(&b))
+    a.prompt = Some("do the thing".to_string())
+    assert_ne(signature(&a), signature(&b))
+}
+
+#[test]
+fn prunes_to_the_cap() {
+    let db = test_db()
+    for i in 0..PRESET_LIMIT_PER_SCOPE + 4 {
+        db.record_session_preset(&preset(&format("/p{i}"), "claude-code")).unwrap()
+    }
+    let listed = db.list_session_presets(SCOPE_NEW).unwrap()
+    assert_eq(listed.len(), PRESET_LIMIT_PER_SCOPE)
+    assert_eq(listed[0].path, format("/p{}", PRESET_LIMIT_PER_SCOPE + 3))
+}
+
+#[test]
+fn scopes_do_not_mix() {
+    let db = test_db()
+    db.record_session_preset(&preset("/a", "claude-code")).unwrap()
+    db.record_session_preset(
+        &NewSessionPreset {
+            scope: SCOPE_FANOUT.to_string(),
+            path: "/a".to_string(),
+            tools: "claude-code,codex".to_string(),
+            prompt: Some("refactor".to_string()),
+            ..Default::default()
+        },
+    ).unwrap()
+    assert_eq(db.list_session_presets(SCOPE_NEW).unwrap().len(), 1)
+    assert_eq(db.list_session_presets(SCOPE_FANOUT).unwrap().len(), 1)
+}
+
+#[test]
+fn refuses_a_preset_that_cannot_be_replayed() {
+    let db = test_db()
+    db.record_session_preset(&preset("  ", "claude-code")).unwrap()
+    db.record_session_preset(&preset("/a", "")).unwrap()
+    assert(
+        db.list_session_presets(SCOPE_NEW).unwrap().is_empty(),
+        "assertion failed: db.list_session_presets(SCOPE_NEW).unwrap().is_empty()",
+    )
+}
+
+#[test]
+fn deletes_one() {
+    let db = test_db()
+    db.record_session_preset(&preset("/a", "claude-code")).unwrap()
+    let id = db.list_session_presets(SCOPE_NEW).unwrap()[0].id
+    assert(
+        db.delete_session_preset(id).unwrap(),
+        "assertion failed: db.delete_session_preset(id).unwrap()",
+    )
+    assert(
+        !db.delete_session_preset(id).unwrap(),
+        "assertion failed: !db.delete_session_preset(id).unwrap()",
+    )
+    assert(
+        db.list_session_presets(SCOPE_NEW).unwrap().is_empty(),
+        "assertion failed: db.list_session_presets(SCOPE_NEW).unwrap().is_empty()",
+    )
+}
+
+/// A pasted spec must not become a dropdown row of its own length.
+#[test]
+fn clamps_an_oversized_prompt() {
+    let db = test_db()
+    db.record_session_preset(
+        &NewSessionPreset {
+            scope: SCOPE_FANOUT.to_string(),
+            path: "/a".to_string(),
+            tools: "claude-code".to_string(),
+            prompt: Some("x".repeat(PRESET_PROMPT_LEN_LIMIT * 2)),
+            ..Default::default()
+        },
+    ).unwrap()
+    let stored = db.list_session_presets(SCOPE_FANOUT).unwrap()
+    let prompt = stored[0].prompt.as_deref().unwrap()
+    assert_eq(prompt.len(), PRESET_PROMPT_LEN_LIMIT)
+}

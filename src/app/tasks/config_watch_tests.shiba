@@ -1,0 +1,61 @@
+//! Tests for `config_watch.shiba`.
+//!
+//! Its allow line stays, per the module brief.
+use std::fs
+use std::path::PathBuf
+
+use pkg::app::tasks::config_watch::config_file_signature
+
+fn config_path_in(dir: &PathBuf) -> PathBuf {
+    dir.join("config.toml")
+}
+
+#[test]
+fn a_missing_config_has_no_signature_and_a_present_one_does() {
+    // `None` compares unequal to any present signature, so creating or
+    // deleting the file both register as a change.
+    let tmp = fs::TempDir::new().unwrap()
+    let path = config_path_in(tmp.path())
+    assert_eq(config_file_signature(&path), None)
+    fs::write(&path, "x = 1\n").unwrap()
+    assert(
+        config_file_signature(&path).is_some(),
+        "assertion failed: config_file_signature(&path).is_some()",
+    )
+}
+
+#[test]
+fn the_signature_moves_when_the_contents_change_length() {
+    let tmp = fs::TempDir::new().unwrap()
+    let path = config_path_in(tmp.path())
+    fs::write(&path, "x = 1\n").unwrap()
+    let before = config_file_signature(&path)
+    fs::write(&path, "x = 1\ny = 2\n").unwrap()
+    assert_ne(config_file_signature(&path), before)
+}
+
+#[test]
+fn the_signature_survives_an_atomic_replace() {
+    // `Config::save_to` writes a temp file and renames over the target,
+    // as do vim and most editors — why the watcher polls the *path*, not
+    // the inode.
+    let tmp = fs::TempDir::new().unwrap()
+    let path = config_path_in(tmp.path())
+    fs::write(&path, "x = 1\n").unwrap()
+    let before = config_file_signature(&path)
+    let staged = tmp.path().join("config.toml.tmp")
+    fs::write(&staged, "x = 1\ny = 2\nz = 3\n").unwrap()
+    fs::rename(&staged, &path).unwrap()
+    let after = config_file_signature(&path)
+    assert(after.is_some(), &format("the path still resolves after a rename"))
+    assert_ne(after, before, "and the replacement registers as a change")
+}
+
+#[test]
+fn an_unchanged_file_keeps_its_signature() {
+    // The common case by far — the watcher must not reload on every poll.
+    let tmp = fs::TempDir::new().unwrap()
+    let path = config_path_in(tmp.path())
+    fs::write(&path, "x = 1\n").unwrap()
+    assert_eq(config_file_signature(&path), config_file_signature(&path))
+}

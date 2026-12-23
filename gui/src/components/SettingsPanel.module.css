@@ -1,0 +1,780 @@
+/*
+ * Settings drawer styling.
+ *
+ * Every control here shared one `hoveredKey` string in component state, so
+ * hovering any of roughly thirty elements re-rendered the entire panel. All of
+ * it is `:hover` now; selected state is expressed with `aria-pressed` /
+ * `aria-checked`, so the visible state and the accessible state cannot drift.
+ */
+
+.scrim {
+  position: fixed;
+  inset: 0;
+  background: #00000050;
+  z-index: 99;
+}
+
+.drawer {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 320px;
+  background: var(--chrome-bg-surface);
+  border-left: 1px solid var(--chrome-border);
+  z-index: 100;
+  display: flex;
+  flex-direction: column;
+  box-shadow: -4px 0 24px #00000070;
+}
+
+.header {
+  padding: 10px 12px 8px;
+  border-bottom: 1px solid var(--chrome-border);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.headerTitle {
+  color: var(--ui-text-primary);
+  font-size: var(--fs-12);
+  font-weight: 600;
+}
+
+.headerClose {
+  font-size: var(--fs-16);
+  line-height: 1;
+  padding: 0 5px;
+  border: none;
+  border-radius: 3px;
+  background: none;
+  color: var(--ui-text-dim);
+  cursor: pointer;
+}
+
+.headerClose:hover {
+  color: var(--ui-hover-text);
+  background: var(--ui-hover-bg);
+}
+
+.body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 10px 12px;
+}
+
+/* Trailing breathing room so the last control is not flush with the footer. */
+.bodyTail {
+  height: 12px;
+}
+
+.footer {
+  padding: 8px 12px;
+  border-top: 1px solid var(--chrome-border);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.footerNote {
+  color: var(--ui-text-dim);
+  font-size: var(--fs-9);
+}
+
+.footerClose {
+  background: var(--ui-control-surface);
+  color: var(--ui-text-muted);
+  border: none;
+  border-radius: 3px;
+  padding: 4px 12px;
+  font-size: var(--fs-10);
+  cursor: pointer;
+}
+
+.footerClose:hover {
+  background: var(--ui-hover-bg);
+  color: var(--ui-hover-text);
+}
+
+/* --- Sections ---------------------------------------------------------- */
+
+.sectionHeader {
+  color: var(--ui-accent-primary);
+  font-size: var(--fs-9);
+  letter-spacing: 0.08em;
+  border-top: 1px solid var(--chrome-border);
+  padding-top: 10px;
+  margin-bottom: 6px;
+}
+
+/* The first section sits directly under the drawer header, which already
+   provides the rule. */
+.sectionHeaderFirst {
+  composes: sectionHeader;
+  border-top: none;
+  padding-top: 0;
+}
+
+.rowLabel {
+  color: var(--ui-text-muted);
+  font-size: var(--fs-10);
+  margin-bottom: 3px;
+}
+
+.helper {
+  color: var(--ui-text-dim);
+  font-size: var(--fs-8);
+  line-height: 1.5;
+  margin-bottom: 12px;
+}
+
+.helperTight {
+  composes: helper;
+  margin-bottom: 8px;
+}
+
+/* Label on the left, control on the right. */
+.settingRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+}
+
+.settingRow .rowLabel {
+  margin-bottom: 0;
+}
+
+/* Why a row's control is inert, next to the control rather than three lines
+   below it in the helper text. Dimmer than the label so it reads as an aside. */
+.rowNote {
+  color: var(--ui-text-dim);
+}
+
+/* --- Controls ---------------------------------------------------------- */
+
+.input {
+  width: 100%;
+  background: var(--ui-control-surface);
+  color: var(--ui-text-primary);
+  border: 1px solid var(--chrome-border);
+  border-radius: 3px;
+  padding: 4px 6px;
+  font-size: var(--fs-10);
+  outline: none;
+}
+
+.select {
+  composes: input;
+  margin-bottom: 8px;
+}
+
+.select:hover {
+  background: var(--ui-hover-bg);
+  color: var(--ui-hover-text);
+}
+
+.textInput {
+  composes: input;
+  margin-bottom: 6px;
+}
+
+/*
+ * Segmented button. `aria-pressed` drives the selected look, so the two can
+ * never disagree; hover follows it in source order and therefore wins.
+ */
+.segButton {
+  background: var(--ui-control-surface);
+  color: var(--ui-text-muted);
+  border: none;
+  border-radius: 3px;
+  padding: 3px 10px;
+  font-size: var(--fs-11);
+  cursor: pointer;
+}
+
+.segButton[aria-pressed='true'] {
+  background: var(--ui-accent-primary);
+  color: var(--ui-accent-primary-contrast);
+}
+
+.segButton:hover {
+  background: var(--ui-hover-bg);
+  color: var(--ui-hover-text);
+}
+
+.compactButton {
+  background: transparent;
+  color: var(--ui-text-muted);
+  border: 1px solid var(--chrome-border);
+  border-radius: 3px;
+  padding: 2px 6px;
+  font-size: var(--fs-9);
+  cursor: pointer;
+}
+
+.compactButton:hover:not(:disabled) {
+  background: var(--ui-hover-bg);
+  color: var(--ui-hover-text);
+}
+
+.compactButton:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.buttonRow {
+  display: flex;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.buttonRowTight {
+  display: flex;
+  gap: 4px;
+  margin-bottom: 8px;
+}
+
+.grow {
+  flex: 1;
+}
+
+/* --- Toggle ------------------------------------------------------------ */
+
+.toggle {
+  width: 32px;
+  height: 16px;
+  background: var(--chrome-border);
+  border: none;
+  border-radius: 8px;
+  position: relative;
+  padding: 0;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.toggle[aria-checked='true'] {
+  background: var(--ui-accent-primary);
+}
+
+.toggle:hover:not(:disabled) {
+  outline: var(--ui-hover-outline);
+}
+
+.toggle:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.toggleKnob {
+  width: 12px;
+  height: 12px;
+  background: var(--ui-text-muted);
+  border-radius: 6px;
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  transition:
+    left 0.1s,
+    background 0.1s;
+}
+
+.toggle[aria-checked='true'] .toggleKnob {
+  left: 18px;
+  background: var(--ui-accent-primary-contrast);
+}
+
+/* --- Font size stepper ------------------------------------------------- */
+
+.stepper {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.stepperTight {
+  composes: stepper;
+  margin-bottom: 6px;
+}
+
+.stepperValue {
+  color: var(--ui-text-primary);
+  font-size: var(--fs-10);
+  min-width: 28px;
+  text-align: center;
+}
+
+.stepperPreview {
+  flex: 1;
+  background: var(--chrome-bg-main);
+  border: 1px solid var(--chrome-border);
+  border-radius: 3px;
+  padding: 2px 4px;
+  color: var(--ui-text-primary);
+  text-align: center;
+  overflow: hidden;
+}
+
+/* --- Terminal theme swatches ------------------------------------------- */
+
+.terminalThemeGrid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 4px;
+  margin-bottom: 12px;
+}
+
+.terminalThemeCell {
+  text-align: center;
+}
+
+.terminalSwatch {
+  display: block;
+  width: 100%;
+  height: 24px;
+  border: 1px solid var(--chrome-border);
+  border-radius: 3px;
+  cursor: pointer;
+  margin-bottom: 2px;
+  padding: 0;
+}
+
+.terminalSwatch:hover {
+  outline: var(--ui-hover-outline);
+}
+
+.terminalSwatch[aria-pressed='true'] {
+  border: 2px solid var(--ui-accent-primary);
+}
+
+.terminalSwatchLabel {
+  color: var(--ui-text-dim);
+  font-size: var(--fs-8);
+}
+
+.terminalSwatch[aria-pressed='true'] + .terminalSwatchLabel {
+  color: var(--ui-accent-primary);
+}
+
+/* --- Chrome theme cards ------------------------------------------------ */
+
+.themeGrid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+  margin-bottom: 14px;
+}
+
+.themeCard {
+  border-radius: 6px;
+  border: 1px solid var(--chrome-border);
+  cursor: pointer;
+  overflow: hidden;
+  background: transparent;
+  padding: 0;
+  display: block;
+  width: 100%;
+}
+
+.themeCard[aria-pressed='true'] {
+  border: 2px solid var(--ui-accent-primary);
+}
+
+.themeCard:hover {
+  outline: var(--ui-hover-outline);
+  background: var(--ui-hover-bg);
+}
+
+.themeCardPreview {
+  height: 32px;
+  display: flex;
+  flex-direction: column;
+}
+
+.themeCardPreviewTop,
+.themeCardPreviewBottom {
+  height: 50%;
+}
+
+.themeCardLabel {
+  padding: 4px 2px;
+  text-align: center;
+  border-bottom: 1px solid var(--chrome-border);
+}
+
+.themeCard:hover .themeCardLabel {
+  border-bottom-color: var(--ui-hover-bg);
+}
+
+.themeCardName {
+  font-size: var(--fs-9);
+  color: var(--ui-text-muted);
+}
+
+.themeCard[aria-pressed='true'] .themeCardName {
+  color: var(--ui-accent-primary);
+  font-weight: 600;
+}
+
+.themeCardTag {
+  font-size: var(--fs-7);
+  color: var(--ui-text-dim);
+  margin-top: 1px;
+  letter-spacing: 0.06em;
+}
+
+.themeCardColors {
+  display: flex;
+  padding: 4px 3px;
+  gap: 2px;
+  flex-wrap: wrap;
+}
+
+.themeCardColor {
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+  border: 1px solid var(--chrome-border);
+}
+
+.themeCard:hover .themeCardColor {
+  border-color: var(--ui-hover-bg);
+}
+
+/* --- UI colour overrides ----------------------------------------------- */
+
+.colorSection {
+  margin-bottom: 10px;
+}
+
+.colorSectionTitle {
+  color: var(--ui-text-dim);
+  font-size: var(--fs-8);
+  letter-spacing: 0.08em;
+  margin-bottom: 4px;
+}
+
+.colorFields {
+  display: grid;
+  gap: 6px;
+}
+
+.colorField {
+  background: var(--ui-control-surface);
+  border: 1px solid var(--chrome-border);
+  border-radius: 4px;
+  padding: 6px 8px;
+}
+
+.colorField:hover {
+  background: var(--ui-hover-bg);
+  border-color: var(--ui-hover-bg);
+}
+
+.colorFieldInner {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.colorFieldText {
+  min-width: 0;
+}
+
+.colorFieldLabel {
+  color: var(--ui-text-secondary);
+  font-size: var(--fs-10);
+}
+
+.colorFieldDescription {
+  color: var(--ui-text-dim);
+  font-size: var(--fs-8);
+  line-height: 1.4;
+}
+
+.colorFieldValue {
+  color: var(--ui-text-dim);
+  font-size: var(--fs-8);
+  margin-top: 3px;
+}
+
+.colorFieldValue[data-overridden='true'] {
+  color: var(--ui-text-muted);
+}
+
+.colorField:hover .colorFieldLabel,
+.colorField:hover .colorFieldDescription,
+.colorField:hover .colorFieldValue {
+  color: var(--ui-hover-text);
+}
+
+.colorFieldControls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.colorInput {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid var(--chrome-border);
+  border-radius: 4px;
+  background: transparent;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.resetAllRow {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 10px;
+}
+
+/* --- Notifications ----------------------------------------------------- */
+
+.permissionRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.quietHoursRow {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.permissionValue {
+  color: var(--ui-text-muted);
+  font-size: var(--fs-10);
+}
+
+.permissionValue[data-permission='granted'] {
+  color: var(--ui-accent-primary);
+}
+
+.permissionValue[data-permission='denied'] {
+  color: var(--ui-status-error);
+}
+
+.permissionPrompt {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.permissionPromptText {
+  composes: helper;
+  flex: 1;
+  margin-bottom: 0;
+}
+
+.permissionPromptButton {
+  composes: compactButton;
+  flex-shrink: 0;
+}
+
+/* --- Backup ------------------------------------------------------------ */
+
+.checkboxLabel {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 8px;
+  color: var(--ui-text-secondary);
+  font-size: var(--fs-10);
+  cursor: pointer;
+}
+
+.backupStatus {
+  font-size: var(--fs-9);
+  margin-bottom: 8px;
+  word-break: break-all;
+  color: var(--ui-accent-primary);
+}
+
+.backupStatus[data-kind='err'] {
+  color: var(--ui-status-error);
+}
+
+/* Same colours as .backupStatus, but wrapping on words: these are sentences,
+   whereas the backup status is mostly filesystem paths that have to break
+   anywhere to fit. */
+.storageStatus {
+  composes: backupStatus;
+  word-break: normal;
+  line-height: 1.5;
+}
+
+.storageValue {
+  color: var(--ui-text-primary);
+  font-size: var(--fs-11);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Pricing: one row per model the table cannot price. Laid out as a list of
+   things to fix rather than as a form, because that is what it is — normally
+   empty, and never longer than the number of models actually in use. */
+.unpricedRow {
+  border: 1px solid var(--chrome-border);
+  border-radius: 4px;
+  padding: 8px;
+  margin-bottom: 8px;
+}
+
+.unpricedHead {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.unpricedModel {
+  color: var(--ui-text-primary);
+  font-size: var(--fs-11);
+  word-break: break-all;
+}
+
+.unpricedMeta {
+  color: var(--ui-text-muted);
+  font-size: var(--fs-10);
+  margin-right: auto;
+}
+
+.unpricedFields {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  margin-top: 8px;
+  flex-wrap: wrap;
+}
+
+.unpricedField {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: var(--fs-10);
+  color: var(--ui-text-muted);
+  flex: 1 1 70px;
+}
+
+/* --- Nav rail ---------------------------------------------------------- */
+
+/*
+ * A horizontal wrap rather than a left column: the drawer is 320px wide, and a
+ * column wide enough for "Notifications" would take a third of it away from the
+ * controls it navigates to.
+ */
+.rail {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--chrome-border);
+  flex-shrink: 0;
+}
+
+.railItem {
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 3px;
+  color: var(--ui-text-dim);
+  font-size: var(--fs-8);
+  padding: 2px 6px;
+  cursor: pointer;
+}
+
+.railItem:hover {
+  background: var(--ui-hover-bg);
+  color: var(--ui-hover-text);
+}
+
+.railItem[aria-current='true'] {
+  color: var(--ui-accent-primary);
+  border-color: var(--chrome-border);
+}
+
+.footerActions {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+/* Discard is deliberately quieter than Done: it is the recovery path, not the
+   expected one, and it only appears once there is something to discard. */
+.footerDiscard {
+  background: transparent;
+  color: var(--ui-text-dim);
+  border: 1px solid var(--chrome-border);
+  border-radius: 3px;
+  padding: 4px 10px;
+  font-size: var(--fs-10);
+  cursor: pointer;
+}
+
+.footerDiscard:hover {
+  color: var(--ui-status-error);
+}
+
+/* A copy-pasteable command: wraps rather than scrolls, because the point is to
+   read it before copying it. */
+.commandLine {
+  font-family: var(--ui-mono);
+  font-size: var(--fs-8);
+  color: var(--ui-text-muted);
+  background: var(--ui-control-surface);
+  border-radius: 3px;
+  padding: 3px 5px;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+/* Contrast warning for the UI colour overrides.
+
+   Deliberately styled from the status tokens rather than from the overridable
+   palette: this is the message that has to stay legible when the user has just
+   made the panel unreadable, so it cannot be painted with the colours it is
+   warning about. */
+.contrastWarning {
+  border: 1px solid var(--ui-status-error);
+  border-radius: 4px;
+  padding: 6px 8px;
+  margin-bottom: 8px;
+  font-size: var(--fs-9);
+  color: var(--ui-status-error);
+  background: var(--ui-danger-bg);
+}
+
+.contrastList {
+  margin: 4px 0;
+  padding-left: 18px;
+}
+
+.contrastList li[data-severe='true'] {
+  font-weight: 600;
+}
+
+/* The custom-tool form. Indented and ruled so it reads as one record being
+   edited rather than as more settings rows. */
+.toolForm {
+  border-left: 2px solid var(--ui-accent-primary);
+  padding-left: 8px;
+  margin: 6px 0 10px;
+}
+
+.numberInput {
+  composes: textInput;
+  width: 72px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}

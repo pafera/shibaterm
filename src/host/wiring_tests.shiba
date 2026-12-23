@@ -1,0 +1,242 @@
+//! The plain-fn seam impls over statics: the pinned emit payloads, the
+//! secondary-window URL, the fonts merge, the reveal argv, and the dialog
+//! decline rule. Statics reset per forked test, so each case installs its own
+//! host. Nothing here opens a modal, a window, or Finder: the helper is
+//! detached (its requests refuse at once) and dialog cases either have nothing
+//! mid-turn or no host.
+use std::fs
+use std::json::Value
+use std::path::Path
+use std::sync::{Arc, Mutex}
+
+use pkg::app::shutdown::{DialogButtons, DialogResult}
+use pkg::app::state::AppState
+use pkg::db::schema::Database
+use pkg::host::ctx::GuiCtx
+use pkg::host::emit::WsSink
+use pkg::host::wiring
+
+fn test_state() -> (Arc<AppState>, fs::TempDir) {
+    let home = fs::TempDir::new().unwrap()
+    let db = Arc::new(Database::open_in_memory().unwrap())
+    let tmp = fs::TempDir::new().unwrap()
+    let state = {
+        let _guard = std::env::scoped_var("HOME", home.path().to_string_lossy().as_str())
+        AppState::new_with_db(db, tmp.path().join("transcripts"))
+    }
+    (Arc::new(state), tmp)
+}
+
+fn test_ctx() -> (Arc<GuiCtx>, fs::TempDir) {
+    let (state, tmp) = test_state()
+    let mut ctx = GuiCtx::new(state)
+    ctx.emit_title = Some(wiring::emit_title_fn)
+    ctx.emit_tags = Some(wiring::emit_tags_fn)
+    ctx.fonts = Some(wiring::fonts_fn)
+    ctx.reveal = Some(wiring::reveal_fn)
+    ctx.open_window = Some(wiring::open_window_fn)
+    ctx.dialog.show_dialog = Some(wiring::show_dialog_fn)
+    (Arc::new(ctx), tmp)
+}
+
+/// Records every frame handed to one socket.
+#[derive(Default)]
+struct Rec { frames: Mutex<Vec<String>> }
+
+impl WsSink for Rec {
+    fn send_text(&self, text: &str) -> bool {
+        self.frames.lock().push(text.to_string())
+        true
+    }
+    fn send_binary(&self, _bytes: &[u8]) -> bool {
+        true
+    }
+}
+
+#[test]
+fn emit_title_and_tags_publish_the_pinned_payloads() {
+    let (ctx, _tmp) = test_ctx()
+    let rec = Arc::new(Rec::default())
+    ctx.events.attach(rec.clone())
+    wiring::install_host_seams(&ctx)
+    wiring::emit_title_fn(7, Some("Build".to_string()))
+    wiring::emit_title_fn(7, None)
+    wiring::emit_tags_fn(9, vec!["auth".to_string(), "wip".to_string()])
+    let frames = rec.frames.lock().clone()
+    assert_eq(frames.len(), 3)
+    assert(frames[0].contains("\"event\":\"session_title_updated\""), frames[0].as_str())
+    assert(frames[0].contains("\"session_id\":7"), frames[0].as_str())
+    assert(frames[0].contains("\"title\":\"Build\""), frames[0].as_str())
+    // A cleared title rides as null.
+    assert(frames[1].contains("\"title\":null"), frames[1].as_str())
+    assert(frames[2].contains("\"event\":\"session_tags_updated\""), frames[2].as_str())
+    assert(frames[2].contains("\"session_id\":9"), frames[2].as_str())
+    assert(frames[2].contains("\"tags\":[\"auth\",\"wip\"]"), frames[2].as_str())
+}
+
+#[test]
+fn open_window_url_is_built_from_origin_token_and_label() {
+    assert_eq(
+        wiring::server_url("http://127.0.0.1:4242", "tok", "shiba-1", "index.html"),
+        "http://127.0.0.1:4242/index.html#token=tok&label=shiba-1",
+    )
+    assert_eq(
+        wiring::server_url("http://127.0.0.1:4242", "tok", "shiba-2", "index.html?session=3"),
+        "http://127.0.0.1:4242/index.html?session=3#token=tok&label=shiba-2",
+    )
+    // A leading slash does not double up.
+    assert_eq(
+        wiring::server_url("http://127.0.0.1:4242", "tok", "main", "/index.html"),
+        "http://127.0.0.1:4242/index.html#token=tok&label=main",
+    )
+}
+
+#[test]
+fn open_window_without_a_helper_refuses_and_registers_nothing() {
+    let (ctx, _tmp) = test_ctx()
+    wiring::install_host_seams(&ctx)
+    wiring::set_server_info("http://127.0.0.1:9".to_string(), "tok".to_string())
+    let err = wiring::open_window_fn("shiba-1", "index.html").unwrap_err()
+    assert_eq(err, "helper unavailable")
+    assert_eq(ctx.window_labels(), vec!["main".to_string()])
+}
+
+#[test]
+fn font_faces_merge_marks_monospace_and_sorts_by_family() {
+    // Inputs arrive sorted from the `fonts` package; the merge still
+    // answers in family order even when handed unsorted lists.
+    let faces = wiring::font_faces(
+        &["Menlo".to_string(), "Helvetica".to_string(), "Courier".to_string()],
+        &["Menlo".to_string()],
+    )
+    assert_eq(
+        faces,
+        vec![
+            ("Courier".to_string(), false),
+            ("Helvetica".to_string(), false),
+            ("Menlo".to_string(), true),
+        ],
+    )
+}
+
+#[test]
+fn font_faces_deduplicates_a_family_listed_twice() {
+    let faces = wiring::font_faces(
+        &["Menlo".to_string(), "Menlo".to_string(), "Courier".to_string()],
+        &["Menlo".to_string()],
+    )
+    assert_eq(faces, vec![("Courier".to_string(), false), ("Menlo".to_string(), true)])
+}
+
+#[test]
+fn font_faces_empty_inputs_are_empty() {
+    assert(wiring::font_faces(&[], &[]).is_empty())
+    // A monospace list with no families behind it enumerates nothing —
+    // every pair comes from the families list.
+    assert(wiring::font_faces(&[], &["Menlo".to_string()]).is_empty())
+    assert_eq(wiring::font_faces(&["Menlo".to_string()], &[]), vec![("Menlo".to_string(), false)])
+}
+
+#[test]
+fn renderer_menu_ids_are_the_renderer_answered_set() {
+    for id in [
+        "font_bigger",
+        "new_session",
+        "show_tutorial",
+        "show_shortcuts",
+        "reveal_config",
+        "toggle_sidebar",
+        "next_tab",
+        "next_waiting",
+    ] {
+        assert(wiring::is_renderer_menu_id(id), id)
+    }
+    // Host-global ids and anything else must not relay as `menu-command`.
+    for id in ["quit", "settings", "new_window", "show_titles", "bogus", ""] {
+        assert(!wiring::is_renderer_menu_id(id), id)
+    }
+}
+
+#[test]
+fn reveal_argv_is_open_r_by_absolute_path() {
+    assert_eq(
+        wiring::reveal_argv(Path::new("/tmp/shibaterm-reveal-check")),
+        vec![
+            "/usr/bin/open".to_string(),
+            "-R".to_string(),
+            "/tmp/shibaterm-reveal-check".to_string(),
+        ],
+    )
+}
+
+#[test]
+fn prompt_dialog_declines_when_no_host_is_installed() {
+    // No host: the answer is the first (decline) button, never the second.
+    let result = wiring::prompt_dialog_fn(
+        "ShibaTerm: launch an imported tool?",
+        "Run it?",
+        DialogButtons::OkCancelCustom("Don't Launch".to_string(), "Launch It".to_string()),
+    )
+    let declined = match &result {
+        DialogResult::Custom(label) => label.as_str() == "Don't Launch"
+        DialogResult::Cancel => false
+    }
+    assert(declined)
+}
+
+#[test]
+fn quit_with_nothing_mid_turn_needs_no_prompt() {
+    let (ctx, _tmp) = test_ctx()
+    assert(wiring::mid_turn_for(&ctx).is_empty())
+    assert(wiring::quit_prompt_accepted(&ctx))
+}
+
+#[test]
+fn the_hooks_set_the_shutdown_flag() {
+    let (ctx, _tmp) = test_ctx()
+    assert(!wiring::shutdown_requested())
+    wiring::on_last_closed_hook(&ctx, "shiba-1", false)
+    assert(!wiring::shutdown_requested())
+    wiring::on_last_closed_hook(&ctx, "main", true)
+    assert(wiring::shutdown_requested())
+    wiring::clear_shutdown_request()
+    assert(!wiring::shutdown_requested())
+    wiring::on_helper_exit_hook(&ctx)
+    assert(wiring::shutdown_requested())
+    wiring::clear_shutdown_request()
+    wiring::signal_exit_fn()
+    assert(wiring::shutdown_requested())
+}
+
+#[test]
+fn the_installed_seams_ride_the_ctx_seams() {
+    let (ctx, _tmp) = test_ctx()
+    let seams = ctx.seams_for("main", None)
+    assert(seams.emit_title.is_some())
+    assert(seams.emit_tags.is_some())
+    assert(seams.fonts.is_some())
+    assert(seams.reveal.is_some())
+    assert(seams.open_window.is_some())
+    assert(seams.show_dialog.is_some())
+    assert(seams.routes.is_some())
+    assert(seams.notify.is_some())
+}
+
+#[test]
+fn labels_and_reload_ride_the_installed_host() {
+    let (ctx, _tmp) = test_ctx()
+    assert_eq(wiring::labels_fn(), vec!["main".to_string()])
+    let err = wiring::reload_fn("main").unwrap_err()
+    assert_eq(err, "host context not installed")
+    wiring::install_host_seams(&ctx)
+    ctx.add_window("shiba-1")
+    assert_eq(wiring::labels_fn(), vec!["main".to_string(), "shiba-1".to_string()])
+    // Detached helper: the reload is recorded on the link, never an error.
+    assert(wiring::reload_fn("shiba-1").is_ok())
+    let sent = ctx.helper.sent()
+    assert(
+        sent.iter().any(fn(line) { line.contains("window.reload") && line.contains("shiba-1") }),
+        sent.join("\n").as_str(),
+    )
+    let _: Value = Value::Null
+}

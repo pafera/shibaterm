@@ -1,0 +1,64 @@
+//! One ANSI stripper, shared by everything that compares terminal text.
+//!
+//! Two independent strippers drift, and only one of them ever gets the
+//! fixtures: the notifier used to carry a CSI-only regex of its own, so an
+//! OSC title-set or a colon-delimited SGR run stayed in the text its
+//! screen-stable heuristic compared frames of. Every caller uses this.
+use std::sync::OnceLock
+
+use regex::Regex
+
+static ANSI_RE: OnceLock<Regex> = OnceLock::new()
+
+/// Every ECMA-48 escape shape, not just CSI: an OSC (title-set, or a
+/// clipboard-write via OSC 52) is BEL- or ST-terminated and has no final
+/// byte a CSI-only pattern can key on, so a narrower regex leaves it — and
+/// DCS/SOS/PM/APC strings and colon-delimited SGR params — sitting in the
+/// stripped text verbatim. Alternatives are tried in order, so the
+/// terminated string forms are matched before the generic two-byte
+/// fallback can swallow just their introducer.
+pub fn ansi_regex() -> &'static Regex {
+    ANSI_RE.get_or_init(
+        fn() {
+            Regex::new(
+                "\\x1b\\][\\s\\S]*?(?:\\x07|\\x1b\\\\)|\\x1b[PX^_][\\s\\S]*?\\x1b\\\\|\\x1b\\[[0-9:;<=>?]*[\\x20-\\x2f]*[@-~]|\\x1b[\\x20-\\x2f]*[0-~]",
+            ).expect("valid ANSI regex")
+        },
+    )
+}
+
+/// Remove ANSI escape sequences from terminal output. Shared with
+/// `monitor::transcript` so the stored transcript and the idle heuristic agree
+/// on what counts as an escape sequence — two independent strippers would drift
+/// and only one of them would ever be exercised by the fixtures.
+///
+/// The regex pass runs left to right and only ever removes a span it fully
+/// matched; a lone `ESC` with no legal follower, or an OSC body with no
+/// leading `ESC` (both produced by chopping a sequence in half, e.g. `ESC
+/// ESC[0m]52;c;<payload>BEL`, where the first `ESC` matches nothing and
+/// `]52;...` matches nothing without its own `ESC`) pass through as ordinary
+/// characters. Left and right pieces from two different, harmless matches
+/// can then sit adjacent in the output and read as one live escape sequence
+/// that was never there as a single span. `strip_stray_control_chars`
+/// closes that: nothing that survives the regex may still be a C0, C1, or
+/// DEL byte, so there is no `ESC` or `BEL` left to reassemble.
+pub fn strip_ansi(text: &str) -> String {
+    strip_stray_control_chars(&ansi_regex().replace_all(text, ""))
+}
+
+/// Drop every C0 control byte, DEL, and C1 codepoint (U+0080-U+009F) that
+/// `strip_ansi`'s regex pass didn't consume as part of a matched escape.
+/// `\t` and `\n` are ordinary text; `\r` is kept too, because
+/// `monitor::transcript::render`'s carriage-return collapse (keep only the
+/// last paint per line) depends on it surviving here.
+fn strip_stray_control_chars(text: &str) -> String {
+    let mut out = String::new()
+    for c in text.chars() {
+        let cp = c as u32
+        let stray_control = (cp >= 0x00 && cp <= 0x1f) || cp == 0x7f || (cp >= 0x80 && cp <= 0x9f)
+        if !stray_control || c == '\t' || c == '\n' || c == '\r' {
+            out.push(c)
+        }
+    }
+    out
+}

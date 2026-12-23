@@ -1,0 +1,477 @@
+//! shibacode session discovery.
+//!
+//! Root: `sessions_root()`. Flat `*.json` docs with a `<stem>.json.meta`
+//! sidecar (preferred) and `<stem>.journal` delta records folded in. The
+//! external id keys on the meta `id`.
+use std::env
+use std::fs
+use std::io
+use std::io::{Read}
+use std::json
+use std::path::PathBuf
+use std::time::DateTime
+
+use pkg::base::paths::resolved_home
+use pkg::base::types::{TokenTotals, Tool}
+use pkg::db::r#import::{ExternalSession, ImportedUsage}
+use pkg::db::schema::Database
+use pkg::discovery::{ScanTally, ScanWatermark, SessionSource, mtime_datetime, project_name_of, unparseable_log}
+use pkg::monitor::state::shibacode::{shibacode_turn_cost_cents, shibacode_turn_usage}
+use pkg::monitor::title_helpers::{TITLE_CHAR_LIMIT, truncate_title}
+
+pub struct ShibacodeSource { pub root: PathBuf }
+
+/// Most of a session document this module will pull into memory to read a
+/// header out of.
+pub const HEADER_LIMIT: u64 = 256 * 1024
+
+/// Where shibacode keeps its session files, or `None` if this platform has
+/// no resolvable data directory.
+pub fn sessions_root() -> Option<PathBuf> {
+    // `resolved_home()` (passwd fallback included), not bare `$HOME`.
+    let home = resolved_home()?
+    let data = if env::consts::OS == "macos" {
+        home.join("Library").join("Application Support")
+    } else {
+        home.join(".local").join("share")
+    }
+    let app = match env::consts::OS {
+        "macos" => data.join("dev.shibacode.shibacode")
+        "windows" => data.join("shibacode").join("shibacode").join("data")
+        _ => data.join("shibacode")
+    }
+    Some(app.join("sessions"))
+}
+
+impl ShibacodeSource {
+    pub fn new_default() -> ShibacodeSource {
+        let root = sessions_root().unwrap_or_else(
+            fn() { PathBuf::from("~/.local/share/shibacode/sessions") },
+        )
+        ShibacodeSource { root }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SessionMeta {
+    pub id: String
+    pub cwd: String
+    pub updated_unix: u64
+    #[json(default)]
+    pub created_unix: Option<u64>
+    /// The model the session ran on, when the header names one (version 3).
+    #[json(default)]
+    pub model: Option<String>
+    /// The first user prompt the writer truncated. The title fallback for a
+    /// version-3 document, whose messages live in `tree.nodes`, not
+    /// `messages`.
+    #[json(default)]
+    pub first_user_preview: Option<String>
+}
+
+/// Read at most [`HEADER_LIMIT`] bytes from `path`.
+fn read_head(path: &PathBuf) -> Option<Vec<u8>> {
+    let Ok(mut file) = fs::File::open(path) else {
+        return None
+    }
+    let mut buf: Vec<u8> = Vec::new()
+    let mut chunk = vec![0u8; 65536]
+    loop {
+        let n = match file.read(&mut chunk) {
+            Ok(0) => break
+            Ok(n) => n
+            Err(_) => return None
+        }
+        let room = usize::saturating_from(HEADER_LIMIT).saturating_sub(buf.len())
+        if room == 0 {
+            break
+        }
+        let take = n.min(room)
+        buf.extend_from_slice(&chunk[..take])
+        if take < n {
+            break
+        }
+    }
+    Some(buf)
+}
+
+fn meta_from_bytes(bytes: &Vec<u8>) -> Option<SessionMeta> {
+    let Ok(text) = String::from_utf8(bytes.clone()) else {
+        return None
+    }
+    json::from_str::<SessionMeta>(&text).ok()
+}
+
+/// Read the session header (id, cwd, updated_unix). Prefers the `.meta`
+/// sidecar; falls back to the session JSON itself.
+pub fn read_meta(session_path: &PathBuf) -> Option<SessionMeta> {
+    let meta_path = session_path.with_extension("json.meta")
+    if let Some(bytes) = read_head(&meta_path) {
+        if let Some(m) = meta_from_bytes(&bytes) {
+            return Some(m)
+        }
+    }
+    let bytes = read_head(session_path)?
+    meta_from_bytes(&bytes)
+}
+
+/// The `cwd` a shibacode session file records, from its sidecar or document.
+pub fn session_cwd(session_path: &PathBuf) -> Option<String> {
+    match read_meta(session_path) {
+        Some(m) => Some(m.cwd)
+        None => None
+    }
+}
+
+/// The `version` a shibacode session records, best-effort.
+pub fn extract_version(session_path: &PathBuf) -> Option<String> {
+    let meta_path = session_path.with_extension("json.meta")
+    let bytes = match read_head(&meta_path) {
+        Some(b) => Some(b)
+        None => read_head(session_path)
+    }?
+    let Ok(text) = String::from_utf8(bytes.clone()) else {
+        return None
+    }
+    let value: json::Value = json::from_str::<json::Value>(&text).ok()?
+    match value.get("version") {
+        Some(v) => Some(json::to_string(v))
+        None => None
+    }
+}
+
+/// Locate the transcript file for a shibacode session id.
+pub fn resume_path(uuid: &str) -> Option<PathBuf> {
+    let root = sessions_root()?
+    resume_path_in(&root, uuid)
+}
+
+pub fn resume_path_in(root: &PathBuf, uuid: &str) -> Option<PathBuf> {
+    if !root.exists() {
+        return None
+    }
+    let entries = fs::read_dir(root).ok()?
+    for entry in entries {
+        let Ok(entry) = entry else {
+            continue
+        }
+        let path = entry.path()
+        if !path.is_file() {
+            continue
+        }
+        if path.extension() != Some("json") {
+            continue
+        }
+        if let Some(m) = read_meta(&path) {
+            if m.id == uuid {
+                return Some(path)
+            }
+        }
+    }
+    None
+}
+
+/// Whether shibacode still holds this session, or `None` when its store
+/// cannot answer.
+pub fn session_exists(uuid: &str) -> Option<bool> {
+    let root = sessions_root()?
+    if !root.exists() {
+        return None
+    }
+    Some(resume_path_in(&root, uuid).is_some())
+}
+
+fn value_u64(v: &json::Value) -> Option<u64> {
+    // The full u64 range (values above `i64::MAX` count), where an `as_i64`
+    // round-trip silently dropped them.
+    v.as_u64()
+}
+
+/// Snapshot turns overlaid with the sibling `<stem>.journal` deltas.
+pub fn effective_turns(json_path: &PathBuf, doc: &json::Value) -> Vec<json::Value> {
+    fold_journal(json_path, doc).0
+}
+
+/// [`effective_turns`], plus the newest `updated_unix` any journal record carries.
+fn fold_journal(json_path: &PathBuf, doc: &json::Value) -> (Vec<json::Value>, Option<u64>) {
+    let mut turns: Vec<json::Value> = match doc.get("turns").and_then(fn(v) { v.as_array() }) {
+        Some(arr) => arr.clone()
+        None => Vec::new()
+    }
+    let snapshot_id: Option<String> = match doc.get("snapshot_id").and_then(fn(v) { v.as_str() }) {
+        Some(s) => Some(s.to_string())
+        None => None
+    }
+    let journal_path = json_path.with_extension("journal")
+    let Ok(text) = fs::read_to_string(&journal_path) else {
+        return (turns, None)
+    }
+    let mut newest: Option<u64> = None
+    for line in text.lines() {
+        let Ok(rec) = json::from_str::<json::Value>(line) else {
+            continue
+        }
+        if let (Some(id), Some(doc_id)) = (
+            rec.get("snapshot_id").and_then(fn(v) { v.as_str() }),
+            snapshot_id.as_deref(),
+        ) {
+            if id != doc_id {
+                continue
+            }
+        }
+        if let Some(updated) = rec.get("updated_unix").and_then(value_u64) {
+            newest = Some(
+                match newest {
+                    Some(n) => n.max(updated)
+                    None => updated
+                },
+            )
+        }
+        let Some(delta) = rec.get("turns").and_then(fn(v) { v.as_array() }) else {
+            continue
+        }
+        let from_raw = rec.get("turns_from").and_then(value_u64).unwrap_or(turns.len() as u64)
+        let from = usize::saturating_from(from_raw)
+        let keep = from.min(turns.len())
+        turns.truncate(keep)
+        for t in delta.iter() {
+            turns.push(t.clone())
+        }
+    }
+    (turns, newest)
+}
+
+/// One shibacode session, read once.
+pub struct LoadedSession {
+    pub meta: Option<SessionMeta>
+    pub doc: json::Value
+    pub turns: Vec<json::Value>
+    pub updated_unix: Option<u64>
+}
+
+impl LoadedSession {
+    /// The last non-empty user message, truncated — the session's title.
+    pub fn title(&self) -> Option<String> {
+        let messages = self.doc.get("messages")?.as_array()?
+        let mut result: Option<String> = None
+        for msg in messages {
+            if msg.get("role").and_then(fn(v) { v.as_str() }) != Some("user") {
+                continue
+            }
+            if let Some(text) = msg.get("content").and_then(fn(v) { v.as_str() }) {
+                let trimmed = text.trim()
+                if !trimmed.is_empty() {
+                    result = Some(truncate_title(trimmed, TITLE_CHAR_LIMIT))
+                }
+            }
+        }
+        result
+    }
+    /// Token totals across every turn, and the cost the turns reported.
+    pub fn usage(&self) -> (Option<ImportedUsage>, i64) {
+        let mut usage = ImportedUsage::default()
+        let mut reported_cents: i64 = 0
+        for turn in &self.turns {
+            if let Some(cents) = shibacode_turn_cost_cents(turn) {
+                reported_cents = reported_cents.saturating_add(cents)
+            }
+            let Some(sample) = shibacode_turn_usage(turn) else {
+                continue
+            }
+            usage.totals.add(sample.tokens)
+            if let Some(model) = &sample.model {
+                let cur = match usage.per_model.get(model) {
+                    Some(t) => *t
+                    None => TokenTotals::default()
+                }
+                let mut next = cur
+                next.add(sample.tokens)
+                usage.per_model.insert(model.clone(), next)
+            }
+        }
+        if usage.totals.is_empty() {
+            (None, reported_cents)
+        } else {
+            (Some(usage), reported_cents)
+        }
+    }
+}
+
+/// Read one session file: header, document, journal-folded turns, and the
+/// newest timestamp any of them records.
+pub fn load_session(path: &PathBuf) -> Option<LoadedSession> {
+    let bytes = fs::read(path).ok()?
+    // Strict UTF-8: the monitor title/poll paths route through here.
+    let Ok(text) = String::from_utf8(bytes.clone()) else {
+        return None
+    }
+    let doc: json::Value = json::from_str::<json::Value>(&text).ok()?
+    let meta = match read_meta(path) {
+        Some(m) => Some(m)
+        None => meta_from_bytes(&bytes)
+    }
+    let (turns, journal_updated) = fold_journal(path, &doc)
+    let updated_unix = match journal_updated {
+        Some(u) => Some(u)
+        None => doc.get("updated_unix").and_then(value_u64)
+    }
+    Some(
+        LoadedSession {
+            meta,
+            doc,
+            turns,
+            updated_unix,
+        },
+    )
+}
+
+fn unix_dt(secs: u64) -> DateTime {
+    DateTime::from_unix(i64::saturating_from(secs), 0)
+}
+
+fn dt_after(a: &DateTime, b: &DateTime) -> bool {
+    if a.unix_seconds() != b.unix_seconds() {
+        return a.unix_seconds() > b.unix_seconds()
+    }
+    a.nanosecond() > b.nanosecond()
+}
+
+/// The newest activity time across a session's three files: the snapshot,
+/// its journal and the meta sidecar. The snapshot is rewritten only on
+/// compaction, so a turn appended to the journal afterwards leaves its mtime
+/// (and the document's `updated_unix`) behind — the scan must re-open the
+/// session on the journal's mtime instead of skipping it as already seen.
+fn newest_activity_mtime(path: &PathBuf) -> Option<DateTime> {
+    let mut newest: Option<DateTime> = None
+    for p in [path.clone(), path.with_extension("journal"), path.with_extension("json.meta")] {
+        let Some(m) = mtime_datetime(p.as_path()) else {
+            continue
+        }
+        newest = Some(
+            match newest {
+                Some(cur) => if dt_after(&m, &cur) {
+                    m
+                } else {
+                    cur
+                }
+                None => m
+            },
+        )
+    }
+    newest
+}
+
+/// The header's first-user preview, trimmed and capped — the title fallback
+/// for version-3 documents (their messages are in `tree.nodes`, so
+/// [`LoadedSession::title`] finds no `messages` array).
+fn preview_title(meta: &SessionMeta) -> Option<String> {
+    match &meta.first_user_preview {
+        Some(p) => {
+            let trimmed = p.trim()
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(truncate_title(trimmed, TITLE_CHAR_LIMIT))
+            }
+        }
+        None => None
+    }
+}
+
+impl SessionSource for ShibacodeSource {
+    fn name(&self) -> &str {
+        "shibacode"
+    }
+    fn id_prefix(&self) -> &'static str {
+        "shibacode::"
+    }
+    fn scan(&self, db: &Database) -> Result<ScanTally, io::Error> {
+        if !self.root.exists() {
+            return Ok(ScanTally::default())
+        }
+        let mut tally = ScanTally::default()
+        let mut watermark = ScanWatermark::load(db, self.name(), self.id_prefix())
+        let entries = match fs::read_dir(&self.root) {
+            Ok(e) => e
+            Err(e) => {
+                eprintln("[shibacode] cannot read {}: {e}", self.root.to_string_lossy())
+                return Ok(ScanTally::default())
+            }
+        }
+        for entry in entries {
+            let Ok(entry) = entry else {
+                continue
+            }
+            let path = entry.path()
+            if !path.is_file() {
+                continue
+            }
+            if path.extension() != Some("json") {
+                continue
+            }
+            let meta_opt = read_meta(&path)
+            let external_id = match &meta_opt {
+                Some(m) => format("shibacode::{}", m.id)
+                None => format("shibacode::{}", path.to_string_lossy())
+            }
+            if watermark.must_process_at(newest_activity_mtime(&path), &external_id).is_none() {
+                continue
+            }
+            let Some(meta) = meta_opt else {
+                let version = extract_version(&path)
+                eprintln("{}", unparseable_log("shibacode", path.as_path(), version.as_deref()))
+                tally.failed += 1
+                continue
+            }
+            let project_path = meta.cwd.clone()
+            let project_name = project_name_of(&project_path)
+            let loaded = load_session(&path)
+            let started_at = unix_dt(
+                match meta.created_unix {
+                    Some(c) => c
+                    None => meta.updated_unix
+                },
+            )
+            // The journal and the header can each be newer than the other
+            // (a compacted snapshot rewrites the header; a later turn lands
+            // in the journal only), so the end is the newest of the two.
+            let ended_secs = match &loaded {
+                Some(l) => match l.updated_unix {
+                    Some(u) => u.max(meta.updated_unix)
+                    None => meta.updated_unix
+                }
+                None => meta.updated_unix
+            }
+            let ended_at = unix_dt(ended_secs)
+            let title = match &loaded {
+                Some(l) => match l.title() {
+                    Some(t) => Some(t)
+                    None => preview_title(&meta)
+                }
+                None => preview_title(&meta)
+            }
+            let (usage, reported_cents) = match &loaded {
+                Some(l) => l.usage()
+                None => (None, 0)
+            }
+            tally.record(
+                self.name(),
+                &external_id,
+                db.insert_external_session(
+                    ExternalSession::new(
+                        &project_path,
+                        &project_name,
+                        Tool::ShibaCode,
+                        &meta.cwd,
+                        started_at,
+                        &external_id,
+                    ).title(title.as_deref()).ended_at(Some(ended_at)).usage(usage).model(
+                        meta.model.as_deref(),
+                    ).reported_cost_cents(reported_cents),
+                ),
+            )
+        }
+        watermark.commit(db, &tally)
+        Ok(tally)
+    }
+}

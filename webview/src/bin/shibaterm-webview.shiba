@@ -1,0 +1,243 @@
+//! The host spawns this beside itself, hands it the loopback URL on the command
+//! line, and drives it over the JSON line control channel `protocol.shiba`
+//! defines: `window.open`/`window.close`/
+//! `window.reload`/`window.set_title`/`focus`/`quit`/`dialog.*` in on stdin,
+//! `ready`/`closed`/`close_requested`/`drag`/`drop`/`blocked`/`reply` out on
+//! stdout. stdin EOF quits, so a host that dies takes its windows with it
+//! instead of leaving orphans on screen.
+//!
+//! stdout is the protocol channel: nothing else may print there. Diagnostics
+//! go to stderr.
+//!
+//! A user closing a window does not end this process while another window is
+//! open: the package's close callback only reports (`close_requested`, then
+//! `closed`), and the run loop is stopped by the host's `quit` or by stdin
+//! EOF. That is what lets the host run its shutdown prompt on a close of the
+//! last window instead of being bypassed by the helper exiting on its own.
+use std::env
+use std::io
+use std::process
+use std::sync::Arc
+use std::sync::Mutex
+use std::thread
+
+use webview::App
+use webview::Window
+
+use pkg::wv::args::HelperArgs
+use pkg::wv::args::navigate_url
+use pkg::wv::args::parse
+use pkg::wv::protocol::decode_cmd
+use pkg::wv::protocol::encode_menu
+use pkg::wv::protocol::encode_ready
+use pkg::wv::state::WindowState
+use pkg::wv::state::load
+use pkg::wv::state::restore
+use pkg::wv::windows::Entry
+use pkg::wv::windows::FramesShared
+use pkg::wv::windows::HostCtx
+use pkg::wv::windows::Out
+use pkg::wv::windows::WindowTable
+use pkg::wv::windows::frames_at
+use pkg::wv::windows::run as run_cmd
+use pkg::wv::windows::save_open_frames
+use pkg::wv::windows::sweep_closed
+use pkg::wv::windows::wire_window
+
+/// The main window's label, as the host names it in the token fragment.
+const MAIN_LABEL: &str = "main"
+
+/// How long the exit path waits for the pump thread: the pump only blocks on
+/// stdin, and a host that closed its end has already returned EOF, so this is
+/// a bound on a thread that should already be done.
+const PUMP_JOIN_MS: u64 = 2000
+
+fn main() {
+    let argv = env::args()
+    let args = match parse(&argv) {
+        Ok(a) => a
+        Err(e) => {
+            io::write(2, &format("shibaterm-webview: {e}\n"))
+            process::exit(2)
+        }
+    }
+    process::exit(run(&args))
+}
+
+/// The windows' whole life: restore the main frame, load the page, pump
+/// commands off the main thread, persist every frame on move/resize/zoom and
+/// once more as the loop ends.
+fn run(args: &HelperArgs) -> i32 {
+    let app = match App::new("ShibaTerm") {
+        Ok(a) => a
+        Err(e) => {
+            io::write(2, &format("shibaterm-webview: {e}\n"))
+            return 1
+        }
+    }
+    // Restore only a frame that still overlaps a screen: one saved on a
+    // detached monitor would otherwise open entirely off-screen.
+    let screens = app.screens()
+    let saved = load(&args.state)
+    let restored = restore(saved.get(MAIN_LABEL), &screens)
+    // `Out` exists before the menu and any window: a menu click's line has
+    // to ride the one lock for the whole process's stdout.
+    let out = Out::new()
+    // The custom menu: a click answers its id as a `menu` event line. A
+    // refused install falls back to the stock Edit/Quit menu (Cmd+Q /
+    // Cmd+C/V/X/A walk the responder chain either way) and says so on stderr.
+    let menu_out = out.clone()
+    app.on_menu(move fn(id) { menu_out.line(&encode_menu(&id)) })
+    if let Err(e) = app.set_menu(pkg::wv::menu_spec::spec()) {
+        io::write(2, &format("shibaterm-webview: custom menu refused: {e}; stock menu installed\n"))
+        app.menu_edit_quit()
+    }
+    // The table and the frame holder exist before any window
+    // does: a `window.open` may arrive as soon as the pump starts.
+    let frames = frames_at(&args.state)
+    let table = Arc::new(Mutex::new(WindowTable::new()))
+    let host = HostCtx {
+        allow_origin: args.allow_origin.clone(),
+        state_path: args.state.clone(),
+        title: args.title.clone(),
+        width: args.width,
+        height: args.height,
+        screens,
+    }
+    // The main window, created here on the main thread (AppKit's requirement)
+    // and wired exactly as a secondary is.
+    let (width, height) = match restored.as_ref() {
+        Some(state) => (state.width, state.height)
+        None => (args.width, args.height)
+    }
+    let mut window = match Window::new(&app, &args.title, width, height) {
+        Ok(w) => w
+        Err(e) => {
+            io::write(2, &format("shibaterm-webview: {e}\n"))
+            return 1
+        }
+    }
+    if let Some(state) = restored.as_ref() {
+        window.set_frame(state.x, state.y, state.width, state.height)
+        if state.maximized {
+            window.set_maximized(true)
+        }
+    }
+    wire_window(&mut window, MAIN_LABEL, &host, &out, &frames)
+    let url = match navigate_url(args) {
+        Ok(u) => u
+        Err(e) => {
+            io::write(2, &format("shibaterm-webview: {e}\n"))
+            return 1
+        }
+    }
+    let _ = window.navigate(&url)
+    window.focus()
+    {
+        let mut held = table.lock()
+        let _ = held.windows.insert(MAIN_LABEL.to_string(), Entry { window, url: url.clone() })
+    }
+    seed_frame(&table, &frames, &host.state_path, MAIN_LABEL)
+    // `ready` is written last: a host that reads it may immediately send
+    // `window.open`, and by then the table the dispatched closure locks must
+    // already hold the main window.
+    out.line(&encode_ready())
+    // The command pump: stdin is a blocking read and the main thread belongs
+    // to AppKit, so the pump lives on its own thread and hops back through the
+    // dispatcher for every command. A `quit` line or stdin EOF ends it.
+    let pump = app.dispatcher()
+    let pump_done = Arc::new(std::sync::Notify::new())
+    let pump_watch = pump_done.clone()
+    let pump_out = out.clone()
+    let pump_table = table.clone()
+    let pump_frames = frames.clone()
+    let pump_host = host.copy_for_thread()
+    let _pump = thread::spawn(
+        move fn() {
+            let mut line = String::new()
+            loop {
+                line.clear()
+                match io::stdin().read_line(&mut line) {
+                    Ok(0) => break
+                    Ok(_) => {
+                        if let Some(cmd) = decode_cmd(&line) {
+                            // `quit` ends the pump here, on this thread, and the
+                            // `pump.quit()` after the loop stops the run loop:
+                            // a dispatched `quit` job would only set a flag
+                            // nobody reads before the loop goes back to
+                            // blocking on stdin, and the process would never
+                            // exit. (Verified by the probe: the threaded
+                            // dispatch alone left the helper alive.)
+                            if cmd == pkg::wv::protocol::Cmd::Quit {
+                                let _ = io::try_write(2, b"shibaterm-webview: quit\n")
+                                break
+                            }
+                            let table = pump_table.clone()
+                            let writer = pump_out.clone()
+                            let frames = pump_frames.clone()
+                            let host = pump_host.copy_for_thread()
+                            let queued = pump.dispatch(
+                                move fn() {
+                                    // A window the user closed is freed here,
+                                    // on the main thread but outside AppKit's
+                                    // close, where dropping it is safe.
+                                    let _ = sweep_closed(&table)
+                                    let _keep = run_cmd(&table, &host, &writer, &frames, cmd)
+                                },
+                            )
+                            if !queued {
+                                let _ = io::try_write(
+                                    2,
+                                    b"shibaterm-webview: dispatch refused; quitting\n",
+                                )
+                                break
+                            }
+                            continue
+                        }
+                        // A line that is not a command object is ignored:
+                        // the window is more useful than the protocol is strict.
+                    }
+                    Err(_) => break
+                }
+            }
+            pump_done.notify_one()
+            pump.quit()
+        },
+    )
+    app.run()
+    // The loop ended (host `quit` or stdin EOF). Persist what is still open,
+    // drop the table on this thread so every `Window` frees its C state on the
+    // main thread, and bound the pump join: it blocks on a stdin the host may
+    // never close, and a hang here would strand the process.
+    save_open_frames(&table, &frames, &args.state)
+    drop(table)
+    let _ = pump_watch.notified_timeout(std::time::Duration::from_millis(PUMP_JOIN_MS))
+    0
+}
+
+/// Record one window's creation (or restored) frame under its label, so the
+/// file holds it before the first move and a kill before any move loses
+/// nothing. The frame-changed hook reports the current frame as soon as it is
+/// wired, so this usually matches what the file already holds and costs no
+/// rewrite; it is the belt to that hook's braces for a frame restored before
+/// the hook existed.
+fn seed_frame(table: &Arc<Mutex<WindowTable>>, frames: &FramesShared, path: &str, label: &str) {
+    let found = {
+        let held = table.lock()
+        match held.windows.get(label) {
+            Some(entry) => entry.window.last_frame()
+            None => None
+        }
+    }
+    if let Some((x, y, width, height, maximized)) = found {
+        let state = WindowState::new(x, y, width, height, maximized)
+        let changed = {
+            let mut held = frames.lock()
+            held.put(label, state)
+        }
+        if changed {
+            let held = frames.lock()
+            let _ = pkg::wv::state::save(path, &held)
+        }
+    }
+}

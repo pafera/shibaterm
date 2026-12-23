@@ -1,0 +1,259 @@
+//! Ceilings on values that arrive from outside and size an allocation.
+//!
+//! A constant belongs here only when two modules in different layers must agree
+//! on it, or when `scripts/gate.sh`'s constant rule bans it in the module that
+//! owns it (`MAX_*`/`*_BYTES`/`*_MS` outside this file).
+/// Upper bound on terminal grid dimensions, in rows or columns.
+///
+/// Bounds both the kernel PTY window size and the capture emulator's `rows *
+/// cols` cell grid — declared once so they can't drift apart and OOM the
+/// backend via an unclamped `resize_pty` call. Not trusted to the frontend's
+/// `fitAddon` sizing: a future xterm-output XSS could call `resize_pty`
+/// directly. 1000 is far beyond any real terminal (~500 cols at 4K/4px font).
+pub const MAX_TERMINAL_DIM: u16 = 1000
+
+/// Largest file a paste or drop copies to a remote host.
+pub const REMOTE_UPLOAD_MAX_BYTES: usize = 32 * 1024 * 1024
+
+/// Ceiling on one such copy, connection included.
+pub const REMOTE_UPLOAD_TIMEOUT_MS: u64 = 120_000
+
+/// Lines a PEM private-key block may span before redaction treats it as
+/// unterminated — several times the largest real key, so no real block is cut
+/// short, but an unterminated `BEGIN` (ring-truncated transcript) cannot
+/// swallow the rest of the text.
+pub const MAX_PRIVATE_KEY_LINES: usize = 256
+
+/// Widest day series the trends charts render: truncates the oldest days;
+/// totals alongside still cover the whole window.
+pub const MAX_DAY_BUCKETS: i64 = 400
+
+/// Bytes one `JsonlTailFollower` poll reads at most; Codex's baseline scan uses
+/// the same ceiling, so both live here where neither can drift.
+pub const MAX_POLL_BYTES: u64 = 4 * 1024 * 1024
+
+/// Default cap on the raw bytes a durable session transcript retains;
+/// `[transcripts] max_bytes` in `config.toml` overrides it, never the floor
+/// logic.
+pub const TRANSCRIPT_MAX_BYTES: usize = 1024 * 1024
+
+/// Characters of a conversation turn body the index keeps;
+/// `conversation_index`'s `is_indexable` gates on the same ceiling.
+pub const MAX_BODY_CHARS: usize = 600
+
+/// Shortest needle either FTS index will answer for: below this a miss proves
+/// nothing, so the callers scan instead.
+pub const MIN_INDEXED_CHARS: usize = 3
+
+/// Cap on `Activity::detail`, in characters; the monitor and the registry hook
+/// copy share it so sidebar and hook details trim alike.
+pub const ACTIVITY_DETAIL_MAX_CHARS: usize = 120
+
+/// Slow-query plan-log threshold, in ms.
+pub const SLOW_QUERY_MS: u64 = 50
+
+/// Shell binary prefixes the allowlist accepts; both halves of the brew layout
+/// are listed so a brew-installed shell passes the canonical arm too.
+pub const ALLOWED_SHELL_PREFIXES: &[&str] = &[
+    "/bin/",
+    "/usr/bin/",
+    "/usr/local/bin/",
+    "/opt/homebrew/bin/",
+    "/home/linuxbrew/.linuxbrew/bin/",
+    "/usr/local/Cellar/",
+    "/opt/homebrew/Cellar/",
+    "/home/linuxbrew/.linuxbrew/Cellar/",
+]
+
+/// Width of one UTC day, in seconds — the granularity of the daily rollup.
+pub const USAGE_DAY_SECS: i64 = 86_400
+
+/// Longest frame the MCP server will hold: four mebibytes of one JSON-RPC line
+/// before the server refuses it rather than buffering without bound.
+pub const MAX_MCP_LINE_BYTES: u64 = 4 << 20
+
+/// Most stdin the `shibaterm hook` entry point reads: a hook payload is a few
+/// hundred bytes; the bound keeps a misbehaving writer from holding the hook
+/// open.
+pub const MAX_HOOK_PAYLOAD_BYTES: usize = 262144
+
+/// Ceiling on the compiled size of a user-supplied transcript search pattern,
+/// in bytes.
+pub const MAX_SEARCH_REGEX_BYTES: usize = 1 << 20
+
+/// Cap on the shell PATH-cache file read back, in bytes.
+pub const MAX_CACHE_READ_BYTES: usize = 1 << 20
+
+/// Cap on probe output buffered from a login shell, in bytes.
+pub const MAX_PROBE_OUTPUT_BYTES: usize = 1 << 20
+
+/// Cap on bytes read back from one `git` invocation.
+pub const MAX_GIT_OUTPUT_BYTES: usize = 1 << 20
+
+/// Ceiling on bytes emitted to a renderer but not yet acknowledged through
+/// `grant_pty_credit`.
+pub const MAX_OUTSTANDING_CREDIT_BYTES: u64 = 8 * 1024 * 1024
+
+/// Ceiling on renderer-bound bytes held in `PendingState`: past it the held
+/// bytes are discarded and the renderer is repainted from the capture.
+pub const MAX_PENDING_BYTES: usize = 4 * 1024 * 1024
+
+/// Size threshold at which held bytes flush regardless of the flush window.
+pub const PTY_FLUSH_THRESHOLD: usize = 65_536
+
+/// Size of the PTY reader thread's stack read buffer.
+pub const PTY_READ_BUF_BYTES: usize = 8 * 1024
+
+/// Ceiling on bytes queued for one session but not yet written to its PTY.
+pub const MAX_PTY_WRITE_QUEUE_BYTES: usize = 16 * 1024 * 1024
+
+/// Cap on recorded-but-unspawned PTY grid sizes.
+pub const MAX_PENDING_SIZES: usize = 256
+
+/// Bytes of session id prefixed to every PTY channel frame.
+pub const SESSION_ID_HEADER_BYTES: usize = 8
+
+/// Hard cap per-session PTY capture ring.
+pub const BUFFER_MAX_BYTES: usize = 256 * 1024
+
+/// Most Claude Code hook reports held between monitor ticks; the oldest go
+/// first. A tick drains the queue every few seconds, so reaching this means
+/// something is wrong.
+pub const MAX_QUEUED_HOOK_SIGNALS: usize = 256
+
+/// Ceiling on simultaneously open windows. Each is a full WebKit content
+/// process (renderer, xterm, WebGL contexts); nothing else bounds this, and
+/// holding the new-window chord would reach a dozen before anything painted.
+pub const MAX_WINDOWS: usize = 8
+
+/// Ceiling on the whole handoff pack. A handoff is pasted into another tool's
+/// prompt; 8 KiB is a couple of thousand tokens — generous for a summary,
+/// far short of the transcript that would blow a context window.
+pub const HANDOFF_MAX_BYTES: usize = 8 * 1024
+
+/// Ceiling on the handoff caller's `last_n` request, so a large value can't
+/// force an unbounded read before the byte cap trims it anyway.
+pub const MAX_TAIL_LINES: usize = 400
+
+/// How much of the stored transcript a handoff reads before taking its
+/// last N lines.
+pub const TAIL_READ_BYTES: usize = 64 * 1024
+
+/// Upper bound on a single `write_pty` body. Same threat model as
+/// `MAX_TERMINAL_DIM`: the body is copied onto the session's write queue,
+/// and every keystroke after it waits until the child has read it all.
+/// 8 MiB is comfortably above any realistic paste (~1 MB diff is the
+/// design case).
+pub const MAX_PTY_WRITE_BYTES: usize = 8 * 1024 * 1024
+
+/// Largest diagnostic payload written to the log. The real ones are a few
+/// hundred bytes of JSON; this is the ceiling that stops a caller filling
+/// the disk one IPC call at a time.
+pub const MAX_DIAGNOSTIC_LEN: usize = 4096
+
+/// Transcript bytes on disk past which the user is told the store is
+/// growing. A transcript compresses to ~100 KB, so this is roughly a year
+/// or two of daily use. Deliberately high: an unsolicited notice must mean
+/// "this is worth a decision", not "you have files".
+pub const TRANSCRIPT_NOTICE_BYTES: u64 = 250 * 1024 * 1024
+
+/// Sessions whose tool calls are counted for the trends mix chart. Bounded
+/// (feeds an `IN (…)` against the conversation index) — past this the
+/// chart's shape has stopped moving; only the query would grow.
+pub const MAX_TOOL_MIX_SESSIONS: u32 = 500
+
+/// Distinct agent tools charted in trends. A long tail of one-call MCP
+/// servers is not a mix, and the chart is read at a glance.
+pub const MAX_AGENT_TOOLS: usize = 12
+
+/// Ceiling on tool names listed for one conversation (the palette's
+/// `used:` filter source).
+pub const MAX_TOOLS: usize = 200
+
+/// Hard cap on image dimensions for clipboard paste. 8192x8192 RGBA =
+/// 256 MiB worst case — large enough for any real screenshot (8K is
+/// 7680×4320), small enough that 65535×65535 (~17 GB) can't be requested.
+/// Zero also rejected — the PNG encoder doesn't accept it and the error
+/// would be less readable.
+pub const MAX_CLIPBOARD_IMAGE_DIM: u32 = 8192
+
+/// Hosts offered as SSH suggestions. A suggestion list, not an inventory:
+/// past this many the field is faster to type than to scroll.
+pub const MAX_REMOTE_HOSTS: u32 = 20
+
+/// Ceiling on one tag's result list. Matches the search view's own limit —
+/// past this many, the answer is a narrower tag, not more rows.
+pub const MAX_TAGGED_SESSIONS: u32 = 200
+
+/// Ceiling on bytes read from one conversation log in one index pass.
+/// Bounds a *catch-up* (first sight of an already-enormous log, or a burst
+/// between passes); the rest is picked up next pass since the cursor only
+/// advances over what was actually parsed. Without it one pathological log
+/// holds the pass open indefinitely.
+pub const MAX_BYTES_PER_PASS: u64 = 4 * 1024 * 1024
+
+/// The GUI launch token's entropy (bytes; the token is twice this many hex
+/// chars).
+pub const GUI_TOKEN_BYTES: usize = 32
+
+/// The GUI server's worker pool. An upgraded socket holds its worker for the
+/// connection's whole life (`http::ws`), so the pool must exceed the sockets
+/// a handful of windows open or a second window would wait for the first's.
+pub const GUI_WORKERS: usize = 16
+
+/// The most connections the GUI server accepts at once.
+pub const GUI_SERVER_CONNECTIONS: usize = 64
+
+/// Requests one GUI socket may have in flight; past it the socket is answered
+/// `too many requests in flight` rather than spawning more threads.
+pub const GUI_IN_FLIGHT_PER_SOCKET: usize = 64
+
+/// Total raw text bytes of requests retained concurrently by one GUI socket.
+/// A single message may approach `GUI_WS_MAX_MESSAGE_BYTES`, so admission
+/// accounts for the parsed/cloned arguments retained by worker threads
+/// rather than allowing 64 maximum-sizeframes to accumulate.
+pub const GUI_WS_IN_FLIGHT_BYTES_PER_SOCKET: usize = 64 * 1024 * 1024
+
+/// The largest message the GUI IPC socket (and the raw HTTP invoke body)
+/// accepts: `http::ws`'s default.
+pub const GUI_WS_MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024
+
+/// Ceiling on a native-helper request or OS helper; dialogs have none, a
+/// human answers them.
+pub const GUI_HELPER_TIMEOUT_SECS: u64 = 5
+
+/// The largest raw HTTP invoke body (`/invoke/<cmd>`): the PTY write cap
+/// (`MAX_PTY_WRITE_BYTES`, 8 MiB) is the largest legitimate raw body.
+pub const GUI_HTTP_BODY_MAX_BYTES: usize = MAX_PTY_WRITE_BYTES
+
+/// The longest line the helper may write before its pump drops the rest of
+/// the line (a reply or event): helper lines are small JSON objects.
+pub const GUI_HELPER_MAX_LINE_BYTES: usize = 12 * 1024 * 1024
+
+/// Lines the helper link records for tests; older lines are dropped so the
+/// record cannot grow for the life of the process.
+pub const GUI_HELPER_SENT_CAP: usize = 256
+
+/// The largest payload a window may relay through `host:emit`.
+pub const GUI_HOST_EMIT_MAX_PAYLOAD_BYTES: usize = 1024 * 1024
+
+/// How long an HTTP connection may idle mid-request.
+pub const GUI_HTTP_IDLE_SECS: u64 = 5
+
+/// How long `GuiServer::stop` waits for the serve thread to finish before
+/// logging and moving on with exit.
+pub const GUI_SERVER_JOIN_SECS: u64 = 5
+
+/// How long the helper pump waits for the event thread to drain at EOF before
+/// proceeding to the exit hook.
+pub const GUI_HELPER_EVENTS_JOIN_SECS: u64 = 5
+
+/// Distinct labels remembered by the window-set-title log-once guard; older
+/// entries are dropped when the cap is reached.
+pub const GUI_TITLE_NOTED_CAP: usize = 64
+
+/// Compiled-size ceiling for one `[redaction]` pattern.
+pub const REDACT_PATTERN_SIZE_LIMIT: usize = 1024 * 1024
+
+/// How many `[redaction]` patterns are applied.
+pub const REDACT_PATTERN_COUNT_LIMIT: usize = 64

@@ -1,0 +1,206 @@
+//! Tests for `conversation_turns.shiba`.
+use std::json
+
+use pkg::base::limits::MAX_BODY_CHARS
+use pkg::base::types::Tool
+use pkg::monitor::conversation_turns::{Turn, TurnRole, claude_code_turns, codex_turns, shibacode_turns, turns_for}
+
+fn only(turns: Vec<Turn>) -> Turn {
+    assert_eq(turns.len(), 1, "{turns:?}")
+    turns[0].clone()
+}
+
+#[test]
+fn a_user_prompt_is_indexed_as_the_person_typing() {
+    let line = "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"fix the watchdog thread\"}}"
+    let turn = only(claude_code_turns(line))
+    assert_eq(turn.role, TurnRole::User)
+    assert_eq(turn.body, "fix the watchdog thread")
+    assert_eq(turn.tool_name, None)
+}
+
+#[test]
+fn a_tool_result_fed_back_as_a_user_record_is_not_a_user_turn() {
+    let line = "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"content\":\"ok\"}]}}"
+    assert(
+        claude_code_turns(line).is_empty(),
+        "assertion failed: claude_code_turns(line).is_empty()",
+    )
+}
+
+#[test]
+fn a_meta_user_record_is_skipped() {
+    let line = "{\"type\":\"user\",\"isMeta\":true,\"message\":{\"role\":\"user\",\"content\":\"caveat\"}}"
+    assert(
+        claude_code_turns(line).is_empty(),
+        "assertion failed: claude_code_turns(line).is_empty()",
+    )
+}
+
+#[test]
+fn an_edit_records_the_file_it_targeted() {
+    let line = "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"Edit\",\"input\":{\"file_path\":\"/code/src/pty_manager.rs\",\"old_string\":\"a\",\"new_string\":\"b\"}}]}}"
+    let turn = only(claude_code_turns(line))
+    assert_eq(turn.role, TurnRole::Tool)
+    assert_eq(turn.tool_name.as_deref(), Some("Edit"))
+    assert_eq(turn.file_path.as_deref(), Some("/code/src/pty_manager.rs"))
+    assert(
+        turn.body.contains("pty_manager.rs"),
+        "assertion failed: turn.body.contains(\\\"pty_manager.rs\\\")",
+    )
+}
+
+#[test]
+fn a_bash_call_indexes_its_command() {
+    let line = "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"Bash\",\"input\":{\"command\":\"cargo deny check bans\"}}]}}"
+    let turn = only(claude_code_turns(line))
+    assert_eq(turn.tool_name.as_deref(), Some("Bash"))
+    assert_eq(turn.file_path, None, "a command is not a file")
+    assert(
+        turn.body.contains("cargo deny check bans"),
+        "assertion failed: turn.body.contains(\\\"cargo deny check bans\\\")",
+    )
+}
+
+#[test]
+fn a_glob_pattern_is_searchable_text_but_not_a_file_path() {
+    let line = "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"Glob\",\"input\":{\"pattern\":\"**/*.rs\"}}]}}"
+    let turn = only(claude_code_turns(line))
+    assert_eq(turn.file_path, None)
+    assert(turn.body.contains("**/*.rs"), "assertion failed: turn.body.contains(\\\"**/*.rs\\\")")
+}
+
+#[test]
+fn parallel_tool_calls_each_become_their_own_turn() {
+    let line = "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"Read\",\"input\":{\"file_path\":\"/a.rs\"}},{\"type\":\"tool_use\",\"name\":\"Read\",\"input\":{\"file_path\":\"/b.rs\"}},{\"type\":\"text\",\"text\":\"reading both\"}]}}"
+    let turns = claude_code_turns(line)
+    assert_eq(turns.len(), 3, "two tools and the text: {turns:?}")
+    let mut files: Vec<String> = Vec::new()
+    for t in turns.iter() {
+        if let Some(f) = &t.file_path {
+            files.push(f.clone())
+        }
+    }
+    assert_eq(files, vec!["/a.rs".to_string(), "/b.rs".to_string()])
+    let mut has_assistant = false
+    for t in turns.iter() {
+        if t.role == TurnRole::Assistant {
+            has_assistant = true
+        }
+    }
+    assert(has_assistant, "assertion failed: has_assistant")
+}
+
+#[test]
+fn text_blocks_are_joined_before_the_cap() {
+    let line = "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"the watchdog\"},{\"type\":\"text\",\"text\":\"thread is condvar-driven\"}]}}"
+    let turn = only(claude_code_turns(line))
+    assert_eq(turn.body, "the watchdog thread is condvar-driven")
+}
+
+#[test]
+fn a_long_body_is_capped_and_whitespace_is_collapsed() {
+    let long = "word ".repeat(1000)
+    let mut line = String::from("{\"type\":\"user\",\"message\":{\"content\":\"")
+    line.push_str(&long)
+    line.push_str("\"}}")
+    let turn = only(claude_code_turns(&line))
+    assert(
+        turn.body.chars().count() <= MAX_BODY_CHARS,
+        "assertion failed: turn.body.chars().count() <= MAX_BODY_CHARS",
+    )
+    assert(!turn.body.contains("  "), &format("runs of whitespace collapse"))
+}
+
+#[test]
+fn an_unknown_mcp_tool_still_records_its_name() {
+    let line = "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"mcp__linear__create_issue\",\"input\":{}}]}}"
+    let turn = only(claude_code_turns(line))
+    assert_eq(turn.tool_name.as_deref(), Some("mcp__linear__create_issue"))
+    assert_eq(turn.body, "mcp__linear__create_issue")
+}
+
+#[test]
+fn malformed_and_irrelevant_lines_yield_nothing() {
+    assert(
+        claude_code_turns("not json").is_empty(),
+        "assertion failed: claude_code_turns(\\\"not json\\\").is_empty()",
+    )
+    assert(
+        claude_code_turns("{\"type\":\"system\"}").is_empty(),
+        "assertion failed: claude_code_turns(\\\"{\\\\\\\"type\\\\\\\":\\\\\\\"system\\\\\\\"}\\\").is_empty()",
+    )
+    assert(
+        claude_code_turns("{\"type\":\"assistant\"}").is_empty(),
+        "assertion failed: claude_code_turns(\\\"{\\\\\\\"type\\\\\\\":\\\\\\\"assistant\\\\\\\"}\\\").is_empty()",
+    )
+}
+
+#[test]
+fn codex_indexes_both_sides_of_the_conversation() {
+    let user = "{\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"add a test\"}}"
+    let agent = "{\"type\":\"event_msg\",\"payload\":{\"type\":\"agent_message\",\"message\":\"done\"}}"
+    assert_eq(only(codex_turns(user)).role, TurnRole::User)
+    assert_eq(only(codex_turns(agent)).role, TurnRole::Assistant)
+}
+
+#[test]
+fn codex_parses_the_arguments_string_rather_than_indexing_it_raw() {
+    let line = "{\"payload\":{\"type\":\"function_call\",\"name\":\"shell\",\"arguments\":\"{\\\"command\\\":\\\"cargo test\\\"}\"}}"
+    let turn = only(codex_turns(line))
+    assert_eq(turn.tool_name.as_deref(), Some("shell"))
+    assert(turn.body.contains("cargo test"), &format("{turn:?}"))
+    assert(!turn.body.contains('\\'), &format("no raw JSON escaping: {turn:?}"))
+}
+
+#[test]
+fn codex_unparseable_arguments_still_record_the_tool_name() {
+    let line = "{\"payload\":{\"type\":\"function_call\",\"name\":\"shell\",\"arguments\":\"not json\"}}"
+    assert_eq(only(codex_turns(line)).tool_name.as_deref(), Some("shell"))
+}
+
+#[test]
+fn a_shell_session_has_no_conversation_to_index() {
+    assert(
+        turns_for(&Tool::Shell, "{\"type\":\"user\"}").is_empty(),
+        "assertion failed: turns_for(&Tool::Shell, \\\"{\\\\\\\"type\\\\\\\":\\\\\\\"user\\\\\\\"}\\\").is_empty()",
+    )
+}
+
+#[test]
+fn the_stored_role_round_trips() {
+    // Written to a database on disk, so a rename is a silent migration.
+    for role in [TurnRole::User, TurnRole::Assistant, TurnRole::Tool] {
+        assert_eq(TurnRole::parse(role.as_str()), Some(role))
+    }
+    assert_eq(TurnRole::parse("something-else"), None)
+}
+
+#[test]
+fn a_shibacode_tree_document_yields_user_assistant_and_tool_turns() {
+    let doc = "{\"version\":3,\"tree\":{\"nodes\":{\"b\":{\"id\":\"b\",\"created_unix\":20,\"message\":{\"role\":\"assistant\",\"content\":\"reading it now\",\"tool_calls\":[{\"id\":\"t1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"cargo test pty\\\"}\"}}]}},\"a\":{\"id\":\"a\",\"created_unix\":10,\"message\":{\"role\":\"user\",\"content\":\"fix the watchdog thread\"}},\"c\":{\"id\":\"c\",\"created_unix\":30,\"message\":{\"role\":\"tool\",\"tool_call_id\":\"t1\",\"content\":\"test result: ok\"}},\"d\":{\"id\":\"d\",\"created_unix\":40,\"message\":{\"role\":\"assistant\",\"content\":\"done\",\"tool_calls\":[{\"id\":\"t2\",\"type\":\"function\",\"function\":{\"name\":\"edit_file\",\"arguments\":\"{\\\"path\\\":\\\"/code/src/pty/reader.shiba\\\",\\\"old_string\\\":\\\"a\\\"}\"}}]}}}}}"
+    let turns = shibacode_turns(&json::from_str::<json::Value>(doc).unwrap())
+    assert_eq(turns.len(), 5, "{turns:?}")
+    assert_eq(turns[0].role, TurnRole::User)
+    assert_eq(turns[0].body, "fix the watchdog thread")
+    assert_eq(turns[1].role, TurnRole::Assistant)
+    assert_eq(turns[1].body, "reading it now")
+    assert_eq(turns[2].role, TurnRole::Tool)
+    assert_eq(turns[2].tool_name.as_deref(), Some("bash"))
+    assert(turns[2].body.contains("cargo test pty"), &format("{turns:?}"))
+    assert_eq(turns[3].role, TurnRole::Assistant)
+    assert_eq(turns[3].body, "done")
+    assert_eq(turns[4].role, TurnRole::Tool)
+    assert_eq(turns[4].file_path.as_deref(), Some("/code/src/pty/reader.shiba"))
+}
+
+#[test]
+fn a_legacy_shibacode_messages_array_still_indexes() {
+    let doc = "{\"id\":\"x\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"},{\"role\":\"assistant\",\"content\":\"hi\"}]}"
+    let turns = shibacode_turns(&json::from_str::<json::Value>(doc).unwrap())
+    assert_eq(turns.len(), 2)
+    assert_eq(turns[0].role, TurnRole::User)
+    assert_eq(turns[0].body, "hello")
+    assert_eq(turns[1].role, TurnRole::Assistant)
+    assert_eq(turns[1].body, "hi")
+}

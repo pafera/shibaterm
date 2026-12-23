@@ -1,0 +1,283 @@
+//! shibaterm entry point: argv fast path (--version/--help), then the app.
+//!
+//! No single-instance guard: a second launch binds its own ephemeral port and
+//! token, and shares only the data directory.
+use std::env
+use std::io::Write
+use std::process
+use std::sync::Arc
+use std::time::{Duration, Instant}
+
+use pkg::app::state::AppState
+use pkg::app::{notifications, notify_mac, shutdown, startup, tasks}
+use pkg::base::version::VERSION
+use pkg::host::commands::pty as pty_cmds
+use pkg::host::ctx::GuiCtx
+use pkg::host::{helper, pty_channel, server, static_files, wiring}
+
+fn main() {
+    let args = env::args()
+    if args.len() > 1 && (args[1] == "--version" || args[1] == "-V") {
+        println("shibaterm {VERSION}")
+        process::exit(0)
+    }
+    if args.len() > 1 && (args[1] == "--help" || args[1] == "-h") {
+        println("shibaterm {VERSION}")
+        println("")
+        println("Usage: shibaterm [--version | -V] [--help | -h]")
+        println("")
+        println("Launches the ShibaTerm GUI host: a loopback web server for the")
+        println("built front end plus the native helper window. The front-end")
+        println("assets are found in $SHIBATERM_GUI_DIST, beside the binary, or")
+        println("in a development tree's gui/dist.")
+        process::exit(0)
+    }
+    let code = run()
+    pkg::logging::flush(Duration::from_millis(500))
+    process::exit(code)
+}
+
+/// The executable's directory, for the dist and helper lookups.
+fn exe_dir() -> String {
+    match env::current_exe() {
+        Ok(exe) => match exe.parent() {
+            Some(dir) => dir.display().to_string()
+            None => ".".to_string()
+        }
+        Err(_) => ".".to_string()
+    }
+}
+
+/// One line to stderr, flushed (the logging tee may not be installed yet).
+fn eprint_line(text: &str) {
+    let _ = std::io::stderr().write_all(format("{text}\n").as_bytes())
+}
+
+/// The full boot, returning the process exit code.
+fn run() -> i32 {
+    // Before anything else, so every later line lands in the log file.
+    let _log_path = pkg::logging::init()
+    // Adopt the login shell's PATH (Finder launches get a minimal one).
+    if let Err(e) = pkg::shell::inherit_login_shell_path() {
+        startup::fatal_startup_error(&e)
+    }
+    let state = match AppState::new() {
+        Ok(s) => Arc::new(s)
+        Err(e) => {
+            startup::fatal_startup_error(&e)
+            return 1
+        }
+    }
+    startup::reconcile_previous_run(&state)
+    // The dist check comes before `tasks::spawn_all`: a missing front end is a
+    // launch refusal, and starting the background tasks first would strand
+    // their work behind a dead GUI. (`$SHIBATERM_GUI_DIST` is honoured inside
+    // `locate`.)
+    let dir = exe_dir()
+    let Some(dist) = static_files::locate(std::path::Path::new(&dir)) else {
+        eprint_line(static_files::missing_text())
+        return 1
+    }
+    // The ctx, with the chunk sink stored before the Arc (the one place a
+    // plain field can be written; `pty_channel::install` then sets the
+    // factory on the arced ctx) and every plain-fn seam filled in.
+    let mut ctx = GuiCtx::new(state.clone())
+    ctx.sink = Some(pty_channel::chunk_sink(&ctx))
+    ctx.emit_title = Some(wiring::emit_title_fn)
+    ctx.emit_tags = Some(wiring::emit_tags_fn)
+    ctx.fonts = Some(wiring::fonts_fn)
+    ctx.reveal = Some(wiring::reveal_fn)
+    ctx.open_window = Some(wiring::open_window_fn)
+    ctx.dialog.show_dialog = Some(wiring::show_dialog_fn)
+    let ctx = Arc::new(ctx)
+    pty_channel::install(&ctx)
+    // Statics the plain fns read, and the hooks the helper pump calls.
+    wiring::install_host_seams(&ctx)
+    wiring::install_plugin_dispatch(&ctx)
+    ctx.set_focus_main(wiring::focus_main_fn)
+    ctx.set_on_last_closed(wiring::on_last_closed_hook)
+    ctx.set_on_menu(wiring::handle_menu_command)
+    ctx.set_on_helper_exit(wiring::on_helper_exit_hook)
+    // Notification-action keystrokes go to the session's PTY.
+    let input_state = state.clone()
+    notifications::set_session_input(
+        Box::new(
+            move fn(session_id: i64, bytes: &[u8]) {
+                if let Err(e) = pty_cmds::write_pty(&input_state, session_id, bytes) {
+                    eprintln("[notifications] action write to session {session_id} failed: {e}")
+                }
+            },
+        ),
+    )
+    notify_mac::init(ctx.notify_sink.clone())
+    // Signals route through the wait loop's prompt-then-drain. Catching them
+    // here (before the `GUI at` line) replaces the default kill: a SIGTERM then
+    // runs the drain and exits 0.
+    let signals = match std::signal::catch(
+        &[
+            std::signal::Signal::Terminate,
+            std::signal::Signal::Interrupt,
+            std::signal::Signal::Hangup,
+        ],
+    ) {
+        Ok(s) => Some(s)
+        Err(e) => {
+            eprint_line(
+                &format("shibaterm: could not catch exit signals ({e}); continuing without them"),
+            )
+            None
+        }
+    }
+    tasks::spawn_all(
+        state.clone(),
+        ctx.notify_sink.clone(),
+        wiring::prompt_dialog_fn,
+        wiring::labels_fn,
+        wiring::reload_fn,
+    )
+    // A second computation could only diverge. No path means no token file can
+    // reach the helper, so fail loudly instead of launching a window that only
+    // ever 403s.
+    let Some(token_path) = server::token_file_path() else {
+        eprint_line("shibaterm: could not determine the data directory for the GUI token file")
+        shutdown::drain_once(&state.drain_targets())
+        return 1
+    }
+    let token_file_str = token_path.to_string_lossy()
+    let gui = match server::start_with_token_file(ctx.clone(), dist, Some(token_path.clone())) {
+        Ok(s) => s
+        Err(e) => {
+            eprint_line(&format("shibaterm: {e}"))
+            shutdown::drain_once(&state.drain_targets())
+            return 1
+        }
+    }
+    wiring::set_server_info(gui.origin(), gui.token.clone())
+    // The native window, when a helper binary exists. Without one the host
+    // still serves a browser (the headless/CI mode); the wait loop then
+    // ends only on a signal.
+    let mut helper_child: Option<std::process::Child> = None
+    match helper::find(&dir) {
+        Some(bin) => {
+            let state_path = helper::state_path().unwrap_or_else(fn() { "/dev/null".to_string() })
+            match helper::start(
+                &ctx,
+                bin.to_string_lossy().as_ref(),
+                &gui.bare_url("main"),
+                &gui.origin(),
+                &state_path,
+                &token_file_str,
+            ) {
+                Ok(child) => helper_child = Some(child)
+                Err(e) => {
+                    eprint_line(
+                        &format(
+                            "shibaterm: native window unavailable ({e}); serving the browser host only",
+                        ),
+                    )
+                }
+            }
+        }
+        None => {
+            eprint_line(
+                &format(
+                    "shibaterm: native window unavailable (no {} beside {dir}); serving the browser host only",
+                    helper::HELPER_NAME,
+                ),
+            )
+        }
+    }
+    // After the signal handler is installed, so a harness that signals the
+    // moment it reads this line gets the flush-then-exit-0 path. The token
+    // itself reaches pages only via the fragment / owner-only token file.
+    println("GUI at {}", gui.bare_url("main"))
+    let _ = std::io::stdout().flush()
+    wait_for_exit(&ctx, &mut helper_child, &signals)
+    // The wait loop accepted a shutdown: drain once, stop the server, tell
+    // the helper to quit, exit 0.
+    shutdown::drain_once(&state.drain_targets())
+    // Quit the helper BEFORE stopping the server: it may still navigate
+    // (reading the token file) during the server's join, and a wedged helper
+    // must not outlive the host as an orphan.
+    if helper_child.is_some() {
+        helper::quit(&ctx.helper)
+        if let Some(child) = helper_child.as_mut() {
+            let began = Instant::now()
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => break
+                    Ok(None) => {
+                        if began.elapsed() >= Duration::from_secs(2) {
+                            let _ = child.kill()
+                            let _ = child.wait()
+                            break
+                        }
+                        std::thread::sleep(Duration::from_millis(20))
+                    }
+                    Err(_) => {
+                        // Breaking out here orphaned a wedged helper.
+                        let _ = child.kill()
+                        let _ = child.wait()
+                        break
+                    }
+                }
+            }
+        }
+    }
+    gui.stop()
+    0
+}
+
+/// Poll until a shutdown is requested or the helper process exits, running
+/// the mid-turn quit prompt for each request. A declined prompt clears the
+/// request and resumes waiting (headless after a declined last-window
+/// close; still serving after a declined signal). A prompt that already
+/// ran — the helper pump's, on a last-window close — is not repeated:
+/// `QUIT_CONFIRMED` (set by `on_quit_dialog_result`) and the pump's
+/// headless-declined ruling both make the next decision go through.
+fn wait_for_exit(
+    ctx: &Arc<GuiCtx>,
+    helper_child: &mut Option<std::process::Child>,
+    signals: &Option<std::signal::Signals>,
+) {
+    loop {
+        if let Some(s) = signals {
+            if s.try_next().is_some() {
+                wiring::request_shutdown()
+            }
+        }
+        let mut helper_gone = false
+        if let Some(child) = helper_child.as_mut() {
+            match child.try_wait() {
+                Ok(Some(_)) => helper_gone = true
+                Ok(None) => {}
+                Err(_) => helper_gone = true
+            }
+        }
+        if helper_gone {
+            // The helper process is gone (menu Cmd+Q bypasses the host):
+            // same prompt-then-drain as a signal. A declined prompt keeps
+            // the host running headless (zero windows, browser-only) —
+            // the helper is gone for good, so stop polling it.
+            if wiring::quit_prompt_accepted(ctx) {
+                return
+            }
+            eprintln(
+                "[gui] helper exited but the quit was declined; staying headless with zero windows",
+            )
+            *helper_child = None
+            // Consume requests that arrived DURING the prompt too: they
+            // were the same exit decision the user just declined, and
+            // re-prompting for them would ask twice in a row.
+            let _ = wiring::clear_shutdown_request()
+        }
+        if wiring::shutdown_requested() {
+            if wiring::quit_prompt_accepted(ctx) {
+                return
+            }
+            eprintln("[gui] quit declined; continuing to run")
+            let _ = wiring::clear_shutdown_request()
+        }
+        wiring::wait_for_shutdown(Duration::from_millis(200))
+    }
+}

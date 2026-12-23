@@ -1,0 +1,100 @@
+.overlay {
+  position: fixed;
+  inset: 0;
+  background: #00000088;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 100;
+}
+
+.panel {
+  background: var(--chrome-bg-surface);
+  border: 1px solid var(--chrome-border);
+  border-radius: 8px;
+  padding: 20px;
+  min-width: 240px;
+}
+
+.title {
+  color: var(--ui-text-muted);
+  font-size: var(--fs-12);
+  margin-bottom: 16px;
+}
+
+.status {
+  color: var(--ui-text-dim);
+  font-size: var(--fs-12);
+  padding: 8px 10px;
+}
+
+.option {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  padding: 8px 10px;
+  border: none;
+  border-radius: 4px;
+  background: none;
+  cursor: pointer;
+  margin-bottom: 4px;
+  text-align: left;
+}
+
+.option:hover {
+  background: var(--ui-hover-bg);
+}
+
+.option[aria-checked='true'] {
+  background: var(--ui-selection-bg);
+}
+
+.swatch {
+  width: 16px;
+  height: 16px;
+  border-radius: 3px;
+  border: 1px solid var(--chrome-border);
+  flex: none;
+}
+
+.optionLabel {
+  color: var(--ui-text-primary);
+  font-size: var(--fs-12);
+}
+
+.clear {
+  composes: option;
+  color: var(--ui-text-dim);
+  font-size: var(--fs-12);
+  margin-top: 8px;
+}
+
+/* The custom-hex row. Sits under the presets rather than among them: it is not
+   one of the radio options, and putting it in the radiogroup would make the
+   group's checked state ambiguous whenever the tint is a colour no preset
+   names. */
+.customRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--chrome-border);
+}
+
+.customLabel {
+  color: var(--ui-text-muted);
+  font-size: var(--fs-10);
+}
+
+.customInput {
+  width: 44px;
+  height: 22px;
+  padding: 0;
+  border: 1px solid var(--chrome-border);
+  border-radius: 3px;
+  background: none;
+  cursor: pointer;
+}

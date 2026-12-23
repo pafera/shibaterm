@@ -1,0 +1,226 @@
+//! Canonical form for `sessions.tags`.
+//!
+//! Tags are stored as one comma-joined TEXT column rather than a
+//! `session_tags` join table. A tag has no properties beyond its name, and
+//! the column has to survive the round trip through `Session` — which the
+//! frontend reconciles with a *shallow* field compare that requires every
+//! field to be a primitive (see `Session::input_tokens` and
+//! `lib/listSync.ts`). An array field would compare unequal on every scan.
+//!
+//! The canonical form is what makes the comma encoding safe to match against:
+//! every tag is lowercase, contains no comma and no whitespace, so `instr(','
+//! || tags || ',', ',needle,')` is an exact membership test rather than a
+//! substring guess. `lib/sessionTags.ts` mirrors these rules so the chip editor
+//! shows what the database will store.
+//!
+//! Renamed for the limits gate.
+use std::collections::Map
+
+use pkg::db::schema::Database
+use pkg::db::schema::query_all
+
+/// Longest a single tag may be. Long enough for `auth-refactor-round-two`,
+/// short enough that a chip row stays a chip row.
+pub const TAG_LEN_LIMIT: usize = 32
+
+/// Most tags one session may carry. A session needing more than this is
+/// asking for a project, which the app already has.
+pub const TAG_LIMIT: usize = 12
+
+fn is_bidi_or_zero_width(c: char) -> bool {
+    let cp = c as u32
+    cp == 0x200E || cp == 0x200F || (0x202A <= cp && cp <= 0x202E) ||
+        (0x2066 <= cp && cp <= 0x2069) ||
+        (0x200B <= cp && cp <= 0x200D) ||
+        cp == 0xFEFF
+}
+
+pub fn strip_untrusted_text(s: &str) -> String {
+    let mut out = String::new()
+    for c in s.chars() {
+        if !is_bidi_or_zero_width(c) {
+            out.push(c)
+        }
+    }
+    out
+}
+
+/// One tag in canonical form, or `None` when nothing usable is left.
+///
+/// Lowercased, trimmed, internal whitespace and commas collapsed to `-`, and
+/// truncated to [`TAG_LEN_LIMIT`] *characters* (not bytes — a truncation
+/// inside a multi-byte char would panic).
+pub fn normalize_tag(raw: &str) -> Option<String> {
+    // Bidi/zero-width codepoints stripped before anything else — see
+    // `strip_untrusted_text`'s doc comment for why a tag can't carry them.
+    let raw = strip_untrusted_text(raw)
+    let lowered = raw.trim().to_lowercase()
+    let mut out = String::new()
+    let mut last_was_dash = false
+    for ch in lowered.chars() {
+        let mapped = if ch.is_whitespace() || ch == ',' {
+            '-'
+        } else {
+            ch
+        }
+        if mapped == '-' {
+            // Collapsed, so "auth  refactor" and "auth-refactor" are one tag.
+            if last_was_dash || out.is_empty() {
+                continue
+            }
+            last_was_dash = true
+        } else {
+            last_was_dash = false
+        }
+        if out.chars().count() >= TAG_LEN_LIMIT {
+            break
+        }
+        out.push(mapped)
+    }
+    while out.ends_with('-') {
+        out = out[..out.len() - 1].to_string()
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+/// Normalize a list, dropping empties and duplicates, capped at
+/// [`TAG_LIMIT`]. Order is the caller's — the chip editor's order is the
+/// user's, and re-sorting it under them would look like a bug.
+pub fn normalize_tags(raw: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new()
+    for tag in raw.iter() {
+        if let Some(t) = normalize_tag(tag) {
+            if out.contains(&t) {
+                continue
+            }
+            out.push(t)
+            if out.len() == TAG_LIMIT {
+                break
+            }
+        }
+    }
+    out
+}
+
+/// The stored column value for a tag list: `None` for empty, so an untagged
+/// session is NULL rather than `''` and the partial index stays small.
+pub fn format_tags(tags: &[String]) -> Option<String> {
+    let normalized = normalize_tags(tags)
+    if normalized.is_empty() {
+        None
+    } else {
+        Some(normalized.join(","))
+    }
+}
+
+/// Read a stored column value back into a list. Re-normalizes rather than
+/// trusting the column: an imported envelope wrote it, and an import is not
+/// a place to assume canonical input.
+pub fn parse_tags(stored: Option<&str>) -> Vec<String> {
+    match stored {
+        None => Vec::new()
+        Some(text) => {
+            let mut parts: Vec<String> = Vec::new()
+            for p in text.split(',') {
+                parts.push(p.to_string())
+            }
+            normalize_tags(&parts)
+        }
+    }
+}
+
+/// The `instr` needle that matches one tag inside the stored column.
+/// Paired with the `',' || tags || ','` wrapping in SQL, so `auth` never
+/// matches `auth-refactor`.
+pub fn membership_needle(tag: &str) -> Option<String> {
+    match normalize_tag(tag) {
+        Some(t) => Some(format(",{t},"))
+        None => None
+    }
+}
+
+impl Database {
+    /// Add `tags` to every session in `ids`, in one transaction.
+    ///
+    /// Additive, not a replace: the selected sessions can already carry
+    /// different tags, and a bulk action that overwrote them would be a data
+    /// loss surprise. Each row becomes `normalize_tags(existing ++ adding)`,
+    /// same cap as a single-session edit.
+    ///
+    /// Returns each affected session's resulting list, keyed by id, so the
+    /// caller can announce it the same way [`Self::set_session_tags`] does.
+    /// An id with no row is simply absent from the result, not an error —
+    /// a bulk selection can outlive a session's deletion.
+    pub fn set_sessions_tags(&self, ids: &[i64], tags: &[String]) -> Result<
+        Map<i64, Vec<String>>,
+        sqlite::Error,
+    > {
+        if ids.is_empty() {
+            return Ok(Map::new())
+        }
+        let adding = normalize_tags(tags)
+        let ids_owned: Vec<i64> = ids.to_vec()
+        self.with_tx(
+            fn(conn) -> Result<Map<i64, Vec<String>>, sqlite::Error> {
+                let mut current: Map<i64, Vec<String>> = Map::new()
+                let mut params: Vec<sqlite::Value> = Vec::new()
+                for id in ids_owned.iter() {
+                    params.push(sqlite::Value::Integer(*id))
+                }
+                let mut placeholders = String::new()
+                let mut first = true
+                for _ in params.iter() {
+                    if !first {
+                        placeholders.push(',')
+                    }
+                    placeholders.push('?')
+                    first = false
+                }
+                let rows = query_all(
+                    conn,
+                    &format("SELECT id, tags FROM sessions WHERE id IN ({placeholders})"),
+                    &params,
+                    fn(r) -> Result<(i64, Option<String>), sqlite::Error> {
+                        Ok(
+                            (
+                                r.i64(0),
+                                if r.is_null(1) {
+                                    None
+                                } else {
+                                    Some(r.text(1)?)
+                                },
+                            ),
+                        )
+                    },
+                )?
+                for (id, stored) in rows.into_iter() {
+                    current.insert(id, parse_tags(stored.as_deref()))
+                }
+                let mut result: Map<i64, Vec<String>> = Map::new()
+                for (id, mut combined) in current.into_iter() {
+                    for t in adding.iter() {
+                        if !combined.contains(t) {
+                            combined.push(t.clone())
+                        }
+                    }
+                    let combined = normalize_tags(&combined)
+                    let stored = format_tags(&combined)
+                    let stored_value = match stored {
+                        Some(s) => sqlite::Value::Text(s)
+                        None => sqlite::Value::Null
+                    }
+                    conn.execute(
+                        "UPDATE sessions SET tags = ?2 WHERE id = ?1",
+                        &[sqlite::Value::Integer(id), stored_value],
+                    )?
+                    result.insert(id, combined)
+                }
+                Ok(result)
+            },
+        )
+    }
+}

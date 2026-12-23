@@ -1,0 +1,7 @@
+//! Per-tree module notes for the monitor tick's state.
+//!
+//! Sibling files land as `pkg::app::pane_tracker::<stem>` by auto-discovery:
+//! `core`, `budgets`, `exits`, `foreground`, `progress`, `reaping`,
+//! `state_watchers`.
+//!
+//! Layering: `app`, above `pty`/`monitor`, below `host`.

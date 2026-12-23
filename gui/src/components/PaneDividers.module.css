@@ -1,0 +1,29 @@
+/*
+ * The draggable seams between split panes. Position and size are computed
+ * (see `dividerGeometry`) and stay inline; everything else is here.
+ */
+
+.divider {
+  position: absolute;
+  background: var(--chrome-border);
+  /* Above the terminals so the seam stays grabbable, below the search bar (6)
+     and the session overlays (5), which are modal to their own pane. */
+  z-index: 4;
+  /* A dragged divider must keep receiving moves even when the pointer outruns
+     it; the window listeners do that, but the terminal underneath must not also
+     see them as a selection. */
+  touch-action: none;
+}
+
+.divider[aria-orientation='vertical'] {
+  cursor: col-resize;
+}
+
+.divider[aria-orientation='horizontal'] {
+  cursor: row-resize;
+}
+
+.divider:hover,
+.divider[data-dragging='true'] {
+  background: var(--ui-accent-selected);
+}

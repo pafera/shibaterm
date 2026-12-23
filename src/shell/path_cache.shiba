@@ -1,0 +1,208 @@
+//! Remember the PATH a login shell reports, so only the first launch pays for
+//! asking it.
+//!
+//! Resolving it means running `$SHELL -i -l -c` (5 s deadline, ~10 s worst
+//! case with the fallback probe), all before startup, with no window on
+//! screen yet. The cache is keyed on the shell path plus the mtime of every
+//! rc file that could affect the answer, so an edited rc file is a cache
+//! miss (re-probed synchronously), not a stale hit.
+//!
+//! Only the launch path reads this, before any other thread exists — which
+//! is what keeps `env::set_var` safe here. `setenv` races with a concurrent
+//! `getenv`, so a background re-probe is not an option once other threads
+//! exist; a shell change lands on the next launch instead.
+use std::env
+use std::fs
+use std::fs::OpenOptions
+use std::io::Write
+use std::path::{Path, PathBuf}
+use std::time::{Duration, SystemTime}
+
+use pkg::base::limits::MAX_CACHE_READ_BYTES
+use pkg::base::paths::{PRIVATE_FILE_MODE, data_root, resolved_home}
+
+/// Rc files that can contribute to an interactive login shell's PATH.
+///
+/// Relative to `$HOME`, and a superset across shells on purpose: naming files
+/// the user's shell never reads costs one `stat` each and misses nothing,
+/// while omitting one means an edit the cache never notices.
+const RC_FILES: &[&str] = &[
+    ".zshenv",
+    ".zprofile",
+    ".zshrc",
+    ".zlogin",
+    ".bash_profile",
+    ".bash_login",
+    ".bashrc",
+    ".profile",
+    ".config/fish/config.fish",
+    ".config/zsh/.zprofile",
+    ".config/zsh/.zshrc",
+    ".nvm/alias/default",
+]
+
+/// System-wide files with the same role as [`RC_FILES`].
+const SYSTEM_RC_FILES: &[&str] = &[
+    "/etc/zshenv",
+    "/etc/zprofile",
+    "/etc/zshrc",
+    "/etc/profile",
+    "/etc/paths",
+    "/etc/paths.d",
+]
+
+/// Re-probe at least daily: rc files source others the key cannot name.
+const CACHE_AGE_LIMIT: Duration = Duration::from_secs(24 * 60 * 60)
+
+/// Cap on the cache file read back. The body is a key plus a PATH — a few KiB
+/// at most; anything near this is not ours.
+const CACHE_READ_LIMIT: usize = MAX_CACHE_READ_BYTES
+
+/// Whether `path` exists and is a symbolic link. Missing is not a link.
+/// Mirrors `is_symlink` in `gitctx`.
+fn is_symlink(path: Path) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(m) => m.file_type().is_symlink()
+        Err(_) => false
+    }
+}
+
+/// Where the cache lives. Beside the app's other derived state, and removable:
+/// deleting it costs one slow launch, never correctness.
+pub fn cache_path() -> Option<PathBuf> {
+    match data_root() {
+        Ok(d) => Some(d.join("shell-path"))
+        Err(_) => None
+    }
+}
+
+/// The identity of everything the probe's answer depends on.
+///
+/// Mtimes, not contents: hashing nine files would cost near what it saves,
+/// and editors always bump mtime. Missing files still contribute a marker so
+/// creating one (the most common way a PATH gains a directory) is a key
+/// change too.
+pub fn cache_key(shell: &str) -> String {
+    // The inherited PATH is an input too: rc files prepend to it, so the same
+    // rc chain answers differently under launchd vs a terminal.
+    let mut key = env::var("PATH").unwrap_or_default()
+    key.push('\0')
+    key.push_str(shell)
+    // `resolved_home()` (passwd fallback included), so a `HOME`-less launch
+    // keys on the real rc files instead of a self-consistent homeless marker.
+    // The marker survives only when no home resolves at all.
+    let home = resolved_home()
+    let mut rc_paths: Vec<PathBuf> = Vec::new()
+    if let Some(h) = home {
+        for rel in RC_FILES {
+            rc_paths.push(h.join(rel))
+        }
+    } else {
+        key.push_str("\n<homeless>")
+    }
+    for rel in SYSTEM_RC_FILES {
+        rc_paths.push(PathBuf::from(rel))
+    }
+    for path in &rc_paths {
+        key.push('\n')
+        key.push_str(&path.to_string_lossy())
+        key.push('\t')
+        match mtime_nanos(path) {
+            Some(n) => key.push_str(&n.to_string())
+            None => key.push('-')
+        }
+    }
+    key
+}
+
+fn mtime_nanos(path: Path) -> Option<u128> {
+    let modified = fs::metadata(path).ok()?.modified()
+    Some(modified.duration_since(SystemTime::unix_epoch())?.as_nanos())
+}
+
+/// The cached PATH for `shell`, or `None` when there is no usable entry.
+///
+/// File format is key + U+0001 + PATH (not NUL: the key already uses that).
+pub fn load(shell: &str) -> Option<String> {
+    load_from(&cache_path()?, shell)
+}
+
+pub fn load_from(cache: Path, shell: &str) -> Option<String> {
+    // Reject a planted symlink: following one would let any file on disk pose
+    // as the cache. `read_limited` caps the read so a huge planted file cannot
+    // OOM the startup path.
+    if is_symlink(cache) {
+        return None
+    }
+    let written = fs::metadata(cache).ok()?.modified()
+    match SystemTime::now().duration_since(written) {
+        Some(age) if age < CACHE_AGE_LIMIT => {}
+        _ => return None
+    }
+    let bytes = fs::read_limited(cache, CACHE_READ_LIMIT).ok()?
+    let raw = String::from_utf8(bytes).ok()?
+    match raw.split_once("\u{1}") {
+        Some((key, path)) => {
+            if key == cache_key(shell) && !path.is_empty() {
+                Some(path.to_string())
+            } else {
+                None
+            }
+        }
+        None => None
+    }
+}
+
+/// Record `path` as the answer for `shell`'s current rc files.
+///
+/// Best-effort: a cache that cannot be written costs a slow launch, so a
+/// failure is reported and otherwise ignored.
+pub fn store(shell: &str, path: &str) {
+    if let Some(target) = cache_path() {
+        store_to(&target, shell, path)
+    }
+}
+
+pub fn store_to(cache: Path, shell: &str, path: &str) {
+    // Refuse to write through a symlink: a planted link at the cache path would
+    // redirect this write onto an arbitrary file.
+    if is_symlink(cache) {
+        eprintln("[startup] refusing to write the login-shell PATH cache through a symlink")
+        return
+    }
+    let mut body = cache_key(shell)
+    body.push_str("\u{1}")
+    body.push_str(path)
+    // Owner-only at creation (mode applies only to a new file), mirroring
+    // `create_private_file` in `base::paths`; `nofollow` refuses a symlink
+    // swapped in after the check above. The mode is then narrowed through the
+    // opened fd (`fchmod`), never by re-opening by path: a path-based
+    // `harden_file` after the write would follow a swapped-in symlink and chmod
+    // its target.
+    let mut options = OpenOptions::new()
+    options.write(true).create(true).truncate(true).mode(PRIVATE_FILE_MODE).nofollow(true)
+    let opened = options.open(cache)
+    let result = match opened {
+        Ok(mut file) => {
+            let written = file.write_all(body.as_bytes())
+            if written.is_ok() {
+                let rc = unsafe {
+                    fchmod(file.fd(), PRIVATE_FILE_MODE)
+                }
+                if rc != 0 {
+                    eprintln("[startup] could not narrow the login-shell PATH cache to owner-only")
+                }
+            }
+            written
+        }
+        Err(e) => Err(e)
+    }
+    if let Err(e) = result {
+        eprintln("[startup] could not cache the login-shell PATH: {e}")
+        return
+    }
+}
+
+extern "c" {
+    fn fchmod(fd: i32, mode: u32) -> i32
+}

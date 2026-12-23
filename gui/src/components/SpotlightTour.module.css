@@ -1,0 +1,120 @@
+/*
+ * The spotlight tour's chrome. Four dimming rects, a ring, and one card.
+ *
+ * Below the modal layer (100/199/200) and above the app: a modal opened during
+ * the tour must cover it, since a dialog dimmed by a decoration nobody can
+ * click away is a dead end.
+ */
+
+/* Decoration only — never intercepts a click, so the spotlit control below
+   stays usable. That is the difference between this and a slideshow. */
+.dim {
+  position: fixed;
+  z-index: 90;
+  pointer-events: none;
+  background: var(--chrome-bg-main);
+  opacity: 0.72;
+}
+
+.ring {
+  position: fixed;
+  z-index: 91;
+  pointer-events: none;
+  border-radius: 4px;
+  /* Inset, so the ring never covers a neighbouring control and never changes
+     the measured size of what it points at. */
+  box-shadow: inset 0 0 0 2px var(--ui-accent-primary);
+}
+
+.card {
+  position: fixed;
+  z-index: 92;
+  box-sizing: border-box;
+  padding: 12px 14px;
+  border: 1px solid var(--chrome-border);
+  border-radius: 8px;
+  background: var(--chrome-bg-panel, var(--ui-control-surface));
+  box-shadow: 0 8px 24px rgb(0 0 0 / 35%);
+  color: var(--ui-text-primary);
+}
+
+.cardHeader {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.cardTitle {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--fs-13);
+  font-weight: 600;
+}
+
+.cardCount {
+  color: var(--ui-text-dim);
+  font-size: var(--fs-10);
+  font-variant-numeric: tabular-nums;
+}
+
+.cardBody {
+  margin: 0 0 12px;
+  color: var(--ui-text-muted);
+  font-size: var(--fs-12);
+  line-height: 1.45;
+}
+
+.cardActions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.cardSkip {
+  flex: 1;
+  text-align: left;
+  border: none;
+  background: none;
+  padding: 3px 0;
+  color: var(--ui-text-dim);
+  font: inherit;
+  font-size: var(--fs-11);
+  cursor: pointer;
+}
+
+.cardSkip:hover {
+  color: var(--ui-hover-text);
+}
+
+.cardBack {
+  border: 1px solid var(--chrome-border);
+  border-radius: 4px;
+  background: var(--ui-control-surface);
+  padding: 3px 10px;
+  color: var(--ui-text-dim);
+  font: inherit;
+  font-size: var(--fs-11);
+  cursor: pointer;
+}
+
+.cardBack:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.cardBack:hover:not(:disabled) {
+  color: var(--ui-hover-text);
+  background: var(--ui-hover-bg);
+}
+
+.cardNext {
+  border: 1px solid var(--ui-accent-primary);
+  border-radius: 4px;
+  background: var(--ui-accent-primary);
+  padding: 3px 12px;
+  color: var(--ui-accent-primary-contrast);
+  font: inherit;
+  font-size: var(--fs-11);
+  cursor: pointer;
+}

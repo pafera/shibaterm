@@ -1,0 +1,678 @@
+//! Per-project rollup over a date range — the data half of the digest.
+//!
+//! Prices nothing; assembled a layer up in `commands::digest`.
+//!
+//! Session counts/duration/status are dated by `COALESCE(ended_at,
+//! started_at)`; token totals and the per-model split are dated by
+//! `session_usage_samples.bucket_start` instead (same source as the budget
+//! path below) — a session open for days banks tokens continuously, so
+//! dating its whole total at its own start/end can drop today's spend out of
+//! a window that doesn't also contain the day it started.
+use std::cmp::Ordering
+use std::time::DateTime
+
+use pkg::base::types::{ModelUsage, TokenTotals}
+use pkg::config::pricing::split_surcharge
+use pkg::db::metrics::{USAGE_BUCKET_SECS, USAGE_DAY_SECS}
+use pkg::db::schema::query_all
+use pkg::db::schema::{Database, WideCache, chrono_rfc3339}
+
+/// One project's activity inside a digest window, straight from the `sessions`
+/// table.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DigestProjectRollup {
+    pub project_id: i64
+    pub name: String
+    /// Worktree the digest runs `git` in when assembling this project's commits.
+    pub path: String
+    pub sessions: i64
+    pub ended: i64
+    /// Sessions that died rather than exiting — not a footnote; "which
+    /// sessions failed" is part of what the digest exists to answer.
+    pub crashed: i64
+    pub live: i64
+    /// Wall-clock across the *finished* sessions in the window. A session still
+    /// running has no duration yet — measuring it to now would make the number
+    /// climb every time the panel refreshed.
+    pub total_duration_secs: i64
+    /// Tokens across every session in the window, live ones included: a token
+    /// already spent is already spent.
+    pub usage: TokenTotals
+    /// Tools used, most-used first.
+    pub tools: Vec<String>
+    /// Token totals by model, for the pricing pass above the DB layer.
+    /// Sessions that recorded nothing are excluded, so "unpriced" means "no
+    /// price", not "no usage".
+    pub by_model: Vec<ModelUsage>
+}
+
+/// The window predicate, shared by all three queries below.
+///
+/// `COALESCE(ended_at, started_at)`, matching
+/// [`SessionLabelFilters`](pkg::db::sessions::SessionLabelFilters) — the
+/// bulk export scopes itself the same way, so digest and export counts agree.
+///
+/// `datetime(...)` on both sides is required: the column carries two encodings
+/// and a byte-wise TEXT compare mis-orders one.
+const WINDOW: &str = "datetime(COALESCE(s.ended_at, s.started_at)) >= datetime(?1)
+     AND datetime(COALESCE(s.ended_at, s.started_at)) <= datetime(?2)"
+
+// `USAGE_BUCKET_SECS` / `USAGE_DAY_SECS` are imported from `db::metrics` —
+// digest and metrics bucket the same samples, so the widths must never drift
+// apart.
+/// `DateTime::<Utc>::MAX_UTC` as unix seconds (9999-12-31T23:59:59Z), the
+/// open upper bound the month-to-date reads use.
+const UNIX_UPPER_BOUND: i64 = 253402300799
+
+fn floor_mod(secs: i64, width: i64) -> i64 {
+    let mut r = secs % width
+    if r < 0 {
+        r += width
+    }
+    secs - r
+}
+
+/// Unix seconds of the bucket `at` falls in.
+fn usage_bucket_start(secs: i64) -> i64 {
+    floor_mod(secs, USAGE_BUCKET_SECS)
+}
+
+/// Unix seconds of the UTC day `at` falls in.
+fn usage_day_start(at: i64) -> i64 {
+    floor_mod(at, USAGE_DAY_SECS)
+}
+
+fn day_label(day_start: i64) -> String {
+    DateTime::from_unix(day_start, 0).format("%Y-%m-%d")
+}
+
+fn now_unix() -> i64 {
+    DateTime::from_system_time_utc(std::time::SystemTime::now()).unix_seconds()
+}
+
+/// The whole UTC days inside `[since, until]` as `(start, end)` unix seconds:
+/// `end` is floored at today's midnight whatever `until` says; today's partial
+/// spend is answered by the samples, exactly as the edge days are.
+fn utc_day_interior(since: i64, until: i64) -> Option<(i64, i64)> {
+    let since_floor = usage_day_start(since)
+    let start = if since_floor < since {
+        since_floor + USAGE_DAY_SECS
+    } else {
+        since_floor
+    }
+    let mut end = usage_day_start(until)
+    let today = usage_day_start(now_unix())
+    if today < end {
+        end = today
+    }
+    if start < end {
+        Some((start, end))
+    } else {
+        None
+    }
+}
+
+/// Fold `src` into `dst` by model, summing tokens and session counts. Used to
+/// merge a rollup-served interior with the sample-served edges of a window.
+fn merge_model_usage(dst: &mut Vec<ModelUsage>, src: Vec<ModelUsage>) {
+    for bucket in src {
+        let found = dst.iter().position(fn(d) { d.model == bucket.model })
+        match found {
+            Some(i) => {
+                dst[i].usage.add(bucket.usage)
+                dst[i].sessions += bucket.sessions
+            }
+            None => dst.push(bucket)
+        }
+    }
+}
+
+/// [`merge_model_usage`] keyed by `(project, model)` — the same fold for a
+/// rollup that keeps the project split.
+fn merge_project_models(dst: &mut Vec<(i64, ModelUsage)>, src: Vec<(i64, ModelUsage)>) {
+    for (project_id, bucket) in src {
+        let found = dst.iter().position(fn(d) { d.0 == project_id && d.1.model == bucket.model })
+        match found {
+            Some(i) => {
+                dst[i].1.usage.add(bucket.usage)
+                dst[i].1.sessions += bucket.sessions
+            }
+            None => dst.push((project_id, bucket))
+        }
+    }
+}
+
+/// Order a model list the way the trends charts read it: most tokens first,
+/// ties by model id.
+fn sort_model_usage(models: &mut Vec<ModelUsage>) {
+    models.sort_by(
+        fn(a, b) {
+            let ord = b.usage.total().cmp(&a.usage.total())
+            if ord != Ordering::Equal {
+                ord
+            } else {
+                a.model.cmp(&b.model)
+            }
+        },
+    )
+}
+
+fn opt_project_value(project: Option<i64>) -> sqlite::Value {
+    match project {
+        Some(id) => sqlite::Value::Integer(id)
+        None => sqlite::Value::Null
+    }
+}
+
+fn row_model(r: &sqlite::Row, index: i64) -> Result<Option<String>, sqlite::Error> {
+    if r.is_null(index) {
+        Ok(None)
+    } else {
+        Ok(Some(r.text(index)?))
+    }
+}
+
+fn row_usage(
+    r: &sqlite::Row,
+    input: i64,
+    output: i64,
+    cached: i64,
+    cache_write: i64,
+    cache_write_1h: i64,
+) -> TokenTotals {
+    TokenTotals {
+        input: r.i64(input),
+        output: r.i64(output),
+        cached: r.i64(cached),
+        cache_write: r.i64(cache_write),
+        cache_write_1h: r.i64(cache_write_1h),
+    }
+}
+
+/// Per-model token totals over a window straight from
+/// `session_usage_samples`, the source of truth. `project` scopes to one
+/// project. Distinct sessions, unlike [`usage_daily_models`].
+fn samples_models(
+    conn: &sqlite::Connection,
+    since: i64,
+    until: i64,
+    project: Option<i64>,
+) -> Result<Vec<ModelUsage>, sqlite::Error> {
+    query_all(
+        conn,
+        "SELECT NULLIF(u.model, ''),
+                    COUNT(DISTINCT u.session_id),
+                    COALESCE(SUM(u.input), 0),
+                    COALESCE(SUM(u.output), 0),
+                    COALESCE(SUM(u.cached), 0),
+                    COALESCE(SUM(u.cache_write), 0),
+                    COALESCE(SUM(u.cache_write_1h), 0)
+               FROM session_usage_samples u
+               JOIN sessions s ON s.id = u.session_id
+              WHERE u.bucket_start >= ?1 AND u.bucket_start <= ?2
+                AND (?3 IS NULL OR s.project_id = ?3)
+              GROUP BY NULLIF(u.model, '')",
+        &[sqlite::Value::Integer(since), sqlite::Value::Integer(until), opt_project_value(project)],
+        fn(r) {
+            Ok(
+                ModelUsage {
+                    model: row_model(r, 0)?,
+                    sessions: r.i64(1),
+                    usage: row_usage(r, 2, 3, 4, 5, 6),
+                },
+            )
+        },
+    )
+}
+
+/// Per-model token totals over the UTC days in `[start, end)` (both
+/// midnights) from the `usage_daily` rollup, optionally scoped to one
+/// project — O(days) where [`samples_models`] is O(samples).
+fn usage_daily_models(
+    conn: &sqlite::Connection,
+    start: i64,
+    end: i64,
+    project: Option<i64>,
+) -> Result<Vec<ModelUsage>, sqlite::Error> {
+    query_all(
+        conn,
+        "SELECT NULLIF(model, ''),
+                    COALESCE(SUM(sessions), 0),
+                    COALESCE(SUM(input), 0),
+                    COALESCE(SUM(output), 0),
+                    COALESCE(SUM(cached), 0),
+                    COALESCE(SUM(cache_write), 0),
+                    COALESCE(SUM(cache_write_1h), 0)
+               FROM usage_daily
+              WHERE day >= ?1 AND day < ?2
+                AND (?3 IS NULL OR project_id = ?3)
+              GROUP BY NULLIF(model, '')",
+        &[
+            sqlite::Value::Text(day_label(start)),
+            sqlite::Value::Text(day_label(end)),
+            opt_project_value(project),
+        ],
+        fn(r) {
+            Ok(
+                ModelUsage {
+                    model: row_model(r, 0)?,
+                    sessions: r.i64(1),
+                    usage: row_usage(r, 2, 3, 4, 5, 6),
+                },
+            )
+        },
+    )
+}
+
+/// Distinct sessions per `(project, model)` over `[since, until]`,
+/// optionally scoped to one project — the count the daily rollup cannot
+/// answer, because it records a session once per day it spent rather than
+/// once per window.
+fn distinct_model_sessions(
+    conn: &sqlite::Connection,
+    since: i64,
+    until: i64,
+    project: Option<i64>,
+) -> Result<Vec<(i64, Option<String>, i64)>, sqlite::Error> {
+    query_all(
+        conn,
+        "SELECT s.project_id, NULLIF(u.model, ''), COUNT(DISTINCT u.session_id)
+               FROM session_usage_samples u
+               JOIN sessions s ON s.id = u.session_id
+              WHERE u.bucket_start >= ?1 AND u.bucket_start <= ?2
+                AND (?3 IS NULL OR s.project_id = ?3)
+              GROUP BY s.project_id, NULLIF(u.model, '')",
+        &[sqlite::Value::Integer(since), sqlite::Value::Integer(until), opt_project_value(project)],
+        fn(r) { Ok((r.i64(0), row_model(r, 1)?, r.i64(2))) },
+    )
+}
+
+/// [`samples_models`] keyed by project as well as model.
+fn samples_models_by_project(conn: &sqlite::Connection, since: i64, until: i64) -> Result<
+    Vec<(i64, ModelUsage)>,
+    sqlite::Error,
+> {
+    query_all(
+        conn,
+        "SELECT s.project_id, NULLIF(u.model, ''),
+                    COUNT(DISTINCT u.session_id),
+                    COALESCE(SUM(u.input), 0),
+                    COALESCE(SUM(u.output), 0),
+                    COALESCE(SUM(u.cached), 0),
+                    COALESCE(SUM(u.cache_write), 0),
+                    COALESCE(SUM(u.cache_write_1h), 0)
+               FROM session_usage_samples u
+               JOIN sessions s ON s.id = u.session_id
+              WHERE u.bucket_start >= ?1 AND u.bucket_start <= ?2
+              GROUP BY s.project_id, NULLIF(u.model, '')",
+        &[sqlite::Value::Integer(since), sqlite::Value::Integer(until)],
+        fn(r) {
+            Ok(
+                (
+                    r.i64(0),
+                    ModelUsage {
+                        model: row_model(r, 1)?,
+                        sessions: r.i64(2),
+                        usage: row_usage(r, 3, 4, 5, 6, 7),
+                    },
+                ),
+            )
+        },
+    )
+}
+
+/// Per-`(project, model)` token totals over the whole UTC days in
+/// `[start, end)` from the `usage_daily` rollup — O(days) where
+/// [`samples_models_by_project`] is O(samples).
+fn usage_daily_by_project_models(conn: &sqlite::Connection, start: i64, end: i64) -> Result<
+    Vec<(i64, ModelUsage)>,
+    sqlite::Error,
+> {
+    query_all(
+        conn,
+        "SELECT project_id, NULLIF(model, ''),
+                    COALESCE(SUM(sessions), 0),
+                    COALESCE(SUM(input), 0),
+                    COALESCE(SUM(output), 0),
+                    COALESCE(SUM(cached), 0),
+                    COALESCE(SUM(cache_write), 0),
+                    COALESCE(SUM(cache_write_1h), 0)
+               FROM usage_daily
+              WHERE day >= ?1 AND day < ?2
+              GROUP BY project_id, NULLIF(model, '')",
+        &[sqlite::Value::Text(day_label(start)), sqlite::Value::Text(day_label(end))],
+        fn(r) {
+            Ok(
+                (
+                    r.i64(0),
+                    ModelUsage {
+                        model: row_model(r, 1)?,
+                        sessions: r.i64(2),
+                        usage: row_usage(r, 3, 4, 5, 6, 7),
+                    },
+                ),
+            )
+        },
+    )
+}
+
+/// Per-`(project, model)` token totals over `[since, until]`: whole UTC
+/// days from the daily rollup, the partial edge days from the samples —
+/// [`window_usage_by_model`] with the project split kept.
+fn project_models_in_window(conn: &sqlite::Connection, since: i64, until: i64) -> Result<
+    Vec<(i64, ModelUsage)>,
+    sqlite::Error,
+> {
+    match utc_day_interior(since, until) {
+        None => samples_models_by_project(conn, since, until)
+        Some((start, end)) => {
+            let mut rows = usage_daily_by_project_models(conn, start, end)?
+            merge_project_models(&mut rows, samples_models_by_project(conn, since, start - 1)?)
+            merge_project_models(&mut rows, samples_models_by_project(conn, end, until)?)
+            Ok(rows)
+        }
+    }
+}
+
+/// The `(project, branch, days)` rollup partitions a set of session ids
+/// occupies, read **before** the sessions are deleted.
+///
+/// `ids` is a comma-joined list of integer ids, the form
+/// [`Database::delete_session_set`](super::storage::Database::delete_session_set)
+/// renders. The rollup carries no foreign key to `sessions`, so a delete has
+/// to know which partitions to repair after its samples have cascaded away.
+pub fn rollup_scope_tx(tx: &sqlite::Connection, ids: &str) -> Result<
+    Vec<(i64, String, Vec<String>)>,
+    sqlite::Error,
+> {
+    let sql = format(
+        "SELECT s.project_id, COALESCE(s.git_branch, ''), date(u.bucket_start, 'unixepoch')
+               FROM session_usage_samples u JOIN sessions s ON s.id = u.session_id
+              WHERE u.session_id IN ({ids}) GROUP BY 1, 2, 3",
+    )
+    let rows = query_all(tx, &sql, &[], fn(r) { Ok((r.i64(0), r.text_lossy(1), r.text_lossy(2))) })?
+    let mut scopes: Vec<(i64, String, Vec<String>)> = Vec::new()
+    for (project, branch, day) in rows {
+        let found = scopes.iter().position(fn(s) { s.0 == project && s.1 == branch })
+        match found {
+            Some(i) => {
+                if !scopes[i].2.contains(&day) {
+                    scopes[i].2.push(day)
+                }
+            }
+            None => scopes.push((project, branch, vec![day]))
+        }
+    }
+    Ok(scopes)
+}
+
+/// Rebuild the rollup rows for `days` in one `(project, branch)` partition
+/// from the samples that survive.
+///
+/// Callable with the samples already deleted (see [`rollup_scope_tx`]),
+/// which is how a session deletion clears its spend out of the rollup: the
+/// rollup has no foreign key to `sessions`, so nothing cascades.
+pub fn resync_usage_daily_partitions_tx(
+    tx: &sqlite::Connection,
+    project_id: i64,
+    branch: &str,
+    days: &[String],
+) -> Result<(), sqlite::Error> {
+    for day in days.iter() {
+        tx.execute(
+            "DELETE FROM usage_daily
+                  WHERE day = ?1 AND project_id = ?2 AND branch = ?3",
+            &[
+                sqlite::Value::Text(day.clone()),
+                sqlite::Value::Integer(project_id),
+                sqlite::Value::Text(branch.to_string()),
+            ],
+        )?
+        tx.execute(
+            "INSERT INTO usage_daily
+                     (day, project_id, branch, model,
+                      input, output, cached, cache_write, cache_write_1h, sessions)
+                 SELECT ?1, ?2, ?3, u.model,
+                        COALESCE(SUM(u.input), 0),
+                        COALESCE(SUM(u.output), 0),
+                        COALESCE(SUM(u.cached), 0),
+                        COALESCE(SUM(u.cache_write), 0),
+                        COALESCE(SUM(u.cache_write_1h), 0),
+                        COUNT(DISTINCT u.session_id)
+                   FROM session_usage_samples u
+                   JOIN sessions s ON s.id = u.session_id
+                  WHERE s.project_id = ?2
+                    AND COALESCE(s.git_branch, '') = ?3
+                    AND u.bucket_start >= unixepoch(?1) AND u.bucket_start < unixepoch(?1) + 86400
+                  GROUP BY u.model",
+            &[
+                sqlite::Value::Text(day.clone()),
+                sqlite::Value::Integer(project_id),
+                sqlite::Value::Text(branch.to_string()),
+            ],
+        )?
+    }
+    Ok(())
+}
+
+impl Database {
+    /// Every project with at least one session in `[since, until]`, most-active
+    /// first. Projects with none in the window are absent, not zero-filled —
+    /// a page of empty rows buries the ones that did something.
+    pub fn digest_rollup(&self, since: &DateTime, until: &DateTime) -> Result<
+        Vec<DigestProjectRollup>,
+        sqlite::Error,
+    > {
+        let since_ts = since.unix_seconds()
+        let until_ts = until.unix_seconds()
+        let wide = WideCache::raise(self)?
+        let conn = wide.conn()
+        // Rolls up every session in the range; see `WIDE_QUERY_CACHE_SIZE_KIB`.
+        // Usage by `(project, model)`, dated by `bucket_start` — see the module
+        // doc. Whole UTC days come from the daily rollup and only the partial
+        // edge days keep reading the five-minute samples, which is what makes
+        // a month-long digest O(days) instead of O(samples).
+        let mut buckets = project_models_in_window(conn, since_ts, until_ts)?
+        // The rollup counts a session once per day it spent, so its `sessions`
+        // is a session-day count; the distinct count the caveats quote comes
+        // from the samples, index-only.
+        for (project_id, model, sessions) in distinct_model_sessions(
+            conn,
+            since_ts,
+            until_ts,
+            None,
+        )? {
+            let found = buckets.iter().position(fn(b) { b.0 == project_id && b.1.model == model })
+            if let Some(i) = found {
+                buckets[i].1.sessions = sessions
+            }
+        }
+        buckets.sort_by(
+            fn(a, b) {
+                let ord = b.1.usage.total().cmp(&a.1.usage.total())
+                if ord != Ordering::Equal {
+                    ord
+                } else {
+                    a.1.model.cmp(&b.1.model)
+                }
+            },
+        )
+        let since_text = chrono_rfc3339(since)
+        let until_text = chrono_rfc3339(until)
+        let sql = format(
+            "SELECT p.id, p.name, p.path,
+                    COUNT(*),
+                    COALESCE(SUM(s.status = 'ended'), 0),
+                    COALESCE(SUM(s.status = 'crashed'), 0),
+                    COALESCE(SUM(s.status IN ('active','waiting')), 0),
+                    COALESCE(SUM(CASE WHEN s.ended_at IS NULL THEN 0.0
+                                      ELSE MAX(0, (julianday(s.ended_at)
+                                                   - julianday(s.started_at)) * 86400.0)
+                                 END), 0.0)
+             FROM sessions s
+             JOIN projects p ON p.id = s.project_id
+             WHERE {WINDOW}
+             GROUP BY p.id
+             ORDER BY COUNT(*) DESC, p.name ASC",
+        )
+        let mut projects: Vec<DigestProjectRollup> = query_all(
+            &conn,
+            &sql,
+            &[sqlite::Value::Text(since_text.clone()), sqlite::Value::Text(until_text.clone())],
+            fn(row) {
+                Ok(
+                    DigestProjectRollup {
+                        project_id: row.i64(0),
+                        name: row.text(1)?,
+                        path: row.text(2)?,
+                        sessions: row.i64(3),
+                        ended: row.i64(4),
+                        crashed: row.i64(5),
+                        live: row.i64(6),
+                        total_duration_secs: row.f64(7).round() as i64,
+                        usage: TokenTotals::default(),
+                        tools: Vec::new(),
+                        by_model: Vec::new(),
+                    },
+                )
+            },
+        )?
+        fn find_project(projects: &Vec<DigestProjectRollup>, project_id: i64) -> Option<usize> {
+            projects.iter().position(fn(p) { p.project_id == project_id })
+        }
+        // Two follow-up queries, not grouped columns: both are one-to-many
+        // against a project and SQLite has no array aggregate to ride along on.
+        let tools_sql = format(
+            "SELECT s.project_id, s.tool, COUNT(*)
+             FROM sessions s
+             WHERE {WINDOW}
+             GROUP BY s.project_id, s.tool
+             ORDER BY COUNT(*) DESC, s.tool ASC",
+        )
+        let tools = query_all(
+            conn,
+            &tools_sql,
+            &[sqlite::Value::Text(since_text.clone()), sqlite::Value::Text(until_text.clone())],
+            fn(row) { Ok((row.i64(0), row.text(1)?)) },
+        )?
+        for (project_id, tool) in tools {
+            if let Some(i) = find_project(&projects, project_id) {
+                projects[i].tools.push(tool)
+            }
+        }
+        for (project_id, bucket) in buckets.clone() {
+            let i = match find_project(&projects, project_id) {
+                Some(i) => i
+                None => {
+                    // A project with spend in the window but no session that
+                    // started or ended inside it — a tab left open across
+                    // both bounds.
+                    let found = conn.query_row(
+                        "SELECT name, path FROM projects WHERE id = ?1",
+                        &[sqlite::Value::Integer(project_id)],
+                        fn(row) { Ok((row.text(0)?, row.text(1)?)) },
+                    )?
+                    projects.push(
+                        DigestProjectRollup {
+                            project_id,
+                            name: found.0,
+                            path: found.1,
+                            sessions: 0,
+                            ended: 0,
+                            crashed: 0,
+                            live: 0,
+                            total_duration_secs: 0,
+                            usage: TokenTotals::default(),
+                            tools: Vec::new(),
+                            by_model: Vec::new(),
+                        },
+                    )
+                    projects.len() - 1
+                }
+            }
+            projects[i].usage.add(bucket.usage)
+            projects[i].by_model.push(bucket)
+        }
+        // A project added only by the usage merge above isn't in
+        // most-active-first order yet.
+        projects.sort_by(
+            fn(a, b) {
+                let ord = b.sessions.cmp(&a.sessions)
+                if ord != Ordering::Equal {
+                    ord
+                } else {
+                    a.name.cmp(&b.name)
+                }
+            },
+        )
+        wide.finish()
+        Ok(projects)
+    }
+    /// Token totals by model for one project's *spend* since `since`, no
+    /// upper bound — the read behind a budget check, which
+    /// [`Self::digest_rollup`]'s two-sided window can't express.
+    ///
+    /// Scoped by `session_usage_samples.bucket_start`, not `sessions.started_at`:
+    /// a session banks tokens in the bucket it spent them in regardless of
+    /// when it started, so a tab left open across a window boundary is
+    /// caught by the ceiling that boundary exists to enforce.
+    pub fn project_usage_by_model_since(&self, project_id: i64, since: &DateTime) -> Result<
+        Vec<ModelUsage>,
+        sqlite::Error,
+    > {
+        // Month-to-date is the long read the daily rollup exists for: its
+        // complete UTC days come from the rollup (O(days)), and only the
+        // partial edge days keep reading the five-minute samples. The two
+        // sides agree token for token — see `utc_day_interior`.
+        let since_ts = since.unix_seconds()
+        let conn = self.conn()?
+        let result = match utc_day_interior(since_ts, UNIX_UPPER_BOUND) {
+            None => samples_models(&conn, since_ts, UNIX_UPPER_BOUND, Some(project_id))
+            Some((start, end)) => {
+                let mut models = usage_daily_models(&conn, start, end, Some(project_id))
+                match models {
+                    Ok(mut models) => {
+                        merge_model_usage(
+                            &mut models,
+                            samples_models(&conn, since_ts, start - 1, Some(project_id))?,
+                        )
+                        merge_model_usage(
+                            &mut models,
+                            samples_models(&conn, end, UNIX_UPPER_BOUND, Some(project_id))?,
+                        )
+                        sort_model_usage(&mut models)
+                        // The rollup counts a session once per day it spent, so its
+                        // `sessions` is a session-day count. The distinct count a
+                        // caller reports comes from the samples, index-only.
+                        let distinct = distinct_model_sessions(
+                            &conn,
+                            since_ts,
+                            UNIX_UPPER_BOUND,
+                            Some(project_id),
+                        )?
+                        for (_, model, sessions) in distinct {
+                            if let Some(i) = models.iter().position(fn(m) { m.model == model }) {
+                                models[i].sessions = sessions
+                            }
+                        }
+                        Ok(models)
+                    }
+                    Err(e) => Err(e)
+                }
+            }
+        }
+        self.pool.put(conn)
+        result
+    }
+    /// Token totals by model across **every** project since `since` —
+    /// [`Self::project_usage_by_model_since`] without the project scope,
+    /// since the daily ceiling (`BudgetsConfig::daily_usd`) is deliberately
+    /// global.
+    ///
+    /// The whole-day interior comes from the daily rollup, so the read is
+    /// O(days) rather than O(samples) — this is the status-bar meter's query,
+    /// polled once a minute.
+    pub fn usage_by_model_since(&self, since: &DateTime) -> Result<Vec<ModelUsage>, sqlite::Error> {
+        self.window_usage_by_model_secs(since.unix_seconds(), UNIX_UPPER_BOUND)
+    }
+}

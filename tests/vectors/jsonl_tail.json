@@ -1,0 +1,29 @@
+{
+  "family": "jsonl_tail",
+  "count": 1,
+  "cases": [
+    {
+      "name": "poll-sequence",
+      "polls": [
+        [],
+        [],
+        [],
+        [
+          "partial-done",
+          "next"
+        ],
+        [
+          "truncated"
+        ],
+        [],
+        [
+          "again"
+        ],
+        [
+          "truncated",
+          "again"
+        ]
+      ]
+    }
+  ]
+}

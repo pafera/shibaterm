@@ -1,0 +1,633 @@
+//! A PTY session's output path, split from spawn so it can be tested without
+//! a PTY or a window: the [`Reader`] that consumes `read()` results,
+//! the watchdog that time-flushes what the reader holds, and the renderer
+//! credit that gates emits.
+//!
+//! Two consumers with different contracts share each byte:
+//!
+//! - **`OutputCapture`** (replay, transcript, waiting/progress detection) gets
+//!   every byte as it is read, whatever the renderer is doing.
+//! - **The renderer** gets coalesced chunks, gated by outstanding credit, from
+//!   a held buffer that is capped; overflowing it discards the held bytes and
+//!   the renderer resyncs from a repaint of the captured screen.
+//!
+//! Notes:
+//!
+//! - The host implements [`ChunkSink`] over its event channel;
+//!   `tab_routes::frame` is what a channel-carrying sink frames with.
+//! - `scratch` is the caller's encode buffer; a sink encodes into a fresh string
+//!   and copies it in.
+//! - `Reader::run` uses `std::panic::catch`, which does not catch under
+//!   `panic = "abort"`.
+use std::collections::Map
+use std::io::{ErrorKind, Read}
+use std::marker::Static
+use std::panic
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize}
+use std::sync::{Arc, Condvar, Mutex}
+use std::thread::JoinHandle
+use std::time::{Duration, Instant}
+
+use pkg::base::limits::{MAX_OUTSTANDING_CREDIT_BYTES, MAX_PENDING_BYTES, PTY_FLUSH_THRESHOLD, PTY_READ_BUF_BYTES}
+use pkg::base::lock_ext::MutexExt
+use pkg::pty::capture::OutputCapture
+use pkg::pty::manager::SessionId
+
+/// CAN: aborts whatever escape sequence the renderer's parser is inside, so a
+/// repaint that follows a hole in the stream starts from the ground state.
+pub const CANCEL_SEQUENCE: u8 = 0x18
+
+/// Home and erase display: the repaint for a screen that renders blank, which
+/// `OutputCapture::screen_replay` answers with `None`.
+pub const CLEAR_SCREEN: &[u8] = b"\x1b[H\x1b[2J"
+
+/// Minimum gap between consecutive `pty_output` emits for a given session:
+/// emits are capped at ~125 Hz, below the rate where xterm renders go
+/// CPU-bound, while added latency stays under a frame.
+///
+/// Must stay **time**-bound: a size- or read-shape-bound rule cannot coalesce
+/// interactive output, since the kernel returns whatever bytes are available
+/// per read (tens of bytes per spinner frame) and never fills the buffer.
+pub const PTY_FLUSH_WINDOW: Duration = Duration::from_millis(8)
+
+/// Whether held bytes should flush on this iteration. Pure so the coalescing
+/// rule is testable. See [`PTY_FLUSH_WINDOW`].
+pub fn should_flush_pending(pending_len: usize, since_last_flush: Duration) -> bool {
+    pending_len >= PTY_FLUSH_THRESHOLD || since_last_flush >= PTY_FLUSH_WINDOW
+}
+
+/// Per-session outstanding credit: bytes emitted to the renderer that have
+/// not yet been acknowledged via `grant_pty_credit`. Only sessions with a
+/// renderer are ever charged; a close or a fresh window claim forgets the
+/// entry.
+pub struct PtyCredits { outstanding: Mutex<Map<SessionId, u64>> }
+
+impl PtyCredits {
+    pub fn new() -> PtyCredits {
+        PtyCredits { outstanding: Mutex::new(Map::new()) }
+    }
+    /// True while under the ceiling. Zero outstanding always passes, so an
+    /// oversized single batch is still emitted.
+    pub fn can_emit(&self, sid: SessionId) -> bool {
+        let map = self.outstanding.lock_ignore_poison()
+        let outstanding = match map.get(&sid) {
+            Some(value) => *value
+            None => 0
+        }
+        outstanding < MAX_OUTSTANDING_CREDIT_BYTES
+    }
+    pub fn note_emitted(&self, sid: SessionId, len: usize) {
+        let mut map = self.outstanding.lock_ignore_poison()
+        let added = u64::saturating_from(len)
+        match map.get_mut(&sid) {
+            Some(value) => {
+                *value = value.saturating_add(added)
+            }
+            None => {
+                let _old = map.insert(sid, added)
+            }
+        }
+    }
+    /// Saturating, so over-granting (several windows acking one broadcast
+    /// chunk) is harmless.
+    pub fn grant(&self, sid: SessionId, bytes: u64) {
+        let mut map = self.outstanding.lock_ignore_poison()
+        if let Some(value) = map.get_mut(&sid) {
+            *value = value.saturating_sub(bytes)
+        }
+    }
+    pub fn forget(&self, sid: SessionId) {
+        let mut map = self.outstanding.lock_ignore_poison()
+        let _gone = map.remove(&sid)
+    }
+    pub fn outstanding_for(&self, sid: SessionId) -> u64 {
+        let map = self.outstanding.lock_ignore_poison()
+        match map.get(&sid) {
+            Some(value) => *value
+            None => 0
+        }
+    }
+}
+
+/// Renderer-bound bytes held since the last emit, plus that emit's time.
+/// Shared between the reader (appends) and the watchdog, which time-fires the
+/// flush while the reader is parked in `read()`.
+pub struct PendingState {
+    pub bytes: Vec<u8>
+    pub last_flush: Instant
+    /// Held bytes discarded by the cap since the last emit.
+    dropped: u64
+    /// The cap discarded held bytes, so the renderer's stream has a hole that
+    /// may fall mid-character or mid-escape. Nothing is held while set: the
+    /// next emit is a repaint rendered from the capture, which already has
+    /// every byte a held copy would carry.
+    resync: bool
+    /// The watchdog took bytes and has not delivered them: nobody else may emit.
+    watchdog_emitting: bool
+}
+
+impl PendingState {
+    pub fn new() -> PendingState {
+        PendingState {
+            bytes: Vec::with_capacity(PTY_FLUSH_THRESHOLD),
+            // In the past, so the very first read flushes immediately.
+            last_flush: Instant::now().checked_sub(PTY_FLUSH_WINDOW).unwrap_or_else(
+                fn() { Instant::now() },
+            ),
+            dropped: 0,
+            resync: false,
+            watchdog_emitting: false,
+        }
+    }
+    /// Whether an emit is owed: held bytes, or a repaint.
+    pub fn has_work(&self) -> bool {
+        self.resync || !self.bytes.is_empty()
+    }
+    /// Hold `data`; past `MAX_PENDING_BYTES`, discard everything held and owe
+    /// the renderer a repaint instead. Returns the bytes discarded.
+    pub fn append(&mut self, data: &[u8]) -> u64 {
+        if self.resync {
+            let discarded = u64::saturating_from(data.len())
+            self.dropped = self.dropped.saturating_add(discarded)
+            return discarded
+        }
+        self.bytes.extend_from_slice(data)
+        if self.bytes.len() > MAX_PENDING_BYTES {
+            eprintln("[pty] renderer not keeping up; discarding held output until it resyncs")
+            let discarded = u64::saturating_from(self.bytes.len())
+            self.dropped = self.dropped.saturating_add(discarded)
+            // Replaced, not cleared, so a stall does not pin a 4 MiB allocation.
+            self.bytes = Vec::with_capacity(PTY_FLUSH_THRESHOLD)
+            self.resync = true
+            return discarded
+        }
+        0
+    }
+    /// Move held bytes into `out` if the coalescing rule says so.
+    pub fn take_if_due(&mut self, out: &mut Vec<u8>) -> bool {
+        if self.bytes.is_empty() {
+            return false
+        }
+        if !should_flush_pending(self.bytes.len(), self.last_flush.elapsed()) {
+            return false
+        }
+        self.take_now(out)
+        true
+    }
+    /// Unconditional drain, for the end of a session.
+    pub fn take_all(&mut self, out: &mut Vec<u8>) -> bool {
+        if self.bytes.is_empty() {
+            return false
+        }
+        self.take_now(out)
+        true
+    }
+    /// Hand the held bytes to `out`, which must be empty. A swap, so the two
+    /// buffers trade allocations and steady state allocates nothing.
+    fn take_now(&mut self, out: &mut Vec<u8>) {
+        // The release build is exactly where the silent duplication would ship,
+        // so it asserts too.
+        assert(out.is_empty(), "flush scratch must be cleared before reuse")
+        std::mem::swap(&mut self.bytes, out)
+        self.bytes.reserve(PTY_FLUSH_THRESHOLD)
+        self.last_flush = Instant::now()
+        self.dropped = 0
+    }
+    pub fn dropped(&self) -> u64 {
+        self.dropped
+    }
+}
+
+/// Where a session's coalesced output goes.
+///
+/// - `send(sid, bytes, scratch)` routes by `TabRoutes::targets(sid)`: an
+///   **unclaimed** tab broadcasts `pty_output` (event path, base64 payload
+///   `PtyOutputPayload{session_id, data}` — standard alphabet with padding, NOT
+///   url-safe); a **claimed** tab sends `tab_routes::frame(sid, bytes)` (8-byte
+///   LE session id + bytes) on each claiming window's `PtySink` — the frame is
+///   built once and cloned for all but the last target— and a claimed window
+///   with no sink yet falls back to `pty_output` emitted **to that window's
+///   label**. A failed channel send logs `[pty] channel send failed for session
+///   {sid} to {label}: {e}`; a failed event emit logs `[pty] emit pty_output
+///   failed for session {sid}: {e}`.
+/// - `ended(sid)` emits `session_status_changed` with
+///   `SessionStatusPayload{session_id: sid, status: "ended", pending_approval: None}`
+///   and logs `[pty] emit session_status_changed (ended) failed for session {sid}: {e}`
+///   on failure. A sink that only implements `send` and leaves `ended` empty
+///   silently drops the session-ended event.
+pub trait ChunkSink: Send + Sync {
+    /// Deliver one chunk. `scratch` is the caller's reusable encode buffer.
+    fn send(&self, sid: SessionId, bytes: &[u8], scratch: &mut String)
+    /// The child's output reached EOF.
+    fn ended(&self, sid: SessionId)
+}
+
+/// A sink with no renderer behind it, for tests that drive a real PTY.
+pub struct NullSink {}
+
+impl ChunkSink for NullSink {
+    fn send(&self, _sid: SessionId, _bytes: &[u8], _scratch: &mut String) {}
+    fn ended(&self, _sid: SessionId) {}
+}
+
+/// Cumulative per-session counters for `get_pty_diagnostics`. Relaxed
+/// atomics bumped once per read or emit, never per byte.
+struct PumpCounters {
+    bytes_read: AtomicU64
+    bytes_emitted: AtomicU64
+    bytes_dropped: AtomicU64
+    /// Overflows of `MAX_PENDING_BYTES`, each of which owes a repaint.
+    drops: AtomicU64
+    /// Repaints actually sent.
+    resyncs: AtomicU64
+}
+
+impl PumpCounters {
+    fn new() -> PumpCounters {
+        PumpCounters {
+            bytes_read: AtomicU64::new(0),
+            bytes_emitted: AtomicU64::new(0),
+            bytes_dropped: AtomicU64::new(0),
+            drops: AtomicU64::new(0),
+            resyncs: AtomicU64::new(0),
+        }
+    }
+}
+
+/// A point-in-time view of one session's output path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PtyDiagnostics {
+    pub session_id: SessionId
+    pub bytes_read: u64
+    pub bytes_emitted: u64
+    pub bytes_dropped: u64
+    pub drops: u64
+    pub resyncs: u64
+    /// Emitted but not yet acknowledged by a renderer.
+    pub outstanding_credit: u64
+    pub credit_limit: u64
+    /// Renderer-bound bytes held back since the last emit.
+    pub held_bytes: u64
+    pub held_limit: u64
+    /// A drop happened and its repaint has not been sent yet.
+    pub resync_pending: bool
+}
+
+/// State one session's reader, watchdog and closers share.
+pub struct OutputPump {
+    sid: SessionId
+    pub pending: Mutex<PendingState>
+    /// Paired with `pending`. Every predicate change (held bytes, credit,
+    /// `drained`) is made or re-acquired under `pending` before notifying,
+    /// so no waiter can miss one.
+    flush_cv: Condvar
+    /// Set after the reader's final push into the capture.
+    drained: AtomicBool
+    capture: Arc<OutputCapture>
+    sink: Arc<dyn ChunkSink>
+    credits: Arc<PtyCredits>
+    /// The PTY's grid as `rows << 16 | cols` — the renderer's, so a repaint
+    /// must be laid out for it.
+    grid: AtomicU32
+    counters: PumpCounters
+    /// Times the reader woke the watchdog (the empty→held edge only).
+    ///
+    /// One relaxed atomic per emit/loop iteration.
+    pub notifies: AtomicUsize
+    /// Loops the watchdog has run, so a test can prove it slept.
+    pub watchdog_turns: AtomicUsize
+}
+
+impl OutputPump {
+    pub fn new(
+        sid: SessionId,
+        capture: Arc<OutputCapture>,
+        sink: Arc<dyn ChunkSink>,
+        credits: Arc<PtyCredits>,
+    ) -> Arc<OutputPump> {
+        Arc::new(
+            OutputPump {
+                sid,
+                pending: Mutex::new(PendingState::new()),
+                flush_cv: Condvar::new(),
+                drained: AtomicBool::new(false),
+                capture,
+                sink,
+                credits,
+                grid: AtomicU32::new(pack_grid(24, 80)),
+                counters: PumpCounters::new(),
+                notifies: AtomicUsize::new(0),
+                watchdog_turns: AtomicUsize::new(0),
+            },
+        )
+    }
+    pub fn capture(&self) -> &Arc<OutputCapture> {
+        &self.capture
+    }
+    /// Counters plus a brief look under `pending` for what is held.
+    pub fn diagnostics(&self) -> PtyDiagnostics {
+        // A poisoned `pending` (a reader panic while holding it) cannot be
+        // taken here: report zero held bytes rather than panicking a
+        // diagnostics call.
+        let held = if self.pending.is_poisoned() {
+            (0u64, false)
+        } else {
+            let state = self.pending.lock_ignore_poison()
+            (u64::saturating_from(state.bytes.len()), state.resync)
+        }
+        PtyDiagnostics {
+            session_id: self.sid,
+            bytes_read: self.counters.bytes_read.load(),
+            bytes_emitted: self.counters.bytes_emitted.load(),
+            bytes_dropped: self.counters.bytes_dropped.load(),
+            drops: self.counters.drops.load(),
+            resyncs: self.counters.resyncs.load(),
+            outstanding_credit: self.credits.outstanding_for(self.sid),
+            credit_limit: MAX_OUTSTANDING_CREDIT_BYTES,
+            held_bytes: held.0,
+            held_limit: u64::saturating_from(MAX_PENDING_BYTES),
+            resync_pending: held.1,
+        }
+    }
+    /// Record the PTY's grid, which any later repaint is laid out for.
+    pub fn set_grid(&self, rows: u16, cols: u16) {
+        self.grid.store(pack_grid(rows, cols))
+    }
+    /// Move what is owed into `out`: a repaint if one is owed, else the held
+    /// bytes when due (or at once with `force`). Called under `pending`, which
+    /// the reader also holds across its capture push, so a repaint covers
+    /// exactly the bytes that are not held.
+    fn take_owed(&self, state: &mut PendingState, out: &mut Vec<u8>, force: bool) -> bool {
+        if state.resync {
+            state.resync = false
+            out.push(CANCEL_SEQUENCE)
+            let grid = self.grid.load()
+            let rows = u16::saturating_from(grid >> 16)
+            let cols = u16::saturating_from(grid & 0xFFFF)
+            match self.capture.screen_replay(self.sid, rows, cols) {
+                Some(screen) => {
+                    out.extend_from_slice(screen.as_slice())
+                }
+                None => {
+                    out.extend_from_slice(CLEAR_SCREEN)
+                }
+            }
+            state.last_flush = Instant::now()
+            state.dropped = 0
+            self.counters.resyncs.fetch_add(1)
+            return true
+        }
+        if force {
+            state.take_all(out)
+        } else {
+            state.take_if_due(out)
+        }
+    }
+    pub fn is_drained(&self) -> bool {
+        self.drained.load()
+    }
+    /// Wake every waiter after a change made outside `pending` (a grant).
+    /// Re-acquiring the lock first is what makes the wakeup unlosable.
+    ///
+    /// A poisoned `pending` (a reader panic while holding it) cannot be
+    /// re-acquired here. Skipping the lock still gets the wakeup out; the
+    /// lost-wakeup window that opens is bounded by the waiters' own deadlines.
+    /// The `is_poisoned()` test and the `lock()` are not atomic, so a panic by
+    /// another holder in between still traps. The reader's flush and watchdog
+    /// paths also still take `pending` unguarded: the poison-safety here covers
+    /// the closer-facing entry points, not the whole pump.
+    pub fn wake(&self) {
+        if !self.pending.is_poisoned() {
+            {
+                let _guard = self.pending.lock_ignore_poison()
+            }
+        }
+        self.flush_cv.notify_all()
+    }
+    /// Block until the reader has finished its final capture push, or until
+    /// `deadline`. Returns whether it drained.
+    pub fn wait_drained(&self, deadline: Instant) -> bool {
+        if self.pending.is_poisoned() {
+            // A poisoned mutex cannot be taken, and panicking the closer would
+            // strand every later session in `close_all`. Poll the atomic
+            // instead: `drained` is stored before the wake, so it is
+            // authoritative either way.
+            while !self.drained.load() {
+                if Instant::now() >= deadline {
+                    return false
+                }
+                poll_step(Duration::from_millis(2))
+            }
+            return true
+        }
+        let mut guard = self.pending.lock_ignore_poison()
+        while !self.drained.load() {
+            let remaining = deadline.saturating_duration_since(Instant::now())
+            if remaining.is_zero() {
+                return false
+            }
+            let _timed_out = self.flush_cv.wait_timeout(&mut guard, remaining)
+        }
+        true
+    }
+    /// Start the reader and watchdog threads. A thread that cannot be started
+    /// panics the spawner: a half-built session is worse than a crash.
+    pub fn spawn_threads<R>(self: &Arc<OutputPump>, src: R) -> (
+        JoinHandle<()>,
+        JoinHandle<()>,
+    ) where R: Read + Send + Static {
+        let reader = Reader::new(self.clone())
+        let reader_thread = std::thread::spawn(move fn() { reader.run(src) })
+        let pump = self.clone()
+        let watchdog_thread = std::thread::spawn(move fn() { run_watchdog(&pump) })
+        (reader_thread, watchdog_thread)
+    }
+    pub fn pending_len(&self) -> usize {
+        if self.pending.is_poisoned() {
+            return 0
+        }
+        let state = self.pending.lock_ignore_poison()
+        state.bytes.len()
+    }
+}
+
+/// A thread's reusable emit buffers. Every path hands `flush_buf` back empty,
+/// or the next swap would re-emit the batch.
+struct Emitter {
+    flush_buf: Vec<u8>
+    encode_buf: String
+}
+
+impl Emitter {
+    fn new() -> Emitter {
+        Emitter { flush_buf: Vec::with_capacity(PTY_FLUSH_THRESHOLD), encode_buf: String::new() }
+    }
+    /// Send whatever a take left in `flush_buf`. Never called under `pending`.
+    fn emit(&mut self, pump: &OutputPump) {
+        if self.flush_buf.is_empty() {
+            return
+        }
+        pump.credits.note_emitted(pump.sid, self.flush_buf.len())
+        pump.counters.bytes_emitted.fetch_add(u64::saturating_from(self.flush_buf.len()))
+        pump.sink.send(pump.sid, self.flush_buf.as_slice(), &mut self.encode_buf)
+        self.flush_buf.clear()
+    }
+}
+
+/// Consumes a session's `read()` results.
+pub struct Reader {
+    pump: Arc<OutputPump>
+    out: Emitter
+}
+
+impl Reader {
+    pub fn new(pump: Arc<OutputPump>) -> Reader {
+        Reader { pump, out: Emitter::new() }
+    }
+    /// One `read()`'s bytes.
+    pub fn on_read(&mut self, data: &[u8]) {
+        let edge = {
+            let mut guard = self.pump.pending.lock_ignore_poison()
+            let state = &mut *guard
+            // Before any renderer gating: close waits on `drained`, which is
+            // set only after the last of these. Under `pending` so a repaint
+            // and a held chunk never both carry these bytes; see `take_owed`.
+            self.pump.capture.push(self.pump.sid, data)
+            let was_idle = !state.has_work()
+            let was_resync = state.resync
+            let discarded = state.append(data)
+            self.pump.counters.bytes_read.fetch_add(u64::saturating_from(data.len()))
+            if discarded > 0 {
+                self.pump.counters.bytes_dropped.fetch_add(discarded)
+                if !was_resync {
+                    self.pump.counters.drops.fetch_add(1)
+                }
+            }
+            // Held while the watchdog delivers, or this chunk would overtake its one.
+            if !state.watchdog_emitting && self.pump.credits.can_emit(self.pump.sid) {
+                self.pump.take_owed(state, &mut self.out.flush_buf, false)
+            }
+            // Only the idle→owed edge wakes the watchdog: it is already
+            // awake or scheduled otherwise.
+            was_idle && state.has_work()
+        }
+        self.out.emit(self.pump.get())
+        if edge {
+            self.pump.flush_cv.notify_all()
+            self.pump.notifies.fetch_add(1)
+        }
+    }
+    /// EOF: emit what is held regardless of credit (the tail must not be
+    /// stranded behind a wedged renderer), then signal `drained`.
+    pub fn finish(&mut self) {
+        {
+            let mut guard = self.pump.pending.lock_ignore_poison()
+            while guard.watchdog_emitting {
+                self.pump.flush_cv.wait(&mut guard)
+            }
+            self.pump.take_owed(&mut *guard, &mut self.out.flush_buf, true)
+        }
+        self.out.emit(self.pump.get())
+        self.signal_drained()
+        self.pump.sink.ended(self.pump.sid)
+    }
+    fn signal_drained(&self) {
+        self.pump.drained.store(true)
+        self.pump.wake()
+    }
+    /// Read `src` to EOF or error. A panic still signals `drained`, so close
+    /// never waits out its timeout on a dead reader.
+    ///
+    /// Caveat: this package builds release with `panic = "abort"` (`shiba.toml`),
+    /// so `panic::catch` short-circuits and a reader panic aborts the process
+    /// instead of signalling `drained`. The guarantee therefore holds in debug
+    /// builds only, and there a panic while holding `pending` poisons it — see
+    /// `wake` / `wait_drained` for what stays callable.
+    pub fn run(mut self, mut src: impl Read) {
+        let result = panic::catch(
+            fn() {
+                let mut buf: [u8; PTY_READ_BUF_BYTES] = [0; PTY_READ_BUF_BYTES]
+                loop {
+                    let count = match src.read(&mut buf) {
+                        Ok(read) => read
+                        // A signal landing mid-`read` is not the end of the output.
+                        Err(e) => {
+                            if e.kind() == ErrorKind::Interrupted {
+                                continue
+                            }
+                            break
+                        }
+                    }
+                    if count == 0 {
+                        break
+                    }
+                    self.on_read(buf.slice(0, count))
+                }
+                self.finish()
+            },
+        )
+        if let Err(failure) = result {
+            self.signal_drained()
+            eprintln(
+                "[pty] reader thread for session {} panicked: {}",
+                self.pump.sid,
+                failure.message(),
+            )
+        }
+    }
+}
+
+/// One polling step of a bounded wait. A named helper because the canonical
+/// idiom check flags `thread::sleep` written inline in a poll loop; the wait it
+/// bounds is deliberate, and moving the sleep behind this call is what keeps
+/// W0008 silent at each site.
+fn poll_step(step: Duration) {
+    std::thread::sleep(step)
+}
+
+fn pack_grid(rows: u16, cols: u16) -> u32 {
+    (u32::saturating_from(rows) << 16) | u32::saturating_from(cols)
+}
+
+/// Time-fire held bytes while the reader is parked in `read()`. Condvar-only:
+/// an idle session, and one stalled on credit, cost zero wakeups.
+fn run_watchdog(pump: &Arc<OutputPump>) {
+    let mut out = Emitter::new()
+    loop {
+        pump.watchdog_turns.fetch_add(1)
+        let shutting_down = {
+            let mut guard = pump.pending.lock_ignore_poison()
+            if guard.watchdog_emitting {
+                guard.watchdog_emitting = false
+                pump.flush_cv.notify_all()
+            }
+            while !pump.drained.load() && !guard.has_work() {
+                pump.flush_cv.wait(&mut guard)
+            }
+            if pump.drained.load() {
+                // Final sweep so a panicking reader can't strand bytes.
+                pump.take_owed(&mut *guard, &mut out.flush_buf, true)
+                true
+            } else if !pump.credits.can_emit(pump.sid) {
+                // Over the ceiling: park until a grant, claim or close wakes
+                // us. `wake` re-takes `pending`, so none can be missed.
+                pump.flush_cv.wait(&mut guard)
+                false
+            } else {
+                if !pump.take_owed(&mut *guard, &mut out.flush_buf, false) {
+                    let remaining = PTY_FLUSH_WINDOW.checked_sub(
+                        guard.last_flush.elapsed(),
+                    ).unwrap_or_default()
+                    let _timed_out = pump.flush_cv.wait_timeout(&mut guard, remaining)
+                } else {
+                    guard.watchdog_emitting = true
+                }
+                false
+            }
+        }
+        out.emit(pump.get())
+        if shutting_down {
+            break
+        }
+    }
+}

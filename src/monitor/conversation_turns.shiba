@@ -1,0 +1,478 @@
+//! Turning one line of a tool's conversation log into indexable turns.
+//!
+//! One row per meaningful record: user prompt, assistant reply, or a tool
+//! invocation with its file/command. Tool *results* are dropped entirely.
+//!
+//! Every function here is a pure parser over one line — no I/O, no state.
+use std::json
+
+use pkg::base::limits::MAX_BODY_CHARS
+use pkg::base::types::Tool
+
+/// Who or what produced a turn.
+///
+/// Enum, not a string: a new arm is a compile error at each render site, and
+/// the stored value can't drift into whatever a tool calls its roles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnRole {
+    /// What the person typed.
+    User
+    /// What the model said back.
+    Assistant
+    /// A tool the model invoked.
+    Tool
+}
+
+impl TurnRole {
+    /// The stored form. Stable: it is written to a database on disk.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            TurnRole::User => "user"
+            TurnRole::Assistant => "assistant"
+            TurnRole::Tool => "tool"
+        }
+    }
+    /// Read back a stored value, or `None` for one this build does not know.
+    pub fn parse(text: &str) -> Option<TurnRole> {
+        match text {
+            "user" => Some(TurnRole::User)
+            "assistant" => Some(TurnRole::Assistant)
+            "tool" => Some(TurnRole::Tool)
+            _ => None
+        }
+    }
+}
+
+/// One indexable record from a conversation log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Turn {
+    pub role: TurnRole
+    /// Verbatim tool name for a `TurnRole::Tool` turn (`"Edit"`, `"Bash"`, or
+    /// an MCP server's), `None` otherwise.
+    ///
+    /// Not normalised: an MCP tool's name is the only thing identifying which
+    /// server a session reached, so folding it into a known-tools enum would
+    /// erase exactly the ones worth knowing about.
+    pub tool_name: Option<String>
+    /// The file a tool call targeted, when it named one.
+    pub file_path: Option<String>
+    /// The searchable text, already capped to `MAX_BODY_CHARS`.
+    pub body: String
+}
+
+/// Trim, collapse whitespace, and cap. `None` for text with nothing left.
+///
+/// Whitespace is collapsed so a result row displays on one line and a needle
+/// spanning a source newline still matches what a user types.
+fn body_of(text: &str) -> Option<String> {
+    let mut out = String::new()
+    // Counted as it goes, not via `chars().count()` per iteration — this runs
+    // over every line of every log, and a check inside the loop would make
+    // the pass quadratic in body length.
+    let mut kept = 0usize
+    let mut pending_space = false
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            pending_space = !out.is_empty()
+            continue
+        }
+        // Checked before pushing, counting the space that would precede it,
+        // so the cap is a ceiling, not one char past it.
+        let needed = kept +
+            if pending_space {
+                1
+            } else {
+                0
+            } +
+            1
+        if needed > MAX_BODY_CHARS {
+            break
+        }
+        if pending_space {
+            out.push(' ')
+            kept += 1
+            pending_space = false
+        }
+        out.push(ch)
+        kept += 1
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+/// Concatenate every `text` block in a content array.
+///
+/// Claude Code splits one message across several blocks, so a phrase can land
+/// across the seam; joining before capping keeps it findable.
+fn text_blocks(content: &Vec<json::Value>) -> String {
+    let mut out = String::new()
+    for block in content.iter() {
+        if block.get("type").and_then(fn(v) { v.as_str() }) != Some("text") {
+            continue
+        }
+        if let Some(text) = block.get("text").and_then(fn(v) { v.as_str() }) {
+            if !out.is_empty() {
+                out.push(' ')
+            }
+            out.push_str(text)
+        }
+    }
+    out
+}
+
+/// Keys a tool's `input` uses to name the file it acts on, most specific first.
+///
+/// `pattern` is deliberately absent — a glob is not a file, and indexing it as
+/// one would match a real-path search against sessions that only globbed near it.
+const FILE_KEYS: &[&str] = &["file_path", "notebook_path", "path"]
+
+/// Keys carrying the searchable substance of a tool call, most specific first.
+const BODY_KEYS: &[&str] = &["command", "description", "pattern", "prompt", "query"]
+
+fn first_str_key(input: &json::Value, keys: &[&str]) -> Option<String> {
+    for key in keys {
+        if let Some(s) = input.get(key).and_then(fn(v) { v.as_str() }) {
+            return Some(s.to_string())
+        }
+    }
+    None
+}
+
+/// Assemble a tool turn from already-extracted parts.
+fn make_tool_turn(tool_name: String, file_path: Option<String>, body: String) -> Turn {
+    Turn {
+        role: TurnRole::Tool,
+        tool_name: Some(tool_name),
+        file_path,
+        body,
+    }
+}
+
+/// One tool-use block as an indexable turn.
+fn tool_turn(block: &json::Value) -> Option<Turn> {
+    let name = block.get("name").and_then(fn(v) { v.as_str() })?
+    let input = block.get("input")
+    let file_path = match input {
+        Some(input) => first_str_key(input, FILE_KEYS)
+        None => None
+    }
+    let hint = match input {
+        Some(input) => first_str_key(input, BODY_KEYS)
+        None => None
+    }
+    // Body names the tool even when nothing else is known, so a turn is
+    // never empty and "which sessions used this MCP server" is answerable.
+    let body = match (&hint, &file_path) {
+        (Some(hint), _) => format("{name} {hint}")
+        (None, Some(path)) => format("{name} {path}")
+        (None, None) => name.to_string()
+    }
+    let body = body_of(&body)?
+    Some(make_tool_turn(name.to_string(), file_path, body))
+}
+
+/// Turns from one Claude Code JSONL line.
+///
+/// `Vec`, not `Option`: one assistant message can say something and call
+/// several tools in parallel, each separately searchable.
+///
+/// A `user` record whose content is a `tool_result` is skipped: Claude Code
+/// feeds tool output back through the same record type as typed text, and
+/// indexing it would put command output under the role `user`.
+pub fn claude_code_turns(line: &str) -> Vec<Turn> {
+    let val: json::Value = match json::from_str(line) {
+        Ok(v) => v
+        Err(_) => return Vec::new()
+    }
+    match val.get("type").and_then(fn(v) { v.as_str() }) {
+        Some("assistant") => {
+            let Some(content) = val.pointer("/message/content") else {
+                return Vec::new()
+            }
+            let Some(blocks) = content.as_array() else {
+                return Vec::new()
+            }
+            let mut out: Vec<Turn> = Vec::new()
+            for b in blocks.iter() {
+                if b.get("type").and_then(fn(v) { v.as_str() }) != Some("tool_use") {
+                    continue
+                }
+                if let Some(t) = tool_turn(b) {
+                    out.push(t)
+                }
+            }
+            if let Some(body) = body_of(&text_blocks(blocks)) {
+                out.push(
+                    Turn {
+                        role: TurnRole::Assistant,
+                        tool_name: None,
+                        file_path: None,
+                        body,
+                    },
+                )
+            }
+            out
+        }
+        Some("user") => {
+            if val.get("isMeta").and_then(fn(v) { v.as_bool() }).unwrap_or(false) {
+                return Vec::new()
+            }
+            let content = val.pointer("/message/content")
+            // A string is the person typing; an array is either text blocks
+            // or a tool result fed back, which belongs to the transcript.
+            let Some(cv) = content else {
+                return Vec::new()
+            }
+            let text = if let Some(s) = cv.as_str() {
+                s.to_string()
+            } else if let Some(blocks) = cv.as_array() {
+                let mut has_tool_result = false
+                for b in blocks.iter() {
+                    if b.get("type").and_then(fn(v) { v.as_str() }) == Some("tool_result") {
+                        has_tool_result = true
+                    }
+                }
+                if has_tool_result {
+                    return Vec::new()
+                }
+                text_blocks(blocks)
+            } else {
+                return Vec::new()
+            }
+            match body_of(&text) {
+                Some(body) => vec![
+                    Turn {
+                        role: TurnRole::User,
+                        tool_name: None,
+                        file_path: None,
+                        body,
+                    },
+                ]
+                None => Vec::new()
+            }
+        }
+        _ => Vec::new()
+    }
+}
+
+/// Turns from one Codex rollout JSONL line.
+///
+/// Codex wraps everything in `payload`. Tool calls are `function_call` records
+/// whose `arguments` is a JSON *string* — parsed here rather than indexed raw,
+/// since a raw JSON blob matches nothing a user would type.
+pub fn codex_turns(line: &str) -> Vec<Turn> {
+    let val: json::Value = match json::from_str(line) {
+        Ok(v) => v
+        Err(_) => return Vec::new()
+    }
+    let payload = match val.get("payload") {
+        Some(p) => p
+        None => &val
+    }
+    let kind = payload.get("type").and_then(fn(v) { v.as_str() })
+    match kind {
+        Some("user_message") => {
+            let text = payload.get("message").and_then(fn(v) { v.as_str() }).or_else(
+                fn() { payload.get("text").and_then(fn(v) { v.as_str() }) },
+            ).unwrap_or("")
+            match body_of(text) {
+                Some(body) => vec![
+                    Turn {
+                        role: TurnRole::User,
+                        tool_name: None,
+                        file_path: None,
+                        body,
+                    },
+                ]
+                None => Vec::new()
+            }
+        }
+        Some("agent_message") => {
+            let text = payload.get("message").and_then(fn(v) { v.as_str() }).or_else(
+                fn() { payload.get("text").and_then(fn(v) { v.as_str() }) },
+            ).unwrap_or("")
+            match body_of(text) {
+                Some(body) => vec![
+                    Turn {
+                        role: TurnRole::Assistant,
+                        tool_name: None,
+                        file_path: None,
+                        body,
+                    },
+                ]
+                None => Vec::new()
+            }
+        }
+        Some("function_call") => {
+            let Some(name) = payload.get("name").and_then(fn(v) { v.as_str() }) else {
+                return Vec::new()
+            }
+            // A parse failure yields the tool name alone, not nothing — "this
+            // session called this tool" is still worth finding.
+            let args: Option<json::Value> = payload.get("arguments").and_then(
+                fn(v) { v.as_str() },
+            ).and_then(
+                fn(s) {
+                    match json::from_str(s) {
+                        Ok(v) => Some(v)
+                        Err(_) => None
+                    }
+                },
+            )
+            let file_path = match &args {
+                Some(a) => first_str_key(a, FILE_KEYS)
+                None => None
+            }
+            let hint = match &args {
+                Some(a) => first_str_key(a, BODY_KEYS)
+                None => None
+            }
+            let body = match (&hint, &file_path) {
+                (Some(hint), _) => format("{name} {hint}")
+                (None, Some(path)) => format("{name} {path}")
+                (None, None) => name.to_string()
+            }
+            match body_of(&body) {
+                Some(body) => vec![make_tool_turn(name.to_string(), file_path, body)]
+                None => Vec::new()
+            }
+        }
+        _ => Vec::new()
+    }
+}
+
+/// One shibacode `tool_calls` entry as an indexable turn.
+///
+/// The wire shape is OpenAI's: `{"function": {"name": …, "arguments": "<json>"}}`.
+/// `arguments` is parsed rather than indexed raw, the same rule Codex's
+/// `function_call.arguments` follows.
+fn shibacode_tool_turn(call: &json::Value) -> Option<Turn> {
+    let func = call.get("function").unwrap_or(call)
+    let name = func.get("name").and_then(fn(v) { v.as_str() })?
+    let raw = func.get("arguments").or_else(fn() { func.get("input") })
+    let args: Option<json::Value> = match raw {
+        Some(v) => match v.as_str() {
+            Some(s) => match json::from_str(s) {
+                Ok(p) => Some(p)
+                Err(_) => None
+            }
+            None => Some(v.clone())
+        }
+        None => None
+    }
+    let file_path = match &args {
+        Some(a) => first_str_key(a, FILE_KEYS)
+        None => None
+    }
+    let hint = match &args {
+        Some(a) => first_str_key(a, BODY_KEYS)
+        None => None
+    }
+    let body = match (&hint, &file_path) {
+        (Some(hint), _) => format("{name} {hint}")
+        (None, Some(path)) => format("{name} {path}")
+        (None, None) => name.to_string()
+    }
+    match body_of(&body) {
+        Some(body) => Some(make_tool_turn(name.to_string(), file_path, body))
+        None => None
+    }
+}
+
+/// Turns from one shibacode session document.
+///
+/// A document, not a line: shibacode rewrites its snapshot and appends turns
+/// to a journal, so the caller loads the whole session
+/// (`discovery::shibacode::load_session`) first. Version 3 keeps messages in
+/// `tree.nodes` (ordered here by `created_unix`); an older document has
+/// `messages` directly. `tool` role records are results and are dropped,
+/// like Claude Code's `tool_result` blocks.
+pub fn shibacode_turns(doc: &json::Value) -> Vec<Turn> {
+    let mut nodes: Vec<json::Value> = Vec::new()
+    if let Some(nodes_obj) = doc.pointer("/tree/nodes").and_then(fn(v) { v.as_object() }) {
+        for (_id, n) in nodes_obj.iter() {
+            nodes.push(n.clone())
+        }
+    }
+    if nodes.is_empty() {
+        if let Some(arr) = doc.get("messages").and_then(fn(v) { v.as_array() }) {
+            for m in arr.iter() {
+                nodes.push(m.clone())
+            }
+        }
+    }
+    nodes.sort_by(
+        fn(a, b) {
+            let ka = a.get("created_unix").and_then(fn(v) { v.as_u64() }).unwrap_or(0)
+            let kb = b.get("created_unix").and_then(fn(v) { v.as_u64() }).unwrap_or(0)
+            ka.cmp(&kb)
+        },
+    )
+    let mut out: Vec<Turn> = Vec::new()
+    for node in nodes.iter() {
+        let msg = node.get("message").unwrap_or(node)
+        match msg.get("role").and_then(fn(v) { v.as_str() }) {
+            Some("user") => {
+                if let Some(text) = msg.get("content").and_then(fn(v) { v.as_str() }) {
+                    if let Some(body) = body_of(text) {
+                        out.push(
+                            Turn {
+                                role: TurnRole::User,
+                                tool_name: None,
+                                file_path: None,
+                                body,
+                            },
+                        )
+                    }
+                }
+            }
+            Some("assistant") => {
+                if let Some(text) = msg.get("content").and_then(fn(v) { v.as_str() }) {
+                    if let Some(body) = body_of(text) {
+                        out.push(
+                            Turn {
+                                role: TurnRole::Assistant,
+                                tool_name: None,
+                                file_path: None,
+                                body,
+                            },
+                        )
+                    }
+                }
+                if let Some(calls) = msg.get("tool_calls").and_then(fn(v) { v.as_array() }) {
+                    for c in calls.iter() {
+                        if let Some(t) = shibacode_tool_turn(c) {
+                            out.push(t)
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Turns from one line of `tool`'s conversation log.
+///
+/// Exhaustive match, per `monitor::conversation`: a new `Tool` variant is a
+/// compile error here rather than a silent empty result.
+pub fn turns_for(tool: &Tool, line: &str) -> Vec<Turn> {
+    match tool {
+        Tool::ClaudeCode => claude_code_turns(line)
+        Tool::Codex => codex_turns(line)
+        // OpenCode stores messages in SQLite, not JSONL — needs a different
+        // reader entirely (the usage extractor has the same split).
+        Tool::OpenCode => Vec::new()
+        // No line format read for these yet; `ToolCapabilities` tells the user.
+        Tool::Copilot => Vec::new()
+        Tool::Pi => Vec::new()
+        Tool::ShibaCode => Vec::new()
+        // A shell has no conversation; a `[[ai_tools]]` entry has no known format.
+        Tool::Shell => Vec::new()
+        Tool::Custom(_) => Vec::new()
+    }
+}

@@ -1,0 +1,147 @@
+//! Tests for `projects.shiba`.
+//!
+//! `AppState::new_with_db` loads the real config, so every fixture scopes a
+//! throwaway `HOME` for the duration of construction — the app must never read
+//! the user's config from a unit test (the `state_tests.shiba` pattern).
+use std::env
+use std::fs
+use std::sync::Arc
+
+use pkg::app::state::AppState
+use pkg::base::error::ShibatermError
+use pkg::db::schema::Database
+use pkg::host::commands::projects::delete_project
+
+/// Isolated `AppState` for tests: an in-memory DB and a throwaway
+/// transcript directory. See `AppState::new_with_db`. `TempDir` rides along —
+/// dropping it would delete the directory out from under the store.
+fn test_state() -> (AppState, fs::TempDir) {
+    let home = fs::TempDir::new().unwrap()
+    let db = Arc::new(Database::open_in_memory().unwrap())
+    let tmp = fs::TempDir::new().unwrap()
+    let state = {
+        let _guard = env::scoped_var("HOME", home.path().to_string_lossy().as_str())
+        AppState::new_with_db(db, tmp.path().join("transcripts"))
+    }
+    (state, tmp)
+}
+
+fn project_with_a_session(state: &AppState) -> (i64, i64) {
+    let (project_id, _) = state.storage.db.upsert_project_returning_id(
+        "demo",
+        "/tmp/shibaterm-test-demo",
+    ).unwrap()
+    let session_id = state.storage.db.create_session(
+        project_id,
+        "claude-code",
+        None,
+        None,
+        "/tmp/shibaterm-test-demo",
+    ).unwrap()
+    (project_id, session_id)
+}
+
+/// A staged delete, not immediate: the token is what the undo banner
+/// sends back.
+#[test]
+fn deleting_a_project_removes_it_and_parks_it_for_undo() {
+    let (state, _tmp) = test_state()
+    let (project_id, session_id) = project_with_a_session(&state)
+    let token = delete_project(&state, project_id).expect("delete")
+    assert(token > 0, "0 is never a valid undo token")
+    assert(
+        state.storage.db.get_project_by_id(project_id).unwrap().is_none(),
+        "the project row must be gone immediately, not soft-deleted",
+    )
+    let entry = state.storage.trash.take(token).expect("staged for undo")
+    assert_eq(entry.projects.len(), 1)
+    assert_eq(entry.projects[0].id, project_id)
+    assert(
+        entry.sessions.iter().any(fn(s) { s.id == session_id }),
+        "the project's sessions must be in the entry, or undo restores an empty project",
+    )
+    assert(
+        entry.transcript_ids.contains(&session_id),
+        "the transcript ids are what the deferred commit unlinks",
+    )
+}
+
+/// A missing id is a caller bug (a stale row); reporting it stops the
+/// frontend from showing an undo banner for a delete that never happened.
+#[test]
+fn deleting_a_project_that_does_not_exist_is_a_not_found() {
+    let (state, _tmp) = test_state()
+    let err = delete_project(&state, 999_999).expect_err("must not succeed")
+    assert(
+        match err {
+            ShibatermError::NotFound { .. } => true
+            _ => false
+        },
+        &format(
+            "expected NotFound, got {:?}",
+            match err {
+                ShibatermError::NotFound { .. } => "NotFound"
+                _ => "other"
+            },
+        ),
+    )
+}
+
+/// Nothing unrecoverable happens inside the undo window — see `trash`.
+#[test]
+fn a_deleted_project_leaves_its_transcripts_on_disk_until_the_window_expires() {
+    let (state, _tmp) = test_state()
+    let (project_id, session_id) = project_with_a_session(&state)
+    state.storage.transcripts.record(session_id, b"hello from the session\n")
+    state.storage.transcripts.flush_all()
+    let token = delete_project(&state, project_id).expect("delete")
+    assert(
+        state.storage.transcripts.read(session_id).expect("read the transcript back").is_some(),
+        "the transcript must survive the DB delete so undo can restore it",
+    )
+    let _ = state.storage.trash.take(token)
+}
+
+/// A project whose path is "." must never stage the whole
+/// `~/.claude/projects` store for removal: "." replaces no '/', so it
+/// encodes to itself, and `root.join(".")` canonicalizes to the root.
+#[test]
+fn deleting_a_dot_path_project_stages_no_tool_dir() {
+    let (state, _tmp) = test_state()
+    let (project_id, _) = state.storage.db.upsert_project_returning_id("demo", ".").expect(
+        "create project",
+    )
+    let token = delete_project(&state, project_id).expect("delete")
+    let entry = state.storage.trash.take(token).expect("staged for undo")
+    assert(
+        entry.tool_dir.is_none(),
+        "a \".\" project path must never stage a directory for removal",
+    )
+}
+
+/// Same hazard, empty string: `root.join("")` also canonicalizes to the
+/// root itself.
+#[test]
+fn deleting_an_empty_path_project_stages_no_tool_dir() {
+    let (state, _tmp) = test_state()
+    let (project_id, _) = state.storage.db.upsert_project_returning_id("demo", "").expect(
+        "create project",
+    )
+    let token = delete_project(&state, project_id).expect("delete")
+    let entry = state.storage.trash.take(token).expect("staged for undo")
+    assert(
+        entry.tool_dir.is_none(),
+        "an empty project path must never stage a directory for removal",
+    )
+}
+
+/// A favourite is a foreign key onto the project; undo must restore it.
+#[test]
+fn a_favourited_project_carries_its_favourite_into_the_undo_entry() {
+    let (state, _tmp) = test_state()
+    let (project_id, _) = project_with_a_session(&state)
+    state.storage.db.add_favorite(project_id).expect("favourite the project")
+    let token = delete_project(&state, project_id).expect("delete")
+    let entry = state.storage.trash.take(token).expect("staged for undo")
+    assert_eq(entry.favorites, vec![project_id])
+}

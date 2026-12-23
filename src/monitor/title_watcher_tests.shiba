@@ -1,0 +1,453 @@
+//! Tests for `title_watcher.shiba`.
+//!
+//! Shiba's equivalents are a `TempDir` file (the handle must outlive the test,
+//! so helpers return it beside the path) and `std::fs::set_modified` with an
+//! explicitly computed stamp — no wall-clock sleeps anywhere.
+use std::fs
+use std::io::Write
+use std::path::PathBuf
+use std::time::{Duration, SystemTime}
+
+use pkg::base::lock_ext::MutexExt
+use pkg::base::types::Tool
+use pkg::monitor::title_watcher::{LiveTitleWatcher, RESCAN_INTERVAL, codex_find_cache, encode_claude_project_dir, find_codex_file_under_home}
+
+/// `(keep_dir_alive, file_path)` — the TempDir handle must outlive the test.
+fn temp_jsonl(contents: &str) -> (fs::TempDir, PathBuf) {
+    let tmp = fs::TempDir::new().unwrap()
+    let path = tmp.path().join("session.jsonl")
+    fs::write(&path, contents).unwrap()
+    (tmp, path)
+}
+
+fn append_text(path: &PathBuf, text: &str) {
+    let mut file = fs::OpenOptions::new().append(true).open(path).unwrap()
+    file.write_all(text.as_bytes()).unwrap()
+}
+
+fn set_mtime(path: &PathBuf, when: SystemTime) {
+    fs::set_modified(path, when).unwrap()
+}
+
+fn set_mtime_unix(path: &PathBuf, secs: i64) {
+    fs::set_modified(path, SystemTime::from_unix(secs, 0)).unwrap()
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now().unix_seconds()
+}
+
+/// A burst of polls faster than the interval must not speed the re-probe
+/// up; only elapsed wall-clock time makes it due.
+#[test]
+fn a_burst_of_polls_does_not_speed_up_the_rescan() {
+    let mut watcher = LiveTitleWatcher::new(Tool::ClaudeCode, "/some/cwd".to_string(), 0, None)
+    let t0 = watcher.last_rescan
+    let mut ms: u64 = 0
+    while ms < 1000 {
+        assert(
+            !watcher.rescan_due(t0 + Duration::from_millis(ms)),
+            "a burst of polls must not speed up the rescan",
+        )
+        ms += 10
+    }
+    assert(watcher.rescan_due(t0 + RESCAN_INTERVAL), "due at the interval")
+    assert(
+        !watcher.rescan_due(t0 + RESCAN_INTERVAL + Duration::from_secs(1)),
+        "claiming the slot re-anchors it",
+    )
+    assert(
+        watcher.rescan_due(t0 + RESCAN_INTERVAL + RESCAN_INTERVAL),
+        "due again one interval later",
+    )
+}
+
+#[test]
+fn every_ascii_separator_in_a_path_encodes_to_a_dash() {
+    assert_eq(
+        encode_claude_project_dir("/Users/me/projects/shibaterm"),
+        "-Users-me-projects-shibaterm",
+    )
+    // Dots, underscores, spaces, brackets are separators too — replacing
+    // only `/` would name a nonexistent directory.
+    assert_eq(
+        encode_claude_project_dir("/Users/me/.wine/drive_c/Program Files (x86)/Orion 2"),
+        "-Users-me--wine-drive-c-Program-Files--x86--Orion-2",
+    )
+}
+
+/// The encoding must match the shipped Claude Code binary exactly: a
+/// mismatch names a directory that does not exist, and the session has no
+/// state, no title and no notifications.
+#[test]
+fn encoding_matches_claude_code_for_non_ascii_and_long_paths() {
+    assert_eq(encode_claude_project_dir("/Users/jürgen/projects/app"), "-Users-j-rgen-projects-app")
+    assert_eq(encode_claude_project_dir("/Users/me/项目/demo"), "-Users-me----demo")
+    assert_eq(encode_claude_project_dir("/a/😀"), "-a---")
+    let long = format("/Users/me/{}/repo", "very-long-directory-name-segment/".repeat(7))
+    let e = encode_claude_project_dir(&long)
+    assert(e.ends_with("-i6mduq") && e.len() == 207, &format("{e}"))
+}
+
+#[test]
+fn test_poll_new_prompt_claude_code() {
+    let (_keep, path) = temp_jsonl(
+        "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"first prompt\"}}\n{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":\"response\"}}\n{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"second prompt\"}}\n",
+    )
+    let mut watcher = LiveTitleWatcher::new(Tool::ClaudeCode, "/some/cwd".to_string(), 0, None)
+    watcher.path = Some(path)
+    let result = watcher.poll_new_prompt()
+    assert_eq(result, Some("second prompt".to_string()))
+}
+
+#[test]
+fn test_poll_new_prompt_incremental_update() {
+    let (_keep, path) = temp_jsonl(
+        "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"initial prompt\"}}\n",
+    )
+    let mut watcher = LiveTitleWatcher::new(Tool::ClaudeCode, "/some/cwd".to_string(), 0, None)
+    watcher.path = Some(path.clone())
+    // First poll — picks up initial content
+    let first = watcher.poll_new_prompt()
+    assert_eq(first, Some("initial prompt".to_string()))
+    // Simulate user typing another message
+    append_text(
+        &path,
+        "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"follow-up prompt\"}}\n",
+    )
+    // Second poll — only reads new bytes, finds new prompt
+    let second = watcher.poll_new_prompt()
+    assert_eq(second, Some("follow-up prompt".to_string()))
+}
+
+#[test]
+fn a_prompt_split_across_two_polls_is_still_seen() {
+    let (_keep, path) = temp_jsonl(
+        "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"first\"}}\n",
+    )
+    let mut watcher = LiveTitleWatcher::new(Tool::ClaudeCode, "/some/cwd".to_string(), 0, None)
+    watcher.path = Some(path.clone())
+    assert_eq(watcher.poll_new_prompt(), Some("first".to_string()))
+    let line = "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"split prompt\"}}"
+    let head = &line[..30]
+    let tail = &line[30..]
+    append_text(&path, head)
+    set_mtime_unix(&path, 2_000_000_000)
+    assert_eq(watcher.poll_new_prompt(), None, "half a record is no prompt")
+    append_text(&path, &format("{tail}\n"))
+    set_mtime_unix(&path, 2_000_000_001)
+    assert_eq(watcher.poll_new_prompt(), Some("split prompt".to_string()))
+}
+
+#[test]
+fn test_first_read_skips_file_older_than_session_start() {
+    // Fresh session binds to an older transcript before its own exists —
+    // that prompt must not become the title; later appends still are.
+    let (_keep, path) = temp_jsonl(
+        "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"prior session prompt\"}}\n",
+    )
+    // Backdate the file well before the session's start so the cutoff fires
+    // regardless of filesystem mtime resolution.
+    let old = SystemTime::now().checked_sub(Duration::from_secs(3600)).unwrap()
+    set_mtime(&path, old)
+    let started_unix = unix_now()
+    let mut watcher = LiveTitleWatcher::new(
+        Tool::ClaudeCode,
+        "/some/cwd".to_string(),
+        started_unix,
+        None,
+    )
+    watcher.path = Some(path.clone())
+    // First poll: file is stale → seek to EOF, no title inherited.
+    assert_eq(watcher.poll_new_prompt(), None, "stale prior-session file must not yield a title")
+    // The real prompt is written after the session started (mtime advances).
+    let future = SystemTime::now().checked_add(Duration::from_secs(2)).unwrap()
+    append_text(
+        &path,
+        "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"real prompt\"}}\n",
+    )
+    set_mtime(&path, future)
+    assert_eq(
+        watcher.poll_new_prompt(),
+        Some("real prompt".to_string()),
+        "content appended after the session started must still be read",
+    )
+}
+
+#[test]
+fn test_poll_no_new_content_returns_none() {
+    let (_keep, path) = temp_jsonl("{\"type\":\"human\",\"content\":\"only prompt\"}\n")
+    let mut watcher = LiveTitleWatcher::new(Tool::ClaudeCode, "/some/cwd".to_string(), 0, None)
+    watcher.path = Some(path)
+    // Consume all content.
+    let _consumed = watcher.poll_new_prompt()
+    // Second poll — no new bytes
+    let result = watcher.poll_new_prompt()
+    assert_eq(result, None)
+}
+
+/// A miss must leave the watcher willing to look again — the file
+/// doesn't exist until the first prompt.
+#[test]
+fn test_try_find_keeps_retrying_after_a_miss() {
+    let mut watcher = LiveTitleWatcher::new(
+        Tool::Custom("unknown-tool".to_string()),
+        "/nonexistent/cwd/path".to_string(),
+        0,
+        None,
+    )
+    for _ in 0..64 {
+        assert(!watcher.try_find(), "no file exists, so nothing to find")
+    }
+    assert(watcher.path.is_none(), "a miss must not bind the watcher to a path")
+}
+
+/// After a miss, `try_find` must not re-walk the session tree on the
+/// very next tick; expanding intervals (1, 2, 4, 8…) throttle the walk.
+/// A walk on every tick costs tens of milliseconds per unresolved session.
+#[test]
+fn try_find_backs_off_after_a_miss() {
+    let mut watcher = LiveTitleWatcher::new(
+        Tool::Custom("unknown-tool".to_string()),
+        "/nonexistent/cwd/path".to_string(),
+        0,
+        None,
+    )
+    // First tick attempts the find, misses, and schedules a 1-tick skip.
+    assert(!watcher.try_find(), "first miss")
+    assert_eq(watcher.backoff.consecutive_misses, 1, "first miss counted")
+    assert_eq(watcher.backoff.skip_ticks, 1, "next tick must be skipped, not re-walked")
+    // Second tick: drained, no walk (still miss result).
+    assert(!watcher.try_find(), &format("still no file, but this tick skipped"))
+    assert_eq(watcher.backoff.consecutive_misses, 1, "no walk means no miss counted this tick")
+    // Third tick attempts again, misses; skip doubles.
+    assert(!watcher.try_find(), "assertion failed: !watcher.try_find()")
+    assert_eq(watcher.backoff.consecutive_misses, 2)
+    assert_eq(watcher.backoff.skip_ticks, 2)
+}
+
+#[test]
+fn test_poll_skips_unchanged_file_via_mtime_cache() {
+    // Regression: unchanged mtime must skip re-reading. Can't assert "no
+    // read" directly, so check last_seen_mtime is cached and stays
+    // unchanged across a no-op poll.
+    let (_keep, path) = temp_jsonl(
+        "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}\n",
+    )
+    let mut watcher = LiveTitleWatcher::new(Tool::ClaudeCode, "/some/cwd".to_string(), 0, None)
+    watcher.path = Some(path)
+    let first = watcher.poll_new_prompt()
+    assert_eq(first, Some("hi".to_string()))
+    assert(
+        watcher.last_seen_mtime.is_some(),
+        &format("mtime must be cached after a successful poll"),
+    )
+    let cached = watcher.last_seen_mtime
+    // Poll again with the file untouched — must return None and leave the
+    // cached mtime unchanged (proves we short-circuited, not re-read).
+    let second = watcher.poll_new_prompt()
+    assert_eq(second, None)
+    assert_eq(watcher.last_seen_mtime, cached, "mtime must not have advanced on a no-op poll")
+}
+
+#[test]
+fn test_poll_repolls_after_file_modified() {
+    // Mtime cache must invalidate when the file changes — otherwise we'd
+    // miss new prompts on subsequent ticks.
+    let (_keep, path) = temp_jsonl(
+        "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"first\"}}\n",
+    )
+    let mut watcher = LiveTitleWatcher::new(Tool::ClaudeCode, "/some/cwd".to_string(), 0, None)
+    watcher.path = Some(path.clone())
+    let first = watcher.poll_new_prompt()
+    assert_eq(first, Some("first".to_string()))
+    // Bump the mtime forward enough that even a low-res filesystem sees it
+    // as changed (HFS+ has 1s mtime resolution on some macOS versions).
+    let new_mtime = SystemTime::now().checked_add(Duration::from_secs(2)).unwrap()
+    set_mtime(&path, new_mtime)
+    append_text(
+        &path,
+        "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"second\"}}\n",
+    )
+    // Second poll must re-read and pick up the new prompt.
+    let second = watcher.poll_new_prompt()
+    assert_eq(second, Some("second".to_string()))
+}
+
+#[test]
+fn codex_find_cache_returns_same_path_within_ttl_even_when_session_meta_disappears() {
+    // Regression: cache TTL. First lookup walks + caches; truncate the
+    // JSONL (parse would now fail) but keep the file present — second
+    // lookup must return the cached path without re-walking.
+    //
+    // Per-test unique cwd: avoids colliding with a sibling test on the
+    // module-level cache (and the TempDir home keeps the key unique too).
+    let tmp_home = fs::TempDir::new().unwrap()
+    let cwd = "/test/codex_find_cache_ttl"
+    let sessions_root = tmp_home.path().join(".codex").join("sessions").join("2099").join(
+        "12",
+    ).join("31")
+    fs::create_dir_all(&sessions_root).unwrap()
+    let session_file = sessions_root.join("test-session.jsonl")
+    let meta_line = format(
+        "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"test-id\",\"cwd\":\"{cwd}\",\"timestamp\":\"2099-12-31T00:00:00Z\"}}}}",
+    )
+    fs::write(&session_file, format("{meta_line}\n")).unwrap()
+    let first = find_codex_file_under_home(tmp_home.path(), cwd, None)
+    assert_eq(first.as_ref(), Some(&session_file), "first call must locate the session file")
+    // Truncate so parse_session_meta would fail if we re-walked — but
+    // leave the file present so the cache's exists() check passes.
+    fs::write(&session_file, "").unwrap()
+    let second = find_codex_file_under_home(tmp_home.path(), cwd, None)
+    assert_eq(
+        second.as_ref(),
+        Some(&session_file),
+        "second call must return cached path even when meta no longer parses",
+    )
+}
+
+/// Without the cutoff a fresh tab adopts it, and whatever the old (possibly
+/// still-running) process appends is billed to the new tab.
+#[test]
+fn a_rollout_written_before_the_session_is_not_a_candidate() {
+    let tmp_home = fs::TempDir::new().unwrap()
+    let cwd = "/test/codex_mtime_cutoff"
+    let dir = tmp_home.path().join(".codex").join("sessions").join("2099").join("12").join("31")
+    fs::create_dir_all(&dir).unwrap()
+    let file = dir.join("old.jsonl")
+    let meta = format(
+        "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"old-id\",\"cwd\":\"{cwd}\",\"timestamp\":\"2026-01-01T00:00:00Z\"}}}}",
+    )
+    fs::write(&file, format("{meta}\n")).unwrap()
+    let an_hour_ago = SystemTime::now().checked_sub(Duration::from_secs(3_600)).unwrap()
+    set_mtime(&file, an_hour_ago)
+    assert_eq(
+        find_codex_file_under_home(tmp_home.path(), cwd, Some(SystemTime::now())),
+        None,
+        "a rollout from an hour before this session must not bind",
+    )
+    // The same file is still the answer with no cutoff — the startup
+    // index and the title watcher both ask that way.
+    assert_eq(find_codex_file_under_home(tmp_home.path(), cwd, None), Some(file.clone()))
+}
+
+#[test]
+fn codex_find_cache_invalidates_when_cached_file_is_removed() {
+    // Cached file removed — exists() check must prevent a stale hit;
+    // falls through to the walk, which finds nothing.
+    //
+    // Per-test unique cwd (see sibling test above).
+    let tmp_home = fs::TempDir::new().unwrap()
+    let cwd = "/test/codex_find_cache_invalidate"
+    let sessions_root = tmp_home.path().join(".codex").join("sessions").join("2099").join(
+        "12",
+    ).join("31")
+    fs::create_dir_all(&sessions_root).unwrap()
+    let session_file = sessions_root.join("test-session.jsonl")
+    let meta_line = format(
+        "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"test-id\",\"cwd\":\"{cwd}\",\"timestamp\":\"2099-12-31T00:00:00Z\"}}}}",
+    )
+    fs::write(&session_file, format("{meta_line}\n")).unwrap()
+    assert(
+        find_codex_file_under_home(tmp_home.path(), cwd, None).is_some(),
+        "assertion failed: find_codex_file_under_home(tmp_home.path(), cwd, None).is_some()",
+    )
+    fs::remove_file(&session_file).unwrap()
+    // Cache holds a stale entry, but exists() check fails → walk runs,
+    // finds nothing → returns None.
+    assert(
+        find_codex_file_under_home(tmp_home.path(), cwd, None).is_none(),
+        "assertion failed: find_codex_file_under_home(tmp_home.path(), cwd, None).is_none()",
+    )
+}
+
+/// The cache must not grow forever (one entry per distinct cwd ever
+/// scanned). Every read sweeps out stale/missing entries under the
+/// same lock.
+#[test]
+fn codex_find_cache_evicts_stale_entries_on_read() {
+    let tmp_home = fs::TempDir::new().unwrap()
+    let cwd = "/test/codex_find_cache_evict_stale"
+    let sessions_root = tmp_home.path().join(".codex").join("sessions").join("2099").join(
+        "12",
+    ).join("31")
+    fs::create_dir_all(&sessions_root).unwrap()
+    let session_file = sessions_root.join("test-session.jsonl")
+    let meta_line = format(
+        "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"test-id\",\"cwd\":\"{cwd}\",\"timestamp\":\"2099-12-31T00:00:00Z\"}}}}",
+    )
+    fs::write(&session_file, format("{meta_line}\n")).unwrap()
+    // Seed a cache entry via a real find.
+    assert_eq(find_codex_file_under_home(tmp_home.path(), cwd, None), Some(session_file.clone()))
+    let cache_key = (tmp_home.path().clone(), cwd.to_string())
+    {
+        let cache = codex_find_cache().lock_ignore_poison()
+        assert(cache.contains_key(&cache_key), "cache must hold the seeded entry")
+    }
+    // Now delete the underlying file so the entry is stale on next read.
+    fs::remove_file(&session_file).unwrap()
+    // Any read against the cache — even for a different key — evicts.
+    let other_cwd = "/test/codex_find_cache_evict_stale/other"
+    let _other = find_codex_file_under_home(tmp_home.path(), other_cwd, None)
+    let cache_after = codex_find_cache().lock_ignore_poison()
+    assert(
+        !cache_after.contains_key(&cache_key),
+        "a read must evict the stale entry (file gone), not leave it forever",
+    )
+}
+
+#[test]
+fn test_poll_codex_user_message() {
+    let (_keep, path) = temp_jsonl(
+        "{\"role\":\"assistant\",\"content\":\"hello\"}\n{\"role\":\"user\",\"content\":\"write the tests\"}\n",
+    )
+    let mut watcher = LiveTitleWatcher::new(Tool::Codex, "/some/cwd".to_string(), 0, None)
+    watcher.path = Some(path)
+    let result = watcher.poll_new_prompt()
+    assert_eq(result, Some("write the tests".to_string()))
+}
+
+/// A burst larger than the per-poll read cap must not be stranded by the
+/// mtime fast path: a prompt past the cap has to surface without waiting
+/// for a further append. Caching the mtime after a capped read armed the
+/// fast path against a file the cursor had not reached EOF on.
+#[test]
+fn a_burst_past_the_read_cap_surfaces_its_prompt() {
+    let (_keep, path) = temp_jsonl(
+        "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"first\"}}\n",
+    )
+    let mut watcher = LiveTitleWatcher::new(Tool::ClaudeCode, "/some/cwd".to_string(), 0, None)
+    watcher.path = Some(path.clone())
+    assert_eq(watcher.poll_new_prompt(), Some("first".to_string()))
+    // More than TITLE_READ_LIMIT between two polls, with the prompt record at
+    // the very end.
+    let filler = "x".repeat(1000)
+    let mut burst = String::new()
+    for _ in 0..100 {
+        burst.push_str(
+            &format(
+                "{{\"type\":\"assistant\",\"message\":{{\"role\":\"assistant\",\"content\":\"{filler}\"}}}}\n",
+            ),
+        )
+    }
+    burst.push_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"LATE\"}}\n")
+    append_text(&path, &burst)
+    // Bump the mtime forward so a low-resolution filesystem still sees the
+    // append as a change.
+    let bumped = SystemTime::now().checked_add(Duration::from_secs(2)).unwrap()
+    set_mtime(&path, bumped)
+    // The prompt is past the cap. Draining the burst across polls — with
+    // no further write in between — must find it.
+    let mut seen: Option<String> = None
+    for _ in 0..4 {
+        if let Some(prompt) = watcher.poll_new_prompt() {
+            seen = Some(prompt)
+            break
+        }
+    }
+    assert_eq(
+        seen,
+        Some("LATE".to_string()),
+        "a prompt past the read cap must not be stranded by the mtime cache",
+    )
+}

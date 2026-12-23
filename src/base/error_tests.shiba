@@ -1,0 +1,180 @@
+//! Tests for `error.shiba`.
+use pkg::base::error::{ShibatermError, from_io_error, from_sqlite_error}
+
+fn ser(e: &ShibatermError) -> String {
+    std::json::to_string(e)
+}
+
+#[test]
+fn tool_not_found_serializes_with_kind_and_details_tool() {
+    let err = ShibatermError::ToolNotFound { tool: "claude" }
+    assert_eq(
+        ser(&err),
+        String::from("{\"kind\":\"tool_not_found\",\"details\":{\"tool\":\"claude\"}}"),
+    )
+    assert_eq(format("{err}"), String::from("tool not found: claude"))
+}
+
+#[test]
+fn database_variant_carries_message() {
+    let err = ShibatermError::Database { message: "busy" }
+    assert_eq(ser(&err), String::from("{\"kind\":\"database\",\"details\":{\"message\":\"busy\"}}"))
+    assert_eq(format("{err}"), String::from("database error: busy"))
+}
+
+#[test]
+fn io_variant_path_is_optional_and_serializes_as_null_when_none() {
+    let err = ShibatermError::Io { path: None, message: "boom" }
+    assert_eq(
+        ser(&err),
+        String::from("{\"kind\":\"io\",\"details\":{\"path\":null,\"message\":\"boom\"}}"),
+    )
+    assert_eq(format("{err}"), String::from("io error at None: boom"))
+}
+
+#[test]
+fn io_variant_path_is_some_when_known() {
+    let err = ShibatermError::Io {
+        path: Some("/tmp/x"),
+        message: "nope",
+    }
+    assert_eq(
+        ser(&err),
+        String::from("{\"kind\":\"io\",\"details\":{\"path\":\"/tmp/x\",\"message\":\"nope\"}}"),
+    )
+    assert_eq(format("{err}"), String::from("io error at Some(\"/tmp/x\"): nope"))
+}
+
+#[test]
+fn a_path_debug_escapes_like_rusts_escape_debug() {
+    // Zero-width marks are the remaining gap.
+    let err = ShibatermError::Io {
+        path: Some("/tmp/\u{85}zero"),
+        message: "boom",
+    }
+    assert_eq(format("{err}"), String::from("io error at Some(\"/tmp/\\u{85}zero\"): boom"))
+}
+
+#[test]
+fn a_path_debug_leaves_a_single_quote_alone() {
+    // `escape_debug` is the `str` form: `\"` and `\\` escape, `'` does not
+    // (`escape_debug_ext` with `EscapeDebugExtArgs::ESCAPE_ALL` is the
+    // `char` form, which this is not).
+    let err = ShibatermError::Io {
+        path: Some("/tmp/it's"),
+        message: "boom",
+    }
+    assert_eq(format("{err}"), String::from("io error at Some(\"/tmp/it's\"): boom"))
+}
+
+#[test]
+fn not_found_serializes_with_resource_field() {
+    let err = ShibatermError::NotFound { resource: "session" }
+    assert_eq(
+        ser(&err),
+        String::from("{\"kind\":\"not_found\",\"details\":{\"resource\":\"session\"}}"),
+    )
+    assert_eq(format("{err}"), String::from("session not found"))
+}
+
+#[test]
+fn path_rejected_serializes_with_reason() {
+    let err = ShibatermError::PathRejected { reason: "must be under home" }
+    assert_eq(
+        ser(&err),
+        String::from("{\"kind\":\"path_rejected\",\"details\":{\"reason\":\"must be under home\"}}"),
+    )
+    assert_eq(format("{err}"), String::from("invalid path: must be under home"))
+}
+
+#[test]
+fn backup_format_and_pty_and_config_and_other_variants_serialize() {
+    let cases = vec![
+        (
+            ShibatermError::BackupFormat { message: "v999" },
+            String::from("{\"kind\":\"backup_format\",\"details\":{\"message\":\"v999\"}}"),
+        ),
+        (
+            ShibatermError::Pty { message: "spawn" },
+            "{\"kind\":\"pty\",\"details\":{\"message\":\"spawn\"}}",
+        ),
+        (
+            ShibatermError::Config { message: "bad toml" },
+            "{\"kind\":\"config\",\"details\":{\"message\":\"bad toml\"}}",
+        ),
+        (
+            ShibatermError::Other { message: "misc" },
+            "{\"kind\":\"other\",\"details\":{\"message\":\"misc\"}}",
+        ),
+    ]
+    for (variant, expected) in cases {
+        assert_eq(ser(&variant), expected)
+    }
+    // Display strings for the remaining variants.
+    assert_eq(
+        format("{}", ShibatermError::BackupFormat { message: "v999" }),
+        String::from("backup format error: v999"),
+    )
+    assert_eq(
+        format("{}", ShibatermError::Pty { message: "spawn" }),
+        String::from("pty error: spawn"),
+    )
+    assert_eq(
+        format("{}", ShibatermError::Config { message: "bad toml" }),
+        String::from("config error: bad toml"),
+    )
+    assert_eq(format("{}", ShibatermError::Other { message: "misc" }), String::from("misc"))
+    assert_eq(
+        format(
+            "{}",
+            ShibatermError::InvalidResumeId {
+                id: "--flag",
+                reason: "starts with '-'",
+            },
+        ),
+        String::from("invalid resume id \"--flag\": starts with '-'"),
+    )
+    assert_eq(
+        ser(
+            &ShibatermError::InvalidResumeId {
+                id: "--flag",
+                reason: "starts with '-'",
+            },
+        ),
+        String::from(
+            "{\"kind\":\"invalid_resume_id\",\"details\":{\"id\":\"--flag\",\"reason\":\"starts with '-'\"}}",
+        ),
+    )
+    assert_eq(
+        ser(&ShibatermError::TerminalLimitReached { live: 4, limit: 8 }),
+        String::from("{\"kind\":\"terminal_limit_reached\",\"details\":{\"live\":4,\"limit\":8}}"),
+    )
+    assert_eq(
+        format("{}", ShibatermError::TerminalLimitReached { live: 4, limit: 8 }),
+        String::from("terminal limit reached: 4 live terminals, limit is 8"),
+    )
+}
+
+#[test]
+fn from_rusqlite_error_maps_to_database_variant() {
+    // Adapted to the String constructor (no sqlite import in base), same name.
+    let err = from_sqlite_error("InvalidQuery")
+    match err {
+        ShibatermError::Database { message } => {
+            assert_eq(message, String::from("InvalidQuery"))
+        }
+        other => panic(&format("expected Database variant, got {other}"))
+    }
+}
+
+#[test]
+fn from_io_error_maps_to_io_variant_with_none_path() {
+    let err = from_io_error("missing")
+    match err {
+        ShibatermError::Io { path, message } => {
+            assert(path.is_none(), "From<io::Error> must default path to None")
+            assert(message.contains("missing"), "message carries the io text")
+        }
+        other => panic(&format("expected Io variant, got {other}"))
+    }
+}

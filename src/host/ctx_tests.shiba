@@ -1,0 +1,251 @@
+//! The registries, the notifier, the dialog seam and `seams_for`.
+//!
+//! The state fixture mirrors `router_tests::test_state` (in-memory DB, temp
+//! transcripts dir, temp HOME for the AppState constructor).
+use std::collections::Map
+use std::fs
+use std::json::Value
+use std::sync::Arc
+use std::sync::Mutex
+
+use pkg::app::notifications::{NotificationKind, NotificationSink}
+use pkg::app::shutdown::{DialogButtons, DialogResult, DialogKind}
+use pkg::app::state::AppState
+use pkg::base::limits::GUI_HELPER_TIMEOUT_SECS
+use pkg::db::schema::Database
+use pkg::host::commands::sessions::ImportedToolDialog
+use pkg::host::ctx::{DialogSeam, GuiCtx, HelperLink, HostNotifier, OSASCRIPT_NOTIFICATION_TIMEOUT_SECS, osascript_dialog_ceiling, osascript_dialog_script, osascript_notification_script}
+use pkg::host::emit::{Emitter, WsSink}
+use pkg::pty::routes::PtySink
+
+fn test_state() -> (Arc<AppState>, fs::TempDir) {
+    let home = fs::TempDir::new().unwrap()
+    let db = Arc::new(Database::open_in_memory().unwrap())
+    let tmp = fs::TempDir::new().unwrap()
+    let state = {
+        let _guard = std::env::scoped_var("HOME", home.path().to_string_lossy().as_str())
+        AppState::new_with_db(db, tmp.path().join("transcripts"))
+    }
+    (Arc::new(state), tmp)
+}
+
+fn test_ctx() -> (Arc<GuiCtx>, fs::TempDir) {
+    let (state, tmp) = test_state()
+    (Arc::new(GuiCtx::new(state)), tmp)
+}
+
+/// A sink that records frames (for the socket registry tests).
+struct Rec { frames: Mutex<Vec<String>> }
+
+impl WsSink for Rec {
+    fn send_text(&self, text: &str) -> bool {
+        self.frames.lock().push(text.to_string())
+        true
+    }
+    fn send_binary(&self, _bytes: &[u8]) -> bool {
+        true
+    }
+}
+
+#[test]
+fn seams_for_fills_the_frame_injected_values() {
+    let (ctx, _tmp) = test_ctx()
+    let seams = ctx.seams_for("shiba-2", None)
+    assert_eq(seams.window_label.as_deref(), Some("shiba-2"))
+    assert(seams.now_ms.is_some(), "now_ms is stamped per invoke")
+    assert_eq(seams.open_windows, Some(1), "starts with main only")
+    assert(seams.notify.is_some(), "the notify sink is always filled")
+    assert(seams.routes.is_some(), "routes ride every invoke")
+    assert(Arc::ptr_eq(seams.routes.as_ref().unwrap(), &ctx.routes), "the ctx's own routes")
+    assert(seams.pty_sink.is_none())
+    // The rest pass through from the ctx fields.
+    assert(seams.sink.is_none())
+    assert(seams.show_dialog.is_none())
+    assert(seams.emit_title.is_none())
+    assert(seams.emit_tags.is_none())
+    assert(seams.fonts.is_none())
+    assert(seams.reveal.is_none())
+    assert(seams.open_window.is_none())
+}
+
+#[test]
+fn seams_for_passes_through_the_installed_fn_seams() {
+    let (ctx, _tmp) = test_ctx()
+    let mut ctx2 = GuiCtx::new(ctx.state.clone())
+    ctx2.emit_title = Some(fn(_id, _title) {})
+    ctx2.emit_tags = Some(fn(_id, _tags) {})
+    ctx2.fonts = Some(fn() { Vec::new() })
+    let seams = ctx2.seams_for("main", None)
+    assert(seams.emit_title.is_some())
+    assert(seams.emit_tags.is_some())
+    assert(seams.fonts.is_some())
+}
+
+#[test]
+fn windows_start_at_main_and_track_add_remove() {
+    let (ctx, _tmp) = test_ctx()
+    assert_eq(ctx.window_labels(), vec!["main".to_string()])
+    assert_eq(ctx.open_window_count(), 1)
+    ctx.add_window("shiba-1")
+    ctx.add_window("shiba-1")
+    assert_eq(ctx.open_window_count(), 2, "a duplicate label is a no-op")
+    assert_eq(ctx.seams_for("main", None).open_windows, Some(2))
+    assert(!ctx.remove_window("shiba-1"))
+    assert_eq(ctx.window_labels(), vec!["main".to_string()])
+    assert(ctx.remove_window("main"), "removing the last window reports was_last")
+    assert_eq(ctx.open_window_count(), 0)
+}
+
+#[test]
+fn sockets_register_lookup_and_unregister() {
+    let (ctx, _tmp) = test_ctx()
+    assert(ctx.socket_for("main").is_none())
+    let rec: Arc<dyn WsSink + Send + Sync> = Arc::new(Rec { frames: Mutex::new(Vec::new()) })
+    ctx.register_socket("main", rec.clone())
+    assert(ctx.socket_for("main").is_some())
+    ctx.register_socket("shiba-1", rec.clone())
+    ctx.unregister_socket("main")
+    assert(ctx.socket_for("main").is_none())
+    assert(ctx.socket_for("shiba-1").is_some())
+    ctx.unregister_socket("main")
+}
+
+#[test]
+fn a_missing_pty_factory_yields_a_refusing_sink() {
+    let (ctx, _tmp) = test_ctx()
+    let sink = ctx.make_pty_sink("main", 7)
+    assert_eq(sink.id(), 7)
+    let Err(e) = sink.send(vec![1, 2, 3]) else {
+        panic("the default sink must refuse")
+    }
+    assert(e.contains("no PTY channel sink"), &e)
+}
+
+#[test]
+fn an_installed_pty_factory_builds_the_sink() {
+    let (ctx, _tmp) = test_ctx()
+    let got = Arc::new(Mutex::new(Vec::<(String, u32)>::new()))
+    let want = got.clone()
+    ctx.set_pty_sink_factory(
+        Arc::new(
+            move fn(label: &str, id: u32) -> PtySink {
+                want.lock().push((label.to_string(), id))
+                PtySink::new(id, Arc::new(fn(_f: Vec<u8>) -> Result<(), String> { Ok(()) }))
+            },
+        ),
+    )
+    let sink = ctx.make_pty_sink("shiba-3", 42)
+    assert_eq(sink.id(), 42)
+    assert_eq(got.lock().clone(), vec![("shiba-3".to_string(), 42u32)])
+}
+
+#[test]
+fn the_notifier_emits_and_focuses_main_through_the_helper() {
+    let emitter = Emitter::new()
+    let helper = HelperLink::detached()
+    let notifier = HostNotifier::new(emitter.clone(), helper.clone())
+    let rec = Arc::new(Rec { frames: Mutex::new(Vec::new()) })
+    emitter.attach(rec.clone())
+    let mut payload = std::json::Object::new()
+    let _ = payload.insert("session_id".to_string(), 3.to_json())
+    notifier.emit("app_notification", Value::Object(payload)).unwrap()
+    notifier.bring_main_window_to_front()
+    let frames = rec.frames.lock().clone()
+    assert_eq(frames.len(), 1)
+    assert(frames[0].contains("\"event\":\"app_notification\""), &frames[0])
+    let sent = helper.sent()
+    assert_eq(sent.len(), 1)
+    assert(sent[0].contains("\"cmd\":\"focus\""), &sent[0])
+    assert(sent[0].contains("\"window\":\"main\""), &sent[0])
+    assert(!helper.attached(), "the detached stub has no process")
+    // handle() is an owning clone of the same seams.
+    let h = notifier.handle()
+    h.bring_main_window_to_front()
+    assert_eq(helper.sent().len(), 2)
+}
+
+fn imported_dialog() -> ImportedToolDialog {
+    ImportedToolDialog {
+        title: "T",
+        kind: DialogKind::Warning,
+        message: "launch?",
+        buttons: DialogButtons::OkCancelCustom("Launch".to_string(), "Don't Launch".to_string()),
+    }
+}
+
+#[test]
+fn the_dialog_seam_prefers_the_installed_fn() {
+    let mut seam = DialogSeam::new()
+    seam.show_dialog = Some(fn(_d) { DialogResult::Custom("Launch".to_string()) })
+    match seam.show(&imported_dialog()) {
+        DialogResult::Custom(label) => assert_eq(label.as_str(), "Launch")
+        other => panic("must be the installed answer")
+    }
+}
+
+#[test]
+fn the_uninstalled_dialog_seam_shape_is_pinned_without_running_the_fallback() {
+    // No installed fn. This test does NOT run the fallback (a real
+    // `/usr/bin/osascript` display dialog is a modal waiting for a human,
+    // and its Err/timeout arms cannot be exercised without one — those
+    // arms return `DialogResult::Cancel` by construction in
+    // `osascript_dialog`). What is pinned here: the uninstalled seam
+    // shape, and (via the script tests below) decline-first/default.
+    let seam = DialogSeam::new()
+    assert(seam.show_dialog.is_none())
+    let _ = imported_dialog()
+    // NotificationKind rides the notifier signature (compile pin).
+    let _kind: NotificationKind = NotificationKind::Waiting
+}
+
+/// The bounded fallback's script (never executed here): decline first and
+/// named as the default button, labels escaped as AppleScript literals.
+#[test]
+fn the_fallback_dialog_script_defaults_to_the_decline_button() {
+    let script = osascript_dialog_script(&imported_dialog())
+    assert(script.contains("buttons {\"Don't Launch\", \"Launch\"}"), &script)
+    assert(script.contains("default button \"Don't Launch\""), &script)
+}
+
+/// The bounded notification fallback's script (never executed here): body
+/// is the notification text, summary the title, quotes escaped.
+#[test]
+fn the_fallback_notification_script_escapes_literals() {
+    let script = osascript_notification_script("He\"llo", "bo\"dy")
+    assert(script.contains("display notification"), &script)
+    assert(script.contains("bo\\\"dy"), &script)
+    assert(script.contains("title \"He\\\"llo\""), &script)
+    // Backslashes are doubled before quotes are escaped (order matters:
+    // escaping quotes first would double-escape the backslash it adds).
+    let script2 = osascript_notification_script("a\\b", "c\\d")
+    assert(script2.contains("title \"a\\\\b\""), &script2)
+    assert(script2.contains("display notification \"c\\\\d\""), &script2)
+    // Combined backslash+quote input pins the escaping order in isolation:
+    // correct order yields three backslashes before the quote, reversed
+    // order yields four.
+    let script3 = osascript_notification_script("a\\\"b", "x")
+    let bs = "\\"
+    let expected = format("a{bs}{bs}{bs}\"b")
+    assert(script3.contains(&expected), &script3)
+}
+
+#[test]
+fn the_ctx_fallback_timeouts_are_the_pinned_ceilings() {
+    // The dialog fallback is human-paced (unbounded); the notification
+    // fallback is best-effort (5s).
+    assert(osascript_dialog_ceiling().is_none(), "dialog fallback must be unbounded")
+    assert_eq(OSASCRIPT_NOTIFICATION_TIMEOUT_SECS, GUI_HELPER_TIMEOUT_SECS)
+    assert_eq(GUI_HELPER_TIMEOUT_SECS, 5)
+}
+
+#[test]
+fn helper_lines_are_json_objects() {
+    let helper = HelperLink::detached()
+    helper.send("quit")
+    helper.send_focus("shiba-1")
+    let sent = helper.sent()
+    assert_eq(sent[0].as_str(), "{\"cmd\":\"quit\"}")
+    let parsed: Value = std::json::from_str(sent[1].as_str()).unwrap()
+    assert_eq(parsed.get_str("cmd"), Some("focus"))
+    assert_eq(parsed.get_str("window"), Some("shiba-1"))
+}

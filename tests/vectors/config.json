@@ -1,0 +1,62 @@
+{
+  "family": "config",
+  "count": 9,
+  "cases": [
+    {
+      "name": "missing-defaults",
+      "warnings": [],
+      "toml": "projects = []\nai_tools = []\nremote_hosts = []\nwarn_when_remote_dir_is_busy = false\n\n[session_discovery]\nenabled = true\npurge_bench_projects = false\nignore_path_components = [\"bench\"]\n\n[terminals]\nmax_live = 64\n\n[transcripts]\nenabled = true\nmax_bytes = 1048576\n\n[sidebar]\nwidth_percent = 20\n\n[[colors.presets]]\nname = \"Ocean\"\nhex = \"#000033\"\n\n[[colors.presets]]\nname = \"Forest\"\nhex = \"#002200\"\n\n[[colors.presets]]\nname = \"Ember\"\nhex = \"#330000\"\n\n[[colors.presets]]\nname = \"Midnight\"\nhex = \"#0a0a2e\"\n\n[[colors.presets]]\nname = \"Moss\"\nhex = \"#1a2e1a\"\n\n[notifications]\nenabled = true\nnotify_on_finish = true\nnotify_on_waiting = true\nidle_threshold_secs = 10\ncooldown_secs = 60\nwaiting_dwell_secs = 5\nstuck_after_mins = 10\nnotify_on_stuck = false\n\n[appearance]\nfont_family = \"monospace\"\nfont_size = 13\nui_font_size = 13\ncursor_style = \"block\"\ncursor_blink = true\nterminal_theme = \"Dark\"\nui_theme = \"Navy\"\nscrollback_lines = 10000\ncopy_on_select = true\nnormalize_on_copy = true\nshift_enter_newline = true\nscreen_reader_mode = false\noption_as_meta = false\ndismissed_hints = []\nminimum_contrast_ratio = 3.0\n\n[appearance.ui_colors]\n\n[terminal_permissions]\nosc52_clipboard = \"ask\"\nosc8_links_enabled = true\nallow_file_links = false\nconfirm_multiline_paste = \"unbracketed\"\n\n[shortcuts]\n\n[actions]\nfavorites = []\n\n[pricing]\nbilling_mode = \"api\"\n\n[pricing.models]\n\n[budgets]\nrate_alerts = true\n\n[budgets.projects]\n\n[claude_code]\nexclude_dynamic_system_prompt_sections = false\n\n[dormancy]\n\n[updates]\ncheck_enabled = true\n"
+    },
+    {
+      "name": "minimal",
+      "input": "[budgets]\nsession_usd = 5.0\n",
+      "warnings": [],
+      "save": "ok",
+      "saved_toml": "projects = []\nai_tools = []\nremote_hosts = []\nwarn_when_remote_dir_is_busy = false\n\n[session_discovery]\nenabled = true\npurge_bench_projects = false\nignore_path_components = [\"bench\"]\n\n[terminals]\nmax_live = 64\n\n[transcripts]\nenabled = true\nmax_bytes = 1048576\n\n[sidebar]\nwidth_percent = 20\n\n[[colors.presets]]\nname = \"Ocean\"\nhex = \"#000033\"\n\n[[colors.presets]]\nname = \"Forest\"\nhex = \"#002200\"\n\n[[colors.presets]]\nname = \"Ember\"\nhex = \"#330000\"\n\n[[colors.presets]]\nname = \"Midnight\"\nhex = \"#0a0a2e\"\n\n[[colors.presets]]\nname = \"Moss\"\nhex = \"#1a2e1a\"\n\n[notifications]\nenabled = true\nnotify_on_finish = true\nnotify_on_waiting = true\nidle_threshold_secs = 10\ncooldown_secs = 60\nwaiting_dwell_secs = 5\nstuck_after_mins = 10\nnotify_on_stuck = false\n\n[appearance]\nfont_family = \"monospace\"\nfont_size = 13\nui_font_size = 13\ncursor_style = \"block\"\ncursor_blink = true\nterminal_theme = \"Dark\"\nui_theme = \"Navy\"\nscrollback_lines = 10000\ncopy_on_select = true\nnormalize_on_copy = true\nshift_enter_newline = true\nscreen_reader_mode = false\noption_as_meta = false\ndismissed_hints = []\nminimum_contrast_ratio = 3.0\n\n[appearance.ui_colors]\n\n[terminal_permissions]\nosc52_clipboard = \"ask\"\nosc8_links_enabled = true\nallow_file_links = false\nconfirm_multiline_paste = \"unbracketed\"\n\n[shortcuts]\n\n[actions]\nfavorites = []\n\n[pricing]\nbilling_mode = \"api\"\n\n[pricing.models]\n\n[budgets]\nsession_usd = 5.0\nrate_alerts = true\n\n[budgets.projects]\n\n[claude_code]\nexclude_dynamic_system_prompt_sections = false\n\n[dormancy]\n\n[updates]\ncheck_enabled = true\n"
+    },
+    {
+      "name": "full-ish",
+      "input": "[terminals]\nmax_live = 7\n[budgets]\nmonthly_usd = 42.5\nsession_tokens = 9000\n[pricing]\nbilling_mode = \"subscription\"\nmonthly_fee_usd = 20.0\n",
+      "warnings": [],
+      "save": "ok",
+      "saved_toml": "projects = []\nai_tools = []\nremote_hosts = []\nwarn_when_remote_dir_is_busy = false\n\n[session_discovery]\nenabled = true\npurge_bench_projects = false\nignore_path_components = [\"bench\"]\n\n[terminals]\nmax_live = 7\n\n[transcripts]\nenabled = true\nmax_bytes = 1048576\n\n[sidebar]\nwidth_percent = 20\n\n[[colors.presets]]\nname = \"Ocean\"\nhex = \"#000033\"\n\n[[colors.presets]]\nname = \"Forest\"\nhex = \"#002200\"\n\n[[colors.presets]]\nname = \"Ember\"\nhex = \"#330000\"\n\n[[colors.presets]]\nname = \"Midnight\"\nhex = \"#0a0a2e\"\n\n[[colors.presets]]\nname = \"Moss\"\nhex = \"#1a2e1a\"\n\n[notifications]\nenabled = true\nnotify_on_finish = true\nnotify_on_waiting = true\nidle_threshold_secs = 10\ncooldown_secs = 60\nwaiting_dwell_secs = 5\nstuck_after_mins = 10\nnotify_on_stuck = false\n\n[appearance]\nfont_family = \"monospace\"\nfont_size = 13\nui_font_size = 13\ncursor_style = \"block\"\ncursor_blink = true\nterminal_theme = \"Dark\"\nui_theme = \"Navy\"\nscrollback_lines = 10000\ncopy_on_select = true\nnormalize_on_copy = true\nshift_enter_newline = true\nscreen_reader_mode = false\noption_as_meta = false\ndismissed_hints = []\nminimum_contrast_ratio = 3.0\n\n[appearance.ui_colors]\n\n[terminal_permissions]\nosc52_clipboard = \"ask\"\nosc8_links_enabled = true\nallow_file_links = false\nconfirm_multiline_paste = \"unbracketed\"\n\n[shortcuts]\n\n[actions]\nfavorites = []\n\n[pricing]\nbilling_mode = \"subscription\"\nmonthly_fee_usd = 20.0\n\n[pricing.models]\n\n[budgets]\nmonthly_usd = 42.5\nsession_tokens = 9000\nrate_alerts = true\n\n[budgets.projects]\n\n[claude_code]\nexclude_dynamic_system_prompt_sections = false\n\n[dormancy]\n\n[updates]\ncheck_enabled = true\n"
+    },
+    {
+      "name": "corrupt",
+      "input": "not = [valid\n",
+      "error": "TOML parse error: TOML parse error at line 1, column 8\n  |\n1 | not = [valid\n  |        ^\ninvalid array\nexpected `]`\n"
+    },
+    {
+      "name": "unknown-key",
+      "input": "[bogus]\nx = 1\n",
+      "warnings": [],
+      "save": "ok",
+      "saved_toml": "projects = []\nai_tools = []\nremote_hosts = []\nwarn_when_remote_dir_is_busy = false\n\n[session_discovery]\nenabled = true\npurge_bench_projects = false\nignore_path_components = [\"bench\"]\n\n[terminals]\nmax_live = 64\n\n[transcripts]\nenabled = true\nmax_bytes = 1048576\n\n[sidebar]\nwidth_percent = 20\n\n[[colors.presets]]\nname = \"Ocean\"\nhex = \"#000033\"\n\n[[colors.presets]]\nname = \"Forest\"\nhex = \"#002200\"\n\n[[colors.presets]]\nname = \"Ember\"\nhex = \"#330000\"\n\n[[colors.presets]]\nname = \"Midnight\"\nhex = \"#0a0a2e\"\n\n[[colors.presets]]\nname = \"Moss\"\nhex = \"#1a2e1a\"\n\n[notifications]\nenabled = true\nnotify_on_finish = true\nnotify_on_waiting = true\nidle_threshold_secs = 10\ncooldown_secs = 60\nwaiting_dwell_secs = 5\nstuck_after_mins = 10\nnotify_on_stuck = false\n\n[appearance]\nfont_family = \"monospace\"\nfont_size = 13\nui_font_size = 13\ncursor_style = \"block\"\ncursor_blink = true\nterminal_theme = \"Dark\"\nui_theme = \"Navy\"\nscrollback_lines = 10000\ncopy_on_select = true\nnormalize_on_copy = true\nshift_enter_newline = true\nscreen_reader_mode = false\noption_as_meta = false\ndismissed_hints = []\nminimum_contrast_ratio = 3.0\n\n[appearance.ui_colors]\n\n[terminal_permissions]\nosc52_clipboard = \"ask\"\nosc8_links_enabled = true\nallow_file_links = false\nconfirm_multiline_paste = \"unbracketed\"\n\n[shortcuts]\n\n[actions]\nfavorites = []\n\n[pricing]\nbilling_mode = \"api\"\n\n[pricing.models]\n\n[budgets]\nrate_alerts = true\n\n[budgets.projects]\n\n[claude_code]\nexclude_dynamic_system_prompt_sections = false\n\n[dormancy]\n\n[updates]\ncheck_enabled = true\n"
+    },
+    {
+      "name": "bad-types",
+      "input": "[budgets]\nsession_usd = \"lots\"\n",
+      "error": "TOML parse error: TOML parse error at line 2, column 15\n  |\n2 | session_usd = \"lots\"\n  |               ^^^^^^\ninvalid type: string \"lots\", expected f64\n"
+    },
+    {
+      "name": "bad-tool",
+      "input": "[[ai_tools]]\nid = \"bad\"\nexe = \"../sh\"\n",
+      "warnings": [
+        "[[ai_tools]] \"bad\": exe must be a bare program name resolved through PATH, not a path (no '/' or '\\')"
+      ],
+      "save": "ok",
+      "saved_toml": "projects = []\nremote_hosts = []\nwarn_when_remote_dir_is_busy = false\n\n[session_discovery]\nenabled = true\npurge_bench_projects = false\nignore_path_components = [\"bench\"]\n\n[terminals]\nmax_live = 64\n\n[transcripts]\nenabled = true\nmax_bytes = 1048576\n\n[sidebar]\nwidth_percent = 20\n\n[[colors.presets]]\nname = \"Ocean\"\nhex = \"#000033\"\n\n[[colors.presets]]\nname = \"Forest\"\nhex = \"#002200\"\n\n[[colors.presets]]\nname = \"Ember\"\nhex = \"#330000\"\n\n[[colors.presets]]\nname = \"Midnight\"\nhex = \"#0a0a2e\"\n\n[[colors.presets]]\nname = \"Moss\"\nhex = \"#1a2e1a\"\n\n[notifications]\nenabled = true\nnotify_on_finish = true\nnotify_on_waiting = true\nidle_threshold_secs = 10\ncooldown_secs = 60\nwaiting_dwell_secs = 5\nstuck_after_mins = 10\nnotify_on_stuck = false\n\n[appearance]\nfont_family = \"monospace\"\nfont_size = 13\nui_font_size = 13\ncursor_style = \"block\"\ncursor_blink = true\nterminal_theme = \"Dark\"\nui_theme = \"Navy\"\nscrollback_lines = 10000\ncopy_on_select = true\nnormalize_on_copy = true\nshift_enter_newline = true\nscreen_reader_mode = false\noption_as_meta = false\ndismissed_hints = []\nminimum_contrast_ratio = 3.0\n\n[appearance.ui_colors]\n\n[terminal_permissions]\nosc52_clipboard = \"ask\"\nosc8_links_enabled = true\nallow_file_links = false\nconfirm_multiline_paste = \"unbracketed\"\n\n[shortcuts]\n\n[actions]\nfavorites = []\n\n[pricing]\nbilling_mode = \"api\"\n\n[pricing.models]\n\n[budgets]\nrate_alerts = true\n\n[budgets.projects]\n\n[[ai_tools]]\nid = \"bad\"\ndisplay_name = \"\"\nexe = \"../sh\"\nresume_args = []\nresume_id_inline = false\nnew_session_args = []\nfork_args = []\nname_args = []\nextra_args = []\n\n[claude_code]\nexclude_dynamic_system_prompt_sections = false\n\n[dormancy]\n\n[updates]\ncheck_enabled = true\n"
+    },
+    {
+      "name": "good-tool",
+      "input": "[[ai_tools]]\nid = \"mytool\"\nexe = \"mytool\"\nresume_args = [\"--resume\"]\n",
+      "warnings": [],
+      "save": "ok",
+      "saved_toml": "projects = []\nremote_hosts = []\nwarn_when_remote_dir_is_busy = false\n\n[session_discovery]\nenabled = true\npurge_bench_projects = false\nignore_path_components = [\"bench\"]\n\n[terminals]\nmax_live = 64\n\n[transcripts]\nenabled = true\nmax_bytes = 1048576\n\n[sidebar]\nwidth_percent = 20\n\n[[colors.presets]]\nname = \"Ocean\"\nhex = \"#000033\"\n\n[[colors.presets]]\nname = \"Forest\"\nhex = \"#002200\"\n\n[[colors.presets]]\nname = \"Ember\"\nhex = \"#330000\"\n\n[[colors.presets]]\nname = \"Midnight\"\nhex = \"#0a0a2e\"\n\n[[colors.presets]]\nname = \"Moss\"\nhex = \"#1a2e1a\"\n\n[notifications]\nenabled = true\nnotify_on_finish = true\nnotify_on_waiting = true\nidle_threshold_secs = 10\ncooldown_secs = 60\nwaiting_dwell_secs = 5\nstuck_after_mins = 10\nnotify_on_stuck = false\n\n[appearance]\nfont_family = \"monospace\"\nfont_size = 13\nui_font_size = 13\ncursor_style = \"block\"\ncursor_blink = true\nterminal_theme = \"Dark\"\nui_theme = \"Navy\"\nscrollback_lines = 10000\ncopy_on_select = true\nnormalize_on_copy = true\nshift_enter_newline = true\nscreen_reader_mode = false\noption_as_meta = false\ndismissed_hints = []\nminimum_contrast_ratio = 3.0\n\n[appearance.ui_colors]\n\n[terminal_permissions]\nosc52_clipboard = \"ask\"\nosc8_links_enabled = true\nallow_file_links = false\nconfirm_multiline_paste = \"unbracketed\"\n\n[shortcuts]\n\n[actions]\nfavorites = []\n\n[pricing]\nbilling_mode = \"api\"\n\n[pricing.models]\n\n[budgets]\nrate_alerts = true\n\n[budgets.projects]\n\n[[ai_tools]]\nid = \"mytool\"\ndisplay_name = \"\"\nexe = \"mytool\"\nresume_args = [\"--resume\"]\nresume_id_inline = false\nnew_session_args = []\nfork_args = []\nname_args = []\nextra_args = []\n\n[claude_code]\nexclude_dynamic_system_prompt_sections = false\n\n[dormancy]\n\n[updates]\ncheck_enabled = true\n"
+    },
+    {
+      "name": "config-path",
+      "output": "/oracle/home/Library/Application Support/shibaterm/config.toml"
+    }
+  ]
+}

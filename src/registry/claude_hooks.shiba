@@ -1,0 +1,808 @@
+//! Claude Code `Notification` / `Stop` hooks that report to ShibaTerm.
+//!
+//! Two halves. The settings half adds and removes ShibaTerm's entries in
+//! `~/.claude/settings.json` without touching anyone else's; it runs only on
+//! an explicit install or uninstall from Settings. The report half is what
+//! `shibaterm-cli hook` files in the mailbox, and what the app reads back.
+use std::fs
+use std::fs::{Metadata, OpenOptions, Permissions}
+use std::io
+use std::io::{Read, Seek, SeekFrom, Write}
+use std::json::{Object, Value}
+use std::path::{Path, PathBuf}
+use std::process
+use std::sync::atomic::AtomicU64
+use std::time::{SystemTime, UNIX_EPOCH}
+
+use pkg::base::limits::ACTIVITY_DETAIL_MAX_CHARS
+use pkg::base::paths::{PRIVATE_FILE_MODE, resolved_home}
+
+/// Env var carrying the ShibaTerm session id into every session PTY. A hook
+/// run without it came from a process ShibaTerm did not launch.
+pub const SESSION_ENV: &str = "SHIBATERM_SESSION_ID"
+
+/// The CLI subcommand the hooks invoke.
+pub const HOOK_SUBCOMMAND: &str = "hook"
+
+/// The hook events installed, in settings-file spelling.
+pub const HOOK_EVENTS: [&'static str; 2] = ["Notification", "Stop"]
+
+/// Seconds Claude Code allows the hook before killing it. The hook is one
+/// SQLite insert; this only bounds a database held locked by something else.
+const HOOK_TIMEOUT_SECS: u64 = 10
+
+/// What a hook said, reduced to what the monitor acts on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[json(rename_all = "snake_case")]
+pub enum HookKind {
+    /// Claude is blocked on a permission (or MCP elicitation) dialog.
+    Approval
+    /// The turn ended.
+    TurnEnded
+    /// Claude has sat at its prompt long enough to announce it.
+    Idle
+}
+
+/// One hook report, as stored in the mailbox payload.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HookReport {
+    pub kind: HookKind
+    /// Claude Code's own session id, compared against the row's transcript so
+    /// a nested `claude` inheriting the env cannot speak for its parent.
+    #[json(default)]
+    pub claude_session_id: Option<String>
+    /// Claude's notification text, one line.
+    #[json(default)]
+    pub message: Option<String>
+    /// The tool call being approved, as the transcript names it.
+    #[json(default)]
+    pub tool: Option<String>
+    #[json(default)]
+    pub transcript_path: Option<String>
+    /// The transcript's length when the hook ran. Growth past it means the
+    /// moment this report describes is over.
+    #[json(default)]
+    pub transcript_len: Option<u64>
+}
+
+fn text_owned(payload: &Value, key: &str) -> Option<String> {
+    match payload.get(key).and_then(fn(v) -> Option<&str> { v.as_str() }) {
+        Some(s) => Some(String::from(s))
+        None => None
+    }
+}
+
+impl HookReport {
+    /// Reduce a hook's stdin payload. `None` for events nothing acts on.
+    pub fn from_payload(payload: &Value) -> Option<HookReport> {
+        let message = match payload.get("message").and_then(fn(v) -> Option<&str> { v.as_str() }) {
+            Some(m) => summarise_detail(m)
+            None => None
+        }
+        let event = match payload.get("hook_event_name").and_then(
+            fn(v) -> Option<&str> { v.as_str() },
+        ) {
+            Some(e) => String::from(e)
+            None => return None
+        }
+        let kind = if event == "Stop" {
+            HookKind::TurnEnded
+        } else if event == "Notification" {
+            match payload.get("notification_type").and_then(fn(v) -> Option<&str> { v.as_str() }) {
+                Some("permission_prompt") => HookKind::Approval
+                Some("elicitation_dialog") => HookKind::Approval
+                Some("idle_prompt") => HookKind::Idle
+                Some(_) => return None
+                // Builds that predate `notification_type` say it in prose.
+                None => {
+                    let m = match &message {
+                        Some(s) => s.as_str()
+                        None => ""
+                    }
+                    if m.contains("needs your permission") {
+                        HookKind::Approval
+                    } else if m.contains("waiting for your input") {
+                        HookKind::Idle
+                    } else {
+                        return None
+                    }
+                }
+            }
+        } else {
+            return None
+        }
+        Some(
+            HookReport {
+                kind,
+                claude_session_id: text_owned(payload, "session_id"),
+                message,
+                tool: None,
+                transcript_path: text_owned(payload, "transcript_path"),
+                transcript_len: None,
+            },
+        )
+    }
+    /// Fill in what only the transcript knows: its current length, and for
+    /// an approval, the tool call it ends on.
+    pub fn measure_transcript(&mut self) {
+        let Some(p) = &self.transcript_path else {
+            return
+        }
+        let path_text = p.clone()
+        let path = PathBuf::from(&path_text)
+        self.transcript_len = match fs::metadata(&path) {
+            Ok(m) => Some(m.len())
+            Err(_) => None
+        }
+        if self.kind == HookKind::Approval {
+            self.tool = last_tool_call(&path)
+        }
+    }
+}
+
+/// Bytes read from a transcript's end to find the pending tool call.
+const TOOL_CALL_TAIL: u64 = 64 * 1024
+
+/// What one transcript line contributes to [`last_tool_call`]'s scan. `Other`
+/// (a classifiable line that is not a tool call) stops the scan.
+// Copy of monitor logic.
+enum ToolScan {
+    NotClassifiable
+    Other
+    Tool(Option<String>)
+}
+
+// `ACTIVITY_DETAIL_MAX_CHARS` is imported from `base::limits` — no local copy
+// to drift.
+/// A user record that is a local command (`/clear`, `!cmd`, …) or a compact
+/// summary — never a turn, so it does not stop the pending-tool scan.
+// Copy of monitor logic.
+fn is_local_command_record(val: &Value) -> bool {
+    const PREFIXES: &[&str] = &[
+        "<command-name>",
+        "<local-command-stdout>",
+        "<local-command-stderr>",
+        "<bash-input>",
+        "<bash-stdout>",
+        "<bash-stderr>",
+    ]
+    if val.get("isCompactSummary").and_then(fn(v) -> Option<bool> { v.as_bool() }).unwrap_or(
+        false,
+    ) {
+        return true
+    }
+    fn starts_local(s: &str, prefixes: &[&str]) -> bool {
+        let t = s.trim_start()
+        for p in prefixes {
+            if t.starts_with(p) {
+                return true
+            }
+        }
+        false
+    }
+    let Some(m) = val.get("message") else {
+        return false
+    }
+    let Some(content) = m.get("content") else {
+        return false
+    }
+    match content.as_str() {
+        Some(s) => starts_local(s, PREFIXES)
+        None => match content.as_array() {
+            Some(blocks) => {
+                for b in blocks {
+                    if b.get("type").and_then(fn(v) -> Option<&str> { v.as_str() }) == Some(
+                        "text",
+                    ) {
+                        if let Some(t) = b.get("text").and_then(
+                            fn(v) -> Option<&str> { v.as_str() },
+                        ) {
+                            if starts_local(t, PREFIXES) {
+                                return true
+                            }
+                        }
+                    }
+                }
+                false
+            }
+            None => false
+        }
+    }
+}
+
+// Copy of monitor logic.
+fn scan_line(line: &str) -> ToolScan {
+    let val: Value = match std::json::from_str(line) {
+        Ok(v) => v
+        Err(_) => return ToolScan::NotClassifiable
+    }
+    let Some(typ) = val.get("type").and_then(fn(v) -> Option<&str> { v.as_str() }) else {
+        return ToolScan::NotClassifiable
+    }
+    if typ == "assistant" {
+        let Some(m) = val.get("message") else {
+            return ToolScan::NotClassifiable
+        }
+        let message = m.clone()
+        let content: Vec<Value> = match message.get("content").and_then(
+            fn(v) -> Option<&Vec<Value>> { v.as_array() },
+        ) {
+            Some(a) => a.clone()
+            None => return ToolScan::NotClassifiable
+        }
+        // Only the *last* tool_use block is used — Claude Code batches
+        // parallel tool calls into one message, and the last is what the
+        // terminal ends on.
+        let mut found: Option<Value> = None
+        for block in content.iter() {
+            if block.get("type").and_then(fn(v) -> Option<&str> { v.as_str() }) == Some(
+                "tool_use",
+            ) {
+                found = Some(block.clone())
+            }
+        }
+        match found {
+            Some(b) => ToolScan::Tool(describe_tool_use(&b))
+            None => ToolScan::Other
+        }
+    } else if typ == "user" {
+        let is_meta = val.get("isMeta").and_then(fn(v) -> Option<bool> { v.as_bool() }).unwrap_or(
+            false,
+        )
+        if is_meta || is_local_command_record(&val) {
+            ToolScan::NotClassifiable
+        } else {
+            // Ordinary user typing / interrupt markers classify — either way
+            // they stop the scan.
+            ToolScan::Other
+        }
+    } else {
+        ToolScan::NotClassifiable
+    }
+}
+
+// Copy of monitor logic.
+fn describe_tool_use(block: &Value) -> Option<String> {
+    let name = match block.get("name").and_then(fn(v) -> Option<&str> { v.as_str() }) {
+        Some(n) => String::from(n)
+        None => return None
+    }
+    let input: Option<Value> = match block.get("input") {
+        Some(v) => Some(v.clone())
+        None => None
+    }
+    // Hint fields are tried most-specific first; the first present string wins,
+    // and only it is summarised.
+    let mut hint_raw: Option<String> = None
+    if let Some(inp) = &input {
+        for key in ["description", "command", "file_path", "pattern", "path"] {
+            if let Some(s) = inp.get(key).and_then(fn(v) -> Option<&str> { v.as_str() }) {
+                hint_raw = Some(String::from(s))
+                break
+            }
+        }
+    }
+    match hint_raw {
+        Some(raw) => match summarise_detail(&raw) {
+            Some(hint) => summarise_detail(&format("{name}: {hint}"))
+            // A whitespace-only hint yields no hint at all, and the detail is
+            // the tool name alone.
+            None => Some(name)
+        }
+        None => Some(name)
+    }
+}
+
+// Copy of monitor logic.
+fn summarise_detail(text: &str) -> Option<String> {
+    let mut out = String::new()
+    let mut pending_space = false
+    for c in text.chars() {
+        if c.is_whitespace() {
+            pending_space = !out.is_empty()
+            continue
+        }
+        if pending_space {
+            out.push(' ')
+            pending_space = false
+        }
+        out.push(c)
+        if out.chars().count() >= ACTIVITY_DETAIL_MAX_CHARS {
+            out.push('…')
+            break
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+// Copy of monitor logic.
+fn pending_tool_call_detail(line: &str) -> Option<String> {
+    match &std::json::from_str::<Value>(line) {
+        Ok(v) => match v.get("type") {
+            Some(t) => {
+                if t.as_str() == Some("assistant") {
+                    match scan_line(line) {
+                        ToolScan::Tool(detail) => detail
+                        _ => None
+                    }
+                } else {
+                    None
+                }
+            }
+            None => None
+        }
+        Err(_) => None
+    }
+}
+
+/// The tool call a Claude Code transcript ends on, described the way the
+/// sidebar's activity line describes it; `None` if it ends on anything else.
+fn last_tool_call(path: Path) -> Option<String> {
+    let Ok(mut file) = fs::File::open(path) else {
+        return None
+    }
+    let Ok(m) = file.metadata() else {
+        return None
+    }
+    let len = m.len()
+    if file.seek(SeekFrom::Start(len.saturating_sub(TOOL_CALL_TAIL))).is_err() {
+        return None
+    }
+    let mut tail: Vec<u8> = Vec::new()
+    if file.read_to_end(&mut tail).is_err() {
+        return None
+    }
+    let text = String::from_utf8_lossy(&tail)
+    let lines: Vec<&str> = text.lines().collect()
+    let mut idx = lines.len()
+    while idx > 0 {
+        idx -= 1
+        match scan_line(lines[idx]) {
+            ToolScan::Tool(detail) => return pending_tool_call_detail(lines[idx])
+            ToolScan::Other => return None
+            ToolScan::NotClassifiable => {}
+        }
+    }
+    None
+}
+
+/// The ShibaTerm session a hook speaks for, from its environment. `None`
+/// (not launched by ShibaTerm, or a supporting shell) makes the hook a no-op.
+pub fn session_from_env(value: Option<&str>) -> Option<i64> {
+    let Some(raw) = value else {
+        return None
+    }
+    let id: i64 = match raw.trim().parse() {
+        Ok(n) => n
+        Err(_) => return None
+    }
+    if id > 0 {
+        Some(id)
+    } else {
+        None
+    }
+}
+
+/// Where Claude Code keeps user settings.
+pub fn settings_path() -> Option<PathBuf> {
+    match resolved_home() {
+        Some(home) => Some(home.join(".claude").join("settings.json"))
+        None => None
+    }
+}
+
+/// The hook command for a CLI at `cli_path`, quoted for `sh`.
+pub fn hook_command(cli_path: &str) -> String {
+    format("'{}' {HOOK_SUBCOMMAND}", cli_path.replace('\'', "'\\''"))
+}
+
+/// Whether a hook command is one ShibaTerm installed, at any CLI path.
+///
+/// Matches the exact shape [`hook_command`] emits — a (single-quoted) CLI path
+/// and the `hook` subcommand — by the CLI's own file name, not a substring: a
+/// user's `~/bin/shibaterm-cli-audit.sh --log hook` merely mentions the name
+/// and must survive an uninstall.
+pub fn is_ours(command: &str) -> bool {
+    let unescaped = command.trim().replace("'\\''", "'")
+    let suffix = format(" {HOOK_SUBCOMMAND}")
+    let Some(before) = unescaped.strip_suffix(suffix.as_str()) else {
+        return false
+    }
+    let mut cli: &str = before.trim()
+    if cli.len() >= 2 && cli.starts_with('\'') && cli.ends_with('\'') {
+        cli = cli.slice_range(1, cli.len() - 1)
+    }
+    match Path::new(cli).file_name() {
+        Some(n) => n == "shibaterm-cli" || n.eq_ignore_ascii_case("shibaterm-cli.exe")
+        None => false
+    }
+}
+
+/// Whether ShibaTerm's hooks are present in a settings value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[json(rename_all = "snake_case")]
+pub enum HookStatus {
+    /// Both events call `command`.
+    Installed
+    /// Ours are there, but not both, or pointing at another CLI path.
+    Outdated
+    NotInstalled
+}
+
+fn our_commands(settings: &Value, event: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new()
+    let Some(h) = settings.get("hooks") else {
+        return out
+    }
+    let hooks_value = h.clone()
+    let groups: Vec<Value> = match hooks_value.get(event).and_then(
+        fn(v) -> Option<&Vec<Value>> { v.as_array() },
+    ) {
+        Some(a) => a.clone()
+        None => return out
+    }
+    for group in groups.iter() {
+        let hooks: Vec<Value> = match group.get("hooks").and_then(
+            fn(v) -> Option<&Vec<Value>> { v.as_array() },
+        ) {
+            Some(h) => h.clone()
+            None => continue
+        }
+        for h in hooks.iter() {
+            if let Some(c) = h.get("command").and_then(fn(v) -> Option<&str> { v.as_str() }) {
+                if is_ours(c) {
+                    out.push(String::from(c))
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn status(settings: &Value, command: &str) -> HookStatus {
+    let mut all_empty = true
+    let mut all_match = true
+    for &hook_event in &HOOK_EVENTS {
+        let commands = our_commands(settings, hook_event)
+        if !commands.is_empty() {
+            all_empty = false
+        }
+        if commands.len() != 1 || commands[0] != command {
+            all_match = false
+        }
+    }
+    if all_empty {
+        HookStatus::NotInstalled
+    } else if all_match {
+        HookStatus::Installed
+    } else {
+        HookStatus::Outdated
+    }
+}
+
+/// Remove ShibaTerm's entries, leaving every other hook as it was. A group or
+/// event list is dropped only when ShibaTerm's removal is what emptied it.
+/// Returns whether anything changed.
+pub fn uninstall(settings: &mut Value) -> bool {
+    let hooks_is_object = match settings.get("hooks") {
+        Some(h) => h.is_object()
+        None => false
+    }
+    if !hooks_is_object {
+        return false
+    }
+    let mut changed = false
+    for &event in &HOOK_EVENTS {
+        let mut groups: Vec<Value> = Vec::new()
+        let mut had_groups = false
+        {
+            let Some(hooks_obj) = settings.get_mut("hooks").and_then(
+                fn(v) -> Option<&mut Object> { v.as_object_mut() },
+            ) else {
+                return changed
+            }
+            if let Some(v) = hooks_obj.get_mut(event) {
+                if let Some(a) = v.as_array_mut() {
+                    had_groups = true
+                    groups = a.clone()
+                }
+            }
+        }
+        if !had_groups {
+            continue
+        }
+        let before = groups.len()
+        let mut removed_here = false
+        let mut kept_groups: Vec<Value> = Vec::new()
+        for group in groups.iter_mut() {
+            let mut emptied_by_us = false
+            if let Some(list) = group.get_mut("hooks").and_then(
+                fn(v) -> Option<&mut Vec<Value>> { v.as_array_mut() },
+            ) {
+                let n = list.len()
+                let mut kept: Vec<Value> = Vec::new()
+                for h in list.iter() {
+                    let ours = match h.get("command").and_then(
+                        fn(v) -> Option<&str> { v.as_str() },
+                    ) {
+                        Some(c) => is_ours(c)
+                        None => false
+                    }
+                    if !ours {
+                        kept.push(h.clone())
+                    }
+                }
+                if kept.len() != n {
+                    removed_here = true
+                }
+                emptied_by_us = n > 0 && kept.is_empty()
+                *list = kept
+            }
+            if !emptied_by_us {
+                kept_groups.push(group.clone())
+            }
+        }
+        changed = changed || removed_here || kept_groups.len() != before
+        {
+            let Some(hooks_obj) = settings.get_mut("hooks").and_then(
+                fn(v) -> Option<&mut Object> { v.as_object_mut() },
+            ) else {
+                return changed
+            }
+            if removed_here && kept_groups.is_empty() {
+                hooks_obj.remove(event)
+            } else {
+                hooks_obj.insert(String::from(event), Value::array(kept_groups.clone()))
+            }
+        }
+    }
+    if changed {
+        let hooks_empty = match settings.get("hooks").and_then(
+            fn(v) -> Option<&Object> { v.as_object() },
+        ) {
+            Some(o) => o.is_empty()
+            None => false
+        }
+        if hooks_empty {
+            if let Some(root) = settings.as_object_mut() {
+                root.remove("hooks")
+            }
+        }
+    }
+    changed
+}
+
+/// Add ShibaTerm's entries for `command`, replacing any it installed before.
+/// Refuses a file whose `hooks` has a shape it does not understand rather
+/// than rewriting it.
+pub fn install(settings: &mut Value, command: &str) -> Result<(), String> {
+    if settings.as_object().is_none() {
+        return Err("settings.json is not a JSON object")
+    }
+    if let Some(h) = settings.get("hooks") {
+        if !h.is_object() {
+            return Err("settings.json has a \"hooks\" that is not an object")
+        }
+    }
+    for &event in &HOOK_EVENTS {
+        let event_value = match settings.get("hooks") {
+            Some(h) => match h.get(event) {
+                Some(v) => Some(v.clone())
+                None => None
+            }
+            None => None
+        }
+        if let Some(v) = event_value {
+            if !v.is_array() {
+                return Err(format("settings.json hooks.{event} is not a list"))
+            }
+        }
+    }
+    uninstall(settings)
+    {
+        let root = settings.as_object_mut().ok_or_else(fn() { "unreachable" })?
+        if !root.contains_key("hooks") {
+            root.insert("hooks", json!({}))
+        }
+    }
+    for &event in &HOOK_EVENTS {
+        let mut entry_map = Object::new()
+        entry_map.insert("type", Value::text("command"))
+        entry_map.insert("command", Value::text(command))
+        entry_map.insert("timeout", Value::int(HOOK_TIMEOUT_SECS as i64))
+        let entry = Value::object(entry_map)
+        let mut entry_list: Vec<Value> = Vec::new()
+        entry_list.push(entry)
+        let group = if event == "Notification" {
+            let mut group_map = Object::new()
+            group_map.insert("matcher", Value::text(""))
+            group_map.insert("hooks", Value::array(entry_list))
+            Value::object(group_map)
+        } else {
+            let mut group_map = Object::new()
+            group_map.insert("hooks", Value::array(entry_list))
+            Value::object(group_map)
+        }
+        let root = settings.as_object_mut().ok_or_else(fn() { "unreachable" })?
+        let hooks_obj = root.get_mut("hooks").and_then(
+            fn(v) -> Option<&mut Object> { v.as_object_mut() },
+        ).ok_or_else(fn() { "unreachable" })?
+        match hooks_obj.get_mut(event) {
+            Some(v) => if let Some(list) = v.as_array_mut() {
+                list.push(group)
+            }
+            None => {
+                let mut groups: Vec<Value> = Vec::new()
+                groups.push(group)
+                hooks_obj.insert(String::from(event), Value::array(groups))
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Read a settings file. A missing file is an empty object; an unparsable one
+/// is an error, because rewriting it would destroy what the user wrote.
+pub fn read_settings(path: Path) -> Result<Value, String> {
+    match fs::read_to_string(path) {
+        Ok(text) => {
+            if text.trim().is_empty() {
+                Ok(json!({}))
+            } else {
+                match std::json::from_str(&text) {
+                    Ok(v) => Ok(v)
+                    Err(e) => Err(
+                        format("{} is not valid JSON ({e}); fix it first", path.display()),
+                    )
+                }
+            }
+        }
+        Err(e) => {
+            if e.kind() == io::ErrorKind::NotFound {
+                Ok(json!({}))
+            } else {
+                Err(format("cannot read {}: {e}", path.display()))
+            }
+        }
+    }
+}
+
+/// The copy of the previous file kept beside it on each write.
+pub fn backup_path(path: Path) -> PathBuf {
+    let mut name = match path.file_name() {
+        Some(n) => String::from(n)
+        None => String::new()
+    }
+    name.push_str(".shibaterm-backup")
+    path.with_file_name(&name)
+}
+
+pub fn write_settings(path: Path, value: &Value) -> Result<(), String> {
+    // Write *through* a symlink, never over it: settings.json is often a link
+    // into a dotfiles repo, and the link may be dangling until the repo is
+    // checked out. Renaming over it would replace the link with a regular file
+    // and silently detach the user's dotfiles.
+    let target = settings_target(path)?
+    let dir: PathBuf = match target.parent() {
+        Some(p) => p.to_path_buf()
+        None => return Err(format("{} has no parent directory", target.display()))
+    }
+    if let Err(e) = fs::create_dir_all(&dir) {
+        return Err(format("cannot create {}: {e}", dir.display()))
+    }
+    let existing_perms: Option<Permissions> = match fs::metadata(&target) {
+        Ok(m) => Some(m.permissions())
+        Err(_) => None
+    }
+    if existing_perms.is_some() {
+        // Keep the first generation: the pre-ShibaTerm original is the file
+        // worth restoring, so a reinstall must not overwrite it with our own
+        // previous output.
+        let backup = backup_path(&target)
+        if !backup.exists() {
+            if let Err(e) = fs::copy(&target, &backup) {
+                return Err(format("cannot back up {}: {e}", target.display()))
+            }
+        }
+    }
+    let mut text = std::json::pretty(value)
+    text.push('\n')
+    let tmp = write_temp(&dir, &text, existing_perms.as_ref())?
+    if let Err(e) = fs::rename(&tmp, &target) {
+        let _ = fs::remove_file(&tmp)
+        return Err(format("cannot write {}: {e}", target.display()))
+    }
+    Ok(())
+}
+
+/// The real file a settings path names: the link's target when it is a
+/// symlink (resolved against its own directory), otherwise the path itself.
+/// `symlink_metadata` so a *dangling* link is still seen as a link.
+fn settings_target(path: Path) -> Result<PathBuf, String> {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return Ok(path.to_path_buf())
+    }
+    if !meta.file_type().is_symlink() {
+        return Ok(path.to_path_buf())
+    }
+    let link: PathBuf = match fs::read_link(path) {
+        Ok(l) => l
+        Err(e) => return Err(format("cannot resolve {}: {e}", path.display()))
+    }
+    let resolved: PathBuf = if link.is_absolute() {
+        link
+    } else {
+        match path.parent() {
+            Some(parent) => parent.join(&link)
+            None => Path::new(".").join(&link)
+        }
+    }
+    // Canonicalise so the write lands on the path the rest of the app
+    // sees; when the target (or its parent) does not exist yet — a
+    // dotfiles repo not yet checked out — keep the link's spelling.
+    if let Ok(real) = fs::canonicalize(&resolved) {
+        return Ok(real)
+    }
+    let parent_opt: Option<PathBuf> = match resolved.parent() {
+        Some(p) => Some(p.to_path_buf())
+        None => None
+    }
+    let name_opt: Option<String> = match resolved.file_name() {
+        Some(n) => Some(String::from(n))
+        None => None
+    }
+    if let Some(parent) = parent_opt {
+        if let Some(name) = name_opt {
+            if let Ok(real_parent) = fs::canonicalize(&parent) {
+                return Ok(real_parent.join(name.as_str()))
+            }
+        }
+    }
+    Ok(resolved)
+}
+
+/// Create the sibling temp file owner-only with `O_EXCL`, so a file or symlink
+/// pre-planted at the name cannot be followed or clobbered; retry on the rare
+/// collision. An existing target's permissions are copied so a user who
+/// widened them keeps them; a fresh file keeps the owner-only mode.
+fn write_temp(dir: Path, text: &str, existing: Option<&Permissions>) -> Result<PathBuf, String> {
+    for _ in 0..16 {
+        let tmp = dir.join(format(".settings.json.shibaterm-{}-{}", process::id(), unique_suffix()))
+        let mut opts = OpenOptions::new()
+        opts.write(true).create_new(true).mode(PRIVATE_FILE_MODE)
+        match opts.open(&tmp) {
+            Ok(mut file) => {
+                if let Err(e) = file.write_all(text.as_bytes()) {
+                    return Err(format("cannot write {}: {e}", tmp.display()))
+                }
+                if let Some(perms) = existing {
+                    let _ = fs::set_permissions(&tmp, Permissions::from_mode(perms.mode()))
+                }
+                return Ok(tmp)
+            }
+            Err(e) => {
+                if e.kind() == io::ErrorKind::AlreadyExists {
+                    continue
+                }
+                return Err(format("cannot create a temp file in {}: {e}", dir.display()))
+            }
+        }
+    }
+    Err(format("could not create a temporary settings file in {}", dir.display()))
+}
+
+static SUFFIX_COUNTER: AtomicU64 = AtomicU64::new(0)
+
+/// A suffix unlikely to repeat between two writers in the same process: the
+/// sub-second clock XORed with a per-process counter.
+fn unique_suffix() -> u64 {
+    let nanos: u64 = match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Some(d) => d.subsec_nanos() as u64
+        None => 0
+    }
+    (nanos << 16) ^ SUFFIX_COUNTER.fetch_add(1)
+}

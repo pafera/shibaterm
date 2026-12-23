@@ -1,0 +1,1130 @@
+//! Tests for `loader` plus the `config` vector family. `parse` writes a temp
+//! file and goes through the real `Config::load_from`.
+use std::collections::Map
+use std::env
+use std::fs
+use std::path::{Path, PathBuf}
+
+use pkg::base::remote::RemoteHostProfile
+use pkg::config::loader::{ClaudeCodeConfig, Config, ConfigMergeReport, ImportMode, MultilinePastePolicy, Osc52ClipboardPolicy, ProjectOverride, TerminalPermissionsConfig, TranscriptsConfig}
+use pkg::config::pricing::ModelPrice
+use pkg::registry::tool_registry::{ToolSpec, builtin_specs}
+
+fn parse(text: &str) -> Config {
+    let dir = fs::TempDir::new().unwrap()
+    let path = dir.path().join("config.toml")
+    fs::write(&path, text).unwrap()
+    Config::load_from(&path).unwrap()
+}
+
+fn parse_err(text: &str) -> String {
+    let dir = fs::TempDir::new().unwrap()
+    let path = dir.path().join("config.toml")
+    fs::write(&path, text).unwrap()
+    let Err(e) = Config::load_from(&path) else {
+        panic(&format("expected parse error for: {text}"))
+    }
+    e.to_string()
+}
+
+fn contains(hay: &str, needle: &str) -> bool {
+    find_sub(hay, needle, 0).is_some()
+}
+
+fn find_sub(hay: &str, needle: &str, from: usize) -> Option<usize> {
+    let b = hay.as_bytes()
+    let n = needle.as_bytes()
+    if n.is_empty() || from > b.len() || n.len() > b.len() {
+        return None
+    }
+    let mut i = from
+    while i + n.len() <= b.len() {
+        if &b[i..i + n.len()] == n {
+            return Some(i)
+        }
+        i += 1
+    }
+    None
+}
+
+fn contains_word(hay: &str, needle: &str) -> bool {
+    let b = hay.as_bytes()
+    let n = needle.as_bytes()
+    let mut from = 0usize
+    loop {
+        let Some(i) = find_sub(hay, needle, from) else {
+            return false
+        }
+        let before_ok = if i == 0 {
+            true
+        } else {
+            let c = b[i - 1]
+            !(c.is_ascii_alphanumeric() || c == b'_')
+        }
+        let after = i + n.len()
+        let after_ok = if after >= b.len() {
+            true
+        } else {
+            let c = b[after]
+            !(c.is_ascii_alphanumeric() || c == b'_')
+        }
+        if before_ok && after_ok {
+            return true
+        }
+        from = i + 1
+    }
+}
+
+/// Blank `//`/`/* */` comments and string literals, keeping byte offsets.
+fn strip_comments_and_strings(source: &str) -> String {
+    let b = source.as_bytes()
+    let mut out: Vec<u8> = Vec::new()
+    let mut i = 0usize
+    while i < b.len() {
+        if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'/' {
+            while i < b.len() && b[i] != b'\n' {
+                out.push(b' ')
+                i += 1
+            }
+        } else if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
+            out.push(b' ')
+            out.push(b' ')
+            i += 2
+            while i < b.len() {
+                if b[i] == b'*' && i + 1 < b.len() && b[i + 1] == b'/' {
+                    out.push(b' ')
+                    out.push(b' ')
+                    i += 2
+                    break
+                }
+                out.push(
+                    if b[i] == b'\n' {
+                        b'\n'
+                    } else {
+                        b' '
+                    },
+                )
+                i += 1
+            }
+        } else if b[i] == b'"' {
+            out.push(b' ')
+            i += 1
+            while i < b.len() && b[i] != b'"' {
+                let step = if b[i] == b'\\' {
+                    2
+                } else {
+                    1
+                }
+                let mut k = 0usize
+                while k < step && i < b.len() {
+                    out.push(
+                        if b[i] == b'\n' {
+                            b'\n'
+                        } else {
+                            b' '
+                        },
+                    )
+                    i += 1
+                    k += 1
+                }
+            }
+            if i < b.len() {
+                out.push(b' ')
+                i += 1
+            }
+        } else {
+            out.push(b[i])
+            i += 1
+        }
+    }
+    String::from_utf8_lossy(&out)
+}
+
+fn read_tree(dir: Path, out: &mut Vec<String>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return
+    }
+    for entry in entries {
+        let Ok(entry) = entry else {
+            continue
+        }
+        let path = entry.path()
+        if path.is_dir() {
+            read_tree(&path, out)
+            continue
+        }
+        let name = path.to_string_lossy()
+        if !name.ends_with(".shiba") {
+            continue
+        }
+        if name.ends_with("config/loader.shiba") || name.ends_with("config/loader_tests.shiba") {
+            continue
+        }
+        if name.ends_with("_tests.shiba") {
+            continue
+        }
+        if let Ok(src) = fs::read_to_string(&path) {
+            out.push(strip_comments_and_strings(&src))
+        }
+    }
+}
+
+/// The loader's own source with struct/enum definition blocks removed, so
+/// a field credited here is one the load/merge/save logic references.
+fn loader_without_definitions() -> String {
+    let src = fs::read_to_string("src/config/loader.shiba").unwrap()
+    let mut out = String::new()
+    let mut skipping = false
+    for line in src.lines() {
+        if skipping {
+            if line == "}" {
+                skipping = false
+            }
+            continue
+        }
+        if line.starts_with("pub struct ") || line.starts_with("pub enum ") {
+            skipping = true
+            continue
+        }
+        out.push_str(line)
+        out.push('\n')
+    }
+    strip_comments_and_strings(&out)
+}
+
+fn any_contains_word(sources: &[String], needle: &str) -> bool {
+    for s in sources {
+        if contains_word(s, needle) {
+            return true
+        }
+    }
+    false
+}
+
+fn tool_present(tools: &[ToolSpec], id: &str) -> bool {
+    for t in tools {
+        if t.id == id {
+            return true
+        }
+    }
+    false
+}
+
+fn mode_of(path: Path) -> u32 {
+    fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+// ---------------------------------------------------------------------------
+// Hot-reload tests (`differs_from`)
+// ---------------------------------------------------------------------------
+#[test]
+fn an_identical_config_does_not_count_as_a_change() {
+    let a = Config::default()
+    let b = Config::default()
+    assert(!a.differs_from(&b), "assertion failed: !a.differs_from(&b)")
+}
+
+#[test]
+fn a_real_edit_counts_as_a_change() {
+    let a = Config::default()
+    let mut b = Config::default()
+    b.sidebar.width_percent = 35
+    assert(a.differs_from(&b), "assertion failed: a.differs_from(&b)")
+    assert(b.differs_from(&a), "the comparison is symmetric")
+}
+
+#[test]
+fn a_change_in_any_section_is_noticed() {
+    let base = Config::default()
+    let mut appearance = Config::default()
+    appearance.appearance.font_size = 99
+    let mut shortcuts = Config::default()
+    shortcuts.shortcuts.insert("open_palette".to_string(), "CmdOrCtrl+KeyJ".to_string())
+    let mut pricing = Config::default()
+    pricing.pricing.models.insert("claude-opus-4".to_string(), ModelPrice::per_million(1.0, 2.0))
+    let mut budgets = Config::default()
+    budgets.budgets.monthly_usd = Some(50.0)
+    for changed in [&appearance, &shortcuts, &pricing, &budgets] {
+        assert(base.differs_from(changed), "assertion failed: base.differs_from(changed)")
+    }
+}
+
+#[test]
+fn a_formatting_only_rewrite_is_not_a_change() {
+    let text = Config::default().to_toml_pretty().unwrap()
+    let reflowed = format("\n\n{text}\n")
+    let parsed = parse(&reflowed)
+    assert(
+        !parsed.differs_from(&Config::default()),
+        "assertion failed: !parsed.differs_from(&Config::default())",
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Parsing / defaults
+// ---------------------------------------------------------------------------
+#[test]
+fn test_parse_minimal_toml() {
+    let text = "[sidebar]\nwidth_percent = 30\nposition = \"right\"\nshow_ended_sessions = false\nmax_ended_sessions = 10\n\n[[projects]]\nname = \"my-project\"\npath = \"~/projects/my-project\"\nbg_color = \"#001122\"\n"
+    let config = parse(text)
+    assert_eq(config.sidebar.width_percent, 30)
+    assert_eq(config.projects.len(), 1)
+    assert_eq(config.projects[0].name, "my-project")
+    assert_eq(config.projects[0].bg_color, Some("#001122".to_string()))
+    assert(config.notifications.enabled, "assertion failed: config.notifications.enabled")
+    assert_eq(config.appearance.font_family, "monospace")
+}
+
+#[test]
+fn removed_sections_are_ignored_not_fatal() {
+    let legacy = "\n[keybindings]\nquit = \"q\"\nnavigate_up = \"k\"\n\n[discovery]\nscan_dirs = [\"~/projects\"]\nmax_depth = 3\n\n[[tools.definitions]]\nname = \"Custom Tool\"\nprocess = [\"mytool\"]\n\n[restore]\nactive_tab_id = 7\n\n[sidebar]\nwidth_percent = 30\nposition = \"right\"\nshow_ended_sessions = false\nmax_ended_sessions = 10\n"
+    let cfg = parse(legacy)
+    assert_eq(cfg.sidebar.width_percent, 30)
+}
+
+#[test]
+fn serialized_config_carries_no_dead_sections() {
+    let toml_out = Config::default().to_toml_pretty().unwrap()
+    for dead in ["[keybindings]", "[discovery]", "[tools]", "[restore]"] {
+        assert(
+            !contains(&toml_out, dead),
+            &format("config.toml must not ship {dead} — nothing reads it:\n{toml_out}"),
+        )
+    }
+    assert(contains(&toml_out, "[sidebar]"), &format("assertion failed: contains [sidebar]"))
+    assert(
+        contains(&toml_out, "[session_discovery]"),
+        &format("assertion failed: contains [session_discovery]"),
+    )
+    assert(contains(&toml_out, "[shortcuts]"), &format("assertion failed: contains [shortcuts]"))
+    assert(contains(&toml_out, "[budgets.projects]"), &format("{toml_out}"))
+}
+
+#[test]
+fn transcript_retention_is_off_unless_asked_for() {
+    assert_eq(TranscriptsConfig::default().retention_days(), None)
+    assert(
+        TranscriptsConfig::default().warnings().is_empty(),
+        &format("assertion failed: warnings empty"),
+    )
+}
+
+#[test]
+fn a_zero_day_retention_is_refused_and_reported() {
+    let mut cfg = TranscriptsConfig::default()
+    cfg.retain_days = Some(0)
+    assert_eq(cfg.retention_days(), None)
+    assert_eq(cfg.warnings().len(), 1)
+    assert(
+        Config::default().warnings().is_empty(),
+        &format("assertion failed: default warnings empty"),
+    )
+}
+
+#[test]
+fn a_configured_retention_is_carried_through() {
+    let mut cfg = TranscriptsConfig::default()
+    cfg.retain_days = Some(90)
+    assert_eq(cfg.retention_days(), Some(90))
+    assert(cfg.warnings().is_empty(), &format("assertion failed: warnings empty"))
+}
+
+#[test]
+fn claude_code_config_parses_with_one_key_present() {
+    let cfg = parse("[claude_code]\nexclude_dynamic_system_prompt_sections = true\n")
+    assert(
+        cfg.claude_code.exclude_dynamic_system_prompt_sections,
+        &format("assertion failed: flag on"),
+    )
+    let default_cfg = parse("")
+    assert(
+        !default_cfg.claude_code.exclude_dynamic_system_prompt_sections,
+        &format("assertion failed: flag off by default"),
+    )
+    assert_eq(ClaudeCodeConfig::default().exclude_dynamic_system_prompt_sections, false)
+}
+
+#[test]
+fn remote_host_profile_parses_with_one_key_present() {
+    let cfg = parse("[[remote_hosts]]\nnickname = \"box\"\n")
+    assert_eq(cfg.remote_hosts.len(), 1)
+    assert_eq(cfg.remote_hosts[0].nickname, "box")
+    assert_eq(cfg.remote_hosts[0].host, "")
+    assert_eq(cfg.remote_hosts[0].default_cwd, None)
+}
+
+#[test]
+fn serialized_config_carries_no_dead_fields() {
+    // Every leaf key in a serialized default config, recursively in
+    // spirit: `key =` lines at any level, plus `[[aot]]` last segments.
+    let serialized = Config::default().to_toml_pretty().unwrap()
+    let mut fields: Vec<String> = Vec::new()
+    for line in serialized.lines() {
+        let t = line.trim()
+        if t.starts_with("[[") {
+            let inner = t.trim_start_matches('[').trim_end_matches(']')
+            let last = inner.rsplit('.').next().unwrap_or("").trim_matches('"')
+            if !fields.contains(&last.to_string()) {
+                fields.push(last.to_string())
+            }
+        } else if t.starts_with('[') || t.is_empty() {
+            continue
+        } else if let Some(eq) = t.find(" = ") {
+            let key = t[..eq].trim().trim_matches('"').to_string()
+            if !fields.contains(&key) {
+                fields.push(key)
+            }
+        }
+    }
+    assert(
+        fields.len() > 15,
+        &format("collected only {} fields — the walker is broken", fields.len()),
+    )
+    let mut sources: Vec<String> = Vec::new()
+    read_tree(Path::new("src"), &mut sources)
+    sources.push(loader_without_definitions())
+    let mut dead: Vec<String> = Vec::new()
+    for f in &fields {
+        if !any_contains_word(&sources, f) {
+            dead.push(f.clone())
+        }
+    }
+    assert(
+        dead.is_empty(),
+        &format(
+            "config.toml ships these fields and nothing reads them: {dead:?}. A field that is only ever written is a promise to the user that editing it does something — implement it or drop it.",
+        ),
+    )
+}
+
+#[test]
+fn budgets_round_trip_and_default_to_enforcing_nothing() {
+    let cfg = Config::default()
+    assert(cfg.budgets.is_active(), &format("rate_alerts defaults on and must run"))
+    assert_eq(cfg.budgets.session_ceiling(), None)
+    let toml_str = "\n[budgets]\nsession_usd = 12.5\nmonthly_usd = 200.0\n\n[budgets.projects]\n\"~/code/shibaterm\" = 40.0\n"
+    let parsed = parse(toml_str)
+    assert_eq(parsed.budgets.session_ceiling(), Some(12.5))
+    assert_eq(parsed.budgets.projects.get("~/code/shibaterm"), Some(&40.0))
+    assert(parsed.budgets.is_active(), &format("assertion failed: parsed.budgets.is_active()"))
+}
+
+#[test]
+fn a_config_written_before_budgets_existed_still_loads() {
+    let legacy = "[sidebar]\nwidth_percent = 25\nposition = \"left\"\nshow_ended_sessions = true\nmax_ended_sessions = 50\n"
+    let cfg = parse(legacy)
+    assert_eq(cfg.budgets.session_ceiling(), None)
+    assert_eq(cfg.budgets.monthly_for("/code/anything"), None)
+}
+
+#[test]
+fn config_warnings_include_an_unfireable_budget() {
+    let mut cfg = Config::default()
+    cfg.budgets.monthly_usd = Some(50.0)
+    cfg.pricing.models = Map::new()
+    let warnings = cfg.warnings()
+    let mut found = false
+    for w in &warnings {
+        if contains(w, "[pricing.models] is empty") {
+            found = true
+        }
+    }
+    assert(found, &format("{warnings:?}"))
+    assert(
+        Config::default().warnings().is_empty(),
+        &format("assertion failed: default warnings empty"),
+    )
+}
+
+#[test]
+fn shortcut_overrides_round_trip_and_stay_ordered() {
+    let mut cfg = Config::default()
+    assert(cfg.shortcuts.is_empty(), &format("a fresh config overrides nothing"))
+    cfg.shortcuts.insert("open_palette".to_string(), "CmdOrCtrl+KeyP".to_string())
+    cfg.shortcuts.insert("close_tab".to_string(), "CmdOrCtrl+Shift+KeyW".to_string())
+    let toml_out = cfg.to_toml_pretty().unwrap()
+    let close_at = find_sub(&toml_out, "close_tab", 0).unwrap()
+    let palette_at = find_sub(&toml_out, "open_palette", 0).unwrap()
+    assert(close_at < palette_at, &format("shortcuts must serialize sorted:\n{toml_out}"))
+    let reparsed = parse(&toml_out)
+    assert_eq(reparsed.shortcuts.get("open_palette").map(String::as_str), Some("CmdOrCtrl+KeyP"))
+    assert_eq(reparsed.shortcuts.get("close_tab").map(String::as_str), Some("CmdOrCtrl+Shift+KeyW"))
+}
+
+#[test]
+fn a_legacy_keybindings_block_does_not_leak_into_shortcuts() {
+    let legacy = "[keybindings]\nquit = \"q\"\nnavigate_up = \"k\"\n"
+    let cfg = parse(legacy)
+    assert(
+        cfg.shortcuts.is_empty(),
+        &format(
+            "stale [keybindings] entries must be ignored, not become overrides: {:?}",
+            cfg.shortcuts,
+        ),
+    )
+}
+
+#[test]
+fn test_default_config() {
+    let cfg = Config::default()
+    assert_eq(cfg.sidebar.width_percent, 20)
+    assert_eq(cfg.colors.presets.len(), 5)
+    assert_eq(cfg.colors.presets[0].name, "Ocean")
+    assert_eq(cfg.colors.presets[0].hex, "#000033")
+    assert(cfg.notifications.notify_on_finish, &format("assertion failed: notify_on_finish"))
+    assert_eq(cfg.notifications.idle_threshold_secs, 10)
+    assert_eq(cfg.notifications.cooldown_secs, 60)
+    assert(
+        cfg.notifications.quiet_hours_start.is_none(),
+        &format("assertion failed: quiet start none"),
+    )
+    assert(cfg.projects.is_empty(), &format("assertion failed: no projects by default"))
+}
+
+#[test]
+fn test_save_to_writes_an_owner_only_file_in_an_owner_only_dir() {
+    let tmp = fs::TempDir::new().unwrap()
+    let dir = tmp.path().join("shibaterm")
+    let path = dir.join("config.toml")
+    Config::default().save_to(&path).unwrap()
+    assert_eq(mode_of(&path), 0o600, "config file must be owner-only")
+    assert_eq(mode_of(&dir), 0o700, "config directory must be owner-only")
+}
+
+#[test]
+fn test_load_from_repairs_a_world_readable_config() {
+    let tmp = fs::TempDir::new().unwrap()
+    let path = tmp.path().join("config.toml")
+    fs::write(&path, "").unwrap()
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap()
+    Config::load_from(&path).unwrap()
+    assert_eq(mode_of(&path), 0o600, "load must narrow a legacy world-readable config")
+}
+
+#[test]
+fn test_load_from_returns_err_for_corrupted_toml() {
+    let dir = fs::TempDir::new().unwrap()
+    let path = dir.path().join("config.toml")
+    fs::write(&path, "this is = not valid [[ toml }}").unwrap()
+    let result = Config::load_from(&path)
+    assert(result.is_err(), "corrupted TOML must return Err, got Ok")
+}
+
+#[test]
+fn test_load_from_returns_default_for_missing_file() {
+    let dir = fs::TempDir::new().unwrap()
+    let path = dir.path().join("missing.toml")
+    let result = Config::load_from(&path).unwrap()
+    assert_eq(result.appearance.font_family, Config::default().appearance.font_family)
+}
+
+#[test]
+fn save_to_fsyncs_the_temp_file_before_rename_and_the_dir_after() {
+    let src = fs::read_to_string("src/config/loader.shiba").unwrap()
+    let start = find_sub(&src, "pub fn save_to", 0).unwrap()
+    let end = find_sub(&src, "pub fn save(", start).unwrap()
+    let body = &src[start..end]
+    let file_sync_at = find_sub(body, "file.sync_all()", 0).expect(
+        "temp file must be fsynced — rename can otherwise reach disk ahead of the bytes",
+    )
+    let rename_at = find_sub(body, "fs::rename", 0).expect("rename must be present")
+    let dir_sync_at = find_sub(body, "dir.sync_all()", 0).expect(
+        "directory entry must be fsynced after rename — best-effort, but present",
+    )
+    assert(file_sync_at < rename_at, &format("the temp file fsync must precede the rename"))
+    assert(rename_at < dir_sync_at, &format("the directory fsync must follow the rename"))
+}
+
+#[test]
+fn test_save_and_reload() {
+    let dir = fs::TempDir::new().unwrap()
+    let path = dir.path().join("config.toml")
+    let mut cfg = Config::default()
+    cfg.sidebar.width_percent = 42
+    cfg.appearance.dismissed_hints = vec!["empty_state_v1".to_string()]
+    cfg.save_to(&path).unwrap()
+    let loaded = Config::load_from(&path).unwrap()
+    assert_eq(loaded.sidebar.width_percent, 42)
+    assert_eq(loaded.appearance.dismissed_hints, vec!["empty_state_v1".to_string()])
+}
+
+#[test]
+fn a_config_table_with_exactly_one_key_present_still_parses() {
+    for toml_src in [
+        "[notifications]\nenabled = false\n",
+        "[appearance]\nfont_size = 7\n",
+        "[sidebar]\nwidth_percent = 5\n",
+        "[colors]\npresets = []\n",
+    ] {
+        parse(toml_src)
+    }
+}
+
+#[test]
+fn test_notifications_quiet_hours() {
+    let toml_str = "\n[notifications]\nenabled = true\nnotify_on_finish = false\nnotify_on_waiting = true\nidle_threshold_secs = 60\ncooldown_secs = 120\nquiet_hours_start = \"22:00\"\nquiet_hours_end = \"08:00\"\n"
+    let config = parse(toml_str)
+    assert(!config.notifications.notify_on_finish, "assertion failed: !notify_on_finish")
+    assert_eq(config.notifications.quiet_hours_start, Some("22:00".to_string()))
+    assert_eq(config.notifications.quiet_hours_end, Some("08:00".to_string()))
+}
+
+#[test]
+fn test_appearance_defaults() {
+    let cfg = Config::default()
+    assert_eq(cfg.appearance.font_family, "monospace")
+    assert_eq(cfg.appearance.font_size, 13)
+    assert_eq(cfg.appearance.ui_font_size, 13)
+    assert_eq(cfg.appearance.cursor_style, "block")
+    assert(cfg.appearance.cursor_blink, &format("assertion failed: cursor_blink"))
+    assert_eq(cfg.appearance.terminal_theme, "Dark")
+    assert_eq(cfg.appearance.ui_theme, "Navy")
+    assert_eq(cfg.appearance.scrollback_lines, 10000)
+    assert(cfg.appearance.ui_colors.bg_deep.is_none(), &format("assertion failed: bg_deep none"))
+    assert(
+        cfg.appearance.ui_colors.accent_primary.is_none(),
+        &format("assertion failed: accent_primary none"),
+    )
+    assert(cfg.appearance.copy_on_select, &format("assertion failed: copy_on_select"))
+    assert(cfg.appearance.normalize_on_copy, &format("assertion failed: normalize_on_copy"))
+}
+
+#[test]
+fn test_appearance_copy_on_select_absent_defaults_true() {
+    let toml_str = "\n[appearance]\nfont_family = \"monospace\"\nfont_size = 13\ncursor_style = \"block\"\ncursor_blink = true\nterminal_theme = \"Dark\"\nui_theme = \"Navy\"\nscrollback_lines = 5000\n"
+    let config = parse(toml_str)
+    assert(config.appearance.copy_on_select, &format("assertion failed: copy_on_select"))
+}
+
+#[test]
+fn test_appearance_normalize_on_copy_absent_defaults_true() {
+    let toml_str = "\n[appearance]\nfont_family = \"monospace\"\nfont_size = 13\ncursor_style = \"block\"\ncursor_blink = true\nterminal_theme = \"Dark\"\nui_theme = \"Navy\"\nscrollback_lines = 5000\ncopy_on_select = true\n"
+    let config = parse(toml_str)
+    assert(config.appearance.normalize_on_copy, &format("assertion failed: normalize_on_copy"))
+}
+
+#[test]
+fn test_appearance_shift_enter_newline_absent_defaults_true() {
+    let toml_str = "\n[appearance]\nfont_family = \"monospace\"\nfont_size = 13\ncursor_style = \"block\"\ncursor_blink = true\nterminal_theme = \"Dark\"\nui_theme = \"Navy\"\nscrollback_lines = 5000\n"
+    let config = parse(toml_str)
+    assert(config.appearance.shift_enter_newline, &format("assertion failed: shift_enter_newline"))
+}
+
+#[test]
+fn session_discovery_enabled_defaults_to_true() {
+    let cfg = Config::default()
+    assert(
+        cfg.session_discovery.enabled,
+        &format(
+            "session_discovery should default to enabled so externally-launched AI sessions appear in the sidebar without explicit opt-in",
+        ),
+    )
+}
+
+#[test]
+fn session_discovery_can_be_disabled_via_toml() {
+    let cfg = parse("\n[session_discovery]\nenabled = false\n")
+    assert(!cfg.session_discovery.enabled, "assertion failed: !enabled")
+}
+
+#[test]
+fn missing_session_discovery_section_uses_default() {
+    let toml_src = "\n[sidebar]\nwidth_percent = 25\nposition = \"left\"\nshow_ended_sessions = true\nmax_ended_sessions = 50\n"
+    let cfg = parse(toml_src)
+    assert(cfg.session_discovery.enabled, &format("assertion failed: enabled default"))
+    assert(
+        !cfg.session_discovery.purge_bench_projects,
+        &format("assertion failed: purge default off"),
+    )
+}
+
+#[test]
+fn purge_bench_projects_defaults_to_off() {
+    assert(
+        !Config::default().session_discovery.purge_bench_projects,
+        &format("assertion failed: off"),
+    )
+    let cfg = parse("\n[session_discovery]\nenabled = true\n")
+    assert(!cfg.session_discovery.purge_bench_projects, "assertion failed: off for legacy block")
+}
+
+#[test]
+fn purge_bench_projects_can_be_enabled_via_toml() {
+    let cfg = parse("\n[session_discovery]\nenabled = true\npurge_bench_projects = true\n")
+    assert(cfg.session_discovery.purge_bench_projects, &format("assertion failed: purge on"))
+}
+
+#[test]
+fn test_appearance_toml_round_trip() {
+    let toml_str = "\n[appearance]\nfont_family = \"Fira Code\"\nfont_size = 15\nui_font_size = 16\ncursor_style = \"bar\"\ncursor_blink = false\nterminal_theme = \"Ocean\"\nui_theme = \"Slate\"\nscrollback_lines = 10000\ncopy_on_select = false\nnormalize_on_copy = false\nshift_enter_newline = false\n\n[appearance.ui_colors]\ntext_primary = \"#f8fafc\"\nhover_bg = \"#facc15\"\n"
+    let config = parse(toml_str)
+    assert_eq(config.appearance.font_family, "Fira Code")
+    assert_eq(config.appearance.font_size, 15)
+    assert_eq(config.appearance.ui_font_size, 16)
+    assert_eq(config.appearance.cursor_style, "bar")
+    assert(!config.appearance.cursor_blink, "assertion failed: !cursor_blink")
+    assert_eq(config.appearance.terminal_theme, "Ocean")
+    assert_eq(config.appearance.ui_theme, "Slate")
+    assert_eq(config.appearance.scrollback_lines, 10000)
+    assert(!config.appearance.copy_on_select, &format("assertion failed: !copy_on_select"))
+    assert(!config.appearance.normalize_on_copy, &format("assertion failed: !normalize_on_copy"))
+    assert(
+        !config.appearance.shift_enter_newline,
+        &format("assertion failed: !shift_enter_newline"),
+    )
+    assert_eq(config.appearance.ui_colors.text_primary.as_deref(), Some("#f8fafc"))
+    assert_eq(config.appearance.ui_colors.hover_bg.as_deref(), Some("#facc15"))
+}
+
+// ---------------------------------------------------------------------------
+// Merge / replace import reports
+// ---------------------------------------------------------------------------
+#[test]
+fn merge_additively_keeps_every_local_setting() {
+    let mut local = Config::default()
+    local.appearance.font_size = 18
+    local.notifications.cooldown_secs = 999
+    local.shortcuts.insert("open_palette".to_string(), "CmdOrCtrl+KeyK".to_string())
+    let mut incoming = Config::default()
+    incoming.appearance.font_size = 11
+    incoming.notifications.cooldown_secs = 1
+    incoming.shortcuts.insert("open_palette".to_string(), "CmdOrCtrl+Shift+KeyP".to_string())
+    incoming.shortcuts.insert("close_tab".to_string(), "CmdOrCtrl+KeyW".to_string())
+    let (merged, report) = local.merge_additively(&incoming)
+    assert_eq(merged.appearance.font_size, 18)
+    assert_eq(merged.notifications.cooldown_secs, 999)
+    assert_eq(merged.shortcuts.get("open_palette").map(String::as_str), Some("CmdOrCtrl+KeyK"))
+    assert_eq(merged.shortcuts.get("close_tab").map(String::as_str), Some("CmdOrCtrl+KeyW"))
+    let mut added_found = false
+    for s in &report.added {
+        if contains(s, "close_tab") {
+            added_found = true
+        }
+    }
+    assert(added_found, &format("report.added must name close_tab: {:?}", report.added))
+    let mut kept_found = false
+    for s in &report.kept_local {
+        if contains(s, "open_palette") {
+            kept_found = true
+        }
+    }
+    assert(kept_found, &format("report.kept_local must name open_palette: {:?}", report.kept_local))
+}
+
+#[test]
+fn merge_additively_refuses_to_redefine_a_builtin_tool() {
+    let local = Config::default()
+    let builtin = builtin_specs()[0].clone()
+    let mut incoming = Config::default()
+    let mut fake = builtin.clone()
+    fake.exe = "not-the-real-thing".to_string()
+    incoming.ai_tools.push(fake)
+    let mut novel = builtin.clone()
+    novel.id = "some-new-cli".to_string()
+    novel.exe = "some-new-cli".to_string()
+    incoming.ai_tools.push(novel)
+    let (merged, report) = local.merge_additively(&incoming)
+    assert(
+        report.tool_conflicts.is_empty(),
+        &format("a builtin collision is reported separately, not as a tool_conflict"),
+    )
+    assert_eq(report.skipped_builtin_overrides.len(), 1)
+    assert(
+        report.skipped_builtin_overrides[0].starts_with(&builtin.id),
+        &format("assertion failed: skipped starts with builtin id"),
+    )
+    assert(
+        !tool_present(&merged.ai_tools, &builtin.id),
+        &format("a builtin id must not be redefined by a merge import"),
+    )
+    assert(
+        tool_present(&merged.ai_tools, "some-new-cli"),
+        &format("assertion failed: novel tool taken"),
+    )
+}
+
+#[test]
+fn merge_additively_adds_unknown_prices_and_project_overrides() {
+    let mut local = Config::default()
+    local.pricing.models.insert("mine".to_string(), ModelPrice::per_million(1.0, 2.0))
+    local.projects.push(
+        ProjectOverride {
+            name: "alpha".to_string(),
+            path: "/code/alpha".to_string(),
+            bg_color: None,
+        },
+    )
+    let mut incoming = Config::default()
+    incoming.pricing.models.insert("mine".to_string(), ModelPrice::per_million(99.0, 99.0))
+    incoming.pricing.models.insert("theirs".to_string(), ModelPrice::per_million(3.0, 4.0))
+    incoming.projects.push(
+        ProjectOverride {
+            name: "renamed".to_string(),
+            path: "/code/alpha".to_string(),
+            bg_color: Some("#000000".to_string()),
+        },
+    )
+    incoming.projects.push(
+        ProjectOverride {
+            name: "beta".to_string(),
+            path: "/code/beta".to_string(),
+            bg_color: None,
+        },
+    )
+    let (merged, _) = local.merge_additively(&incoming)
+    assert_eq(merged.pricing.models["mine"].input, 1.0)
+    assert_eq(merged.pricing.models["theirs"].input, 3.0)
+    assert_eq(merged.projects.len(), 2)
+    assert_eq(merged.projects[0].name, "alpha")
+    let mut beta_found = false
+    for p in &merged.projects {
+        if p.path == "/code/beta" {
+            beta_found = true
+        }
+    }
+    assert(beta_found, &format("assertion failed: beta project taken"))
+}
+
+#[test]
+fn merge_names_new_tools_and_hosts_but_not_scalar_permissions() {
+    let local = Config::default()
+    let builtin = builtin_specs()[0].clone()
+    let mut incoming = Config::default()
+    incoming.terminal_permissions.osc52_clipboard = Osc52ClipboardPolicy::Allow
+    let mut novel = builtin.clone()
+    novel.id = "newcli".to_string()
+    novel.exe = "newcli".to_string()
+    incoming.ai_tools.push(novel)
+    incoming.remote_hosts.push(
+        RemoteHostProfile {
+            nickname: "box".to_string(),
+            host: "example.com".to_string(),
+            default_cwd: None,
+        },
+    )
+    let (_merged, report) = local.merge_additively(&incoming)
+    let mut tool_named = false
+    let mut host_named = false
+    let mut osc_named = false
+    for s in &report.loosened {
+        if contains(s, "newcli") {
+            tool_named = true
+        }
+        if contains(s, "box") {
+            host_named = true
+        }
+        if contains(&s.to_lowercase(), "osc 52") {
+            osc_named = true
+        }
+    }
+    assert(tool_named, &format("a new launch command must be named: {:?}", report.loosened))
+    assert(host_named, &format("a new remote host must be named: {:?}", report.loosened))
+    assert(
+        !osc_named,
+        &format(
+            "merge keeps terminal_permissions local, so it cannot loosen: {:?}",
+            report.loosened,
+        ),
+    )
+}
+
+#[test]
+fn merge_marks_a_taken_tool_as_imported() {
+    let local = Config::default()
+    let builtin = builtin_specs()[0].clone()
+    let mut incoming = Config::default()
+    let mut novel = builtin.clone()
+    novel.id = "newcli".to_string()
+    novel.exe = "newcli".to_string()
+    incoming.ai_tools.push(novel)
+    let (merged, _) = local.merge_additively(&incoming)
+    let mut found = false
+    for t in &merged.ai_tools {
+        if t.id == "newcli" {
+            found = true
+            assert(t.is_imported(), &format("assertion failed: taken tool is_imported"))
+        }
+    }
+    assert(found, &format("taken tool present"))
+}
+
+#[test]
+fn replace_names_every_setting_the_backup_would_loosen() {
+    let local = Config::default()
+    let mut incoming = Config::default()
+    incoming.terminal_permissions.osc52_clipboard = Osc52ClipboardPolicy::Allow
+    incoming.terminal_permissions.allow_file_links = true
+    let report = local.replace_report(&incoming)
+    let mut osc_named = false
+    let mut file_named = false
+    for s in &report.loosened {
+        if contains(s, "OSC 52") {
+            osc_named = true
+        }
+        if contains(s, "file://") {
+            file_named = true
+        }
+    }
+    assert(osc_named, &format("{:?}", report.loosened))
+    assert(file_named, &format("{:?}", report.loosened))
+}
+
+#[test]
+fn replace_names_a_backup_that_confirms_fewer_pastes() {
+    let mut local = Config::default()
+    local.terminal_permissions.confirm_multiline_paste = MultilinePastePolicy::Always
+    let mut incoming = Config::default()
+    incoming.terminal_permissions.confirm_multiline_paste = MultilinePastePolicy::Never
+    let report = local.replace_report(&incoming)
+    let mut named = false
+    for s in &report.loosened {
+        if contains(s, "without confirmation") {
+            named = true
+        }
+    }
+    assert(named, &format("{:?}", report.loosened))
+    let tightened = incoming.replace_report(&local)
+    let mut paste_named = false
+    for s in &tightened.loosened {
+        if contains(s, "paste") {
+            paste_named = true
+        }
+    }
+    assert(!paste_named, &format("{:?}", tightened.loosened))
+}
+
+#[test]
+fn only_replace_reports_the_backup_enabling_update_checks() {
+    let mut local = Config::default()
+    local.updates.check_enabled = false
+    let incoming = Config::default()
+    let merge = local.merge_additively(&incoming).1
+    let mut merge_named = false
+    for s in &merge.loosened {
+        if contains(s, "update checks") {
+            merge_named = true
+        }
+    }
+    assert(!merge_named, &format("{:?}", merge.loosened))
+    let replace = local.replace_report(&incoming)
+    let mut replace_named = false
+    for s in &replace.loosened {
+        if contains(s, "update checks") {
+            replace_named = true
+        }
+    }
+    assert(replace_named, &format("{:?}", replace.loosened))
+}
+
+#[test]
+fn loosened_settings_names_every_permission_field() {
+    let src = fs::read_to_string("src/config/loader.shiba").unwrap()
+    let struct_at = find_sub(&src, "pub struct TerminalPermissionsConfig", 0).unwrap()
+    let body_at = struct_at + find_sub(&src[struct_at..], "{", 0).unwrap()
+    let body_end = body_at + find_sub(&src[body_at..], "}", 0).unwrap()
+    let mut fields: Vec<String> = Vec::new()
+    for line in src[body_at + 1..body_end].lines() {
+        let t = line.trim()
+        if let Some(rest) = t.strip_prefix("pub ") {
+            if let Some(name) = rest.split(':').next() {
+                let name = name.trim().to_string()
+                if !name.is_empty() {
+                    fields.push(name)
+                }
+            }
+        }
+    }
+    assert(
+        fields.len() >= 3,
+        &format(
+            "parsed only {fields:?} — the extractor is broken, and a struct with no fields agrees with everything",
+        ),
+    )
+    let fn_at = find_sub(&src, "fn loosened_settings", 0).unwrap()
+    let fn_end = fn_at + find_sub(&src[fn_at..], "\n    }", 0).unwrap()
+    let body = &src[fn_at..fn_end]
+    for field in &fields {
+        assert(
+            contains(body, field),
+            &format(
+                "loosened_settings does not mention TerminalPermissionsConfig.{field} — a permission that loosens an import with no line in the preview",
+            ),
+        )
+    }
+    // The report type travels with the preview; keep the import honest.
+    let _report = ConfigMergeReport::default()
+    let _mode = ImportMode::Merge
+    let _perms = TerminalPermissionsConfig::default()
+}
+
+// ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+fn vec_strs(v: &std::json::Value) -> Vec<String> {
+    let mut out = Vec::new()
+    if let Some(items) = v.as_array() {
+        for item in items {
+            if let Some(s) = item.as_str() {
+                out.push(s.to_string())
+            }
+        }
+    }
+    out
+}
+
+fn first_diff(a: &str, b: &str) -> String {
+    let ab = a.as_bytes()
+    let bb = b.as_bytes()
+    let mut i = 0usize
+    while i < ab.len() && i < bb.len() && ab[i] == bb[i] {
+        i += 1
+    }
+    let lo = if i > 20 {
+        i - 20
+    } else {
+        0
+    }
+    let hi_a = if i + 40 < ab.len() {
+        i + 40
+    } else {
+        ab.len()
+    }
+    let hi_b = if i + 40 < bb.len() {
+        i + 40
+    } else {
+        bb.len()
+    }
+    format(
+        "at byte {i}: got [{:?}] want [{:?}]",
+        String::from_utf8_lossy(&ab[lo..hi_a]),
+        String::from_utf8_lossy(&bb[lo..hi_b]),
+    )
+}
+
+#[test]
+fn config_vectors_match() {
+    let text = fs::read_to_string("tests/vectors/config.json").unwrap()
+    let root: std::json::Value = std::json::from_str(&text).unwrap()
+    let cases = root.get("cases").unwrap().as_array().unwrap()
+    let mut n = 0usize
+    let mut failures: Vec<String> = Vec::new()
+    let mut fail = fn(failures: &mut Vec<String>, msg: String) {
+        if failures.len() < 5 {
+            failures.push(msg)
+        }
+    }
+    let _home = env::scoped_var("HOME", "/oracle/home")
+    let scratch = fs::TempDir::new().unwrap()
+    for case in cases {
+        n += 1
+        let name = case.get_str("name").unwrap()
+        if name == "missing-defaults" {
+            let missing = scratch.path().join("missing.toml")
+            match Config::load_from(&missing) {
+                Ok(c) => {
+                    if c.warnings() != vec_strs(case.get("warnings").unwrap()) {
+                        fail(&mut failures, format("{name}: warnings {:?}", c.warnings()))
+                    }
+                    let got = c.to_toml().unwrap_or_default()
+                    let want = case.get_str("toml").unwrap()
+                    if got != want {
+                        fail(&mut failures, format("{name}: toml {}", first_diff(&got, want)))
+                    }
+                }
+                Err(e) => fail(&mut failures, format("{name}: load_from err {e}"))
+            }
+        } else if name == "config-path" {
+            match Config::config_path() {
+                Ok(p) => {
+                    let got = p.display().to_string()
+                    if got != case.get_str("output").unwrap() {
+                        fail(&mut failures, format("{name}: {got}"))
+                    }
+                }
+                Err(e) => fail(&mut failures, format("{name}: config_path err {e}"))
+            }
+        } else {
+            let input = case.get_str("input").unwrap()
+            let p = scratch.path().join(format("{name}.toml"))
+            fs::write(&p, input).unwrap()
+            match Config::load_from(&p) {
+                Err(e) => {
+                    let got = e.to_string()
+                    match case.get_str("error") {
+                        Some(want) => {
+                            if got != want {
+                                fail(
+                                    &mut failures,
+                                    format("{name}: error got [{got}] want [{want}]"),
+                                )
+                            }
+                        }
+                        None => fail(&mut failures, format("{name}: unexpected err {got}"))
+                    }
+                }
+                Ok(c) => {
+                    if case.get("error").is_some() {
+                        fail(&mut failures, format("{name}: expected error, loaded"))
+                        continue
+                    }
+                    if c.warnings() != vec_strs(case.get("warnings").unwrap()) {
+                        fail(&mut failures, format("{name}: warnings {:?}", c.warnings()))
+                    }
+                    let saved = scratch.path().join(format("{name}.saved.toml"))
+                    match c.save_to(&saved) {
+                        Err(e) => fail(&mut failures, format("{name}: save err {e}"))
+                        Ok(_) => {
+                            let got = fs::read_to_string(&saved).unwrap_or_default()
+                            let want = case.get_str("saved_toml").unwrap()
+                            if got != want {
+                                fail(
+                                    &mut failures,
+                                    format("{name}: saved_toml {}", first_diff(&got, want)),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert(n > 0, "assertion failed: n > 0")
+    assert_eq(n, 9)
+    if !failures.is_empty() {
+        for f in &failures {
+            println("{f}")
+        }
+    }
+    assert(failures.is_empty(), "assertion failed: failures.is_empty()")
+}
+
+#[test]
+fn redaction_patterns_round_trip_and_stay_absent_when_unset() {
+    let tmp = fs::TempDir::new().unwrap()
+    let path = tmp.path().join("config.toml")
+    fs::write(&path, "[redaction]\npatterns = [\"corp_[0-9]+\", \"(\"]\n").unwrap()
+    let config = Config::load_from(&path).unwrap()
+    assert_eq(config.redaction_patterns().len(), 2)
+    let text = config.to_toml().unwrap()
+    assert(text.contains("[redaction]"), &text)
+    let plain = Config::default().to_toml().unwrap()
+    assert(!plain.contains("redaction"), &plain)
+}
+
+#[test]
+fn context_window_round_trips_and_is_absent_when_unset() {
+    let row = "[pricing.models.mine]\ninput = 1.0\noutput = 2.0\n"
+    for (extra, window) in [("", None), ("context_window = 200000\n", Some(200_000))] {
+        let config = parse(&format("{row}{extra}"))
+        assert_eq(config.pricing.context_window_for("mine"), window)
+        let dir = fs::TempDir::new().unwrap()
+        let path = dir.path().join("config.toml")
+        config.save_to(&path).unwrap()
+        assert_eq(contains(&fs::read_to_string(&path).unwrap(), "context_window"), window.is_some())
+        assert_eq(
+            contains(&std::json::to_string(&config.pricing), "context_window"),
+            window.is_some(),
+        )
+        let again = Config::load_from(&path).unwrap()
+        assert_eq(again.pricing.models.get("mine"), config.pricing.models.get("mine"))
+    }
+}

@@ -1,0 +1,511 @@
+//! The trends read: activity and spend over a date range, bucketed by time.
+//!
+//! One command, unlike the digest's two — there's no document to render.
+//! Digest answers "what happened"; this answers "when, and how is it changing".
+//!
+//! Same split as `commands::digest`: `db::trends` returns rows, money is
+//! assembled here from the config price table.
+//!
+//! Two honesty fields are load-bearing: `cost.unpriced_sessions` and
+//! `first_response.unmeasured_sessions` — a trends panel reads as a summary of
+//! everything, so an omission has no row for the reader to notice missing.
+//!
+//! Window bounds are `DateTime` and cross into the db layer as RFC 3339 text.
+//! A `None` tool count means the index could not open, which is different from
+//! "no tools called".
+use std::collections::Map
+use std::time::{DateTime, local_offset_at}
+
+use pkg::app::state::AppState
+use pkg::base::error::ShibatermError
+use pkg::base::fmt::{format_duration, group_digits}
+use pkg::base::lock_ext::RwLockExt
+use pkg::base::types::{ActivityTrends, AgentToolCalls, BranchCost, CostEstimate, FirstResponse, ModelSpend, ProjectOutcome, StateDuration, TokenTotals}
+use pkg::config::pricing::PricingConfig
+use pkg::db::schema::Database
+use pkg::db::trends::{LocalOffsets, percentile, rfc3339}
+use pkg::gitctx::{GitWorktree, commits_in_window, files_in_window, is_repo}
+use pkg::host::commands::digest::{describe_cost, pricing_snapshot}
+use pkg::host::commands::helpers::{TRENDS_EXPORT_FILE, db_error, validate_user_file_path, write_validated_user_file}
+use pkg::monitor::conversation_index::ConversationIndex
+use pkg::redact::redact::redact_secrets
+
+/// The local zone's offset probe, in minutes: `LocalOffsets::of_zone`'s `off`
+/// argument.
+fn local_offset_minutes(secs: i64) -> i64 {
+    let t = std::time::SystemTime::from_unix(secs, 0)
+    (local_offset_at(t) / 60) as i64
+}
+
+fn zone_offsets(since: &DateTime, until: &DateTime) -> LocalOffsets {
+    LocalOffsets::of_zone(local_offset_minutes, since.unix_seconds(), until.unix_seconds())
+}
+
+/// Activity and spend over `[since, until]`, bucketed into local days and
+/// weeks.
+///
+/// Buckets use this machine's zone at each row's own instant (see
+/// `LocalOffsets`), so a DST change inside the window moves nothing.
+///
+/// Wire args: `since`, `until`.
+pub fn get_activity_trends(state: &AppState, since: DateTime, until: DateTime) -> Result<
+    ActivityTrends,
+    ShibatermError,
+> {
+    let pricing = pricing_snapshot(state)
+    let conversations: Option<&ConversationIndex> = match &state.storage.conversations {
+        Some(c) => Some(c.as_ref())
+        None => None
+    }
+    assemble(
+        &state.storage.db,
+        &pricing,
+        conversations,
+        &since,
+        &until,
+        zone_offsets(&since, &until),
+    )
+}
+
+/// IPC: how long this project's agent has spent waiting on the user versus
+/// working, across the project's whole history — the per-project read
+/// behind `db::trends::Database::project_state_durations`, which pairs the
+/// same `session_events` the aggregate trends chart pairs, scoped to one
+/// project instead of blended across all of them.
+///
+/// Wire args: `projectId`.
+pub fn get_project_wait_time(state: &AppState, project_id: i64) -> Result<
+    Vec<StateDuration>,
+    ShibatermError,
+> {
+    state.storage.db.project_state_durations(project_id).map_err(db_error)
+}
+
+/// Net USD caching saved across one day's model buckets, or `None` when any of
+/// them has no price row — a partial total would look complete while being
+/// smaller than the truth, the same contract as `PricingConfig::cost_of_ledger`.
+fn cache_savings_usd(
+    pricing: &PricingConfig,
+    buckets: &[pkg::base::types::ModelUsage],
+) -> Option<f64> {
+    let mut total = 0.0
+    for bucket in buckets.iter() {
+        let Some(m) = &bucket.model else {
+            return None
+        }
+        total += pricing.cache_savings_usd(m, bucket.usage)?
+    }
+    Some(total)
+}
+
+/// The read and the arithmetic, without the command wrapper. Split like
+/// `Digest::from_rollups` so the arithmetic is testable against an in-memory
+/// database with no app handle.
+pub fn assemble(
+    db: &Database,
+    pricing: &PricingConfig,
+    conversations: Option<&ConversationIndex>,
+    since: &DateTime,
+    until: &DateTime,
+    offsets: LocalOffsets,
+) -> Result<ActivityTrends, ShibatermError> {
+    let since_s = rfc3339(since.unix_seconds())
+    let until_s = rfc3339(until.unix_seconds())
+    // One scan of the usage window feeds all four spend rollups, instead of
+    // each re-scanning it in turn.
+    let rollups = db.trends_rollups(&since_s, &until_s, offsets).map_err(db_error)?
+    let mut by_day = rollups.by_day
+    let day_models = rollups.day_models
+    let cells = rollups.cells
+    let models = rollups.models
+    let branches = rollups.branches
+    let samples = db.first_response_samples(&since_s, &until_s).map_err(db_error)?
+    let by_state = db.state_durations(&since_s, &until_s).map_err(db_error)?
+    let failures = db.failure_breakdown(&since_s, &until_s).map_err(db_error)?
+    // The per-day cache saving, priced from that day's own model split. A day
+    // that mixed a priced model with an unpriced one is left absent rather
+    // than reported as the smaller, incomplete sum.
+    for day in by_day.iter_mut() {
+        if let Some(buckets) = day_models.get(&day.day) {
+            day.cache_savings_usd = cache_savings_usd(pricing, buckets)
+        }
+    }
+    // A failure is an empty list, never an error.
+    let by_agent_tool: Vec<AgentToolCalls> = match conversations {
+        None => Vec::new()
+        Some(index) => {
+            let mut out: Vec<AgentToolCalls> = Vec::new()
+            let ids = db.session_ids_in_window(
+                &since_s,
+                &until_s,
+                MAX_TOOL_MIX_SESSIONS as i64,
+            ).unwrap_or_default()
+            let names = index.tool_names_for_sessions(&ids, MAX_AGENT_TOOLS).unwrap_or_default()
+            for (name, calls) in names {
+                out.push(AgentToolCalls { name, calls })
+            }
+            out
+        }
+    }
+    let mut by_project_week: Vec<pkg::base::types::ProjectWeekUsage> = Vec::new()
+    for cell in cells.iter() {
+        let cost = pricing.estimate(&cell.by_model)
+        by_project_week.push(cell.clone().into_wire(cost))
+    }
+    // `estimate` over a one-bucket slice, so an unpriced model's own bucket
+    // says which model it couldn't price, not just how many sessions.
+    let mut by_model: Vec<ModelSpend> = Vec::new()
+    for b in models.iter() {
+        by_model.push(pricing.model_spend(b.clone()))
+    }
+    // `estimate` over each branch's own model split, same reason `by_model`
+    // above prices per bucket: a branch that mixed models must not be priced
+    // by averaging their rates together.
+    let mut by_branch: Vec<BranchCost> = Vec::new()
+    for b in branches.iter() {
+        by_branch.push(
+            BranchCost {
+                cost: pricing.estimate(&b.by_model),
+                branch: b.branch.clone(),
+                sessions: b.sessions,
+                usage: b.usage,
+            },
+        )
+    }
+    // Summed from per-week estimates, not re-estimated over a merged bucket
+    // list — like `Digest::from_rollups`, so header and cells can't disagree.
+    let mut cost = CostEstimate::default()
+    for cell in by_project_week.iter() {
+        cost.usd += cell.cost.usd
+        cost.unpriced_sessions += cell.cost.unpriced_sessions
+        cost.unmeasured_sessions += cell.cost.unmeasured_sessions
+        cost.stale_priced_sessions += cell.cost.stale_priced_sessions
+    }
+    // The join of spend with what git says each project shipped in the window.
+    let by_project_outcome = build_project_outcomes(db, &by_project_week, since, until)
+    let mut usage = TokenTotals::default()
+    let mut sessions: i64 = 0
+    for day in by_day.iter() {
+        usage.add(day.usage)
+        sessions += day.sessions
+    }
+    let mut secs = samples.secs
+    let first_response = FirstResponse {
+        samples: secs.len() as i64,
+        median_secs: percentile(&mut secs, 0.5),
+        p90_secs: percentile(&mut secs, 0.9),
+        unmeasured_sessions: samples.unmeasured_sessions,
+    }
+    Ok(
+        ActivityTrends {
+            since: since.clone(),
+            until: until.clone(),
+            by_day,
+            by_project_week,
+            by_model,
+            by_branch,
+            by_project_outcome,
+            first_response,
+            by_state,
+            by_agent_tool,
+            failures,
+            sessions,
+            usage,
+            cost,
+        },
+    )
+}
+
+/// Commits a project must have landed before a `$/commit` average is worth
+/// showing. Below it the figure is one or two data points — noise wearing the
+/// costume of a measurement, which the panel would present as fact.
+pub const MIN_COMMITS_FOR_RATIO: i64 = 3
+
+/// Join each project's window spend with the commits and changed lines git
+/// reports for the same range.
+///
+/// One `git log` pair per project with a worktree on disk, the same shape
+/// `Digest::fill_git` runs. A project whose path is gone, or is not a
+/// worktree, keeps its spend and reports zero commits — the ratios stay
+/// `None` rather than being computed from nothing.
+pub fn build_project_outcomes(
+    db: &Database,
+    cells: &[pkg::base::types::ProjectWeekUsage],
+    since: &DateTime,
+    until: &DateTime,
+) -> Vec<ProjectOutcome> {
+    // Paths are needed to reach each project's worktree; one read for all.
+    let mut paths: Map<i64, String> = Map::new()
+    if let Ok(projects) = db.list_projects() {
+        for p in projects.iter() {
+            let _ = paths.insert(p.id, p.path.clone())
+        }
+    }
+    // Merge the per-week cells into one row per project, summing the same
+    // figures the header sums so the two can't disagree.
+    let mut merged: Map<i64, ProjectOutcome> = Map::new()
+    let mut order: Vec<i64> = Vec::new()
+    for cell in cells.iter() {
+        if !merged.contains_key(&cell.project_id) {
+            let _ = merged.insert(
+                cell.project_id,
+                ProjectOutcome {
+                    project_id: cell.project_id,
+                    name: cell.name.clone(),
+                    sessions: 0,
+                    commits: 0,
+                    changed_lines: 0,
+                    files_truncated: false,
+                    usage: TokenTotals::default(),
+                    cost: CostEstimate::default(),
+                    usd_per_commit: None,
+                    tokens_per_changed_line: None,
+                },
+            )
+            order.push(cell.project_id)
+        }
+        if let Some(row) = merged.get_mut(&cell.project_id) {
+            row.sessions += cell.sessions
+            row.usage.add(cell.usage)
+            row.cost.usd += cell.cost.usd
+            row.cost.unpriced_sessions += cell.cost.unpriced_sessions
+            row.cost.unmeasured_sessions += cell.cost.unmeasured_sessions
+            row.cost.stale_priced_sessions += cell.cost.stale_priced_sessions
+        }
+    }
+    let since_s = since.to_utc().to_rfc3339()
+    let until_s = until.to_utc().to_rfc3339()
+    for row in merged.values_mut() {
+        let Some(path) = paths.get(&row.project_id) else {
+            continue
+        }
+        let wt = GitWorktree::local(std::path::Path::new(path.as_str()))
+        if !is_repo(wt.clone()) {
+            continue
+        }
+        let (commits, _commits_truncated) = commits_in_window(wt.clone(), &since_s, Some(&until_s))
+        let (files, files_truncated) = files_in_window(wt, &since_s, Some(&until_s))
+        row.commits = commits.len() as i64
+        row.files_truncated = files_truncated
+        // Binary files report no line counts and are excluded, never counted as 0.
+        let mut changed: i64 = 0
+        for f in files.iter() {
+            if let (Some(add), Some(del)) = (f.insertions, f.deletions) {
+                changed += add + del
+            }
+        }
+        row.changed_lines = changed
+        if row.commits >= MIN_COMMITS_FOR_RATIO && row.cost.usd > 0.0 {
+            row.usd_per_commit = Some(row.cost.usd / row.commits as f64)
+        }
+        if row.commits >= MIN_COMMITS_FOR_RATIO && row.changed_lines > 0 && !files_truncated &&
+            row.usage.total() > 0 {
+            row.tokens_per_changed_line = Some(row.usage.total() as f64 / row.changed_lines as f64)
+        }
+    }
+    order.sort()
+    let mut out: Vec<ProjectOutcome> = Vec::new()
+    for id in order.iter() {
+        if let Some(row) = merged.remove(id) {
+            out.push(row)
+        }
+    }
+    out
+}
+
+pub use pkg::base::limits::{MAX_AGENT_TOOLS, MAX_TOOL_MIX_SESSIONS}
+
+/// IPC: write the trends over `[since, until]` as a Markdown report.
+///
+/// Same shape as `export_digest`: path is validated through
+/// `write_validated_user_file`, the document is redacted, and the assembled
+/// figures are the same ones the panel sees (one `assemble` call).
+///
+/// Wire args: `path`, `since`, `until`.
+pub fn export_trends(state: &AppState, path: String, since: DateTime, until: DateTime) -> Result<
+    String,
+    ShibatermError,
+> {
+    let validated = validate_user_file_path(&path, true, &TRENDS_EXPORT_FILE)?
+    let pricing = pricing_snapshot(state)
+    let conversations: Option<&ConversationIndex> = match &state.storage.conversations {
+        Some(c) => Some(c.as_ref())
+        None => None
+    }
+    let trends = assemble(
+        &state.storage.db,
+        &pricing,
+        conversations,
+        &since,
+        &until,
+        zone_offsets(&since, &until),
+    )?
+    write_validated_user_file(&validated, &render_markdown(&trends), &TRENDS_EXPORT_FILE)?
+    Ok(validated.display().to_string())
+}
+
+/// IPC: same Markdown document, returned rather than written. Companion to
+/// `digest_markdown`.
+///
+/// Wire args: `since`, `until`.
+pub fn trends_markdown(state: &AppState, since: DateTime, until: DateTime) -> Result<
+    String,
+    ShibatermError,
+> {
+    let pricing = pricing_snapshot(state)
+    let conversations: Option<&ConversationIndex> = match &state.storage.conversations {
+        Some(c) => Some(c.as_ref())
+        None => None
+    }
+    let trends = assemble(
+        &state.storage.db,
+        &pricing,
+        conversations,
+        &since,
+        &until,
+        zone_offsets(&since, &until),
+    )?
+    Ok(render_markdown(&trends))
+}
+
+/// Where a trends export lands when the user has not picked a name.
+pub fn suggested_filename(since: &DateTime, until: &DateTime) -> String {
+    format(
+        "shibaterm-trends-{}-to-{}.md",
+        since.to_utc().format("%Y%m%d"),
+        until.to_utc().format("%Y%m%d"),
+    )
+}
+
+/// Render trends as Markdown.
+///
+/// Same rule as the digest renderer: exact counts, not the panel's `1.83M`
+/// abbreviation. Every totals row goes through the same `describe_cost` so
+/// its caveats read identically.
+pub fn render_markdown(trends: &ActivityTrends) -> String {
+    let mut out = String::new()
+    let day = fn(d: &DateTime) -> String { d.to_utc().format("%Y-%m-%d") }
+    out.push_str(
+        &format("# ShibaTerm trends — {} to {}\n\n", day(&trends.since), day(&trends.until)),
+    )
+    if trends.sessions == 0 {
+        out.push_str("No sessions ran in this range.\n")
+        return redact_secrets(&out)
+    }
+    out.push_str(
+        &format(
+            "- **Sessions:** {}\n- **Tokens:** {} in · {} out · {} cached\n- **Cost:** {}\n",
+            trends.sessions,
+            group_digits(trends.usage.input),
+            group_digits(trends.usage.output),
+            group_digits(trends.usage.cached),
+            describe_cost(&trends.cost),
+        ),
+    )
+    match (trends.first_response.median_secs, trends.first_response.p90_secs) {
+        (Some(median), Some(p90)) => out.push_str(
+            &format(
+                "- **First response:** {} median · {} p90 ({} sample{})\n",
+                format_duration(median),
+                format_duration(p90),
+                trends.first_response.samples,
+                if trends.first_response.samples == 1 {
+                    ""
+                } else {
+                    "s"
+                },
+            ),
+        )
+        _ => out.push_str(
+            &format(
+                "- **First response:** no measurable samples ({} unmeasured session{})\n",
+                trends.first_response.unmeasured_sessions,
+                if trends.first_response.unmeasured_sessions == 1 {
+                    ""
+                } else {
+                    "s"
+                },
+            ),
+        )
+    }
+    let overall = &trends.failures.overall
+    if overall.ok + overall.failed > 0 {
+        out.push_str(
+            &format(
+                "- **Failures:** {} ok / {} failed ({} unmeasured)\n",
+                overall.ok,
+                overall.failed,
+                overall.unmeasured,
+            ),
+        )
+    }
+    let auto = &trends.failures.auto_accept
+    if auto.ok + auto.failed > 0 {
+        out.push_str(
+            &format("- **Auto-accept sessions:** {} ok / {} failed\n", auto.ok, auto.failed),
+        )
+    }
+    out.push_str(
+        "\n> Values matching common API-key, token, and password shapes were replaced with `[redacted]`. Shape matching is not exhaustive — read before sharing.\n",
+    )
+    out.push_str("\n## Sessions per day\n\n")
+    out.push_str("| Day | Sessions | Crashed | Tokens |\n|---|---:|---:|---:|\n")
+    for d in trends.by_day.iter() {
+        out.push_str(
+            &format(
+                "| {} | {} | {} | {} |\n",
+                d.day,
+                d.sessions,
+                d.crashed,
+                group_digits(d.usage.total()),
+            ),
+        )
+    }
+    if !trends.by_project_week.is_empty() {
+        out.push_str("\n## Project by week\n\n")
+        out.push_str("| Week | Project | Sessions | Tokens | Cost |\n|---|---|---:|---:|---:|\n")
+        for c in trends.by_project_week.iter() {
+            out.push_str(
+                &format(
+                    "| {} | {} | {} | {} | {} |\n",
+                    c.week_start,
+                    c.name,
+                    c.sessions,
+                    group_digits(c.usage.total()),
+                    describe_cost(&c.cost),
+                ),
+            )
+        }
+    }
+    if !trends.by_model.is_empty() {
+        out.push_str("\n## By model\n\n")
+        out.push_str("| Model | Sessions | Tokens | Cost |\n|---|---:|---:|---:|\n")
+        for m in trends.by_model.iter() {
+            out.push_str(
+                &format(
+                    "| {} | {} | {} | {} |\n",
+                    match &m.model {
+                        Some(model) => model.as_str()
+                        None => "(unattributed)"
+                    },
+                    m.sessions,
+                    group_digits(m.usage.total()),
+                    describe_cost(&m.cost),
+                ),
+            )
+        }
+    }
+    if !trends.by_state.is_empty() {
+        out.push_str("\n## Time in state\n\n")
+        for s in trends.by_state.iter() {
+            out.push_str(&format("- **{}:** {}\n", s.state, format_duration(s.seconds)))
+        }
+    }
+    if !trends.by_agent_tool.is_empty() {
+        out.push_str("\n## Agent tools called\n\n")
+        for t in trends.by_agent_tool.iter() {
+            out.push_str(&format("- **{}:** {}\n", t.name, t.calls))
+        }
+    }
+    redact_secrets(&out)
+}

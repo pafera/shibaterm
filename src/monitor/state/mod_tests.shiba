@@ -1,0 +1,54 @@
+//! Tests for `state/mod.shiba`.
+use pkg::monitor::state::{BACKOFF_MAX_TICKS, BackoffState, next_backoff_ticks}
+
+#[test]
+fn next_backoff_ticks_sequence() {
+    assert_eq(next_backoff_ticks(1), 1)
+    assert_eq(next_backoff_ticks(2), 2)
+    assert_eq(next_backoff_ticks(3), 4)
+    assert_eq(next_backoff_ticks(4), 8)
+    assert_eq(next_backoff_ticks(5), 16)
+    assert_eq(next_backoff_ticks(6), 32)
+    assert_eq(next_backoff_ticks(7), BACKOFF_MAX_TICKS)
+    assert_eq(next_backoff_ticks(50), BACKOFF_MAX_TICKS)
+    assert_eq(next_backoff_ticks(0), 1)
+}
+
+#[test]
+fn backoff_state_should_attempt_initially_true() {
+    let mut b = BackoffState::new()
+    assert(b.should_attempt(), "assertion failed: b.should_attempt()")
+}
+
+#[test]
+fn backoff_state_skips_after_miss() {
+    let mut b = BackoffState::new()
+    b.record_miss()
+    assert(!b.should_attempt(), &format("still in 1-tick backoff"))
+    assert(b.should_attempt(), &format("backoff drained; next attempt allowed"))
+}
+
+#[test]
+fn backoff_state_doubles_after_consecutive_misses() {
+    let mut b = BackoffState::new()
+    b.record_miss()
+    let _ = b.should_attempt()
+    let _ = b.should_attempt()
+    b.record_miss()
+    assert(!b.should_attempt(), "assertion failed: !b.should_attempt()")
+    assert(!b.should_attempt(), "assertion failed: !b.should_attempt()")
+    assert(b.should_attempt(), &format("after 2 ticks backoff drains"))
+}
+
+#[test]
+fn backoff_state_reset_clears_everything() {
+    let mut b = BackoffState::new()
+    for _ in 0..5 {
+        b.record_miss()
+    }
+    assert(b.skip_ticks > 0, "assertion failed: b.skip_ticks > 0")
+    b.reset()
+    assert_eq(b.skip_ticks, 0)
+    assert_eq(b.consecutive_misses, 0)
+    assert(b.should_attempt(), "assertion failed: b.should_attempt()")
+}

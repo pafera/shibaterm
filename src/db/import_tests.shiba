@@ -1,0 +1,910 @@
+//! Tests for `import.shiba`, plus the `ResumeDb` integration test over a real
+//! in-memory `Database`.
+use std::collections::Map
+use std::fs
+use std::time::{DateTime, SystemTime}
+
+use pkg::base::types::{SessionStatus, TokenTotals, Tool}
+use pkg::config::pricing::PricingConfig
+use pkg::db::metrics::usage_bucket_start
+use pkg::db::r#import::{ExternalSession, ImportedUsage, ResponseUsage, clamp_future, sanitise_project_path}
+use pkg::db::schema::Database
+use pkg::db::schema::query_all
+use pkg::db::sessions::ImportOutcome
+use pkg::registry::resume::{resume_command_for, user_set_title_of}
+
+fn open() -> Database {
+    Database::open_in_memory().unwrap()
+}
+
+fn now_secs() -> i64 {
+    SystemTime::now().unix_seconds()
+}
+
+fn claude(path: &str, external_id: &str) -> ExternalSession {
+    let name = match path.rsplit('/').next() {
+        Some(n) => {
+            if n.is_empty() {
+                path.to_string()
+            } else {
+                n.to_string()
+            }
+        }
+        None => path.to_string()
+    }
+    ExternalSession::new(
+        path,
+        &name,
+        Tool::ClaudeCode,
+        path,
+        DateTime::from_unix(now_secs(), 0),
+        external_id,
+    )
+}
+
+fn totals(input: i64, output: i64) -> TokenTotals {
+    TokenTotals {
+        input,
+        output,
+        cached: 0,
+        cache_write: 0,
+        cache_write_1h: 0,
+    }
+}
+
+fn usage_with(input: i64) -> ImportedUsage {
+    let mut per_model: Map<String, TokenTotals> = Map::new()
+    per_model.insert("m".to_string(), totals(input, 0))
+    ImportedUsage {
+        totals: totals(input, 0),
+        per_model,
+        per_bucket: Vec::new(),
+    }
+}
+
+fn scalar(db: &Database, sql: &str) -> i64 {
+    let conn = db.conn().unwrap()
+    let n = conn.query_row(sql, &[], fn(r) { Ok(r.i64(0)) }).unwrap()
+    db.pool.put(conn)
+    n
+}
+
+fn reported_cents(db: &Database, session_id: i64) -> i64 {
+    let conn = db.conn().unwrap()
+    let n = conn.query_row(
+        "SELECT reported_cost_cents FROM sessions WHERE id = ?1",
+        &[sqlite::Value::Integer(session_id)],
+        fn(r) { Ok(r.i64(0)) },
+    ).unwrap()
+    db.pool.put(conn)
+    n
+}
+
+/// The invariant the fork design rests on: the child's id is minted
+/// through the same constructor discovery uses, so the scan that later
+/// finds the forked transcript recognises the existing row instead of
+/// duplicating it.
+#[test]
+fn a_forked_transcript_is_recognised_rather_than_imported_twice() {
+    let db = open()
+    let cwd = "/code/myproject"
+    let minted = "9f1c2a44-0000-4000-8000-000000000001"
+    // What `session_launch_command` binds after a successful fork spawn.
+    let external_id = format(
+        "claude-code::{}::{minted}",
+        pkg::registry::resume::encode_claude_project_dir(cwd),
+    )
+    let project_id = db.upsert_project("myproject", cwd, None, false).unwrap()
+    let forked = db.create_session(project_id, "claude-code", None, None, cwd).unwrap()
+    assert(db.bind_session_external_id(forked, &external_id).unwrap())
+    // What the next discovery scan does when it finds `<minted>.jsonl`.
+    let outcome = db.insert_external_session(claude(cwd, &external_id)).unwrap()
+    assert_eq(outcome, ImportOutcome::AlreadyPresent)
+    assert_eq(db.list_sessions_for_project(project_id, true, 10).unwrap().len(), 1)
+}
+
+#[test]
+fn a_rescan_advances_ended_at_but_never_retreats_it() {
+    let db = open()
+    let id = "claude-code::resumed"
+    let t0 = now_secs() - 3 * 86400
+    let first = t0 + 3600
+    let later = t0 + 2 * 86400
+    let ended = fn(at: i64) -> ExternalSession {
+        ExternalSession::new(
+            "/code/p",
+            "p",
+            Tool::ClaudeCode,
+            "/code/p",
+            DateTime::from_unix(t0, 0),
+            id,
+        ).ended_at(Some(DateTime::from_unix(at, 0)))
+    }
+    db.insert_external_session(ended(first)).unwrap()
+    db.insert_external_session(ended(later)).unwrap()
+    let proj = db.get_project_by_path("/code/p").unwrap().unwrap()
+    let got = db.list_sessions_for_project(proj.id, true, 10).unwrap()[0].ended_at.clone().unwrap()
+    assert_eq(got.unix_seconds(), later)
+    db.insert_external_session(ended(first)).unwrap()
+    let got2 = db.list_sessions_for_project(proj.id, true, 10).unwrap()[0].ended_at.clone().unwrap()
+    assert_eq(got2.unix_seconds(), later)
+}
+
+#[test]
+fn test_insert_external_session_idempotent() {
+    let db = open()
+    let inserted = db.insert_external_session(
+        claude("/code/myproject", "claude-code::abc-uuid-123"),
+    ).unwrap()
+    assert_eq(inserted, ImportOutcome::Imported)
+    let inserted2 = db.insert_external_session(
+        claude("/code/myproject", "claude-code::abc-uuid-123"),
+    ).unwrap()
+    assert_eq(inserted2, ImportOutcome::AlreadyPresent)
+    let proj = db.get_project_by_path("/code/myproject").unwrap().unwrap()
+    assert_eq(proj.name, "myproject")
+    assert(!proj.discovered)
+    let sessions = db.list_sessions_for_project(proj.id, true, 100).unwrap()
+    assert_eq(sessions.len(), 1)
+    assert_eq(sessions[0].status, SessionStatus::Ended)
+    assert_eq(sessions[0].tool, Tool::ClaudeCode)
+    assert_eq(sessions[0].external_id, Some("claude-code::abc-uuid-123".to_string()))
+    assert(sessions[0].pane_id.is_none())
+    assert(sessions[0].pid.is_none())
+}
+
+#[test]
+fn the_tool_column_gets_the_canonical_short_id() {
+    let db = open()
+    db.insert_external_session(claude("/code/p", "claude-code::t1")).unwrap()
+    let conn = db.conn().unwrap()
+    let stored = conn.query_row("SELECT tool FROM sessions", &[], fn(r) { r.text(0) }).unwrap()
+    db.pool.put(conn)
+    assert_eq(stored, "claude-code")
+}
+
+#[test]
+fn test_insert_external_session_rejects_a_relative_cwd() {
+    let db = open()
+    for relative in [".", "..", "relative/path", ""] {
+        let ext = format("claude-code::relative-{relative:?}")
+        let inserted = db.insert_external_session(claude(relative, &ext)).unwrap()
+        assert_eq(inserted, ImportOutcome::Filtered)
+    }
+    assert(db.list_projects().unwrap().is_empty())
+}
+
+#[test]
+fn a_cwd_that_cannot_name_a_directory_is_refused() {
+    let db = open()
+    let bad = ["/code/../etc/passwd", "/code/./x", "/code/with\u{7}bell"]
+    for path in bad {
+        let ext = format("claude-code::{path}")
+        assert_eq(db.insert_external_session(claude(path, &ext)).unwrap(), ImportOutcome::Filtered)
+    }
+    let long = format("/{}", "a".repeat(4096))
+    assert_eq(
+        db.insert_external_session(claude(&long, "claude-code::long")).unwrap(),
+        ImportOutcome::Filtered,
+    )
+    assert(db.list_projects().unwrap().is_empty())
+}
+
+#[test]
+fn a_trailing_slash_lands_on_the_same_project() {
+    let db = open()
+    db.insert_external_session(claude("/code/myproject", "claude-code::a")).unwrap()
+    db.insert_external_session(claude("/code/myproject/", "claude-code::b")).unwrap()
+    assert_eq(db.list_projects().unwrap().len(), 1)
+    assert_eq(sanitise_project_path("/code/myproject/"), Some("/code/myproject".to_string()))
+    assert_eq(sanitise_project_path("/"), Some("/".to_string()))
+}
+
+#[test]
+fn an_impossible_start_time_is_clamped_to_now() {
+    let db = open()
+    let year_9999 = DateTime::parse_rfc3339("9999-01-01T00:00:00Z").unwrap().to_utc()
+    let mut s = claude("/code/p", "claude-code::future")
+    s.started_at = year_9999
+    db.insert_external_session(s).unwrap()
+    let proj = db.get_project_by_path("/code/p").unwrap().unwrap()
+    let sessions = db.list_sessions_for_project(proj.id, true, 10).unwrap()
+    assert(sessions[0].started_at.unix_seconds() <= now_secs() + 60)
+}
+
+#[test]
+fn test_insert_external_session_skips_bench_workspaces() {
+    let db = open()
+    let path = "/Users/alice/projects/shibacode/bench/results/run-1/workspace"
+    let inserted = db.insert_external_session(
+        ExternalSession::new(
+            path,
+            "workspace",
+            Tool::Codex,
+            path,
+            DateTime::from_unix(now_secs(), 0),
+            "codex::bench-run-1",
+        ),
+    ).unwrap()
+    assert_eq(inserted, ImportOutcome::Filtered)
+    assert(db.get_project_by_path(path).unwrap().is_none())
+    assert(db.list_projects().unwrap().is_empty())
+}
+
+#[test]
+fn test_insert_external_session_reports_project_collision_as_failed() {
+    let db = open()
+    let conn = db.conn().unwrap()
+    conn.execute(
+        "CREATE TRIGGER block_proj BEFORE INSERT ON projects
+             WHEN NEW.path = '/code/colliding'
+             BEGIN SELECT RAISE(IGNORE); END",
+        &[],
+    ).unwrap()
+    db.pool.put(conn)
+    let outcome = db.insert_external_session(
+        claude("/code/colliding", "claude-code::collides"),
+    ).unwrap()
+    match outcome {
+        ImportOutcome::Failed(reason) => {
+            assert(reason.contains("/code/colliding"))
+        }
+        _ => assert(false, "expected Failed")
+    }
+    assert(db.get_project_by_path("/code/colliding").unwrap().is_none())
+}
+
+#[test]
+fn test_insert_external_session_existing_project_unchanged() {
+    let db = open()
+    let proj_id = db.upsert_project(
+        "my-actual-name",
+        "/code/myproject",
+        Some("#ff0000"),
+        true,
+    ).unwrap()
+    let mut s = claude("/code/myproject", "claude-code::xyz")
+    s.project_name = "some-other-name".to_string()
+    db.insert_external_session(s).unwrap()
+    let proj = db.get_project_by_path("/code/myproject").unwrap().unwrap()
+    assert_eq(proj.id, proj_id)
+    assert_eq(proj.name, "my-actual-name")
+    assert(proj.discovered)
+}
+
+#[test]
+fn test_insert_external_session_with_title() {
+    let db = open()
+    db.insert_external_session(
+        claude("/code/myproject", "claude-code::test-title-uuid").title(
+            Some("add a retry mechanism"),
+        ),
+    ).unwrap()
+    let proj = db.get_project_by_path("/code/myproject").unwrap().unwrap()
+    let sessions = db.list_sessions_for_project(proj.id, true, 10).unwrap()
+    assert_eq(sessions[0].title, Some("add a retry mechanism".to_string()))
+}
+
+#[test]
+fn an_end_time_is_stored_and_later_backfilled() {
+    let db = open()
+    let start = now_secs() - 3 * 3600
+    let end = start + 20 * 60
+    let mut first = claude("/code/p", "claude-code::timed")
+    first.started_at = DateTime::from_unix(start, 0)
+    db.insert_external_session(first).unwrap()
+    let proj = db.get_project_by_path("/code/p").unwrap().unwrap()
+    assert(db.list_sessions_for_project(proj.id, true, 10).unwrap()[0].ended_at.is_none())
+    let mut second = claude("/code/p", "claude-code::timed")
+    second.started_at = DateTime::from_unix(start, 0)
+    db.insert_external_session(second.ended_at(Some(DateTime::from_unix(end, 0)))).unwrap()
+    let got = db.list_sessions_for_project(proj.id, true, 10).unwrap()[0].ended_at.clone().unwrap()
+    assert((got.unix_seconds() - end).abs() <= 1)
+}
+
+#[test]
+fn an_end_before_the_start_is_dropped() {
+    let db = open()
+    let start = now_secs()
+    let mut s = claude("/code/p", "claude-code::inverted")
+    s.started_at = DateTime::from_unix(start, 0)
+    db.insert_external_session(s.ended_at(Some(DateTime::from_unix(start - 3600, 0)))).unwrap()
+    let proj = db.get_project_by_path("/code/p").unwrap().unwrap()
+    assert(db.list_sessions_for_project(proj.id, true, 10).unwrap()[0].ended_at.is_none())
+}
+
+#[test]
+fn usage_read_at_import_lands_on_the_row() {
+    let db = open()
+    let tallied = TokenTotals {
+        input: 100,
+        output: 20,
+        cached: 7,
+        cache_write: 3,
+        cache_write_1h: 0,
+    }
+    let mut per_model: Map<String, TokenTotals> = Map::new()
+    per_model.insert("claude-opus-4-6".to_string(), tallied)
+    let usage = ImportedUsage {
+        totals: tallied,
+        per_model,
+        per_bucket: Vec::new(),
+    }
+    db.insert_external_session(
+        claude("/code/p", "claude-code::tallied").usage(Some(usage.clone())),
+    ).unwrap()
+    let proj = db.get_project_by_path("/code/p").unwrap().unwrap()
+    let s = &db.list_sessions_for_project(proj.id, true, 10).unwrap()[0]
+    assert_eq(s.usage(), usage.totals)
+    let conn = db.conn().unwrap()
+    let model = conn.query_row(
+        "SELECT model FROM session_model_usage WHERE session_id = ?1",
+        &[sqlite::Value::Integer(s.id)],
+        fn(r) { r.text(0) },
+    ).unwrap()
+    db.pool.put(conn)
+    assert_eq(model, "claude-opus-4-6")
+    // No per-bucket breakdown on this fixture, so the import falls back to
+    // the session's own start time.
+    let conn = db.conn().unwrap()
+    let rows = query_all(
+        &conn,
+        "SELECT bucket_start, tokens, model FROM session_usage_samples WHERE session_id = ?1",
+        &[sqlite::Value::Integer(s.id)],
+        fn(r) { Ok((r.i64(0), r.i64(1), r.text_lossy(2))) },
+    ).unwrap()
+    db.pool.put(conn)
+    assert_eq(rows.len(), 1)
+    assert_eq(rows[0].2, "claude-opus-4-6")
+    assert_eq(rows[0].1, usage.totals.total())
+    assert_eq(rows[0].0, usage_bucket_start(s.started_at.unix_seconds()))
+}
+
+#[test]
+fn usage_read_at_import_uses_the_transcripts_own_buckets_when_available() {
+    let db = open()
+    let bucket_a = usage_bucket_start(
+        DateTime::parse_rfc3339("2026-01-01T00:00:00Z").unwrap().to_utc().unix_seconds(),
+    )
+    let bucket_b = usage_bucket_start(
+        DateTime::parse_rfc3339("2026-01-01T02:00:00Z").unwrap().to_utc().unix_seconds(),
+    )
+    let mut per_model: Map<String, TokenTotals> = Map::new()
+    per_model.insert("m".to_string(), totals(30, 0))
+    let usage = ImportedUsage {
+        totals: totals(30, 0),
+        per_model,
+        per_bucket: vec![
+            pkg::db::r#import::BucketUsage {
+                bucket: bucket_a,
+                model: "m".to_string(),
+                totals: totals(10, 0),
+            },
+            pkg::db::r#import::BucketUsage {
+                bucket: bucket_b,
+                model: "m".to_string(),
+                totals: totals(20, 0),
+            },
+        ],
+    }
+    db.insert_external_session(
+        claude("/code/p", "claude-code::timestamped").usage(Some(usage)),
+    ).unwrap()
+    let proj = db.get_project_by_path("/code/p").unwrap().unwrap()
+    let s = &db.list_sessions_for_project(proj.id, true, 10).unwrap()[0]
+    let conn = db.conn().unwrap()
+    let mut rows = query_all(
+        &conn,
+        "SELECT bucket_start, input FROM session_usage_samples
+                  WHERE session_id = ?1 ORDER BY bucket_start",
+        &[sqlite::Value::Integer(s.id)],
+        fn(r) { Ok((r.i64(0), r.i64(1))) },
+    ).unwrap()
+    db.pool.put(conn)
+    rows.sort()
+    assert_eq(rows, vec![(bucket_a, 10), (bucket_b, 20)])
+}
+
+#[test]
+fn an_import_leaves_the_rollup_equal_to_a_rebuild() {
+    let db = open()
+    db.insert_external_session(
+        claude("/code/p", "claude-code::rollup").usage(Some(usage_with(120))),
+    ).unwrap()
+    db.insert_external_session(
+        claude("/code/p", "claude-code::rollup-2").usage(Some(usage_with(80))),
+    ).unwrap()
+    let incremental = db.usage_daily().unwrap()
+    assert(!incremental.is_empty())
+    db.rebuild_usage_daily().unwrap()
+    assert_eq(db.usage_daily().unwrap(), incremental)
+}
+
+#[test]
+fn import_usage_never_overwrites_counters_already_recorded() {
+    let db = open()
+    let project_id = db.upsert_project("p", "/code/p", None, false).unwrap()
+    let live = db.create_session(project_id, "claude-code", None, None, "/code/p").unwrap()
+    db.bind_session_external_id(live, "claude-code::live").unwrap()
+    let conn = db.conn().unwrap()
+    conn.execute(
+        "UPDATE sessions SET input_tokens = 500 WHERE id = ?1",
+        &[sqlite::Value::Integer(live)],
+    ).unwrap()
+    db.pool.put(conn)
+    let usage = ImportedUsage {
+        totals: totals(9, 0),
+        per_model: Map::new(),
+        per_bucket: Vec::new(),
+    }
+    db.insert_external_session(claude("/code/p", "claude-code::live").usage(Some(usage))).unwrap()
+    let conn = db.conn().unwrap()
+    let input = conn.query_row(
+        "SELECT input_tokens FROM sessions WHERE id = ?1",
+        &[sqlite::Value::Integer(live)],
+        fn(r) { Ok(r.i64(0)) },
+    ).unwrap()
+    db.pool.put(conn)
+    assert_eq(input, 500)
+}
+
+#[test]
+fn import_usage_backfills_a_zero_row() {
+    let db = open()
+    db.insert_external_session(claude("/code/p", "claude-code::zero")).unwrap()
+    let usage = ImportedUsage {
+        totals: totals(42, 0),
+        per_model: Map::new(),
+        per_bucket: Vec::new(),
+    }
+    db.insert_external_session(claude("/code/p", "claude-code::zero").usage(Some(usage))).unwrap()
+    let proj = db.get_project_by_path("/code/p").unwrap().unwrap()
+    let s = &db.list_sessions_for_project(proj.id, true, 10).unwrap()[0]
+    assert_eq(s.input_tokens, 42)
+    let conn = db.conn().unwrap()
+    let tokens = conn.query_row(
+        "SELECT tokens FROM session_usage_samples WHERE session_id = ?1",
+        &[sqlite::Value::Integer(s.id)],
+        fn(r) { Ok(r.i64(0)) },
+    ).unwrap()
+    db.pool.put(conn)
+    assert_eq(tokens, 42)
+}
+
+#[test]
+fn a_later_scan_replaces_a_discovered_rows_grown_usage() {
+    let db = open()
+    let usage_out = fn(output: i64) -> ImportedUsage {
+        let mut per_model: Map<String, TokenTotals> = Map::new()
+        per_model.insert("m".to_string(), totals(0, output))
+        ImportedUsage {
+            totals: totals(0, output),
+            per_model,
+            per_bucket: Vec::new(),
+        }
+    }
+    db.insert_external_session(
+        claude("/code/p", "claude-code::grow").usage(Some(usage_out(1000))),
+    ).unwrap()
+    let proj = db.get_project_by_path("/code/p").unwrap().unwrap()
+    let sid = db.list_sessions_for_project(proj.id, true, 10).unwrap()[0].id
+    assert_eq(db.get_session(sid).unwrap().usage().output, 1000)
+    let outcome = db.insert_external_session(
+        claude("/code/p", "claude-code::grow").usage(Some(usage_out(251000))),
+    ).unwrap()
+    assert_eq(outcome, ImportOutcome::AlreadyPresent)
+    assert_eq(db.get_session(sid).unwrap().usage().output, 251000)
+    let conn = db.conn().unwrap()
+    let ledger = conn.query_row(
+        "SELECT output FROM session_model_usage WHERE session_id = ?1",
+        &[sqlite::Value::Integer(sid)],
+        fn(r) { Ok(r.i64(0)) },
+    ).unwrap()
+    let sample = conn.query_row(
+        "SELECT output FROM session_usage_samples WHERE session_id = ?1",
+        &[sqlite::Value::Integer(sid)],
+        fn(r) { Ok(r.i64(0)) },
+    ).unwrap()
+    db.pool.put(conn)
+    assert_eq(ledger, 251000)
+    assert_eq(sample, 251000)
+}
+
+#[test]
+fn a_live_rows_usage_is_not_replaced_by_a_reread() {
+    let db = open()
+    let project_id = db.upsert_project("p", "/code/p", None, false).unwrap()
+    let live = db.create_session(project_id, "claude-code", None, None, "/code/p").unwrap()
+    db.bind_session_external_id(live, "claude-code::live-grow").unwrap()
+    let conn = db.conn().unwrap()
+    conn.execute(
+        "UPDATE sessions SET output_tokens = 500 WHERE id = ?1",
+        &[sqlite::Value::Integer(live)],
+    ).unwrap()
+    db.pool.put(conn)
+    let usage = ImportedUsage {
+        totals: totals(0, 900000),
+        per_model: Map::new(),
+        per_bucket: Vec::new(),
+    }
+    db.insert_external_session(
+        claude("/code/p", "claude-code::live-grow").usage(Some(usage)),
+    ).unwrap()
+    assert_eq(db.get_session(live).unwrap().usage().output, 500)
+}
+
+#[test]
+fn an_absurd_token_count_is_clamped_at_import() {
+    let db = open()
+    let usage = ImportedUsage {
+        totals: totals(0, 9223372036854775807),
+        per_model: Map::new(),
+        per_bucket: Vec::new(),
+    }
+    db.insert_external_session(claude("/code/p", "claude-code::huge").usage(Some(usage))).unwrap()
+    let proj = db.get_project_by_path("/code/p").unwrap().unwrap()
+    let sid = db.list_sessions_for_project(proj.id, true, 10).unwrap()[0].id
+    let conn = db.conn().unwrap()
+    let rows = query_all(
+        &conn,
+        "SELECT typeof(output_tokens), output_tokens FROM sessions WHERE id = ?1",
+        &[sqlite::Value::Integer(sid)],
+        fn(r) { Ok((r.text_lossy(0), r.i64(1))) },
+    ).unwrap()
+    db.pool.put(conn)
+    assert_eq(rows[0].0, "integer")
+    assert_eq(rows[0].1, 1000000000)
+    assert_eq(db.list_sessions_for_project(proj.id, true, 10).unwrap().len(), 1)
+}
+
+#[test]
+fn an_aliased_external_id_is_not_imported_as_a_new_session() {
+    let db = open()
+    let project_id = db.upsert_project("p", "/code/p", None, false).unwrap()
+    let live = db.create_session(project_id, "claude-code", None, None, "/code/p").unwrap()
+    db.bind_session_external_id(live, "claude-code::p::before").unwrap()
+    db.bind_session_external_id(live, "claude-code::p::after").unwrap()
+    db.record_session_external_alias("claude-code::p::before", live).unwrap()
+    let outcome = db.insert_external_session(claude("/code/p", "claude-code::p::before")).unwrap()
+    assert_eq(outcome, ImportOutcome::Blocked)
+    assert_eq(db.list_sessions_for_project(project_id, true, 100).unwrap().len(), 1)
+}
+
+#[test]
+fn a_rebind_alias_survives_a_restart() {
+    let dir = fs::TempDir::new().unwrap()
+    let path = dir.path().join("sessions.db")
+    let project_id = {
+        let db = Database::open(&path).unwrap()
+        db.insert_external_session(claude("/code/p", "claude-code::p::before")).unwrap()
+        let pid = db.get_project_by_path("/code/p").unwrap().unwrap().id
+        let live = db.list_sessions_for_project(pid, true, 10).unwrap()[0].id
+        {
+            let db2 = Database::open(&path).unwrap()
+            db2.bind_session_external_id(live, "claude-code::p::after").unwrap()
+            db2.record_session_external_alias("claude-code::p::before", live).unwrap()
+        }
+        pid
+    }
+    let db = Database::open(&path).unwrap()
+    let outcome = db.insert_external_session(claude("/code/p", "claude-code::p::before")).unwrap()
+    assert_eq(outcome, ImportOutcome::Blocked)
+    assert_eq(db.list_sessions_for_project(project_id, true, 100).unwrap().len(), 1)
+    let live = db.list_sessions_for_project(project_id, true, 100).unwrap()[0].id
+    assert_eq(db.get_session(live).unwrap().external_id, Some("claude-code::p::after".to_string()))
+}
+
+fn response(id: &str, output: i64) -> ResponseUsage {
+    ResponseUsage {
+        id: id.to_string(),
+        totals: totals(0, output),
+        model: Some("m".to_string()),
+        bucket: None,
+    }
+}
+
+#[test]
+fn a_resumed_copy_is_credited_only_with_the_responses_no_session_claimed() {
+    let db = open()
+    db.insert_external_session(
+        claude("/code/p", "claude-code::p::orig").per_response(
+            vec![response("msg_A", 2000), response("msg_B", 1000)],
+        ),
+    ).unwrap()
+    let outcome = db.insert_external_session(
+        claude("/code/p", "claude-code::p::resumed").per_response(
+            vec![response("msg_A", 2000), response("msg_B", 1000), response("msg_C", 500)],
+        ),
+    ).unwrap()
+    assert_eq(outcome, ImportOutcome::Imported)
+    let proj = db.get_project_by_path("/code/p").unwrap().unwrap()
+    let sessions = db.list_sessions_for_project(proj.id, true, 100).unwrap()
+    let mut resumed_out = -1i64
+    let mut orig_out = -1i64
+    let mut total = 0i64
+    for s in sessions.iter() {
+        total += s.usage().output
+        if s.external_id == Some("claude-code::p::resumed".to_string()) {
+            resumed_out = s.usage().output
+        }
+        if s.external_id == Some("claude-code::p::orig".to_string()) {
+            orig_out = s.usage().output
+        }
+    }
+    assert_eq(resumed_out, 500)
+    assert_eq(orig_out, 3000)
+    assert_eq(total, 3500)
+}
+
+/// A scan fixture: the same list of responses drives both the flat totals
+/// and the per-response ledger.
+fn scanned(external_id: &str, rs: Vec<ResponseUsage>) -> ExternalSession {
+    let mut usage = ImportedUsage::default()
+    for r in rs.iter() {
+        usage.totals.add(r.totals)
+        if let Some(m) = &r.model {
+            let cur = match usage.per_model.get(m) {
+                Some(t) => *t
+                None => TokenTotals::default()
+            }
+            let key = m.clone()
+            let mut next = cur
+            next.add(r.totals)
+            usage.per_model.insert(key, next)
+        }
+        if let Some(b) = r.bucket {
+            let model_name = match &r.model {
+                Some(m) => m.clone()
+                None => String::new()
+            }
+            usage.per_bucket.push(
+                pkg::db::r#import::BucketUsage {
+                    bucket: b,
+                    model: model_name,
+                    totals: r.totals,
+                },
+            )
+        }
+    }
+    claude("/code/p", external_id).usage(Some(usage)).per_response(rs)
+}
+
+#[test]
+fn a_rescan_of_a_grown_resumed_copy_does_not_rebank_the_copied_history() {
+    let db = open()
+    db.insert_external_session(
+        scanned("claude-code::p::orig", vec![response("msg_A", 2000), response("msg_B", 1000)]),
+    ).unwrap()
+    db.insert_external_session(
+        scanned(
+            "claude-code::p::resumed",
+            vec![response("msg_A", 2000), response("msg_B", 1000), response("msg_C", 500)],
+        ),
+    ).unwrap()
+    db.insert_external_session(
+        scanned(
+            "claude-code::p::resumed",
+            vec![
+                response("msg_A", 2000),
+                response("msg_B", 1000),
+                response("msg_C", 500),
+                response("msg_D", 400),
+            ],
+        ),
+    ).unwrap()
+    let flat = fn(db: &Database, external_id: &str) -> i64 {
+        let conn = db.conn().unwrap()
+        let n = conn.query_row(
+            "SELECT output_tokens FROM sessions WHERE external_id = ?1",
+            &[sqlite::Value::Text(external_id.to_string())],
+            fn(r) { Ok(r.i64(0)) },
+        ).unwrap()
+        db.pool.put(conn)
+        n
+    }
+    let ledger = fn(db: &Database, external_id: &str) -> i64 {
+        let conn = db.conn().unwrap()
+        let n = conn.query_row(
+            "SELECT COALESCE(SUM(m.output), 0) FROM session_model_usage m
+                       JOIN sessions s ON s.id = m.session_id
+                      WHERE s.external_id = ?1",
+            &[sqlite::Value::Text(external_id.to_string())],
+            fn(r) { Ok(r.i64(0)) },
+        ).unwrap()
+        db.pool.put(conn)
+        n
+    }
+    let samples = fn(db: &Database, external_id: &str) -> i64 {
+        let conn = db.conn().unwrap()
+        let n = conn.query_row(
+            "SELECT COALESCE(SUM(u.output), 0) FROM session_usage_samples u
+                       JOIN sessions s ON s.id = u.session_id
+                      WHERE s.external_id = ?1",
+            &[sqlite::Value::Text(external_id.to_string())],
+            fn(r) { Ok(r.i64(0)) },
+        ).unwrap()
+        db.pool.put(conn)
+        n
+    }
+    assert_eq(flat(&db, "claude-code::p::resumed"), 900)
+    assert_eq(ledger(&db, "claude-code::p::resumed"), 900)
+    assert_eq(samples(&db, "claude-code::p::resumed"), 900)
+    assert_eq(flat(&db, "claude-code::p::orig"), 3000)
+    assert_eq(scalar(&db, "SELECT COUNT(*) FROM response_usage WHERE message_id = 'msg_D'"), 1)
+}
+
+#[test]
+fn an_imported_one_hour_cache_write_reaches_the_ledger() {
+    let db = open()
+    let resp = ResponseUsage {
+        id: "msg_X".to_string(),
+        totals: TokenTotals {
+            input: 0,
+            output: 1000,
+            cached: 0,
+            cache_write: 0,
+            cache_write_1h: 1000000,
+        },
+        model: Some("claude-opus-4-8".to_string()),
+        bucket: None,
+    }
+    db.insert_external_session(
+        claude("/code/q", "claude-code::q::s").per_response(vec![resp]),
+    ).unwrap()
+    let sid = scalar(&db, "SELECT id FROM sessions")
+    let ledger = db.session_model_usage(sid).unwrap()
+    assert_eq(ledger[0].usage.cache_write_1h, 1000000)
+    let usd = PricingConfig::default().cost_of_ledger(&ledger).unwrap()
+    assert((usd - 10.025).abs() < 1e-9)
+}
+
+#[test]
+fn a_path_at_the_length_cap_is_kept_and_one_past_it_is_refused() {
+    let db = open()
+    let at_cap = format("/{}", "a".repeat(4095))
+    assert_eq(at_cap.chars().count(), 4096)
+    assert_eq(
+        db.insert_external_session(claude(&at_cap, "claude-code::at-cap")).unwrap(),
+        ImportOutcome::Imported,
+    )
+    let past_cap = format("/{}", "a".repeat(4096))
+    assert_eq(past_cap.chars().count(), 4097)
+    assert_eq(
+        db.insert_external_session(claude(&past_cap, "claude-code::past-cap")).unwrap(),
+        ImportOutcome::Filtered,
+    )
+}
+
+#[test]
+fn a_time_at_the_skew_ceiling_is_kept_and_one_past_it_is_clamped() {
+    let now = DateTime::from_unix(now_secs(), 0)
+    let at_ceiling = DateTime::from_unix(now.unix_seconds() + 86400, 0)
+    assert_eq(
+        clamp_future(at_ceiling.clone(), now.clone()).unix_seconds(),
+        at_ceiling.unix_seconds(),
+    )
+    let past_ceiling = DateTime::from_unix(now.unix_seconds() + 86401, 0)
+    assert_eq(clamp_future(past_ceiling, now.clone()).unix_seconds(), now.unix_seconds())
+}
+
+#[test]
+fn an_end_time_equal_to_the_start_is_kept() {
+    let db = open()
+    let start = now_secs() - 3600
+    let mut s = claude("/code/p", "claude-code::instant")
+    s.started_at = DateTime::from_unix(start, 0)
+    db.insert_external_session(s.ended_at(Some(DateTime::from_unix(start, 0)))).unwrap()
+    let proj = db.get_project_by_path("/code/p").unwrap().unwrap()
+    let ended = db.list_sessions_for_project(proj.id, true, 10).unwrap()[0].ended_at.clone()
+    assert_eq(ended.map(fn(t) { t.unix_seconds() }), Some(start))
+}
+
+#[test]
+fn a_reported_cost_is_imported_and_never_overwrites_a_live_figure() {
+    let db = open()
+    db.insert_external_session(
+        claude("/code/p", "claude-code::cost").reported_cost_cents(42),
+    ).unwrap()
+    let proj = db.get_project_by_path("/code/p").unwrap().unwrap()
+    let sid = db.list_sessions_for_project(proj.id, true, 10).unwrap()[0].id
+    assert_eq(reported_cents(&db, sid), 42)
+    db.add_session_reported_cost_cents(sid, 5).unwrap()
+    assert_eq(reported_cents(&db, sid), 47)
+    db.insert_external_session(
+        claude("/code/p", "claude-code::cost").reported_cost_cents(999),
+    ).unwrap()
+    assert_eq(reported_cents(&db, sid), 47)
+}
+
+#[test]
+fn a_reported_cost_backfills_a_zero_row() {
+    let db = open()
+    db.insert_external_session(claude("/code/p", "claude-code::c2")).unwrap()
+    db.insert_external_session(claude("/code/p", "claude-code::c2").reported_cost_cents(7)).unwrap()
+    let proj = db.get_project_by_path("/code/p").unwrap().unwrap()
+    let sid = db.list_sessions_for_project(proj.id, true, 10).unwrap()[0].id
+    assert_eq(reported_cents(&db, sid), 7)
+}
+
+/// Local cd, name flag only for a user-set title, and the pinned
+/// missing-session error bytes.
+#[test]
+fn resume_db_over_a_real_database() {
+    let db = open()
+    let project_id = db.upsert_project("shiba", "/code/shiba", None, false).unwrap()
+    let sid = db.create_session(project_id, "claude-code", None, None, "/code/shiba").unwrap()
+    let conn = db.conn().unwrap()
+    conn.execute(
+        "UPDATE sessions SET external_id = 'claude-code::proj::abc-123' WHERE id = ?1",
+        &[sqlite::Value::Integer(sid)],
+    ).unwrap()
+    db.pool.put(conn)
+    db.rename_session(sid, Some("My renamed session")).unwrap()
+    assert_eq(user_set_title_of(&db, sid).unwrap(), Some("My renamed session".to_string()))
+    let cmd = resume_command_for(&db, sid, None).unwrap()
+    assert(cmd.starts_with("cd /code/shiba && "))
+    assert(cmd.contains("claude --resume abc-123"))
+    assert(cmd.contains("--name 'My renamed session'"))
+    // A watcher-derived title never reads back as a user-set title.
+    // Clear the user-set name first (flag -> 0), let the watcher write,
+    // and require `user_set_title_of` to stay `None`.
+    db.rename_session(sid, None).unwrap()
+    db.set_session_title(sid, "scraped from transcript").unwrap()
+    assert_eq(user_set_title_of(&db, sid).unwrap(), None)
+    // Same on a fresh row where only the watcher has ever written.
+    let watcher_sid = db.create_session(
+        project_id,
+        "claude-code",
+        None,
+        None,
+        "/code/shiba",
+    ).unwrap()
+    db.set_session_title(watcher_sid, "scraped from transcript").unwrap()
+    assert_eq(user_set_title_of(&db, watcher_sid).unwrap(), None)
+    let flagged = db.conn().unwrap()
+    let flag = flagged.query_row(
+        "SELECT title_is_user_set FROM sessions WHERE id = ?1",
+        &[sqlite::Value::Integer(sid)],
+        fn(r) { Ok(r.i64(0)) },
+    ).unwrap()
+    db.pool.put(flagged)
+    assert_eq(flag, 0)
+    let flagged2 = db.conn().unwrap()
+    let flag2 = flagged2.query_row(
+        "SELECT title_is_user_set FROM sessions WHERE id = ?1",
+        &[sqlite::Value::Integer(watcher_sid)],
+        fn(r) { Ok(r.i64(0)) },
+    ).unwrap()
+    db.pool.put(flagged2)
+    assert_eq(flag2, 0)
+    let missing = resume_command_for(&db, 9999, None)
+    match missing {
+        Ok(text) => assert(false, &format("missing session must error, got {text}"))
+        Err(e) => assert_eq(format("{e}"), "database error: Query returned no rows")
+    }
+    assert(db.get_project_by_id(424242).unwrap().is_none())
+}
+
+#[test]
+fn an_external_session_records_the_model_its_header_named() {
+    let db = open()
+    let s = claude("/code/app", "shibacode::model-1").model(Some("deepseek-flash"))
+    db.insert_external_session(s).unwrap()
+    let projects = db.list_projects().unwrap()
+    let sessions = db.list_sessions_for_project(projects[0].id, true, 10).unwrap()
+    assert_eq(sessions[0].model.as_deref(), Some("deepseek-flash"))
+}
+
+#[test]
+fn a_later_import_fills_in_a_missing_model() {
+    let db = open()
+    db.insert_external_session(claude("/code/app", "shibacode::model-2")).unwrap()
+    let projects = db.list_projects().unwrap()
+    let sessions = db.list_sessions_for_project(projects[0].id, true, 10).unwrap()
+    assert_eq(sessions[0].model, None)
+    db.insert_external_session(
+        claude("/code/app", "shibacode::model-2").model(Some("deepseek-flash")),
+    ).unwrap()
+    let sessions = db.list_sessions_for_project(projects[0].id, true, 10).unwrap()
+    assert_eq(sessions[0].model.as_deref(), Some("deepseek-flash"))
+}

@@ -1,0 +1,76 @@
+//! Advisory notices: a session-level signal the user may want to know about,
+//! deduplicated so one episode is one notice.
+//!
+//! This is the decision half: *whether* to raise a notice. The delivery
+//! half — a desktop notification, a banner — lives in a higher layer,
+//! which owns the OS surface. Keeping the policy here lets the "one notice
+//! per stuck episode, not one per poll" rule be tested without a window,
+//! and keeps a caller from re-deciding it per tick.
+use std::collections::Map
+
+/// What a stuck session looks like. Defined here in `base`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StuckKind {
+    /// The same non-trivial line repeated for the whole window — a tool
+    /// call being retried without progress.
+    RepeatedToolCall
+    /// Every line in the window reads as an error and its token count
+    /// climbs — a retry loop widening its context.
+    RisingErrorTokens
+}
+
+/// Deduplicates a session's advisory notices across polls.
+///
+/// A caller feeds what a session looks like right now; the gate answers
+/// with the notice to raise, if any. The first poll of a stuck episode
+/// answers once, every poll while it persists answers `None`, and the
+/// episode is forgotten when the session clears — so a session that gets
+/// stuck again later is announced again.
+pub struct NoticeGate {
+    /// Sessions currently inside a stuck episode, and what it looked like
+    /// on entry. Membership *is* the dedup: present means "already
+    /// announced".
+    stuck: Map<i64, StuckKind>
+}
+
+impl NoticeGate {
+    pub fn new() -> Self {
+        NoticeGate { stuck: Map::new() }
+    }
+    /// Record `detected` for `session_id` and return the notice to raise.
+    ///
+    /// `Some(kind)` exactly once per episode — on entry — and `None` on
+    /// every later poll of the same episode. `None` for `detected` clears
+    /// the episode, so the next stuck episode notifies afresh. Advisory
+    /// and quiet: the kind is carried out for the message, but any stuck
+    /// signal keeps the episode open, so a session drifting between two
+    /// loop shapes is one episode, not two notices.
+    pub fn observe(&mut self, session_id: i64, detected: Option<StuckKind>) -> Option<StuckKind> {
+        match detected {
+            Some(kind) => match self.stuck.insert(session_id, kind) {
+                None => Some(kind)
+                Some(_) => None
+            }
+            None => {
+                let _ = self.stuck.remove(&session_id)
+                None
+            }
+        }
+    }
+    /// Drop a session's episode state — a session that ended, or one whose
+    /// notice surface is gone. Without this a reused id could inherit an
+    /// episode it never had.
+    pub fn forget(&mut self, session_id: i64) {
+        let _ = self.stuck.remove(&session_id)
+    }
+    /// Whether `session_id` is inside a stuck episode right now.
+    pub fn is_stuck(&self, session_id: i64) -> bool {
+        self.stuck.contains_key(&session_id)
+    }
+}
+
+impl Default for NoticeGate {
+    fn default() -> Self {
+        NoticeGate::new()
+    }
+}

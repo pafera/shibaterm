@@ -1,0 +1,388 @@
+//! Tests for `args.shiba`.
+use std::time::Duration
+
+use pkg::cli::args::{Command, DEFAULT_COST_DAYS, DEFAULT_LS_LIMIT, DEFAULT_SEARCH_LIMIT, DEFAULT_TAIL_SIZE, DiagArgs, LsArgs, SearchArgs, USAGE, parse, parse_duration}
+use pkg::cli::diag::DEFAULT_FROZEN_AFTER_SECS
+
+fn arglist(list: &[&str]) -> Vec<String> {
+    list.iter().map(fn(s) { (*s).to_string() }).collect()
+}
+
+fn parsed(list: &[&str]) -> Command {
+    parse(&arglist(list)).unwrap()
+}
+
+fn rejected(list: &[&str]) -> String {
+    parse(&arglist(list)).unwrap_err()
+}
+
+#[test]
+fn a_command_accepts_help_after_it() {
+    assert_eq(parsed(&["ls", "--help"]), Command::Help)
+    assert_eq(parsed(&["search", "-h"]), Command::Help)
+}
+
+#[test]
+fn no_arguments_is_help_rather_than_an_error() {
+    assert_eq(parsed(&[]), Command::Help)
+    assert_eq(parsed(&["help"]), Command::Help)
+    assert_eq(parsed(&["--help"]), Command::Help)
+    assert_eq(parsed(&["-h"]), Command::Help)
+}
+
+#[test]
+fn search_takes_a_literal_after_a_double_dash() {
+    let a: Vec<String> = vec!["search".to_string(), "--".to_string(), "--foo".to_string()]
+    assert(parse(&a).is_ok(), "literal")
+}
+
+#[test]
+fn version_has_the_conventional_spellings() {
+    assert_eq(parsed(&["version"]), Command::Version)
+    assert_eq(parsed(&["--version"]), Command::Version)
+    assert_eq(parsed(&["-V"]), Command::Version)
+}
+
+#[test]
+fn hook_accepts_whatever_follows_it() {
+    assert_eq(parsed(&["hook"]), Command::Hook)
+    assert_eq(parsed(&["hook", "--anything"]), Command::Hook)
+}
+
+#[test]
+fn ls_takes_a_status_a_failed_filter_and_quiet() {
+    let Command::Ls(a) = parsed(&["ls", "--status", "Crashed", "--quiet"]) else {
+        panic("expected Ls")
+    }
+    assert_eq(a.status.as_deref(), Some("crashed"))
+    assert(a.quiet)
+    assert(!a.failed)
+    let Command::Ls(a) = parsed(&["ls", "--failed"]) else {
+        panic("expected Ls")
+    }
+    assert(a.failed)
+}
+
+#[test]
+fn ls_refuses_an_unknown_status_and_a_contradictory_pair() {
+    let msg = rejected(&["ls", "--status", "paused"])
+    assert(msg.contains("not a session status"), &format("msg: {msg}"))
+    assert(msg.contains("crashed"), &format("msg: {msg}"))
+    let msg = rejected(&["ls", "--failed", "--status", "ended"])
+    assert(msg.contains("pick one"), &format("msg: {msg}"))
+}
+
+#[test]
+fn the_usage_text_documents_the_ls_filters() {
+    for flag in ["--status", "--failed", "--quiet"] {
+        assert(USAGE.contains(flag), &format("USAGE omits {flag}"))
+    }
+}
+
+#[test]
+fn ls_defaults_to_a_screenful() {
+    assert_eq(
+        parsed(&["ls"]),
+        Command::Ls(
+            LsArgs {
+                limit: DEFAULT_LS_LIMIT,
+                ..LsArgs::default()
+            },
+        ),
+    )
+}
+
+#[test]
+fn ls_takes_every_filter_at_once() {
+    let Command::Ls(a) = parsed(
+        &["ls", "--limit", "5", "--project", "shiba", "--tool", "codex", "--since", "3d", "--json"],
+    ) else {
+        panic("not an ls")
+    }
+    assert_eq(a.limit, 5)
+    assert_eq(a.project.as_deref(), Some("shiba"))
+    assert_eq(a.tool.as_deref(), Some("codex"))
+    assert_eq(a.since, Some(Duration::from_secs(3 * 86_400)))
+    assert(a.json)
+}
+
+#[test]
+fn ls_refuses_a_limit_of_zero() {
+    assert(rejected(&["ls", "--limit", "0"]).contains("omit the flag"))
+}
+
+#[test]
+fn a_flag_missing_its_value_says_which_flag() {
+    assert(rejected(&["ls", "--limit"]).contains("--limit"))
+    assert(rejected(&["ls", "--project", "--json"]).contains("--project"))
+}
+
+#[test]
+fn an_unknown_flag_names_the_command_it_was_given_to() {
+    let err = rejected(&["cost", "--limit", "3"])
+    assert(err.contains("cost"), &format("err: {err}"))
+    assert(err.contains("--limit"), &format("err: {err}"))
+}
+
+#[test]
+fn resume_needs_an_id_and_says_where_to_find_one() {
+    assert(rejected(&["resume"]).contains("shibaterm ls"))
+    assert(rejected(&["resume", "abc"]).contains("session id"))
+    assert(rejected(&["resume", "0"]).contains("ids start at 1"))
+    assert_eq(
+        parsed(&["resume", "12", "--auto-accept"]),
+        Command::Resume {
+            session_id: 12,
+            auto_accept: true,
+        },
+    )
+}
+
+#[test]
+fn tail_takes_an_optional_byte_count() {
+    assert_eq(
+        parsed(&["transcript", "3", "--tail"]),
+        Command::Transcript {
+            session_id: 3,
+            tail: Some(DEFAULT_TAIL_SIZE),
+            raw: false,
+        },
+    )
+    assert_eq(
+        parsed(&["transcript", "3", "--tail", "100"]),
+        Command::Transcript {
+            session_id: 3,
+            tail: Some(100),
+            raw: false,
+        },
+    )
+    assert_eq(
+        parsed(&["transcript", "3", "--tail", "--raw"]),
+        Command::Transcript {
+            session_id: 3,
+            tail: Some(DEFAULT_TAIL_SIZE),
+            raw: true,
+        },
+    )
+}
+
+#[test]
+fn transcript_redacts_unless_told_not_to() {
+    let Command::Transcript { raw, .. } = parsed(&["transcript", "3"]) else {
+        panic("expected Transcript")
+    }
+    assert(!raw)
+}
+
+#[test]
+fn cost_defaults_to_a_week() {
+    assert_eq(
+        parsed(&["cost"]),
+        Command::Cost {
+            since: Duration::from_secs(DEFAULT_COST_DAYS * 86_400),
+            json: false,
+        },
+    )
+}
+
+#[test]
+fn durations_carry_a_unit_and_a_bare_number_means_days() {
+    assert_eq(parse_duration("30s").unwrap(), Duration::from_secs(30))
+    assert_eq(parse_duration("90m").unwrap(), Duration::from_secs(5_400))
+    assert_eq(parse_duration("24h").unwrap(), Duration::from_secs(86_400))
+    assert_eq(parse_duration("7d").unwrap(), Duration::from_secs(604_800))
+    assert_eq(parse_duration("6w").unwrap(), Duration::from_secs(3_628_800))
+    assert_eq(parse_duration("7").unwrap(), Duration::from_secs(604_800))
+    assert_eq(parse_duration(" 7d ").unwrap(), Duration::from_secs(604_800))
+    assert_eq(parse_duration("7D").unwrap(), Duration::from_secs(604_800))
+}
+
+#[test]
+fn a_bad_duration_says_what_a_good_one_looks_like() {
+    assert(parse_duration("").is_err())
+    assert(parse_duration("d").is_err())
+    assert(parse_duration("soon").unwrap_err().contains("7d"))
+    assert(parse_duration("3y").unwrap_err().contains("s, m, h, d or w"))
+    assert(parse_duration("99999999999999999999d").is_err())
+}
+
+#[test]
+fn a_duration_past_chronos_range_is_rejected_not_panicked() {
+    let err = parse_duration("106751991167301d").unwrap_err()
+    assert(err.contains("longer than any window"), &format("err: {err}"))
+    assert_eq(pkg::cli::args::parse_duration("200d").unwrap(), Duration::from_secs(200 * 86_400))
+}
+
+#[test]
+fn a_non_ascii_duration_is_rejected_rather_than_panicking() {
+    assert(parse_duration("7é").is_err())
+    assert(parse_duration("7日").is_err())
+}
+
+#[test]
+fn an_unknown_command_points_at_help() {
+    assert(rejected(&["explode"]).contains("shibaterm help"))
+}
+
+#[test]
+fn usage_lists_every_command_parse_accepts() {
+    for command in [
+        "ls",
+        "resume",
+        "transcript",
+        "cost",
+        "hook",
+        "doctor",
+        "diag",
+        "help",
+        "version",
+    ] {
+        assert(USAGE.contains(command), &format("USAGE omits {command}"))
+    }
+}
+
+#[test]
+fn search_takes_its_query_first_and_defaults_the_rest() {
+    let Command::Search(a) = parsed(&["search", "cargo test"]) else {
+        panic("expected Search")
+    }
+    assert_eq(a.query, "cargo test")
+    assert_eq(a.limit, DEFAULT_SEARCH_LIMIT)
+    assert_eq(a.project, None)
+    assert_eq(a.tool, None)
+    assert_eq(a.since, None)
+    assert(!a.regex)
+    assert(!a.case_sensitive)
+    assert(!a.json)
+}
+
+#[test]
+fn search_accepts_every_flag_after_the_query() {
+    let Command::Search(a) = parsed(
+        &[
+            "search",
+            "TODO",
+            "--limit",
+            "3",
+            "--project",
+            "shiba",
+            "--tool",
+            "claude",
+            "--since",
+            "2d",
+            "--regex",
+            "--case-sensitive",
+            "--json",
+        ],
+    ) else {
+        panic("expected Search")
+    }
+    assert_eq(a.query, "TODO")
+    assert_eq(a.limit, 3)
+    assert_eq(a.project.as_deref(), Some("shiba"))
+    assert_eq(a.tool.as_deref(), Some("claude"))
+    assert_eq(a.since, Some(Duration::from_secs(2 * 86_400)))
+    assert(a.regex)
+    assert(a.case_sensitive)
+    assert(a.json)
+}
+
+#[test]
+fn search_refuses_a_needle_shorter_than_the_index_can_answer() {
+    let msg = rejected(&["search", "ab"])
+    assert(msg.contains("at least 3"), &format("msg: {msg}"))
+}
+
+#[test]
+fn search_needs_something_to_look_for() {
+    let msg = rejected(&["search"])
+    assert(msg.contains("needs something to look for"), &format("msg: {msg}"))
+}
+
+#[test]
+fn search_rejects_a_leading_flag_rather_than_searching_for_it() {
+    let msg = rejected(&["search", "--json", "TODO"])
+    assert(msg.contains("query first"), &format("msg: {msg}"))
+}
+
+#[test]
+fn search_rejects_an_unknown_flag_and_a_zero_limit() {
+    assert(rejected(&["search", "TODO", "--nope"]).contains("--nope"))
+    assert(rejected(&["search", "TODO", "--limit", "0"]).contains("print nothing"))
+}
+
+#[test]
+fn the_usage_text_documents_search() {
+    assert(USAGE.contains("search <query>"))
+    assert(USAGE.contains("--regex"))
+}
+
+#[test]
+fn doctor_defaults_to_report_only_and_takes_perms_and_json() {
+    assert_eq(
+        parsed(&["doctor"]),
+        Command::Doctor {
+            perms: false,
+            json: false,
+        },
+    )
+    assert_eq(
+        parsed(&["doctor", "--perms"]),
+        Command::Doctor {
+            perms: true,
+            json: false,
+        },
+    )
+    assert_eq(
+        parsed(&["doctor", "--json"]),
+        Command::Doctor {
+            perms: false,
+            json: true,
+        },
+    )
+    assert(rejected(&["doctor", "--nope"]).contains("--nope"))
+}
+
+#[test]
+fn the_usage_text_documents_doctor() {
+    assert(USAGE.contains("doctor"))
+    assert(USAGE.contains("--perms"))
+}
+
+#[test]
+fn diag_defaults_to_the_frozen_threshold_and_takes_flags() {
+    assert_eq(
+        parsed(&["diag"]),
+        Command::Diag(
+            DiagArgs {
+                json: false,
+                frozen_after: Duration::from_secs(DEFAULT_FROZEN_AFTER_SECS),
+            },
+        ),
+    )
+    assert_eq(
+        parsed(&["diag", "--json", "--frozen-after", "30s"]),
+        Command::Diag(
+            DiagArgs {
+                json: true,
+                frozen_after: Duration::from_secs(30),
+            },
+        ),
+    )
+    assert(rejected(&["diag", "--nope"]).contains("--nope"))
+}
+
+#[test]
+fn the_usage_text_documents_diag() {
+    assert(USAGE.contains("diag"))
+    assert(USAGE.contains("--frozen-after"))
+}
+
+// Pin the otherwise-unused SearchArgs default shape so the struct update
+// idiom above cannot drift silently.
+#[test]
+fn search_args_default_is_empty() {
+    let a = SearchArgs::default()
+    assert(a.query.is_empty())
+    assert_eq(a.limit, 0)
+}

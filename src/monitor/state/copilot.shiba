@@ -1,0 +1,367 @@
+//! GitHub Copilot CLI JSONL parser + `StateSource`.
+use std::collections::Map
+use std::fs
+use std::json
+use std::path::PathBuf
+use std::time::{Duration, SystemTime}
+
+use pkg::base::paths::resolved_home
+use pkg::base::types::TokenTotals
+use pkg::monitor::jsonl_tail::JsonlTailFollower
+use pkg::monitor::state::BackoffState
+use pkg::monitor::state_watcher::{open_cwd_probe_gate, CwdProbeGate, StateSource, ToolState}
+use pkg::monitor::usage::UsageSample
+
+fn val_i64(value: Option<&json::Value>) -> i64 {
+    match value {
+        Some(v) => v.as_i64().or_else(fn() { v.as_f64().map(fn(f) { f as i64 }) }).unwrap_or(0).max(
+            0,
+        )
+        None => 0
+    }
+}
+
+pub fn classify_copilot_line(line: &str) -> Option<ToolState> {
+    let val: json::Value = match json::from_str(line) {
+        Ok(v) => v
+        Err(_) => return None
+    }
+    let ty = val.get("type").and_then(fn(v) { v.as_str() })?
+    match ty {
+        "assistant.turn_end" => Some(ToolState::Waiting)
+        "session.shutdown" => None
+        _ => Some(ToolState::Active)
+    }
+}
+
+/// Extract usage from one Copilot events.jsonl line.
+///
+/// Copilot writes two kinds of usage record:
+/// - `assistant.message.data.outputTokens` — per-message, output-only,
+///   streamed throughout the session. Labelled with the current model.
+/// - `session.shutdown.data.modelMetrics.<model>.usage` — one
+///   authoritative dump at session end, all four buckets (`inputTokens`,
+///   `outputTokens`, `cacheReadTokens`, `cacheWriteTokens`). At shutdown
+///   the output half is dropped so it doesn't double-count what the
+///   per-message stream already banked.
+///
+/// The current model is tracked by the caller across `session.model_change`
+/// and `session.start` — inline lines don't carry it.
+pub fn copilot_usage(line: &str, current_model: Option<&str>) -> Option<UsageSample> {
+    let val: json::Value = match json::from_str(line) {
+        Ok(v) => v
+        Err(_) => return None
+    }
+    let ty = val.get("type").and_then(fn(v) { v.as_str() })?
+    match ty {
+        "assistant.message" => {
+            let out = val_i64(val.pointer("/data/outputTokens"))
+            if out <= 0 {
+                return None
+            }
+            Some(
+                UsageSample {
+                    tokens: TokenTotals {
+                        input: 0,
+                        output: out,
+                        cached: 0,
+                        cache_write_1h: 0,
+                        cache_write: 0,
+                    },
+                    model: current_model.map(fn(m) { m.to_string() }),
+                    subagent: TokenTotals::default(),
+                    by_model: Default::default(),
+                },
+            )
+        }
+        "session.shutdown" => {
+            // Fold every model's input/cache figures into one sample. The
+            // token sums are exact; only the model *label* survives merging
+            // into the last one seen — same limit `UsageSample::merge`
+            // already documents.
+            let metrics = val.pointer("/data/modelMetrics")?.as_object()?
+            // Started from `default`, not seeded from the first model's
+            // sample, so every model — including the first — passes through
+            // `merge` and lands in `by_model`, not just the total.
+            let mut acc = UsageSample::default()
+            for (model, entry) in metrics.iter() {
+                // An entry without a usage block aborts the whole sample.
+                let Some(usage) = entry.get("usage") else {
+                    return None
+                }
+                let input = val_i64(usage.get("inputTokens"))
+                let cached = val_i64(usage.get("cacheReadTokens"))
+                let cache_write = val_i64(usage.get("cacheWriteTokens"))
+                if input == 0 && cached == 0 && cache_write == 0 {
+                    continue
+                }
+                acc.merge(
+                    UsageSample {
+                        tokens: TokenTotals {
+                            input,
+                            // Streamed per assistant.message; not double-booked here.
+                            output: 0,
+                            cached,
+                            cache_write,
+                            cache_write_1h: 0,
+                        },
+                        model: Some(model.clone()),
+                        subagent: TokenTotals::default(),
+                        by_model: Default::default(),
+                    },
+                )
+            }
+            if acc.is_empty() {
+                None
+            } else {
+                Some(acc)
+            }
+        }
+        _ => None
+    }
+}
+
+/// The model named by a session.start or session.model_change line, if any.
+pub fn copilot_model_from(line: &str) -> Option<String> {
+    let val: json::Value = match json::from_str(line) {
+        Ok(v) => v
+        Err(_) => return None
+    }
+    match val.get("type").and_then(fn(v) { v.as_str() })? {
+        "session.model_change" => val.pointer("/data/newModel").and_then(
+            fn(v) { v.as_str() },
+        ).and_then(
+            fn(s) {
+                if s.is_empty() {
+                    None
+                } else {
+                    Some(s.to_string())
+                }
+            },
+        )
+        "session.start" => {
+            let found = match val.pointer("/data/context/model") {
+                Some(v) => Some(v)
+                None => val.pointer("/data/currentModel")
+            }
+            found.and_then(fn(v) { v.as_str() }).and_then(
+                fn(s) {
+                    if s.is_empty() {
+                        None
+                    } else {
+                        Some(s.to_string())
+                    }
+                },
+            )
+        }
+        _ => None
+    }
+}
+
+const COPILOT_STALE_THRESHOLD_SECS: u64 = 60
+
+pub struct CopilotSource {
+    cwd: String
+    root: PathBuf
+    events_path: Option<PathBuf>
+    backoff: BackoffState
+    poll_count: u32
+    /// Shared JSONL tail-follower: cursor, mtime fast-path, seek-to-EOF,
+    /// truncation reset, partial-line buffering. Re-armed on `events_path`
+    /// discovery/rotation so a freshly-bound events.jsonl starts from EOF.
+    tail: JsonlTailFollower
+    /// Model set by the most recent `session.start` / `session.model_change`,
+    /// tagged onto per-message `outputTokens` samples that carry no id.
+    current_model: Option<String>
+    pending_usage: Option<UsageSample>
+    /// Whether `find_matching_live_dir` may answer. Copilot has no
+    /// per-session id to bind to, so the cwd match is its only locator —
+    /// and the only thing keeping two sessions in one directory apart is
+    /// this gate, which `PaneTracker` closes for both. See `CwdProbeGate`.
+    cwd_probe: CwdProbeGate
+}
+
+fn trim_quotes(s: &str) -> &str {
+    // Each pass strips both ends of ONE quote kind, in order — a mixed `'"]x`
+    // therefore keeps its `"` where a strip-either loop would match the cwd.
+    let mut out = s
+    while out.starts_with('"') {
+        out = &out[1..out.len()]
+    }
+    while out.ends_with('"') {
+        out = &out[..out.len() - 1]
+    }
+    while out.starts_with('\'') {
+        out = &out[1..out.len()]
+    }
+    while out.ends_with('\'') {
+        out = &out[..out.len() - 1]
+    }
+    out
+}
+
+impl CopilotSource {
+    pub fn new(cwd: String) -> Self {
+        let root = match resolved_home() {
+            Some(home) => home.join(".copilot").join("session-state")
+            None => PathBuf::from("~").join(".copilot").join("session-state")
+        }
+        CopilotSource::new_with_root_internal(cwd, root)
+    }
+    pub fn new_with_root(cwd: String, root: PathBuf) -> Self {
+        CopilotSource::new_with_root_internal(cwd, root)
+    }
+    fn new_with_root_internal(cwd: String, root: PathBuf) -> Self {
+        CopilotSource {
+            cwd,
+            root,
+            events_path: None,
+            backoff: BackoffState::new(),
+            poll_count: 0,
+            tail: JsonlTailFollower::new(),
+            current_model: None,
+            pending_usage: None,
+            cwd_probe: open_cwd_probe_gate(),
+        }
+    }
+    fn find_matching_live_dir(&self) -> Option<PathBuf> {
+        if !self.cwd_probe.load() {
+            return None
+        }
+        if !self.root.exists() {
+            return None
+        }
+        let stale_cutoff = SystemTime::now().checked_sub(
+            Duration::from_secs(COPILOT_STALE_THRESHOLD_SECS),
+        )?
+        let entries = fs::read_dir(&self.root).ok()?
+        let mut best: Option<(SystemTime, PathBuf)> = None
+        for entry in entries {
+            let Ok(entry) = entry else {
+                continue
+            }
+            let dir = entry.path()
+            if !dir.is_dir() {
+                continue
+            }
+            let workspace = dir.join("workspace.yaml")
+            let events = dir.join("events.jsonl")
+            let Ok(ws_contents) = fs::read_to_string(&workspace) else {
+                continue
+            }
+            let mut matches = false
+            for l in ws_contents.lines() {
+                let t = l.trim()
+                if let Some(rest) = t.strip_prefix("cwd:") {
+                    if trim_quotes(rest.trim()) == self.cwd.as_str() {
+                        matches = true
+                    }
+                }
+            }
+            if !matches {
+                continue
+            }
+            let Ok(meta) = fs::metadata(&events) else {
+                continue
+            }
+            let mtime = meta.modified()
+            if mtime < stale_cutoff {
+                continue
+            }
+            let better = match &best {
+                Some((t, _)) => mtime > *t
+                None => true
+            }
+            if better {
+                best = Some((mtime, events))
+            }
+        }
+        match best {
+            Some((_, p)) => Some(p)
+            None => None
+        }
+    }
+}
+
+impl StateSource for CopilotSource {
+    fn set_cwd_probe_gate(&mut self, gate: CwdProbeGate) {
+        self.cwd_probe = gate
+    }
+    fn diagnosis(&self) -> &'static str {
+        if self.events_path.is_some() {
+            "following its events file"
+        } else if !self.cwd_probe.load() {
+            "cwd probe paused: another live session shares this directory"
+        } else {
+            "waiting for its events file to appear"
+        }
+    }
+    fn try_find(&mut self) -> bool {
+        if self.events_path.is_some() {
+            return true
+        }
+        // Closed while another Copilot session shares this cwd. Not a
+        // `record_miss` — nothing was attempted, and burning a backoff
+        // slot would delay discovery once the sibling ends. See `CwdProbeGate`.
+        if !self.cwd_probe.load() {
+            return false
+        }
+        if !self.backoff.should_attempt() {
+            return false
+        }
+        if let Some(p) = self.find_matching_live_dir() {
+            self.events_path = Some(p)
+            // Path discovered — re-arm so the existing tail isn't classified.
+            self.tail.rearm()
+            self.backoff.reset()
+            return true
+        }
+        self.backoff.record_miss()
+        false
+    }
+    fn poll_state(&mut self) -> Option<ToolState> {
+        self.poll_count = self.poll_count.wrapping_add(1)
+        if self.poll_count % 30 == 0 {
+            if let Some(p) = self.find_matching_live_dir() {
+                let changed = match &self.events_path {
+                    Some(cur) => cur != &p
+                    None => true
+                }
+                if changed {
+                    self.events_path = Some(p)
+                    // Rotation re-arms seek-to-end so the new file isn't
+                    // treated as already read.
+                    self.tail.rearm()
+                }
+            }
+        }
+        let path = self.events_path.clone()?
+        let mut last_state: Option<ToolState> = None
+        for line in self.tail.poll(&path) {
+            if let Some(s) = classify_copilot_line(&line) {
+                last_state = Some(s)
+            }
+            if let Some(m) = copilot_model_from(&line) {
+                self.current_model = Some(m)
+            }
+            let cur: Option<String> = self.current_model.clone()
+            if let Some(sample) = copilot_usage(&line, cur.as_deref()) {
+                // Merging into a default seeds `by_model` attribution for the
+                // first sample too; assigning it directly would leave
+                // `by_model` empty until a second sample arrives.
+                match &mut self.pending_usage {
+                    Some(u) => u.merge(sample)
+                    None => {
+                        let mut u = UsageSample::default()
+                        u.merge(sample)
+                        self.pending_usage = Some(u)
+                    }
+                }
+            }
+        }
+        last_state
+    }
+    fn take_usage(&mut self) -> Option<UsageSample> {
+        self.pending_usage.take()
+    }
+}

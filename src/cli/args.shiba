@@ -1,0 +1,582 @@
+//! Argument parsing for the companion CLI, as a pure function.
+//!
+//! Hand-rolled, not `clap`: four subcommands and eight flags is less code
+//! than the dependency's own configuration, and returns a value instead of
+//! exiting the process, so every branch is testable.
+//!
+//! Nothing in this module touches the database, the clock, or the filesystem.
+use std::time::Duration
+
+use pkg::base::limits::MIN_INDEXED_CHARS
+use pkg::cli::diag::DEFAULT_FROZEN_AFTER_SECS
+
+/// What the user asked for.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Command {
+    /// Recent sessions, newest first.
+    Ls(LsArgs)
+    /// The shell command that would resume one session. Printed, never run.
+    Resume {
+        pub session_id: i64
+        pub auto_accept: bool
+    }
+    /// One session's recorded terminal output.
+    Transcript {
+        pub session_id: i64
+        /// Last N bytes rather than the whole file.
+        pub tail: Option<usize>
+        /// Skip the redaction pass. Off by default.
+        pub raw: bool
+    }
+    /// Spend and activity over a window, by project.
+    Cost {
+        pub since: Duration
+        pub json: bool
+    }
+    /// Sessions whose recorded output contains a needle.
+    Search(SearchArgs)
+    /// Sessions that read or edited a file.
+    Touched { pub path: String }
+    /// Security posture and install health, and (with `--perms`) file modes.
+    Doctor {
+        pub perms: bool
+        pub json: bool
+    }
+    /// PTY output-path health for the app's live sessions, from the snapshot
+    /// the app writes.
+    Diag(DiagArgs)
+    /// Claude Code hook entry point: file the stdin payload for the app.
+    Hook
+    /// Usage text on stdout, exit 0.
+    Help
+    /// Name and version on stdout, exit 0.
+    Version
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LsArgs {
+    pub limit: u32
+    /// Substring matched against project names and paths, resolved by the
+    /// caller because it needs the project list.
+    pub project: Option<String>
+    /// Any spelling `Tool::from` accepts.
+    pub tool: Option<String>
+    pub since: Option<Duration>
+    /// One session tag every row must carry. Any spelling; canonicalised
+    /// through `db::tags` before it reaches SQL.
+    pub tag: Option<String>
+    /// Exact status every row must carry (`active`, `waiting`, `ended`,
+    /// `crashed`). Case-insensitive.
+    pub status: Option<String>
+    /// Only failed sessions: crashed, or ended with a non-zero exit code.
+    pub failed: bool
+    /// Print no commentary and exit non-zero when nothing matched.
+    pub quiet: bool
+    pub json: bool
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SearchArgs {
+    /// What to look for. Substring by default; a regex with `--regex`.
+    pub query: String
+    pub limit: u32
+    /// Substring matched against project names and paths, resolved by the
+    /// caller because it needs the project list.
+    pub project: Option<String>
+    /// Any spelling `Tool::from` accepts.
+    pub tool: Option<String>
+    pub since: Option<Duration>
+    /// One session tag every candidate must carry, same as `ls --tag`.
+    pub tag: Option<String>
+    pub regex: bool
+    pub case_sensitive: bool
+    pub json: bool
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DiagArgs {
+    /// One JSON object instead of a table.
+    pub json: bool
+    /// Silence after which a session reads as frozen.
+    pub frozen_after: Duration
+}
+
+/// Sessions `ls` prints when no limit is given (a screenful).
+pub const DEFAULT_LS_LIMIT: u32 = 20
+
+/// Sessions `search` prints when no limit is given.
+pub const DEFAULT_SEARCH_LIMIT: u32 = 10
+
+/// How far back `search` will look, in sessions rather than in time.
+pub const SEARCH_CANDIDATE_LIMIT: u32 = 5000
+
+/// Window `cost` reports when no `--since` is given, in days.
+pub const DEFAULT_COST_DAYS: u64 = 7
+
+/// Bytes `--tail` returns when given no value (64 KiB).
+pub const DEFAULT_TAIL_SIZE: usize = 65536
+
+pub const USAGE: &str = r#"shibaterm — read-only companion to the ShibaTerm desktop app
+
+USAGE:
+    shibaterm <command> [options]
+
+COMMANDS:
+    ls                     Recent sessions, newest first
+        --limit <n>        How many to print (default 20)
+        --project <text>   Only projects whose name or path contains <text>
+        --tool <name>      Only this tool (claude-code, codex, shell, …)
+        --since <dur>      Only sessions active since <dur> ago
+        --tag <name>       Only sessions carrying this tag
+        --status <name>    Only this status (active, waiting, ended, crashed)
+        --failed           Only failed sessions (crashed, or a non-zero exit)
+        --quiet            No notice, and exit 1 when nothing matched
+        --json             One JSON array instead of a table
+
+    resume <id>            Print the shell command that resumes session <id>
+        --auto-accept      Include the tool's skip-approvals flag
+
+    transcript <id>        Print session <id>'s recorded terminal output
+        --tail [<bytes>]   Only the last <bytes> (default 65536)
+        --raw              Print the stored transcript as-is (no redaction pass)
+
+    cost                   Spend and activity by project
+        --since <dur>      Window to report (default 7d)
+        --json             One JSON object instead of a table
+
+    search <query>         Sessions whose recorded output contains <query>
+        --limit <n>        How many to print (default 10)
+        --project <text>   Only projects whose name or path contains <text>
+        --tool <name>      Only this tool (claude-code, codex, shell, …)
+        --since <dur>      Only sessions active since <dur> ago
+        --tag <name>       Only sessions carrying this tag
+        --regex            Treat <query> as a regular expression
+        --case-sensitive   Match case exactly
+        --json             One JSON array instead of a table
+
+    touched <path>         Sessions that read or edited a file matching <path>
+
+    hook                   Claude Code hook entry point (installed from the
+                           app's Settings; does nothing outside a ShibaTerm tab)
+
+    doctor                 Security posture and install health
+        --perms            Report and repair file modes (data dir, logs,
+                           transcripts, ~/.claude/settings.json)
+        --json             One JSON object instead of text
+
+    diag                   PTY output-path health for the app's live sessions
+        --frozen-after <dur>  Silence after which a session reads as frozen
+                           (default 120s)
+        --json             One JSON object instead of a table
+
+    help, version
+
+DURATIONS:
+    A number and a unit: 90m, 24h, 7d, 6w. No unit means days.
+
+NOTES:
+    Every command but `hook` and `doctor --perms` reads, and `hook` only files a
+    note for the app to act on. `doctor` without `--perms` reports and changes
+    nothing; `doctor --perms` repairs file modes and prints each change.
+    Nothing here starts, stops, or modifies a session, and
+    `resume` prints a command rather than running it — the process that owns a
+    session should be the one that owns its terminal.
+
+    `transcript` prints the stored transcript, which is redacted as it is
+    written, so a credential the user printed is already `[redacted]` on disk.
+    `--raw` skips the (redundant) redaction pass and prints the stored bytes.
+
+    `doctor` exits 1 when the backup round-trip check finds a table whose rows
+    did not survive an export-and-restore into a scratch database.
+"#
+
+fn debug_str(s: &str) -> String {
+    let mut out = String::from("\"")
+    for c in s.chars() {
+        if c == '"' {
+            out.push_str("\\\"")
+        } else if c == '\\' {
+            out.push_str("\\\\")
+        } else if c == '\'' {
+            out.push(c)
+        } else {
+            for escaped in c.escape_debug() {
+                out.push(escaped)
+            }
+        }
+    }
+    out.push('"')
+    out
+}
+
+fn debug_char(c: char) -> String {
+    let mut out = String::from("'")
+    if c == '\'' || c == '\\' {
+        out.push('\\')
+        out.push(c)
+    } else {
+        for escaped in c.escape_debug() {
+            out.push(escaped)
+        }
+    }
+    out.push('\'')
+    out
+}
+
+/// Parse `args` (without the program name).
+///
+/// `Err` is a message ready for stderr; the caller turns it into an exit
+/// code. Returning it, not exiting, makes every branch reachable from a test.
+pub fn parse(args: &[String]) -> Result<Command, String> {
+    let Some(f) = args.first() else {
+        return Ok(Command::Help)
+    }
+    let first = f.clone()
+    let rest = &args[1..]
+    // `--help` after any command prints the same page the bare invocation
+    // does.
+    for a in rest.iter() {
+        if a == "--help" || a == "-h" {
+            return Ok(Command::Help)
+        }
+    }
+    match first.as_str() {
+        "help" | "--help" | "-h" => Ok(Command::Help)
+        "version" | "--version" | "-V" => Ok(Command::Version)
+        "ls" => parse_ls(rest)
+        "resume" => parse_resume(rest)
+        "transcript" => parse_transcript(rest)
+        "cost" => parse_cost(rest)
+        "search" => parse_search(rest)
+        "touched" => match rest {
+            [path] => Ok(Command::Touched { path: path.clone() })
+            _ => Err("touched wants one file path or a fragment of one".to_string())
+        }
+        "doctor" => parse_doctor(rest)
+        "diag" => parse_diag(rest)
+        // Extra words are ignored, not refused: a usage error here would
+        // surface inside Claude Code as a failing hook.
+        "hook" => Ok(Command::Hook)
+        other => Err(
+            format("unknown command {}. Run `shibaterm help` for the list.", debug_str(other)),
+        )
+    }
+}
+
+/// Canonical `--status` value, or an error naming the four this build knows.
+fn canonical_status(raw: &str) -> Result<String, String> {
+    let lowered = raw.to_lowercase()
+    match lowered.as_str() {
+        "active" | "waiting" | "ended" | "crashed" => Ok(lowered)
+        other => Err(
+            format(
+                "{} is not a session status — use active, waiting, ended or crashed",
+                debug_str(other),
+            ),
+        )
+    }
+}
+
+/// A `--limit` that isn't a number and one that is too big for the counter
+/// are different mistakes.
+fn limit_message(raw: &str) -> String {
+    let all_digits = !raw.is_empty() && raw.chars().all(fn(c) { c.is_ascii_digit() })
+    if all_digits {
+        format("--limit is too large, got {}", debug_str(raw))
+    } else {
+        format("--limit wants a whole number, got {}", debug_str(raw))
+    }
+}
+
+fn parse_ls(args: &[String]) -> Result<Command, String> {
+    let mut out = LsArgs {
+        limit: DEFAULT_LS_LIMIT,
+        ..LsArgs::default()
+    }
+    let mut i = 0
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => out.json = true
+            "--limit" => {
+                let raw = value_at(args, i, "--limit")?
+                out.limit = raw.parse().map_err(fn(_) { limit_message(raw) })?
+                if out.limit == 0 {
+                    return Err("--limit 0 would print nothing; omit the flag instead".to_string())
+                }
+                i += 1
+            }
+            "--project" => {
+                out.project = Some(value_at(args, i, "--project")?.to_string())
+                i += 1
+            }
+            "--tool" => {
+                out.tool = Some(value_at(args, i, "--tool")?.to_string())
+                i += 1
+            }
+            "--since" => {
+                out.since = Some(parse_duration(value_at(args, i, "--since")?)?)
+                i += 1
+            }
+            "--tag" => {
+                out.tag = Some(value_at(args, i, "--tag")?.to_string())
+                i += 1
+            }
+            "--status" => {
+                let raw = value_at(args, i, "--status")?
+                out.status = Some(canonical_status(raw)?)
+                i += 1
+            }
+            "--failed" => out.failed = true
+            "--quiet" => out.quiet = true
+            other => return Err(unknown_flag("ls", other))
+        }
+        i += 1
+    }
+    if out.failed && out.status.is_some() {
+        return Err("--failed and --status ask different questions; pick one".to_string())
+    }
+    Ok(Command::Ls(out))
+}
+
+fn parse_resume(args: &[String]) -> Result<Command, String> {
+    let (session_id, start) = leading_id(args, "resume")?
+    let mut auto_accept = false
+    for i in start..args.len() {
+        match args[i].as_str() {
+            "--auto-accept" => auto_accept = true
+            other => return Err(unknown_flag("resume", other))
+        }
+    }
+    Ok(
+        Command::Resume {
+            session_id,
+            auto_accept,
+        },
+    )
+}
+
+fn parse_transcript(args: &[String]) -> Result<Command, String> {
+    let (session_id, start) = leading_id(args, "transcript")?
+    let mut tail: Option<usize> = None
+    let mut raw = false
+    let mut i = start
+    while i < args.len() {
+        match args[i].as_str() {
+            "--raw" => raw = true
+            "--tail" => {
+                // The byte count is optional, so a following token is only the
+                // value when it does not look like the next flag.
+                let next: Option<String> = if i + 1 < args.len() && !args[i + 1].starts_with("--") {
+                    Some(args[i + 1].clone())
+                } else {
+                    None
+                }
+                match next {
+                    Some(v) => {
+                        tail = Some(
+                            v.parse().map_err(
+                                fn(_) { format("--tail wants a byte count, got {}", debug_str(&v)) },
+                            )?,
+                        )
+                        i += 1
+                    }
+                    None => tail = Some(DEFAULT_TAIL_SIZE)
+                }
+            }
+            other => return Err(unknown_flag("transcript", other))
+        }
+        i += 1
+    }
+    Ok(
+        Command::Transcript {
+            session_id,
+            tail,
+            raw,
+        },
+    )
+}
+
+fn parse_cost(args: &[String]) -> Result<Command, String> {
+    let mut since = Duration::from_secs(DEFAULT_COST_DAYS * 86_400)
+    let mut json = false
+    let mut i = 0
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => json = true
+            "--since" => {
+                since = parse_duration(value_at(args, i, "--since")?)?
+                i += 1
+            }
+            other => return Err(unknown_flag("cost", other))
+        }
+        i += 1
+    }
+    Ok(Command::Cost { since, json })
+}
+
+fn parse_doctor(args: &[String]) -> Result<Command, String> {
+    let mut perms = false
+    let mut json = false
+    for flag in args.iter() {
+        match flag.as_str() {
+            "--perms" => perms = true
+            "--json" => json = true
+            other => return Err(unknown_flag("doctor", other))
+        }
+    }
+    Ok(Command::Doctor { perms, json })
+}
+
+fn parse_diag(args: &[String]) -> Result<Command, String> {
+    let mut out = DiagArgs {
+        frozen_after: Duration::from_secs(DEFAULT_FROZEN_AFTER_SECS),
+        ..DiagArgs::default()
+    }
+    let mut i = 0
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => out.json = true
+            "--frozen-after" => {
+                out.frozen_after = parse_duration(value_at(args, i, "--frozen-after")?)?
+                i += 1
+            }
+            other => return Err(unknown_flag("diag", other))
+        }
+        i += 1
+    }
+    Ok(Command::Diag(out))
+}
+
+fn parse_search(args: &[String]) -> Result<Command, String> {
+    // Positional and first, so a leading `--` is a flag typed before the
+    // needle — saying so beats searching for the literal string "--json".
+    // `search -- --force` looks for text that starts with dashes.
+    let literal = args.first().map_or(false, fn(a) { a == "--" })
+    let args = if literal {
+        &args[1..]
+    } else {
+        args
+    }
+    let Some(q) = args.first() else {
+        return Err("search needs something to look for — try `shibaterm search TODO`".to_string())
+    }
+    let query = q.clone()
+    if !literal && query.starts_with("--") {
+        return Err(format("search wants the query first, then flags — got {}", debug_str(&query)))
+    }
+    // The floor is the index's, not style: the trigram tokenizer has no
+    // token shorter than three characters.
+    if query.trim().chars().count() < MIN_INDEXED_CHARS {
+        return Err(
+            format(
+                "search needs at least {MIN_INDEXED_CHARS} characters — a shorter needle matches most of every transcript",
+            ),
+        )
+    }
+    let mut out = SearchArgs {
+        query: query.clone(),
+        limit: DEFAULT_SEARCH_LIMIT,
+        ..SearchArgs::default()
+    }
+    let mut i = 1
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => out.json = true
+            "--regex" => out.regex = true
+            "--case-sensitive" => out.case_sensitive = true
+            "--limit" => {
+                let raw = value_at(args, i, "--limit")?
+                out.limit = raw.parse().map_err(fn(_) { limit_message(raw) })?
+                if out.limit == 0 {
+                    return Err("--limit 0 would print nothing; omit the flag instead".to_string())
+                }
+                i += 1
+            }
+            "--project" => {
+                out.project = Some(value_at(args, i, "--project")?.to_string())
+                i += 1
+            }
+            "--tool" => {
+                out.tool = Some(value_at(args, i, "--tool")?.to_string())
+                i += 1
+            }
+            "--since" => {
+                out.since = Some(parse_duration(value_at(args, i, "--since")?)?)
+                i += 1
+            }
+            "--tag" => {
+                out.tag = Some(value_at(args, i, "--tag")?.to_string())
+                i += 1
+            }
+            other => return Err(unknown_flag("search", other))
+        }
+        i += 1
+    }
+    Ok(Command::Search(out))
+}
+
+/// Split a leading positional session id off `args`; returns the id and the
+/// index the remaining flags start at.
+fn leading_id(args: &[String], command: &str) -> Result<(i64, usize), String> {
+    let Some(f) = args.first() else {
+        return Err(format("{command} needs a session id — try `shibaterm ls`"))
+    }
+    let first = f.clone()
+    let id: i64 = first.parse().map_err(
+        fn(_) { format("{command} wants a session id, got {}", debug_str(&first)) },
+    )?
+    if id <= 0 {
+        return Err(format("{id} is not a session id; ids start at 1"))
+    }
+    Ok((id, 1))
+}
+
+fn value_at<'a>(args: &'a [String], i: usize, flag: &str) -> Result<&'a str, String> {
+    match args.get(i + 1) {
+        Some(v) if !v.starts_with("--") => Ok(v.as_str())
+        _ => Err(format("{flag} needs a value"))
+    }
+}
+
+fn unknown_flag(command: &str, flag: &str) -> String {
+    format("{command} does not take {}. Run `shibaterm help`.", debug_str(flag))
+}
+
+/// Longest window `--since` accepts (200 years): `chrono::Duration::from_std`
+/// fails past ~292 years, and the fallback used against a `DateTime` panics
+/// rather than saturating — so the input is capped well inside that limit.
+const DURATION_CAP_SECS: u64 = 200 * 365 * 86_400
+
+/// `90m`, `24h`, `7d`, `6w` — or a bare number, which means days.
+pub fn parse_duration(text: &str) -> Result<Duration, String> {
+    let text = text.trim()
+    let last = text.chars().last()
+    let (digits, unit) = match last {
+        Some(c) if c.is_ascii_digit() => (text.to_string(), 'd')
+        Some(c) => {
+            let cut = text.len() - c.len_utf8()
+            (text[..cut].to_string(), c.to_ascii_lowercase())
+        }
+        None => return Err("a duration cannot be empty".to_string())
+    }
+    let n: u64 = digits.parse().map_err(
+        fn(_) { format("{} is not a duration — try 90m, 24h, 7d or 6w", debug_str(text)) },
+    )?
+    let secs: u64 = match unit {
+        's' => 1
+        'm' => 60
+        'h' => 3_600
+        'd' => 86_400
+        'w' => 604_800
+        other => {
+            return Err(format("{} is not a duration unit — use s, m, h, d or w", debug_char(other)))
+        }
+    }
+    let total = n.checked_mul(secs).ok_or_else(
+        fn() { format("{} is longer than any window this can report on", debug_str(text)) },
+    )?
+    if total > DURATION_CAP_SECS {
+        return Err(format("{} is longer than any window this can report on", debug_str(text)))
+    }
+    Ok(Duration::from_secs(total))
+}

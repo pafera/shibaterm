@@ -1,0 +1,290 @@
+//! Tests for `types.shiba`.
+use pkg::base::types::{NotificationMode, Project, Session, SessionStatus, SupportingTerminal, TokenTotals, Tool, datetime_json}
+
+fn totals(
+    input: i64,
+    output: i64,
+    cached: i64,
+    cache_write: i64,
+    cache_write_1h: i64,
+) -> TokenTotals {
+    TokenTotals {
+        input,
+        output,
+        cached,
+        cache_write,
+        cache_write_1h,
+    }
+}
+
+#[test]
+fn cache_hit_rate_is_cached_over_cached_plus_input() {
+    let usage = totals(100, 999999, 300, 999999, 0)
+    // 300 / (300 + 100) = 0.75 — output and cache_write play no part.
+    assert((usage.cache_hit_rate().unwrap() - 0.75).abs() < 0.000000001, "0.75 rate")
+}
+
+#[test]
+fn cache_hit_rate_is_undefined_not_zero_with_no_input_at_all() {
+    assert_eq(TokenTotals::default().cache_hit_rate(), None)
+}
+
+#[test]
+fn cache_hit_rate_is_zero_when_input_ran_with_no_cache_hits() {
+    let usage = totals(500, 0, 0, 0, 0)
+    assert_eq(usage.cache_hit_rate(), Some(0.0))
+}
+
+#[test]
+fn known_statuses_round_trip_through_the_wire_form() {
+    let cases = vec![
+        (SessionStatus::Active, "active"),
+        (SessionStatus::WaitingForInput, "waiting"),
+        (SessionStatus::Ended, "ended"),
+        (SessionStatus::Crashed, "crashed"),
+    ]
+    for (variant, wire) in cases {
+        assert_eq(variant.as_str(), wire)
+        assert_eq(SessionStatus::from(wire), variant)
+        assert(variant.is_known(), "known status")
+    }
+}
+
+#[test]
+fn unknown_status_is_not_crashed() {
+    // A database written by a newer build that adds `'paused'` must not
+    // display as crashed — the most alarming state the UI has.
+    let s = SessionStatus::from("paused")
+    assert_eq(s, SessionStatus::Unknown("paused"))
+    assert(s != SessionStatus::Crashed, "unknown is not crashed")
+    assert(!s.is_known(), "unknown status")
+}
+
+#[test]
+fn unknown_status_round_trips_verbatim() {
+    let s = SessionStatus::from("paused")
+    assert_eq(s.as_str(), "paused")
+    assert_eq(SessionStatus::from(s.as_str()), s)
+}
+
+#[test]
+fn serializes_as_a_plain_string_not_a_tagged_enum() {
+    // The TS union and the SQL column both expect a bare string.
+    assert_eq(std::json::to_string(&SessionStatus::WaitingForInput), String::from("\"waiting\""))
+    assert_eq(std::json::to_string(&SessionStatus::Unknown("paused")), String::from("\"paused\""))
+    let paused: SessionStatus = std::json::from_str("\"paused\"").unwrap()
+    assert_eq(paused, SessionStatus::Unknown("paused"))
+    let waiting: SessionStatus = std::json::from_str("\"waiting\"").unwrap()
+    assert_eq(waiting, SessionStatus::WaitingForInput)
+}
+
+#[test]
+fn waiting_keeps_its_historical_wire_spelling() {
+    // The variant is `WaitingForInput` but the wire/DB value has always been "waiting".
+    assert_eq(format("{}", SessionStatus::WaitingForInput), String::from("waiting"))
+}
+
+#[test]
+fn tool_as_str_canonical_forms() {
+    assert_eq(Tool::ClaudeCode.as_str(), "claude-code")
+    assert_eq(Tool::Codex.as_str(), "codex")
+    assert_eq(Tool::Copilot.as_str(), "copilot")
+    assert_eq(Tool::OpenCode.as_str(), "opencode")
+    assert_eq(Tool::Pi.as_str(), "pi")
+    assert_eq(Tool::ShibaCode.as_str(), "shibacode")
+    assert_eq(Tool::Shell.as_str(), "shell")
+    assert_eq(Tool::Custom("my-cli").as_str(), "my-cli")
+}
+
+#[test]
+fn tool_display_matches_as_str() {
+    assert_eq(format("{}", Tool::ClaudeCode), String::from("claude-code"))
+    assert_eq(format("{}", Tool::Custom("zzz")), String::from("zzz"))
+}
+
+#[test]
+fn tool_parses_legacy_strings() {
+    assert_eq(Tool::from("claude"), Tool::ClaudeCode)
+    assert_eq(Tool::from("Claude Code"), Tool::ClaudeCode)
+    assert_eq(Tool::from("claude-code"), Tool::ClaudeCode)
+    assert_eq(Tool::from("claude_code"), Tool::ClaudeCode)
+    assert_eq(Tool::from("opencode"), Tool::OpenCode)
+    assert_eq(Tool::from("OpenCode"), Tool::OpenCode)
+    assert_eq(Tool::from("copilot"), Tool::Copilot)
+    assert_eq(Tool::from("GitHub Copilot"), Tool::Copilot)
+    assert_eq(Tool::from("github-copilot"), Tool::Copilot)
+    assert_eq(Tool::from("github_copilot"), Tool::Copilot)
+    assert_eq(Tool::from("codex"), Tool::Codex)
+    assert_eq(Tool::from("OpenAI Codex"), Tool::Codex)
+    assert_eq(Tool::from("openai-codex"), Tool::Codex)
+    assert_eq(Tool::from("openai_codex"), Tool::Codex)
+    assert_eq(Tool::from("pi"), Tool::Pi)
+    assert_eq(Tool::from("Pi"), Tool::Pi)
+    assert_eq(Tool::from("shibacode"), Tool::ShibaCode)
+    assert_eq(Tool::from("ShibaCode"), Tool::ShibaCode)
+    assert_eq(Tool::from("shell"), Tool::Shell)
+    assert_eq(Tool::from("Shell"), Tool::Shell)
+}
+
+#[test]
+fn tool_unknown_falls_back_to_custom() {
+    assert_eq(Tool::from("my-custom-cli"), Tool::Custom("my-custom-cli"))
+    // Typos must NOT silently match a known variant.
+    assert_eq(Tool::from("claud"), Tool::Custom("claud"))
+    assert_eq(Tool::from("piano"), Tool::Custom("piano"))
+}
+
+#[test]
+fn tool_round_trips_via_serde() {
+    let variants = vec![
+        Tool::ClaudeCode,
+        Tool::Codex,
+        Tool::Copilot,
+        Tool::OpenCode,
+        Tool::Pi,
+        Tool::ShibaCode,
+        Tool::Shell,
+        Tool::Custom("user-cli"),
+    ]
+    for t in variants {
+        let json = std::json::to_string(&t)
+        let back: Tool = std::json::from_str(&json).unwrap()
+        assert_eq(t, back)
+    }
+}
+
+#[test]
+fn tool_serde_serializes_as_plain_string() {
+    assert_eq(std::json::to_string(&Tool::ClaudeCode), String::from("\"claude-code\""))
+    assert_eq(std::json::to_string(&Tool::Shell), String::from("\"shell\""))
+    assert_eq(std::json::to_string(&Tool::Custom("my-cli")), String::from("\"my-cli\""))
+}
+
+#[test]
+fn tool_serde_deserializes_unknown_as_custom() {
+    let t: Tool = std::json::from_str("\"my-cli\"").unwrap()
+    assert_eq(t, Tool::Custom("my-cli"))
+}
+
+#[test]
+fn tool_to_sql_round_trip() {
+    // `to_sql`/`from_sql` String round-trip.
+    let variants = vec![
+        Tool::ClaudeCode,
+        Tool::Codex,
+        Tool::Copilot,
+        Tool::OpenCode,
+        Tool::Pi,
+        Tool::ShibaCode,
+        Tool::Shell,
+        Tool::Custom("user-cli"),
+    ]
+    for t in variants {
+        assert_eq(Tool::from_sql(&t.to_sql()), t)
+    }
+}
+
+#[test]
+fn tool_from_sql_normalizes_legacy_text() {
+    assert_eq(Tool::from_sql("Claude Code"), Tool::ClaudeCode)
+    assert_eq(Tool::from_sql("claude"), Tool::ClaudeCode)
+    assert_eq(Tool::from_sql("OpenAI Codex"), Tool::Codex)
+}
+
+#[test]
+fn token_totals_add_total_and_is_empty_saturate() {
+    let mut a = totals(i64::MAX, 1, 0, 0, 0)
+    a.add(totals(1, 2, 3, 4, 5))
+    assert_eq(a.input, i64::MAX)
+    assert_eq(a.total(), i64::MAX)
+    assert(TokenTotals::default().is_empty(), "empty totals")
+    assert(!totals(0, 0, 0, 0, 1).is_empty(), "non-empty totals")
+}
+
+#[test]
+fn notification_mode_kebab_round_trip() {
+    assert_eq(NotificationMode::All.as_str(), "all")
+    assert_eq(NotificationMode::FinishOnly.as_str(), "finish-only")
+    assert_eq(NotificationMode::Mute.as_str(), "mute")
+    assert_eq(NotificationMode::parse("finish-only"), Some(NotificationMode::FinishOnly))
+    assert_eq(NotificationMode::parse("bogus"), None)
+    assert_eq(std::json::to_string(&NotificationMode::FinishOnly), String::from("\"finish-only\""))
+    let m: NotificationMode = std::json::from_str("\"mute\"").unwrap()
+    assert_eq(m, NotificationMode::Mute)
+}
+
+#[test]
+fn supporting_terminal_accepts_tmux_window_alias() {
+    let t: SupportingTerminal = std::json::from_str(
+        "{\"id\":1,\"session_id\":2,\"tmux_window\":\"w1\",\"label\":\"L\",\"created_at\":\"2026-01-02T03:04:05+00:00\"}",
+    ).unwrap()
+    assert_eq(t.pty_key, String::from("w1"))
+    assert_eq(
+        std::json::to_string(&t),
+        String::from(
+            "{\"id\":1,\"session_id\":2,\"pty_key\":\"w1\",\"label\":\"L\",\"created_at\":\"2026-01-02T03:04:05Z\"}",
+        ),
+    )
+}
+
+#[test]
+fn project_defaults_fill_absent_fields_and_serialize_them() {
+    let p: Project = std::json::from_str(
+        "{\"id\":1,\"name\":\"n\",\"path\":\"/p\",\"discovered\":true,\"auto_accept\":false}",
+    ).unwrap()
+    assert_eq(p.bg_color, None)
+    assert_eq(p.archived, false)
+    assert_eq(
+        std::json::to_string(&p),
+        String::from(
+            "{\"id\":1,\"name\":\"n\",\"path\":\"/p\",\"bg_color\":null,\"terminal_theme\":null,\"discovered\":true,\"auto_accept\":false,\"transcripts_enabled\":null,\"notifications_mode\":null,\"created_at\":null,\"updated_at\":null,\"workspace\":null,\"archived\":false}",
+        ),
+    )
+}
+
+#[test]
+fn datetime_json_carries_an_overflowing_nanosecond_field() {
+    // `DateTime::from_unix` stores the nanosecond field verbatim, so a caller
+    // can hand `format_utc` one past a whole second. chrono rejects
+    // `nsecs >= 1e9` at construction, so printing the raw value would emit a
+    // 10-digit fraction that no RFC 3339 reader accepts.
+    let d = std::time::DateTime::from_unix(1_767_323_045, 1_500_000_000)
+    assert_eq(
+        datetime_json::format_utc(&d),
+        String::from("2026-01-02T03:04:06.500Z"),
+        "the overflow carries into the second",
+    )
+}
+
+#[test]
+fn datetime_json_uses_the_autosi_fraction_ladder() {
+    // chrono's `SecondsFormat::AutoSi` prints 0, 3, 6 or 9 fraction digits
+    // and never pads a zero fraction.
+    let cases = vec![
+        (0u32, "2026-01-02T03:04:05Z"),
+        (123_000_000, "2026-01-02T03:04:05.123Z"),
+        (123_456_000, "2026-01-02T03:04:05.123456Z"),
+        (123_456_789, "2026-01-02T03:04:05.123456789Z"),
+    ]
+    for (nanos, expected) in cases {
+        let d = std::time::DateTime::from_unix(1_767_323_045, nanos)
+        assert_eq(datetime_json::format_utc(&d), String::from(expected), expected)
+    }
+}
+
+#[test]
+fn session_usage_forces_zero_cache_write_1h() {
+    let s: Session = std::json::from_str(
+        "{\"id\":1,\"project_id\":2,\"tool\":\"claude-code\",\"cwd\":\"/c\",\"started_at\":\"2026-01-02T03:04:05+00:00\",\"status\":\"waiting\",\"input_tokens\":10,\"output_tokens\":20,\"cached_tokens\":30,\"cache_write_tokens\":40}",
+    ).unwrap()
+    let u = s.usage()
+    assert_eq(u.input, 10)
+    assert_eq(u.cache_write, 40)
+    assert_eq(u.cache_write_1h, 0)
+    assert_eq(s.tool, Tool::ClaudeCode)
+    assert_eq(s.status, SessionStatus::WaitingForInput)
+    let json = std::json::to_string(&s)
+    assert(json.contains("\"tool\":\"claude-code\""), "tool plain string")
+    assert(json.contains("\"status\":\"waiting\""), "status plain string")
+    assert(json.contains("\"started_at\":\"2026-01-02T03:04:05Z\""), "RFC3339 Z offset")
+}

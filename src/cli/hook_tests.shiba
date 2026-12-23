@@ -1,0 +1,85 @@
+//! Tests for `hook.shiba`. Shiba's `HookOpener` is a plain `fn` type, so the
+//! reopen closure is a module-level fn over a thread-local-less path holder:
+//! the fixture path travels in a static set by the test (tests fork per test).
+use std::io::Cursor
+use std::path::PathBuf
+use std::sync::Mutex
+
+use pkg::cli::hook::{drain_stdin, run}
+use pkg::db::inbox::McpRequestKind
+use pkg::db::schema::Database
+use pkg::registry::claude_hooks::{HookKind, HookReport}
+
+const STOP: &str = r#"{"hook_event_name":"Stop","session_id":"abc","transcript_path":"/x.jsonl"}"#
+
+static FIXTURE_PATH: Mutex<Option<PathBuf>> = Mutex::new(None)
+
+fn reopen_fixture() -> Result<Database, String> {
+    let guard = FIXTURE_PATH.lock()
+    match &*guard {
+        Some(p) => {
+            let path = p.clone()
+            Database::open_existing(path.as_path()).map_err(fn(e) { e.message.clone() })
+        }
+        None => Err("no db".to_string())
+    }
+}
+
+fn failing_open() -> Result<Database, String> {
+    Err("no db".to_string())
+}
+
+fn fixture() -> (std::fs::TempDir, PathBuf, Database, String) {
+    let dir = std::fs::TempDir::new().unwrap()
+    let path = dir.path().join("sessions.db")
+    let db = Database::open(path.clone().as_path()).unwrap()
+    let project = db.upsert_project("p", "/tmp/p", None, false).unwrap()
+    let sid = db.create_session(project, "claude-code", None, None, "/tmp/p").unwrap()
+    {
+        let mut guard = FIXTURE_PATH.lock()
+        *guard = Some(path.clone())
+    }
+    (dir, path, db, sid.to_string())
+}
+
+#[test]
+fn a_hook_in_a_shibaterm_tab_files_a_report() {
+    let (_dir, _path, db, sid) = fixture()
+    assert(run(STOP, Some(sid.as_str()), reopen_fixture).is_some())
+    let taken = db.take_mcp_requests().unwrap()
+    assert_eq(taken.len(), 1)
+    assert_eq(taken[0].kind, McpRequestKind::Hook)
+    assert_eq(taken[0].session_id.to_string(), sid)
+    let report: HookReport = std::json::from_str(&taken[0].payload).unwrap()
+    assert_eq(report.kind, HookKind::TurnEnded)
+    assert_eq(report.claude_session_id.as_deref(), Some("abc"))
+}
+
+#[test]
+fn a_hook_outside_shibaterm_never_opens_the_database() {
+    fn panicking_open() -> Result<Database, String> {
+        panic("must not open the database")
+    }
+    let filed = run(STOP, None, panicking_open)
+    assert_eq(filed, None)
+}
+
+#[test]
+fn garbage_an_ignored_event_or_no_database_files_nothing() {
+    let (_dir, _path, db, sid) = fixture()
+    for input in ["not json", r#"{"hook_event_name":"PreToolUse"}"#] {
+        assert_eq(run(input, Some(sid.as_str()), reopen_fixture), None)
+    }
+    assert(run(STOP, Some(sid.as_str()), failing_open).is_none())
+    assert(db.take_mcp_requests().unwrap().is_empty())
+}
+
+#[test]
+fn invalid_utf8_stdin_files_no_report() {
+    // A lossy decode could still parse a report out of it.
+    let bytes: Vec<u8> = vec![0xff, 0xfe, 0x7b, 0x7d]
+    let mut cursor = Cursor::new(bytes)
+    assert_eq(drain_stdin(&mut cursor), None)
+    let mut ok = Cursor::new(STOP.as_bytes().to_vec())
+    assert_eq(drain_stdin(&mut ok), Some(STOP.to_string()))
+}

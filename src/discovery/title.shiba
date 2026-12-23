@@ -1,0 +1,137 @@
+//! File-level title extraction wrappers used by the per-tool discovery sources.
+//!
+//! The line-level parsers (`last_claude_code_prompt_in_str`,
+//! `last_codex_prompt_in_str`, `extract_text_from_content`,
+//! `truncate_title`) live in `monitor::title_helpers` because they're also
+//! used by the live title watcher. The wrappers here add the
+//! filesystem-read step that's only relevant when importing static
+//! historic conversation files.
+use std::fs
+use std::io::{Read, Seek, SeekFrom}
+use std::json
+use std::path::PathBuf
+use std::time::DateTime
+
+use pkg::discovery::claude_code::record_timestamp
+use pkg::discovery::shibacode::load_session
+use pkg::monitor::title_helpers::{TITLE_CHAR_LIMIT, extract_text_from_content, last_claude_code_prompt_in_str, last_codex_prompt_in_str, truncate_title}
+
+/// Read at most the last `max_bytes` of a file as a UTF-8 string. Used for
+/// large JSONL files where only the recent prompts matter — reading the
+/// whole file would be wasteful (some conversations are megabytes).
+///
+/// `from_utf8_lossy` rather than `read_to_string`: a tail boundary that lands
+/// mid-codepoint is common enough to have dropped titles on 0.23% of real
+/// files, and `read_to_string` would refuse the whole read for one broken
+/// prefix byte. The JSONL parser then throws away that mangled first line
+/// and picks up whole records after it.
+pub fn read_tail(path: &PathBuf, max_bytes: u64) -> Option<String> {
+    let Ok(mut file) = fs::File::open(path) else {
+        return None
+    }
+    let Ok(m) = file.metadata() else {
+        return None
+    }
+    let len = m.len()
+    let start = len.saturating_sub(max_bytes)
+    if start > 0 {
+        if let Err(_) = file.seek(SeekFrom::Start(start)) {
+            return None
+        }
+    }
+    let mut buf: Vec<u8> = Vec::new()
+    let mut chunk = vec![0u8; 65536]
+    loop {
+        match file.read(&mut chunk) {
+            Ok(0) => break
+            Ok(n) => buf.extend_from_slice(&chunk[..n])
+            Err(_) => return None
+        }
+    }
+    Some(String::from_utf8_lossy(&buf))
+}
+
+/// The two facts the tail of a Claude Code transcript carries: the last user
+/// prompt and the timestamp of the last record, which is when the
+/// conversation ended.
+///
+/// One read for both, because they come from the same 64 KB.
+pub fn claude_code_tail(path: &PathBuf) -> (Option<String>, Option<DateTime>) {
+    let Some(contents) = read_tail(path, 64 * 1024) else {
+        return (None, None)
+    }
+    let mut end: Option<DateTime> = None
+    let lines: Vec<&str> = contents.lines().collect()
+    for line in lines.iter().rev() {
+        let val: json::Value = match json::from_str(line) {
+            Ok(v) => v
+            Err(_) => continue
+        }
+        let Some(t) = record_timestamp(&val) else {
+            continue
+        }
+        end = Some(t)
+        break
+    }
+    (last_claude_code_prompt_in_str(&contents), end)
+}
+
+/// Extract the last user prompt from a Codex JSONL session file.
+/// Reads at most the last 64 KB.
+pub fn extract_codex_title(path: &PathBuf) -> Option<String> {
+    let contents = read_tail(path, 64 * 1024)?
+    last_codex_prompt_in_str(&contents)
+}
+
+/// Scan `s` line-by-line for pi `type:"message"` entries with
+/// `message.role == "user"`. Pi user messages carry text in `message.content`,
+/// which is either a plain string or an array of `{"type":"text","text":"..."}`
+/// blocks. Returns the **last** match.
+pub fn last_pi_prompt_in_str(s: &str) -> Option<String> {
+    let mut result: Option<String> = None
+    for line in s.lines() {
+        let val: json::Value = match json::from_str(line) {
+            Ok(v) => v
+            Err(_) => continue
+        }
+        if val.get("type").and_then(fn(v) { v.as_str() }) != Some("message") {
+            continue
+        }
+        if val.pointer("/message/role").and_then(fn(v) { v.as_str() }) != Some("user") {
+            continue
+        }
+        if let Some(cv) = val.pointer("/message/content") {
+            if let Some(text) = extract_text_from_content(cv) {
+                let trimmed = text.trim().to_string()
+                if !trimmed.is_empty() {
+                    result = Some(truncate_title(&trimmed, TITLE_CHAR_LIMIT))
+                }
+            }
+        }
+    }
+    result
+}
+
+/// Extract the last user prompt from a pi JSONL session file.
+/// Reads at most the last 64 KB.
+pub fn extract_pi_title(path: &PathBuf) -> Option<String> {
+    let contents = read_tail(path, 64 * 1024)?
+    last_pi_prompt_in_str(&contents)
+}
+
+/// A shibacode session is a single JSON document that must be parsed whole, so
+/// it can't be tailed like the JSONL formats. Cap the file size instead:
+/// anything larger than this is skipped so a malicious multi-GB file can't OOM
+/// the startup discovery scan.
+pub const SHIBACODE_DOC_LIMIT: u64 = 8 * 1024 * 1024
+
+/// Extract the last user prompt from a shibacode session JSON file, through
+/// `discovery::shibacode::load_session` — the same reader the importer and
+/// the live state source use. Oversize files return `None` before any parse.
+pub fn extract_shibacode_title(path: &PathBuf) -> Option<String> {
+    if fs::metadata(path).ok()?.len() > SHIBACODE_DOC_LIMIT {
+        return None
+    }
+    let loaded = load_session(path)?
+    loaded.title()
+}

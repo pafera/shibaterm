@@ -1,0 +1,145 @@
+//! `shibaterm doctor`'s backup round-trip self-check.
+//!
+//! Builds the same envelope the backup exporter builds, applies it to a
+//! throwaway in-memory database with the same `replace` import the restore
+//! path uses, and compares row counts table by table.
+//!
+//! Counts come from the envelope, not from a second read of the live
+//! database: `build_envelope` is one snapshot, so counting its rows compares
+//! what was exported against what was written, with no window for a
+//! concurrent write to make the check lie.
+//!
+//! ASSUMED BACKUP API: pub fn build_envelope(db: &Database, config: &Config,
+//! redact_for_sharing: bool)
+//!       -> Result<ExportEnvelope, sqlite::Error>
+//! pub fn apply_envelope(db: &Database, env: &mut ExportEnvelope, mode: &str)
+//!       -> Result<ImportSummary, sqlite::Error>
+//! ExportEnvelope { shibaterm_export_version: u32, exported_at: String,
+//!                    config: Config, db: DbExport }
+//! DbExport { schema_version: i32, projects: Vec<Project>, favorites: Vec<i64>,
+//!              sessions: Vec<Session>, supporting_terminals: Vec<SupportingTerminal>,
+//!              usage_history: Option<UsageHistory> }
+//! UsageHistory { model_usage, usage_samples, session_events,
+//!                  deleted_external_ids, response_usage }
+use pkg::backup::{ExportEnvelope, apply_envelope, build_envelope}
+use pkg::config::loader::Config
+use pkg::db::schema::Database
+
+pub const TABLES: [&str; 5] = [
+    "projects",
+    "project_favorites",
+    "sessions",
+    "supporting_terminals",
+    "session_model_usage",
+]
+
+/// The outcome of one round trip: lines for the doctor's health section, and
+/// whether every table matched.
+#[derive(Clone, Debug)]
+pub struct RoundTrip {
+    pub lines: Vec<String>
+    pub ok: bool
+}
+
+/// Run the round trip and describe it in one or two lines.
+///
+/// Never panics and never touches the real database: a failure here is a
+/// finding to report, not an error that ends the command.
+pub fn check(db: &Database, config: &Config) -> RoundTrip {
+    let mut env: ExportEnvelope = match build_envelope(db, config, false) {
+        Ok(e) => e
+        Err(e) => {
+            return RoundTrip {
+                lines: vec![format("backup round-trip: could not export ({})", e.message)],
+                ok: false,
+            }
+        }
+    }
+    let mut expected: Vec<(&str, i64)> = Vec::new()
+    expected.push(("projects", env.db.projects.len() as i64))
+    expected.push(("project_favorites", env.db.favorites.len() as i64))
+    expected.push(("sessions", env.db.sessions.len() as i64))
+    expected.push(("supporting_terminals", env.db.supporting_terminals.len() as i64))
+    let model_usage_count: i64 = match &env.db.usage_history {
+        Some(h) => h.model_usage.len() as i64
+        None => 0
+    }
+    expected.push(("session_model_usage", model_usage_count))
+    let scratch: Database = match Database::open_in_memory() {
+        Ok(d) => d
+        Err(e) => {
+            return RoundTrip {
+                lines: vec![format("backup round-trip: no scratch database ({})", e.message)],
+                ok: false,
+            }
+        }
+    }
+    if let Err(e) = apply_envelope(&scratch, &mut env, "replace") {
+        return RoundTrip {
+            lines: vec![format("backup round-trip: restore failed ({})", e.message)],
+            ok: false,
+        }
+    }
+    let mut lines: Vec<String> = Vec::new()
+    let actual = count_all(&scratch)
+    let (mismatches, ok) = compare(&expected, &actual)
+    for l in mismatches.iter() {
+        lines.push(l.clone())
+    }
+    if ok {
+        // The counts themselves are the useful half of a pass.
+        let mut summary: Vec<String> = Vec::new()
+        for (i, table) in TABLES.iter().enumerate() {
+            summary.push(format("{table} {}", actual[i]))
+        }
+        lines.push(format("backup round-trip: ok ({})", summary.join(", ")))
+    }
+    RoundTrip { lines, ok }
+}
+
+/// Compare what the envelope carried against what the restore wrote.
+pub fn compare(expected: &[(&str, i64)], actual: &[i64]) -> (Vec<String>, bool) {
+    let mut lines: Vec<String> = Vec::new()
+    let mut mismatched = 0
+    for (i, pair) in expected.iter().enumerate() {
+        let table = pair.0
+        let want = pair.1
+        let got = actual[i]
+        if got < 0 {
+            lines.push(format("backup round-trip: {table} unreadable"))
+            mismatched += 1
+        } else if got != want {
+            lines.push(
+                format("backup round-trip: {table} lost rows ({want} exported, {got} restored)"),
+            )
+            mismatched += 1
+        }
+    }
+    (lines, mismatched == 0)
+}
+
+/// Row counts for [`TABLES`], in order. A table that cannot be read reports
+/// `-1` rather than failing the whole summary.
+fn count_all(db: &Database) -> Vec<i64> {
+    let mut out: Vec<i64> = Vec::new()
+    for table in TABLES.iter() {
+        out.push(count(db, table))
+    }
+    out
+}
+
+fn count(db: &Database, table: &str) -> i64 {
+    let Ok(conn) = db.conn() else {
+        return -1
+    }
+    let result = conn.query_row(
+        &format("SELECT COUNT(*) FROM {table}"),
+        &[],
+        fn(r) -> Result<i64, sqlite::Error> { Ok(r.i64(0)) },
+    )
+    db.pool.put(conn)
+    match result {
+        Ok(n) => n
+        Err(_) => -1
+    }
+}

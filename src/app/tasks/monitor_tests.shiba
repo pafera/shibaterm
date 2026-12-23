@@ -1,0 +1,221 @@
+//! Tests for `monitor.shiba`.
+//!
+//! The loop is a thread +  `Notify::notified_timeout` with the same <2s bound.
+//! `record_tick_result` errors are `String`.
+use std::json
+use std::sync::{Arc, Notify}
+use std::thread
+use std::time::{Duration, Instant}
+
+use pkg::app::tasks::monitor::{MONITOR_MAX_RESTARTS, MONITOR_RESTART_FORGIVE_TICKS, MONITOR_RESTART_MAX_SECS, MONITOR_TICK_ACTIVE_SECS, MONITOR_TICK_IDLE_SECS, forgive_restarts, heartbeat_payload, monitor_dead_payload, monitor_restart_backoff, monitor_sleep_interval, record_tick_result}
+
+#[test]
+fn no_sessions_and_backgrounded_returns_idle_interval() {
+    assert_eq(monitor_sleep_interval(0, false), Duration::from_secs(MONITOR_TICK_IDLE_SECS))
+}
+
+#[test]
+fn any_session_active_returns_active_interval() {
+    assert_eq(monitor_sleep_interval(1, false), Duration::from_secs(MONITOR_TICK_ACTIVE_SECS))
+}
+
+#[test]
+fn app_frontmost_returns_active_interval_even_with_no_sessions() {
+    // The user is looking at the UI — keep the cadence tight so any
+    // externally-driven progress is reflected promptly.
+    assert_eq(monitor_sleep_interval(0, true), Duration::from_secs(MONITOR_TICK_ACTIVE_SECS))
+}
+
+#[test]
+fn both_active_returns_active_interval() {
+    assert_eq(monitor_sleep_interval(3, true), Duration::from_secs(MONITOR_TICK_ACTIVE_SECS))
+}
+
+#[test]
+fn notify_one_cancels_long_sleep() {
+    let notify = Arc::new(Notify::new())
+    let n2 = notify.clone()
+    let started = Instant::now()
+    let handle = thread::spawn(
+        move fn() {
+            let woken = n2.notified_timeout(Duration::from_secs(30))
+            if woken {
+                "woken"
+            } else {
+                "slept"
+            }
+        },
+    )
+    thread::sleep(Duration::from_millis(20))
+    notify.notify_one()
+    let result = handle.join().unwrap()
+    assert_eq(result, "woken")
+    assert(
+        started.elapsed() < Duration::from_secs(2),
+        "notify_one should have cut the 30s sleep short",
+    )
+}
+
+#[test]
+fn heartbeat_payload_serialises_with_every_field() {
+    let payload = heartbeat_payload(1_700_000_000_000, 0, None, 2_000, 0)
+    let s = json::to_string(&payload)
+    let parsed: json::Value = json::from_str(&s).unwrap()
+    assert_eq(parsed.get("ts").and_then(fn(v) { v.as_u64() }), Some(1_700_000_000_000))
+    assert_eq(parsed.get("error_count").and_then(fn(v) { v.as_u64() }), Some(0))
+    assert_eq(parsed.get("cadence_ms").and_then(fn(v) { v.as_u64() }), Some(2_000))
+    let last_error = parsed.get("last_error")
+    assert(
+        last_error.is_some_and(fn(v) { v.is_null() }),
+        "last_error must be present and null on a healthy tick",
+    )
+    assert_eq(parsed.get("restarts").and_then(fn(v) { v.as_u64() }), Some(0))
+}
+
+#[test]
+fn heartbeat_payload_carries_nonzero_error_count_on_degraded_tick() {
+    let payload = heartbeat_payload(1, 3, Some("database is locked"), 10_000, 0)
+    let parsed: json::Value = json::from_str(&json::to_string(&payload)).unwrap()
+    assert_eq(parsed.get("error_count").and_then(fn(v) { v.as_u64() }), Some(3))
+    assert_eq(parsed.get("last_error").and_then(fn(v) { v.as_str() }), Some("database is locked"))
+}
+
+#[test]
+fn success_resets_consecutive_errors_to_zero() {
+    let mut errors = 5u32
+    let last_error = record_tick_result(Ok(()), &mut errors)
+    assert_eq(last_error, None, "a successful tick carries no error text")
+    assert_eq(errors, 0, "consecutive_errors must be reset to 0 on success")
+}
+
+#[test]
+fn error_increments_consecutive_errors_and_returns_its_message() {
+    let mut errors = 0u32
+    let last_error = record_tick_result(Err("db busy".to_string()), &mut errors)
+    assert_eq(last_error.as_deref(), Some("db busy"))
+    assert_eq(errors, 1, "consecutive_errors must be incremented on error")
+}
+
+#[test]
+fn error_does_not_overflow_with_saturating_add() {
+    let mut errors = u32::MAX
+    let _ = record_tick_result(Err("overflow".to_string()), &mut errors)
+    assert_eq(errors, u32::MAX, "saturating_add must not wrap on overflow")
+}
+
+#[test]
+fn error_accumulates_across_multiple_failures() {
+    let mut errors = 0u32
+    for _ in 0..5 {
+        let _ = record_tick_result(Err("err".to_string()), &mut errors)
+    }
+    assert_eq(errors, 5)
+    let _ = record_tick_result(Ok(()), &mut errors)
+    assert_eq(errors, 0)
+}
+
+#[test]
+fn heartbeat_payload_has_every_key_the_frontend_reads() {
+    let payload = heartbeat_payload(1_700_000_000_000, 42, Some("disk full"), 2_000, 0)
+    let obj = payload.as_object().unwrap()
+    for key in ["ts", "error_count", "last_error", "cadence_ms"] {
+        assert(obj.contains_key(key), &format("payload must have '{key}' key"))
+    }
+    assert_eq(payload.get("ts").and_then(fn(v) { v.as_u64() }), Some(1_700_000_000_000))
+    assert_eq(payload.get("error_count").and_then(fn(v) { v.as_u64() }), Some(42))
+    assert_eq(payload.get("last_error").and_then(fn(v) { v.as_str() }), Some("disk full"))
+}
+
+#[test]
+fn heartbeat_payload_with_zero_error_count() {
+    let payload = heartbeat_payload(100, 0, None, 2_000, 0)
+    let obj = payload.as_object().unwrap()
+    assert_eq(obj.get("error_count").and_then(fn(v) { v.as_u64() }), Some(0))
+}
+
+/// The frontend derives its staleness threshold from the payload's cadence,
+/// so it must be one of the intervals the loop actually sleeps for — not a
+/// fixed guess.
+#[test]
+fn heartbeat_cadence_matches_the_interval_the_loop_sleeps_for() {
+    for (active, frontmost) in [(0, false), (0, true), (1, false), (3, true)] {
+        let sleep_for = monitor_sleep_interval(active, frontmost)
+        let payload = heartbeat_payload(0, 0, None, sleep_for.as_millis_u64(), 0)
+        assert_eq(
+            payload.get("cadence_ms").and_then(fn(v) { v.as_u64() }),
+            Some(sleep_for.as_millis_u64()),
+        )
+    }
+}
+
+#[test]
+fn backoff_doubles_from_one_second() {
+    assert_eq(monitor_restart_backoff(1), Some(Duration::from_secs(1)))
+    assert_eq(monitor_restart_backoff(2), Some(Duration::from_secs(2)))
+    assert_eq(monitor_restart_backoff(3), Some(Duration::from_secs(4)))
+    assert_eq(monitor_restart_backoff(4), Some(Duration::from_secs(8)))
+    assert_eq(monitor_restart_backoff(5), Some(Duration::from_secs(16)))
+}
+
+/// The cap is what bounds the cost of a deterministic crash: the worst case
+/// is one tick per minute, not a hot loop.
+#[test]
+fn backoff_never_exceeds_the_ceiling() {
+    for restarts in 1..=MONITOR_MAX_RESTARTS {
+        let backoff = monitor_restart_backoff(restarts).unwrap()
+        assert(
+            backoff <= Duration::from_secs(MONITOR_RESTART_MAX_SECS),
+            &format("restart {restarts} backed off {backoff:?}"),
+        )
+    }
+}
+
+/// Past the budget the loop stays down: restarting forever against a
+/// repeating crash is the busy-spin this guards against.
+#[test]
+fn the_budget_is_finite() {
+    assert(
+        monitor_restart_backoff(MONITOR_MAX_RESTARTS).is_some(),
+        "assertion failed: monitor_restart_backoff(MONITOR_MAX_RESTARTS).is_some()",
+    )
+    assert_eq(monitor_restart_backoff(MONITOR_MAX_RESTARTS + 1), None)
+    assert_eq(monitor_restart_backoff(u32::MAX), None)
+}
+
+/// Zero restarts is not a restart at all — the loop is running normally and
+/// must never be asked to sleep off a backoff it has not earned.
+#[test]
+fn a_loop_that_has_not_crashed_has_no_backoff() {
+    assert_eq(monitor_restart_backoff(0), None)
+}
+
+/// The budget counts restarts *in a row*. An app left open for a week must
+/// not accumulate five unrelated panics and then die on the sixth.
+#[test]
+fn a_recovered_monitor_gets_its_budget_back() {
+    assert_eq(forgive_restarts(3, 0), 3, "just restarted: still in episode")
+    assert_eq(forgive_restarts(3, MONITOR_RESTART_FORGIVE_TICKS - 1), 3, "not yet proven recovered")
+    assert_eq(forgive_restarts(3, MONITOR_RESTART_FORGIVE_TICKS), 0)
+    assert_eq(forgive_restarts(MONITOR_MAX_RESTARTS, 10_000), 0)
+}
+
+/// A crash loop cannot clear its own episode: it never reaches the tick
+/// count, because every panic resets the counter to zero.
+#[test]
+fn a_crash_loop_cannot_forgive_itself() {
+    // One tick between panics is the best a tight crash loop manages.
+    assert_eq(forgive_restarts(4, 1), 4)
+}
+
+/// The dead event exists to take the Retry action off the banner, so it has
+/// to carry enough for the replacement message to be specific.
+#[test]
+fn the_dead_payload_names_the_failure_and_the_attempts() {
+    let payload = monitor_dead_payload(5, Some("tick task panicked: index out of bounds"))
+    let obj = payload.as_object().unwrap()
+    assert_eq(obj.get("restarts").and_then(fn(v) { v.as_u64() }), Some(5))
+    assert_eq(
+        obj.get("last_error").and_then(fn(v) { v.as_str() }),
+        Some("tick task panicked: index out of bounds"),
+    )
+}

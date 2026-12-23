@@ -1,0 +1,755 @@
+//! The helper owns the WKWebViews and speaks JSON lines:
+//! `ready`/`closed`/`close_requested`/`drag`/`drop`/`blocked` events one way,
+//! `{"event":"reply",...}` answers and fire-and-forget commands the other. This
+//! module finds it, spawns it, and pumps its stdout on a reader thread, routing
+//! replies to [`HelperLink::request`] waiters and events to the page
+//! (`host:ready`, `host:drag-drop`, `host:navigation-blocked`) and to the
+//! shutdown policy.
+//!
+//! No close veto exists, so `close_requested` and `closed` arrive together,
+//! after the close. On the last window's `closed` the mid-turn quit prompt runs
+//! BEFORE draining; if declined the window is already gone and the host stays
+//! headless (server up, helper alive, zero windows). Nothing here fakes a veto.
+use std::fs
+use std::io
+use std::json::Value
+use std::path::PathBuf
+use std::sync::Arc
+use std::thread
+use std::time::{Duration, Instant}
+
+use pkg::app::shutdown
+use pkg::app::shutdown::{CloseAction, MidTurnInputs, WindowEvent}
+use pkg::base::limits::GUI_HELPER_EVENTS_JOIN_SECS
+use pkg::base::limits::GUI_HELPER_MAX_LINE_BYTES
+use pkg::base::lock_ext::MutexExt
+use pkg::host::ctx::{GuiCtx, HelperLink}
+use pkg::host::plugins
+
+/// The helper's file name: beside `shibaterm` once installed, and in
+/// `webview/target/shiba/release/` in a development tree.
+pub const HELPER_NAME: &str = "shibaterm-webview"
+
+/// One line the helper wrote, as the host understands it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Event {
+    /// The window is up and a page is loading.
+    Ready
+    /// A window closed (after the fact: there is no veto).
+    Closed { window: String }
+    /// A window is closing; `closed` follows at once.
+    CloseRequested { window: String }
+    /// A drag moved over the page: `kind` is `enter`, `over` or `leave`.
+    Drag {
+        window: String
+        kind: String
+        x: i32
+        y: i32
+    }
+    /// The user dropped files, at `(x, y)` in the window's coordinates.
+    Drop {
+        window: String
+        paths: Vec<String>
+        x: i32
+        y: i32
+    }
+    /// A navigation or a popup was refused, and nothing opened.
+    Blocked {
+        window: String
+        url: String
+    }
+    /// A native menu item fired; `id` names it (e.g. `quit`, `settings`).
+    Menu { id: String }
+}
+
+fn window_of(value: &Value) -> Option<String> {
+    match value.get_str("window") {
+        Some(w) => Some(w.to_string())
+        None => None
+    }
+}
+
+/// Decode one line from the helper.
+///
+/// A line this build does not know -- a future helper's new event, or a stray
+/// write to stdout -- is `None` rather than a fatal error: a working window
+/// is worth more than a strict protocol. Replies are not events (the pump
+/// offers them to the link first).
+pub fn decode(text: &str) -> Option<Event> {
+    let line = text.trim()
+    if line.is_empty() {
+        return None
+    }
+    let value = std::json::parse(line).ok()?
+    let name = value.get_str("event")?
+    match name {
+        "ready" => Some(Event::Ready)
+        "closed" => Some(Event::Closed { window: window_of(&value)? })
+        "close_requested" => Some(Event::CloseRequested { window: window_of(&value)? })
+        "drag" => {
+            let kind = value.get_str("type")?
+            let x = value.get_i64("x")?
+            let y = value.get_i64("y")?
+            Some(
+                Event::Drag {
+                    window: window_of(&value)?,
+                    kind: kind.to_string(),
+                    x: i32::saturating_from(x),
+                    y: i32::saturating_from(y),
+                },
+            )
+        }
+        "drop" => {
+            let mut paths: Vec<String> = Vec::new()
+            for item in value.get_array("paths")?.iter() {
+                let Some(p) = item.as_str() else {
+                    return None
+                }
+                paths.push(p.to_string())
+            }
+            let x = value.get_i64("x")?
+            let y = value.get_i64("y")?
+            Some(
+                Event::Drop {
+                    window: window_of(&value)?,
+                    paths,
+                    x: i32::saturating_from(x),
+                    y: i32::saturating_from(y),
+                },
+            )
+        }
+        "blocked" => {
+            let url = value.get_str("url")?
+            Some(Event::Blocked { window: window_of(&value)?, url: url.to_string() })
+        }
+        "menu" => {
+            let id = value.get_str("id")?
+            Some(Event::Menu { id: id.to_string() })
+        }
+        _ => None
+    }
+}
+
+fn is_executable(path: &str) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false
+    }
+    meta.is_file() && (meta.permissions().mode() & 0o111) != 0
+}
+
+/// The helper beside the executable, else the development build's path.
+///
+/// In a checkout, `webview/` is some levels above `target/shiba/release`, so a
+/// few walks are tried. `None` means no native
+/// window is available and the launch continues headless/browser-only.
+pub fn find(exe_dir: &str) -> Option<PathBuf> {
+    let beside = format("{exe_dir}/{HELPER_NAME}")
+    if is_executable(&beside) {
+        return Some(PathBuf::from(&beside))
+    }
+    for walk in ["/../../webview", "/../../../webview", "/../../../../webview"] {
+        let dev = format("{exe_dir}{walk}/target/shiba/release/{HELPER_NAME}")
+        if let Ok(real) = fs::canonicalize(dev.as_str()) {
+            if is_executable(&real.to_string_lossy()) {
+                return Some(real)
+            }
+        }
+    }
+    None
+}
+
+/// The helper's spawn argv. The main window's label is `main` on the helper
+/// side (it seeds it itself); only `window.open` carries a label. There is no
+/// `--label` flag: the helper refuses unknown arguments.
+pub fn argv(
+    helper: &str,
+    url: &str,
+    allow_origin: &str,
+    state_path: &str,
+    token_file: &str,
+) -> Vec<String> {
+    let mut out = vec![
+        helper.to_string(),
+        "--url".to_string(),
+        url.to_string(),
+        "--allow-origin".to_string(),
+        allow_origin.to_string(),
+        "--state".to_string(),
+        state_path.to_string(),
+        "--title".to_string(),
+        "ShibaTerm".to_string(),
+        "--width".to_string(),
+        "1200".to_string(),
+        "--height".to_string(),
+        "800".to_string(),
+    ]
+    if !token_file.is_empty() {
+        out.push("--token-file".to_string())
+        out.push(token_file.to_string())
+    }
+    out
+}
+
+/// Where the window's frame is saved, under the data dir.
+pub fn state_path() -> Option<String> {
+    match pkg::base::paths::data_root() {
+        Ok(dir) => Some(dir.join("gui-window-state.json").to_string_lossy())
+        Err(_) => None
+    }
+}
+
+/// Build the [`MidTurnInputs`] for a quit decision out of the app state, run
+/// the decision, and release the temporaries the borrow needs. The closure runs
+/// with the snapshot held, and decides ONLY (a `CloseAction`): any dialog shown
+/// for a `Hold` happens after this returns, with no lock held.
+fn mid_turn_inputs(ctx: &GuiCtx, f: &dyn Fn(&MidTurnInputs) -> CloseAction) -> CloseAction {
+    let mid = snapshot_mid_turn(ctx)
+    let active = mid.active_ids.clone()
+    let jobs = mid.shell_jobs.clone()
+    let inputs = MidTurnInputs {
+        active_ids: &active,
+        db: ctx.state.storage.db.as_ref(),
+        shell_jobs: &jobs,
+    }
+    f(&inputs)
+}
+
+/// The mid-turn snapshot with every lock released: the session labels a
+/// quit would interrupt, and the ids/jobs the policy reads.
+struct MidTurnSnapshot {
+    active_ids: Vec<i64>
+    shell_jobs: Vec<(i64, Option<u32>)>
+}
+
+fn snapshot_mid_turn(ctx: &GuiCtx) -> MidTurnSnapshot {
+    let activity = ctx.state.monitor.session_activity.lock()
+    let active = shutdown::mid_turn_active_ids(&activity)
+    drop(activity)
+    let jobs = ctx.state.terminals.pty.shell_foreground_jobs()
+    MidTurnSnapshot { active_ids: active, shell_jobs: jobs }
+}
+
+/// The quit confirmation for `mid` answered through the dialog seam (helper
+/// `dialog.alert`, osascript fallback in [`plugins::show_dialog_impl`]).
+fn prompt_quit(ctx: &GuiCtx, mid: &[shutdown::MidTurnSession]) -> shutdown::DialogResult {
+    let dialog = shutdown::quit_dialog(mid)
+    let (ok, cancel) = match &dialog.buttons {
+        shutdown::DialogButtons::OkCancelCustom(ok, cancel) => (ok.clone(), cancel.clone())
+    }
+    let imported = pkg::host::commands::sessions::ImportedToolDialog {
+        title: dialog.title,
+        kind: dialog.kind,
+        message: dialog.message,
+        buttons: shutdown::DialogButtons::OkCancelCustom(ok.clone(), cancel.clone()),
+    }
+    match ctx.dialog.show_dialog {
+        Some(show) => show(&imported)
+        None => shutdown::DialogResult::Custom(
+            plugins::show_dialog_impl(
+                &ctx.helper,
+                dialog.title,
+                &imported.message,
+                "warning",
+                // Decline first, destructive second (shutdown order);
+                // decline is the named default — the old `[ok]`-only list
+                // made the osascript fallback's default button unclickable.
+                &[cancel.clone(), ok.clone()],
+                &cancel,
+                &cancel,
+            ),
+        )
+    }
+}
+
+/// Windows whose close already ran the quit prompt (and was declined): the
+/// `closed` line that follows such a `close_requested` must not prompt again
+/// or run the exit hook -- `on_closed` reopens the main window.
+static PROMPTED_DECLINED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new())
+
+/// Bumped on every helper `start`: events/dialog answers belonging to a
+/// previous helper generation must not mutate the new helper's state
+/// (a leaked event thread from a timed-out join can otherwise fire
+/// hooks/prompts after the exit hook already ran).
+static HELPER_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0)
+
+fn helper_generation() -> u64 {
+    HELPER_GENERATION.load()
+}
+
+fn mark_declined(window: &str) {
+    let mut held = PROMPTED_DECLINED.lock_ignore_poison()
+    if !held.iter().any(fn(w) { w.as_str() == window }) {
+        held.push(window.to_string())
+    }
+}
+
+fn take_declined(window: &str) -> bool {
+    let mut held = PROMPTED_DECLINED.lock_ignore_poison()
+    let before = held.len()
+    held.retain(fn(w) { w.as_str() != window })
+    held.len() != before
+}
+
+/// Run the quit prompt for `mid` and apply its answer: accepted removes the
+/// window and invokes the last-closed hook; declined leaves the host
+/// headless (the window is already gone). Returns true when accepted.
+fn apply_quit_answer(ctx: &Arc<GuiCtx>, window: &str, mid: &[shutdown::MidTurnSession]) -> bool {
+    let generation = helper_generation()
+    let result = prompt_quit(ctx, mid)
+    if generation != helper_generation() {
+        eprintln("[gui] dropped a quit-prompt answer from a previous helper generation")
+        return false
+    }
+    if shutdown::quit_was_accepted(&result) {
+        let _ = shutdown::on_quit_dialog_result(&result)
+        let _ = ctx.remove_window(window)
+        match ctx.on_last_closed() {
+            Some(hook) => hook(ctx, window, true)
+            None => eprintln("[gui] quit confirmed; no last-closed hook installed".to_string())
+        }
+        true
+    } else {
+        eprintln("[gui] quit declined after the last window closed".to_string())
+        mark_declined(window)
+        false
+    }
+}
+
+/// Close a window the user already closed: there is nothing to veto. Log the
+/// policy outcome and run the mid-turn prompt BEFORE any drain (the exit
+/// hook); if declined the window is already gone and the host stays headless.
+fn on_close_requested(ctx: &Arc<GuiCtx>, window: &str) {
+    let left = ctx.open_window_count()
+    let action = mid_turn_inputs(
+        ctx,
+        &fn(inputs: &MidTurnInputs) {
+            shutdown::on_window_event(
+                &WindowEvent::CloseRequested,
+                window,
+                ctx.routes.as_ref(),
+                left,
+                inputs,
+            )
+        },
+    )
+    match action {
+        CloseAction::Allow => {
+            eprintln("[gui] window {window} close requested; no sessions mid-turn")
+        }
+        CloseAction::Hold(mid) => {
+            eprintln(
+                "[gui] window {window} closed with {} session(s) mid-turn; asking before exit",
+                mid.len(),
+            )
+            let _ = apply_quit_answer(ctx, window, &mid)
+        }
+    }
+}
+
+/// A window is gone for good: forget its routes and registry entry and tell
+/// the page. The prompt on a last-window close normally already ran in
+/// [`on_close_requested`] -- accepted (hook ran) or declined (headless) -- so
+/// that path only finishes the bookkeeping. A `closed` with no preceding
+/// request prompts here, before the hook.
+fn on_closed(ctx: &Arc<GuiCtx>, window: &str) {
+    shutdown::on_window_event(
+        &WindowEvent::Destroyed,
+        window,
+        ctx.routes.as_ref(),
+        0,
+        &MidTurnInputs {
+            active_ids: &Vec::new(),
+            db: ctx.state.storage.db.as_ref(),
+            shell_jobs: &Vec::new(),
+        },
+    )
+    if take_declined(window) {
+        let _ = ctx.remove_window(window)
+        emit_window_closed(ctx, window)
+        reopen_main(ctx)
+        return
+    }
+    if ctx.open_window_count() <= 1 &&
+        ctx.window_labels().iter().any(fn(w) { w.as_str() == window }) {
+        let left = ctx.open_window_count()
+        let action = mid_turn_inputs(
+            ctx,
+            &fn(inputs: &MidTurnInputs) {
+                shutdown::on_window_event(
+                    &WindowEvent::CloseRequested,
+                    window,
+                    ctx.routes.as_ref(),
+                    left,
+                    inputs,
+                )
+            },
+        )
+        let prompt_accepted = match &action {
+            CloseAction::Hold(mid) => apply_quit_answer(ctx, window, mid)
+            CloseAction::Allow => false
+        }
+        let already_out = !ctx.window_labels().iter().any(fn(w) { w.as_str() == window })
+        let was_last = if already_out {
+            prompt_accepted
+        } else {
+            ctx.remove_window(window)
+        }
+        emit_window_closed(ctx, window)
+        if was_last && !prompt_accepted {
+            // Nothing was mid-turn (Allow): the last window ending the app
+            // still runs the exit hook. The accepted-prompt path already ran it.
+            match ctx.on_last_closed() {
+                Some(hook) => hook(ctx, window, true)
+                None => {
+                    eprintln("[gui] last window {window} closed; no last-closed hook installed")
+                }
+            }
+        }
+        return
+    }
+    let _ = ctx.remove_window(window)
+    emit_window_closed(ctx, window)
+}
+
+/// "Keep Running" on the last window: give the user the main window back.
+/// Its sessions are still live, and only `main` restores the saved tabs.
+fn reopen_main(ctx: &Arc<GuiCtx>) {
+    let Some(open) = ctx.open_window else {
+        return
+    }
+    if let Err(e) = open("main", "index.html") {
+        eprintln("[gui] could not reopen the main window: {e}")
+    }
+}
+
+fn emit_window_closed(ctx: &Arc<GuiCtx>, window: &str) {
+    let mut payload = std::json::Object::new()
+    let _ = payload.insert("window".to_string(), Value::text(window))
+    ctx.events.emit("host:window-closed", Value::object(payload))
+}
+
+/// One decoded event, as the page and the shutdown policy expect it.
+pub fn handle_event(ctx: &Arc<GuiCtx>, event: &Event) {
+    match event {
+        Event::Ready => {
+            ctx.helper.mark_ready()
+            let mut payload = std::json::Object::new()
+            let _ = payload.insert("native".to_string(), Value::boolean(true))
+            ctx.events.emit("host:ready", Value::object(payload))
+        }
+        Event::CloseRequested { window } => on_close_requested(ctx, window)
+        Event::Closed { window } => on_closed(ctx, window)
+        Event::Drag { window, kind, x, y } => {
+            let name = if kind.as_str() == "enter" || kind.as_str() == "over" {
+                kind.as_str()
+            } else {
+                "leave"
+            }
+            let none: Vec<String> = Vec::new()
+            emit_drag_drop(ctx, drag_payload(name, &none, *x, *y, window), window)
+        }
+        Event::Drop { window, paths, x, y } => {
+            emit_drag_drop(ctx, drag_payload("drop", paths, *x, *y, window), window)
+        }
+        Event::Blocked { window, url } => {
+            let mut payload = std::json::Object::new()
+            let _ = payload.insert("url".to_string(), Value::text(url))
+            let _ = payload.insert("window".to_string(), Value::text(window))
+            ctx.events.emit("host:navigation-blocked", Value::object(payload))
+        }
+        Event::Menu { id } => match ctx.on_menu() {
+            Some(hook) => hook(ctx, id)
+            None => eprintln("[gui] menu event {id} dropped: no menu hook installed")
+        }
+    }
+}
+
+/// Drag/drop payloads name their window and carry local file paths:
+/// deliver only to that window's socket, never broadcast to peers.
+fn emit_drag_drop(ctx: &Arc<GuiCtx>, payload: Value, window: &str) {
+    match ctx.socket_for(window) {
+        Some(sink) => {
+            let _ = ctx.events.emit_to(&sink, "host:drag-drop", payload)
+        }
+        None => eprintln("[gui] dropped drag-drop for {window}: no live socket")
+    }
+}
+
+/// The frontend's `DragDropEvent` payload, plus the window it landed in:
+/// `{"type":…,"paths":[…],"position":{"x":…,"y":…},"window":…}` -- the
+/// shim's drag-drop consumer reads `type`/`paths`/`position` exactly; the
+/// extra `window` names the target for a multi-window host.
+pub fn drag_payload(kind: &str, paths: &[String], x: i32, y: i32, window: &str) -> Value {
+    let mut listed: Vec<Value> = Vec::new()
+    for path in paths.iter() {
+        listed.push(Value::text(path))
+    }
+    let mut position = std::json::Object::new()
+    let _ = position.insert("x".to_string(), x.to_json())
+    let _ = position.insert("y".to_string(), y.to_json())
+    let mut out = std::json::Object::new()
+    let _ = out.insert("type".to_string(), Value::text(kind))
+    let _ = out.insert("paths".to_string(), Value::array(listed))
+    let _ = out.insert("position".to_string(), Value::object(position))
+    let _ = out.insert("window".to_string(), Value::text(window))
+    Value::object(out)
+}
+
+/// Spawn the helper and pump its lines into `ctx`.
+///
+/// The child's stdout is read on its own thread (the reader holds the bare
+/// fd: `ChildStdout` is not `Send`, and the link keeps its owner alive). The
+/// environment is scrubbed to process essentials, stderr is inherited so the
+/// helper's own log stays visible. Attach happens here, on the ctx's existing
+/// link, so clones taken earlier (the notifier's) write to the same child.
+/// Returns the `Child` for the launch to poll/wait on.
+pub fn start(
+    ctx: &Arc<GuiCtx>,
+    helper: &str,
+    url: &str,
+    allow_origin: &str,
+    state: &str,
+    token_file: &str,
+) -> Result<std::process::Child, String> {
+    let mut cmd = std::process::Command::new(helper)
+    for arg in argv(helper, url, allow_origin, state, token_file).iter().skip(1) {
+        cmd.arg(arg)
+    }
+    cmd.stdin(std::process::Stdio::piped())
+    cmd.stdout(std::process::Stdio::piped())
+    cmd.stderr(std::process::Stdio::inherit())
+    scrub_env(&mut cmd)
+    let mut child = cmd.spawn().map_err(fn(e) { format("{helper}: {}", e.message()) })?
+    let Some(out) = child.stdout.take() else {
+        return Err(format("{helper}: its stdout could not be read".to_string()))
+    }
+    let Some(pipe) = child.stdin.take() else {
+        return Err(format("{helper}: its stdin could not be opened".to_string()))
+    }
+    ctx.helper.attach(pipe, out)
+    let Some(reader) = ctx.helper.reader() else {
+        return Err(format("{helper}: its stdout could not be read".to_string()))
+    }
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Event>(64)
+    let generation = HELPER_GENERATION.fetch_add(1) + 1
+    let ev_ctx = ctx.clone()
+    let events = thread::spawn(
+        move fn() {
+            while let Ok(event) = rx.recv() {
+                // A panicking handler must not silently kill the event thread:
+                // catch, log, keep draining. `closed` bookkeeping lost to a
+                // panic still runs via the next event or the EOF sweep in
+                // `pump`.
+                let ctx2 = ev_ctx.clone()
+                let ev2 = event.clone()
+                let caught = std::panic::catch(
+                    move fn() {
+                        if generation == helper_generation() {
+                            handle_event(&ctx2, &ev2)
+                        }
+                    },
+                )
+                if let Err(e) = caught {
+                    eprintln("[gui] helper event handler panicked: {}", e.message())
+                }
+            }
+        },
+    )
+    let mine = ctx.clone()
+    let link = ctx.helper.clone()
+    let _pump = thread::spawn(move fn() { pump(&mine, &link, reader, tx, events, generation) })
+    Ok(child)
+}
+
+/// Clear the child's environment to the process essentials the helper needs
+/// (PATH/HOME/USER/LANG/TMPDIR/TZ): a spawned window must not inherit API
+/// keys its web content could read. Absolute program paths are used
+/// everywhere, so PATH is forwarded only for the helper's own lookups.
+fn scrub_env(cmd: &mut std::process::Command) {
+    cmd.env_clear()
+    for name in ["PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "TZ"] {
+        if let Ok(value) = std::env::var(name) {
+            cmd.env(name, &value)
+        }
+    }
+}
+
+/// Read the helper's stdout to EOF on this reader thread. Replies are delivered
+/// here, so a request blocking on `dialog.alert` (the quit prompt) can never
+/// deadlock the pump that must deliver its answer; decoded events go to the
+/// handler thread `start` spawned, which runs `handle_event` (and any prompt)
+/// off this thread. At EOF the event queue is drained and joined before the
+/// exit hook runs, every waiter is failed (`abandon`), and every window's tab
+/// routes are forgotten: the helper process going away is the host's quit
+/// trigger, never a silent hang.
+fn pump(
+    ctx: &Arc<GuiCtx>,
+    link: &HelperLink,
+    reader: i32,
+    tx: std::sync::mpsc::SyncSender<Event>,
+    events: std::thread::JoinHandle<()>,
+    generation: u64,
+) {
+    let mut buffer: Vec<u8> = Vec::new()
+    let mut overflow = false
+    let mut chunk = [0u8; 4096]
+    loop {
+        let count = io::read(reader, &mut chunk)
+        if count == 0 {
+            break
+        }
+        for at in 0..count {
+            if chunk[at] == 10 {
+                if overflow {
+                    eprintln("[gui] helper wrote a line over the size cap; dropped")
+                } else {
+                    offer(link, &buffer, &tx)
+                }
+                buffer.clear()
+                overflow = false
+            } else if buffer.len() < GUI_HELPER_MAX_LINE_BYTES {
+                buffer.push(chunk[at])
+            } else {
+                overflow = true
+            }
+        }
+    }
+    if overflow {
+        eprintln("[gui] helper wrote a line over the size cap; dropped")
+    } else if !buffer.is_empty() {
+        offer(link, &buffer, &tx)
+    }
+    if generation != helper_generation() {
+        eprintln("[gui] stale helper pump reached EOF; exit hook belongs to the current helper")
+        return
+    }
+    // Fail waiters FIRST: a handler thread parked in `prompt_quit`'s dialog
+    // request must wake Gone at once, not after `events.join()` waits out its
+    // 120 s deadline. `abandon` before the channel closes also stops new
+    // requests registering.
+    link.abandon()
+    drop(tx)
+    // Drain the handler thread, but bounded: a handler parked in the osascript
+    // fallback (not a link request) cannot be woken by abandon, so an unbounded
+    // join would hang the exit hook forever. On timeout the handle stays with
+    // the leaked thread; the exit hook still runs (the process is exiting
+    // anyway).
+    let began = Instant::now()
+    while !events.is_finished() {
+        if began.elapsed() >= Duration::from_secs(GUI_HELPER_EVENTS_JOIN_SECS) {
+            eprintln("[gui] helper event thread did not finish in time; proceeding to exit hook")
+            break
+        }
+        std::thread::sleep(Duration::from_millis(10))
+    }
+    if events.is_finished() {
+        let _ = events.join()
+    }
+    for label in ctx.window_labels() {
+        ctx.routes.forget(&label)
+    }
+    eprintln("[gui] helper exited; pending requests failed")
+    ctx.events.emit("host:window-closed", Value::Null)
+    match ctx.on_helper_exit() {
+        Some(hook) => hook(ctx)
+        None => eprintln("[gui] helper exited with no exit hook installed")
+    }
+}
+
+fn offer(link: &HelperLink, line: &[u8], tx: &std::sync::mpsc::SyncSender<Event>) {
+    let Ok(text) = std::str::from_utf8(line) else {
+        let n = line.len()
+        eprintln("[gui] helper wrote a non-UTF8 line ({n} bytes); dropped")
+        return
+    }
+    if link.deliver(text) {
+        return
+    }
+    if let Some(event) = decode(text) {
+        // Never let event backpressure stall reply delivery: the reader thread
+        // is the ONLY thread that can deliver a reply, so a full queue drops
+        // the event (logged) instead of blocking.
+        match tx.try_send(event) {
+            Ok(()) => {}
+            Err(std::sync::mpsc::TrySendError::Full(ev)) => {
+                eprintln("[gui] helper event queue full; dropped {ev:?}")
+            }
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {}
+        }
+    }
+}
+
+/// `{"cmd":"focus","window":label}` (fire-and-forget).
+pub fn focus_window(link: &HelperLink, label: &str) {
+    link.send_focus(label)
+}
+
+/// `{"cmd":"window.open","id":…,"label":…,"url":…}` as a request: resolves
+/// with the helper's `ok` (true), or the helper's refusal verbatim.
+pub fn open_window(link: &HelperLink, label: &str, url: &str, timeout: Duration) -> Result<
+    Value,
+    String,
+> {
+    let mut fields = std::json::Object::new()
+    let _ = fields.insert("label".to_string(), Value::text(label))
+    let _ = fields.insert("url".to_string(), Value::text(url))
+    request_text(link, "window.open", fields, timeout)
+}
+
+/// `{"cmd":"clipboard.read_image"}` as a request: resolves with the
+/// helper's `ok` (`{"png": <base64>}`), or the helper's refusal verbatim.
+pub fn read_clipboard_image(link: &HelperLink, timeout: Duration) -> Result<Value, String> {
+    request_text(link, "clipboard.read_image", std::json::Object::new(), timeout)
+}
+
+/// `{"cmd":"window.close","window":label}` (fire-and-forget).
+pub fn close_window(link: &HelperLink, label: &str) {
+    let mut payload = std::json::Object::new()
+    let _ = payload.insert("cmd".to_string(), Value::text("window.close"))
+    let _ = payload.insert("window".to_string(), Value::text(label))
+    link.send_object(payload)
+}
+
+/// `{"cmd":"window.reload","window":label}` (fire-and-forget). The helper
+/// re-navigates to the window's stored URL (the pkg has no `Window::reload`).
+pub fn reload_window(link: &HelperLink, label: &str) {
+    let mut payload = std::json::Object::new()
+    let _ = payload.insert("cmd".to_string(), Value::text("window.reload"))
+    let _ = payload.insert("window".to_string(), Value::text(label))
+    link.send_object(payload)
+}
+
+/// `{"cmd":"window.set_title","window":label,"title":…}` (fire-and-forget):
+/// the helper retitles the live window (cosmetic).
+pub fn set_window_title(link: &HelperLink, label: &str, title: &str) {
+    let mut payload = std::json::Object::new()
+    let _ = payload.insert("cmd".to_string(), Value::text("window.set_title"))
+    let _ = payload.insert("window".to_string(), Value::text(label))
+    let _ = payload.insert("title".to_string(), Value::text(title))
+    link.send_object(payload)
+}
+
+/// `{"cmd":"quit"}` (fire-and-forget): the host owns shutdown.
+pub fn quit(link: &HelperLink) {
+    link.send("quit")
+}
+
+/// Every request failure as the text the caller shows/logs. The helper's own
+/// refusal text passes through verbatim.
+fn request_text(
+    link: &HelperLink,
+    cmd: &str,
+    fields: std::json::Object,
+    timeout: Duration,
+) -> Result<Value, String> {
+    match link.request(cmd, fields, timeout) {
+        Ok(v) => Ok(v)
+        Err(pkg::host::ctx::HelperError::Failed(m)) => Err(m)
+        Err(pkg::host::ctx::HelperError::Gone) => {
+            Err("helper unavailable".to_string())
+        }
+        Err(pkg::host::ctx::HelperError::TimedOut) => Err(
+            format("helper did not answer within {}s", timeout.as_secs()),
+        )
+    }
+}

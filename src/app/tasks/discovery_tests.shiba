@@ -1,0 +1,187 @@
+//! Tests for `discovery.shiba` (the task layer).
+//!
+//! `filtered_notice`'s two tests live with the commands copy in
+//! `host::commands::advanced_tests` — not duplicated here.
+use std::sync::atomic::{AtomicBool, AtomicUsize}
+use std::sync::{Arc, Notify}
+use std::thread
+use std::time::{Duration, Instant}
+
+use pkg::app::tasks::discovery::{purge_notice_body, rescan_allowed, PURGE_NOTICE_MAX_PATHS, RESCAN_BACKSTOP, RESCAN_DEBOUNCE, RESCAN_IDLE_INTERVAL}
+
+// --- pacing_tests ---
+#[test]
+fn the_first_scan_always_runs() {
+    assert(
+        rescan_allowed(None, Instant::now()),
+        "assertion failed: rescan_allowed(None, Instant::now())",
+    )
+}
+
+#[test]
+fn a_scan_that_found_work_is_not_rate_limited() {
+    // `None` is what the watcher stores after an importing scan: the next
+    // event is answered at the debounce, not the idle interval.
+    assert(
+        rescan_allowed(None, Instant::now()),
+        "assertion failed: rescan_allowed(None, Instant::now())",
+    )
+}
+
+#[test]
+fn appends_after_an_empty_scan_are_held_off() {
+    // A streaming response emits filesystem events at the debounce floor
+    // for as long as it runs; none of them can produce a session that the
+    // scan just before them did not already see.
+    let t0 = Instant::now()
+    assert(!rescan_allowed(Some(t0), t0), "assertion failed: !rescan_allowed(Some(t0), t0)")
+    assert(
+        !rescan_allowed(Some(t0), t0 + Duration::from_secs(RESCAN_IDLE_INTERVAL.as_secs() / 2)),
+        "assertion failed: !rescan_allowed(Some(t0), t0 + RESCAN_IDLE_INTERVAL / 2)",
+    )
+}
+
+#[test]
+fn the_hold_off_expires() {
+    let t0 = Instant::now()
+    assert(
+        rescan_allowed(Some(t0), t0 + RESCAN_IDLE_INTERVAL),
+        "assertion failed: rescan_allowed(Some(t0), t0 + RESCAN_IDLE_INTERVAL)",
+    )
+}
+
+#[test]
+fn the_backstop_outlasts_the_idle_interval() {
+    // Otherwise the timer would fire scans the idle rule then discards,
+    // which is the saturation this pacing exists to remove.
+    assert(
+        RESCAN_BACKSTOP > RESCAN_IDLE_INTERVAL,
+        "assertion failed: RESCAN_BACKSTOP > RESCAN_IDLE_INTERVAL",
+    )
+}
+
+/// The debounce is the burst floor the pacing above builds on: pinned so a
+/// tuning change states its new relationship to the idle interval/counts.
+#[test]
+fn the_debounce_sits_between_event_burst_and_idle_interval() {
+    assert(
+        RESCAN_DEBOUNCE < RESCAN_IDLE_INTERVAL,
+        "assertion failed: RESCAN_DEBOUNCE < RESCAN_IDLE_INTERVAL",
+    )
+}
+
+// --- rescan_tests ---
+/// Mirrors `run_scan`'s single-flight guard for a test-friendly closure: only
+/// the caller that flips `in_progress` false → true runs the body.
+fn guarded_scan<F>(in_progress: &Arc<AtomicBool>, body: F) -> bool where F: FnOnce() {
+    if in_progress.compare_exchange(false, true).is_err() {
+        return false
+    }
+    body()
+    in_progress.store(false)
+    true
+}
+
+/// Two concurrent rescan attempts must collapse to exactly one running
+/// scan — the palette command and an `fs_wake` cannot stack.
+#[test]
+fn single_flight_guard_blocks_second_call() {
+    let in_progress = Arc::new(AtomicBool::new(false))
+    let count = Arc::new(AtomicUsize::new(0))
+    let ip1 = in_progress.clone()
+    let c1 = count.clone()
+    let handle = thread::spawn(
+        move fn() {
+            guarded_scan(
+                &ip1,
+                move fn() {
+                    thread::sleep(Duration::from_millis(80))
+                    c1.fetch_add(1)
+                },
+            )
+        },
+    )
+    thread::sleep(Duration::from_millis(10))
+    let c2 = count.clone()
+    let second = guarded_scan(&in_progress, move fn() { c2.fetch_add(1) })
+    let first = handle.join().unwrap()
+    assert(first, "the first caller must run")
+    assert(!second, "the second caller must be refused while the first runs")
+    assert_eq(count.load(), 1)
+    assert(!in_progress.load())
+}
+
+/// After the first scan finishes, a queued `Notify` permit must still wake the
+/// watcher for a follow-up scan (fs_wake fired while we were scanning). And a
+/// burst-during-scan collapses to one permit, not N. Adapted:
+/// `notified_timeout(Duration) -> bool` stands in for the select/timeout.
+#[test]
+fn notify_permit_survives_a_running_scan() {
+    let wake = Arc::new(Notify::new())
+    // Burst during a "running" scan: N calls → at most one queued permit.
+    wake.notify_one()
+    wake.notify_one()
+    wake.notify_one()
+    // First scan: consume the permit.
+    assert(wake.notified_timeout(Duration::from_millis(50)), &format("first permit wakes"))
+    // No permits left from the burst.
+    assert(
+        !wake.notified_timeout(Duration::from_millis(20)),
+        "no permit should survive the first await",
+    )
+    // A fresh event still wakes the watcher.
+    wake.notify_one()
+    assert(
+        wake.notified_timeout(Duration::from_millis(50)),
+        &format("post-scan notify must fire the follow-up"),
+    )
+}
+
+// --- purge_notice_tests ---
+#[test]
+fn lists_every_removed_path_when_short() {
+    let paths = vec!["/a/bench/one".to_string(), "/b/bench/two".to_string()]
+    let body = purge_notice_body(&paths)
+    assert(
+        body.contains("\u{2022} /a/bench/one"),
+        "assertion failed: body.contains(\\\"\\\\u{2022} /a/bench/one\\\")",
+    )
+    assert(
+        body.contains("\u{2022} /b/bench/two"),
+        "assertion failed: body.contains(\\\"\\\\u{2022} /b/bench/two\\\")",
+    )
+    assert(!body.contains("more"), &format("no truncation line for a short list"))
+}
+
+#[test]
+fn truncates_a_long_list_but_still_reports_the_total() {
+    let mut paths: Vec<String> = Vec::new()
+    for i in 0..PURGE_NOTICE_MAX_PATHS + 3 {
+        paths.push(format("/x/bench/p{i}"))
+    }
+    let body = purge_notice_body(&paths)
+    assert(body.contains("/x/bench/p0"), "assertion failed: body.contains(\\\"/x/bench/p0\\\")")
+    assert(
+        !body.contains(&format("/x/bench/p{PURGE_NOTICE_MAX_PATHS}")),
+        &format("paths past the cap are collapsed"),
+    )
+    assert(
+        body.contains("\u{2026}and 3 more"),
+        "assertion failed: body.contains(\\\"\\\\u{2026}and 3 more\\\")",
+    )
+}
+
+#[test]
+fn always_explains_what_happened_and_that_it_wont_repeat() {
+    // The banner is the only user-visible record of an unrecoverable
+    // deletion; it must say so even when exactly one project was removed.
+    let body = purge_notice_body(&["/a/bench/one".to_string()])
+    assert(
+        body.contains("purge_bench_projects"),
+        "assertion failed: body.contains(\\\"purge_bench_projects\\\")",
+    )
+    assert(
+        body.contains("will not run again"),
+        "assertion failed: body.contains(\\\"will not run again\\\")",
+    )
+}

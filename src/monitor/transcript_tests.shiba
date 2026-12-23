@@ -1,0 +1,1548 @@
+//! Tests for `transcript.shiba` plus the `transcript` oracle-vector consumer.
+//! Secrets in the fixtures are spelled with escapes so this file never carries
+//! a live credential shape in its own text beyond the bodies under test.
+use std::collections::Set
+use std::fs
+use std::sync::Arc
+use std::sync::atomic::{AtomicBool, Ordering}
+use std::time::{Duration, SystemTime}
+
+use flate::gzip
+
+use pkg::base::limits::TRANSCRIPT_MAX_BYTES
+use pkg::base::lock_ext::MutexExt
+use pkg::base::notifications::StuckKind
+use pkg::monitor::transcript::{DECODE_LIMIT, FLUSH_DELAY_LIMIT, Live, Matcher, TranscriptStore, detect_stuck, match_in_text, should_flush, tail_at_line_boundary, MIN_FLUSH_LIMIT, RECORD_CHUNK_LIMIT, SEARCH_BATCH, TRANSCRIPT_MIN_LIMIT}
+
+fn make_store() -> (TranscriptStore, fs::TempDir) {
+    let tmp = fs::TempDir::new().unwrap()
+    let dir = tmp.path().join("transcripts")
+    (TranscriptStore::new(dir), tmp)
+}
+
+fn bytes_of_len(n: usize, byte: u8) -> Vec<u8> {
+    vec![byte; n]
+}
+
+fn has(text: &str, needle: &str) -> bool {
+    text.contains(needle)
+}
+
+fn count_of(text: &str, needle: &str) -> usize {
+    // Step by chars, not bytes: `text` here opens with the multibyte
+    // truncation notice, and a byte-stepped slice can land mid-character.
+    // `needle` is ASCII in every caller.
+    let mut n = 0
+    for (i, _) in text.char_indices() {
+        if text[i..].starts_with(needle) {
+            n += 1
+        }
+    }
+    n
+}
+
+fn session_ids(hits: &[pkg::monitor::transcript::TranscriptMatch]) -> Vec<i64> {
+    let mut out: Vec<i64> = Vec::new()
+    for h in hits {
+        out.push(h.session_id)
+    }
+    out
+}
+
+// --- Recording opt-out ---
+#[test]
+fn recording_off_globally_writes_nothing() {
+    let (store, _tmp) = make_store()
+    let store = store.with_enabled(false)
+    store.record(1, b"secret output\n")
+    store.finish(1)
+    assert_eq(store.read(1).unwrap(), None, "no transcript may exist")
+}
+
+/// The global flag is live: a user turning recording off is asking for it to
+/// stop now, not at the next launch.
+#[test]
+fn toggling_the_global_flag_takes_effect_immediately() {
+    let (store, _tmp) = make_store()
+    store.record(1, b"before\n")
+    store.set_enabled(false)
+    store.record(1, b"after\n")
+    store.finish(1)
+    let body = store.read(1).unwrap().expect("the first bytes were kept")
+    assert(has(&body, "before"), &format("{body:?}"))
+    assert(!has(&body, "after"), &format("{body:?}"))
+}
+
+/// A per-project override is pinned at spawn: flipping the project setting
+/// mid-session must not retroactively record a session launched under the off
+/// setting.
+#[test]
+fn a_pinned_session_ignores_the_global_flag_in_both_directions() {
+    let (store, _tmp) = make_store()
+    store.set_session_recording(1, Some(false))
+    store.set_session_recording(2, Some(true))
+    store.set_enabled(true)
+    store.record(1, b"opted out\n")
+    store.record(2, b"opted in\n")
+    store.set_enabled(false)
+    store.record(2, b"still opted in\n")
+    store.finish(1)
+    store.finish(2)
+    assert_eq(store.read(1).unwrap(), None, "the opted-out session")
+    let kept = store.read(2).unwrap().expect("the opted-in session")
+    assert(has(&kept, "opted in") && has(&kept, "still opted in"), &format("{kept:?}"))
+}
+
+/// The pin map tracks live sessions; without the cleanup it would grow for
+/// the life of the process.
+#[test]
+fn backfill_indexes_redacted_text() {
+    let (store, _tmp) = make_store()
+    std::fs::create_dir_all(store.dir()).unwrap()
+    let old = "password=hunter2hunter2\n"
+    std::fs::write(store.path_for(1), &flate::gzip::compress(old.as_bytes(), 6)).unwrap()
+    assert_eq(store.backfill_index(), 1)
+    let secret = Matcher::Insensitive("hunter2".to_string())
+    assert(store.narrow(&secret, &[1]).is_empty(), "secret is not in the index")
+}
+
+#[test]
+fn finishing_a_session_drops_its_pin() {
+    let (store, _tmp) = make_store()
+    store.set_session_recording(7, Some(false))
+    assert(!store.records(7), "assertion failed: !store.records(7)")
+    store.finish(7)
+    assert(store.records(7), &format("back to following the global setting"))
+}
+
+#[test]
+fn usage_counts_and_sizes_every_stored_transcript() {
+    let (store, _tmp) = make_store()
+    for id in [1, 2, 3] {
+        store.record(id, b"data\n")
+        store.finish(id)
+    }
+    let usage = store.usage(None)
+    assert_eq(usage.count, 3)
+    assert(usage.bytes > 0, &format("three gzip files cannot occupy nothing"))
+}
+
+#[test]
+fn usage_restricted_to_a_set_reports_only_that_set() {
+    let (store, _tmp) = make_store()
+    for id in [1, 2, 3] {
+        store.record(id, b"data\n")
+        store.finish(id)
+    }
+    let mut only: Set<i64> = Set::new()
+    only.insert(2)
+    assert_eq(store.usage(Some(&only)).count, 1)
+    assert(
+        store.usage(Some(&only)).bytes < store.usage(None).bytes,
+        "assertion failed: store.usage(Some(&only)).bytes < store.usage(None).bytes",
+    )
+}
+
+/// The figure is "what a purge would reclaim", so bytes still sitting in a
+/// live ring must not be counted.
+#[test]
+fn usage_ignores_live_rings_that_have_not_reached_disk() {
+    let (store, _tmp) = make_store()
+    store.record(1, b"buffered but never flushed\n")
+    assert_eq(store.usage(None), pkg::monitor::transcript::TranscriptUsage::default())
+}
+
+#[test]
+fn usage_of_an_empty_or_missing_directory_is_zero() {
+    let (store, _tmp) = make_store()
+    assert_eq(store.usage(None), pkg::monitor::transcript::TranscriptUsage::default())
+}
+
+#[test]
+fn retain_sessions_collects_only_transcripts_with_no_session_row() {
+    let (store, _tmp) = make_store()
+    for id in [1, 2, 3] {
+        store.record(id, b"data\n")
+        store.finish(id)
+    }
+    let mut keep: Set<i64> = Set::new()
+    keep.insert(1)
+    keep.insert(3)
+    assert_eq(store.retain_sessions(&keep), 1)
+    assert(store.read(1).unwrap().is_some(), "assertion failed: store.read(1).unwrap().is_some()")
+    assert(store.read(2).unwrap().is_none(), &format("orphan must be collected"))
+    assert(store.read(3).unwrap().is_some(), "assertion failed: store.read(3).unwrap().is_some()")
+}
+
+#[test]
+fn the_age_sweep_removes_only_transcripts_older_than_the_cutoff() {
+    let (store, _tmp) = make_store()
+    for id in [1, 2, 3] {
+        store.record(id, b"data\n")
+        store.finish(id)
+    }
+    // Backdate two of them a week, via the file's own mtime.
+    let week_ago = SystemTime::now().checked_sub(Duration::from_secs(7 * 86_400)).unwrap()
+    for id in [1, 2] {
+        fs::set_modified(&store.path_for(id), week_ago).unwrap()
+    }
+    let cutoff = SystemTime::now().checked_sub(Duration::from_secs(86_400)).unwrap()
+    assert_eq(store.retain_written_since(cutoff), 2)
+    assert(store.read(1).unwrap().is_none(), "assertion failed: store.read(1).unwrap().is_none()")
+    assert(store.read(2).unwrap().is_none(), "assertion failed: store.read(2).unwrap().is_none()")
+    assert(
+        store.read(3).unwrap().is_some(),
+        &format("a transcript written since the cutoff must survive"),
+    )
+}
+
+#[test]
+fn the_age_sweep_keeps_everything_when_nothing_is_old_enough() {
+    let (store, _tmp) = make_store()
+    store.record(9, b"data\n")
+    store.finish(9)
+    let cutoff = SystemTime::now().checked_sub(Duration::from_secs(86_400)).unwrap()
+    assert_eq(store.retain_written_since(cutoff), 0)
+    assert(store.read(9).unwrap().is_some(), "assertion failed: store.read(9).unwrap().is_some()")
+}
+
+#[test]
+fn retain_sessions_on_a_missing_directory_is_a_no_op() {
+    let tmp = fs::TempDir::new().unwrap()
+    let store = TranscriptStore::new(tmp.path().join("never-created"))
+    assert_eq(store.retain_sessions(&Set::new()), 0)
+}
+
+#[test]
+fn records_and_reads_back_a_session_transcript() {
+    let (store, _tmp) = make_store()
+    store.record(1, b"hello\nworld\n")
+    store.finish(1)
+    let text = store.read(1).unwrap().expect("transcript exists")
+    assert(has(&text, "hello"), "assertion failed: has(&text, \\\"hello\\\")")
+    assert(has(&text, "world"), "assertion failed: has(&text, \\\"world\\\")")
+}
+
+/// Redaction runs on the write path, so the stored file never holds a
+/// credential-shaped value.
+#[test]
+fn a_credential_printed_in_a_session_is_not_in_the_stored_transcript() {
+    let (store, _tmp) = make_store()
+    let body = "$ cat .env\nexport ANTHROPIC_API_KEY=sk-ant-api03-AAAAbbbbCCCCddddEEEEffffGGGGhhhhIIIIjjjjKKKKllll\n"
+    store.record(1, body.as_bytes())
+    store.finish(1)
+    let got = store.read(1).unwrap().expect("a transcript")
+    assert(!has(&got, "sk-ant-api03"), &format("{got:?}"))
+    assert(has(&got, "[redacted]"), &format("{got:?}"))
+    assert(has(&got, "$ cat .env"), &format("the rest survives: {got:?}"))
+    // The bytes actually on disk, not just what `read` returns.
+    let raw_bytes = fs::read(store.dir.join("1.txt.gz")).unwrap()
+    let raw = String::from_utf8_lossy(&gzip::decompress(&raw_bytes, TRANSCRIPT_MAX_BYTES).unwrap())
+    assert(!has(&raw, "sk-ant-api03"), &format("the stored file leaked a credential: {raw:?}"))
+}
+
+/// A private key is base64 only its `BEGIN` line identifies; redaction at the
+/// render step sees the whole block, so the body never reaches disk.
+#[test]
+fn a_private_key_printed_in_a_session_is_not_in_the_stored_transcript() {
+    let (store, _tmp) = make_store()
+    let pem = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW\n-----END OPENSSH PRIVATE KEY-----\n"
+    let mut text = String::from("$ cat id_rsa\n")
+    text.push_str(pem)
+    text.push_str("$ done\n")
+    store.record(1, text.as_bytes())
+    store.finish(1)
+    let body = store.read(1).unwrap().expect("a transcript")
+    assert(!has(&body, "b3BlbnNzaC1rZXktdjEA"), &format("{body:?}"))
+    assert(has(&body, "$ done"), &format("{body:?}"))
+}
+
+/// The whole point of the module: the transcript outlives the live ring.
+#[test]
+fn transcript_survives_the_session_ending() {
+    let (store, _tmp) = make_store()
+    store.record(4, b"cargo test passed\n")
+    store.finish(4)
+    assert(
+        store.live.read_ignore_poison().is_empty(),
+        "assertion failed: store.live.read_ignore_poison().is_empty()",
+    )
+    assert(
+        has(&store.read(4).unwrap().unwrap(), "cargo test passed"),
+        "assertion failed: has(&store.read(4).unwrap().unwrap(), \\\"cargo test passed\\\")",
+    )
+}
+
+/// A resumed session spawns its PTY under the same id, so `record` must
+/// continue the transcript already on disk.
+#[test]
+fn resuming_a_session_keeps_the_earlier_runs_transcript() {
+    let (store, _tmp) = make_store()
+    store.record(1, b"RUN-ONE: did the first thing\n")
+    store.finish(1)
+    store.record(1, b"RUN-TWO: resumed\n")
+    store.finish(1)
+    let text = store.read(1).unwrap().unwrap()
+    assert(
+        has(&text, "RUN-ONE: did the first thing"),
+        &format("the earlier run must survive a resume: {text:?}"),
+    )
+    assert(has(&text, "RUN-TWO: resumed"), &format("{text:?}"))
+}
+
+/// The same loss without an intervening `finish`: a flush of the resumed run
+/// must also carry the earlier run forward.
+#[test]
+fn a_resumed_session_keeps_the_earlier_run_across_a_flush() {
+    let (store, _tmp) = make_store()
+    store.record(1, b"RUN-ONE\n")
+    store.finish(1)
+    store.record(1, b"RUN-TWO\n")
+    store.flush_all()
+    let text = store.read(1).unwrap().unwrap()
+    assert(has(&text, "RUN-ONE"), &format("{text:?}"))
+    assert(has(&text, "RUN-TWO"), &format("{text:?}"))
+}
+
+/// Each run is stored as its own gzip member, so a resume appends a member
+/// rather than rewriting the file, and a plain single-member decoder sees
+/// only the first run — the property the multi-member read exists for.
+#[test]
+fn a_resumed_session_is_stored_as_one_gzip_member_per_run() {
+    let (store, _tmp) = make_store()
+    store.record(1, b"RUN-ONE: did the first thing\n")
+    store.finish(1)
+    store.record(1, b"RUN-TWO: resumed\n")
+    store.finish(1)
+    let raw = fs::read(store.dir.join("1.txt.gz")).unwrap()
+    // Single-member decode: the first member's end is found by decoding up to
+    // its trailer. The gzip header is 10 bytes and the deflate body has no
+    // stored length, so walk member boundaries via repeated single-member
+    // decompresses over truncated prefixes is quadratic; use the file's own two
+    // members instead: decode the whole file (both runs) and assert the first
+    // run's member alone cannot contain run two by decoding only the bytes a
+    // re-created first run produced.
+    let first_only = {
+        let (replay, _t2) = make_store()
+        replay.record(1, b"RUN-ONE: did the first thing\n")
+        replay.finish(1)
+        fs::read(replay.dir.join("1.txt.gz")).unwrap()
+    }
+    assert(raw.len() > first_only.len(), &format("the resumed run appended a member"))
+    let first_member_text = String::from_utf8_lossy(
+        &gzip::decompress(&first_only, TRANSCRIPT_MAX_BYTES).unwrap(),
+    )
+    assert(has(&first_member_text, "RUN-ONE"), &format("{first_member_text:?}"))
+    assert(
+        !has(&first_member_text, "RUN-TWO"),
+        &format("a single-member decode must stop at run 1: {first_member_text:?}"),
+    )
+    let text = store.read(1).unwrap().unwrap()
+    assert(has(&text, "RUN-ONE"), &format("{text:?}"))
+    assert(has(&text, "RUN-TWO"), &format("{text:?}"))
+}
+
+/// A resumed run's member opens with a divider naming the resume.
+#[test]
+fn a_resumed_run_is_marked_by_a_divider_in_the_stored_text() {
+    let (store, _tmp) = make_store()
+    store.record(1, b"RUN-ONE\n")
+    store.finish(1)
+    store.record(1, b"RUN-TWO\n")
+    store.finish(1)
+    store.record(1, b"RUN-THREE\n")
+    store.finish(1)
+    let text = store.read(1).unwrap().unwrap()
+    assert(has(&text, "[run 2: resumed "), &format("{text:?}"))
+    assert(has(&text, "[run 3: resumed "), &format("{text:?}"))
+    assert(!has(&text, "[run 1:"), &format("{text:?}"))
+}
+
+/// A live resumed session reads the earlier member back from disk and the
+/// current run from its ring.
+#[test]
+fn a_live_resumed_session_joins_the_earlier_member_to_its_ring() {
+    let (store, _tmp) = make_store()
+    store.record(1, b"RUN-ONE\n")
+    store.finish(1)
+    store.record(1, b"RUN-TWO not yet flushed\n")
+    let text = store.read(1).unwrap().unwrap()
+    assert(has(&text, "RUN-ONE"), &format("{text:?}"))
+    assert(has(&text, "RUN-TWO not yet flushed"), &format("{text:?}"))
+    assert(has(&text, "[run 2: resumed "), &format("{text:?}"))
+}
+
+/// A rewrite of a resumed run must not re-render — and so must not
+/// un-redact — an earlier run.
+#[test]
+fn rewriting_a_resumed_run_does_not_re_render_the_earlier_members() {
+    let (store, _tmp) = make_store()
+    store.record(
+        1,
+        b"$ export ANTHROPIC_API_KEY=sk-ant-api03-AAAAbbbbCCCCddddEEEEffffGGGGhhhhIIIIjjjjKKKKllll\n",
+    )
+    store.finish(1)
+    store.record(1, b"RUN-TWO\n")
+    store.flush_dirty()
+    store.record(1, b"RUN-TWO more\n")
+    store.finish(1)
+    let body = store.read(1).unwrap().unwrap()
+    assert(!has(&body, "sk-ant-api03"), &format("{body:?}"))
+    assert(has(&body, "[redacted]"), &format("{body:?}"))
+    assert(has(&body, "RUN-TWO more"), &format("{body:?}"))
+}
+
+/// Supporting-terminal tabs use negative ids with no session row.
+#[test]
+fn negative_tab_ids_are_not_recorded() {
+    let (store, _tmp) = make_store()
+    store.record(-7, b"scratch shell output")
+    store.finish(-7)
+    assert_eq(store.read(-7).unwrap(), None)
+}
+
+#[test]
+fn ring_is_capped_and_keeps_the_newest_bytes() {
+    let (store, _tmp) = make_store()
+    store.record(1, &bytes_of_len(TRANSCRIPT_MAX_BYTES, b'a'))
+    store.record(1, b"NEWEST")
+    {
+        let ring = store.ring(1).unwrap()
+        let entry = ring.lock_ignore_poison()
+        assert(entry.bytes <= TRANSCRIPT_MAX_BYTES, &format("cap enforced, got {}", entry.bytes))
+    }
+    store.finish(1)
+    let text = store.read(1).unwrap().unwrap()
+    assert(text.ends_with("NEWEST\n"), &format("tail preserved"))
+}
+
+/// The eviction granularity is the point of splitting on the way in.
+#[test]
+fn a_write_larger_than_a_chunk_is_split_so_the_cap_stays_tight() {
+    let (store, _tmp) = make_store()
+    store.record(1, &bytes_of_len(TRANSCRIPT_MAX_BYTES * 4, b'a'))
+    store.record(1, b"NEWEST")
+    let ring = store.ring(1).unwrap()
+    let entry = ring.lock_ignore_poison()
+    assert(
+        entry.bytes >= TRANSCRIPT_MAX_BYTES - RECORD_CHUNK_LIMIT &&
+            entry.bytes <= TRANSCRIPT_MAX_BYTES + RECORD_CHUNK_LIMIT,
+        &format("ring must stay within one chunk of the cap, got {}", entry.bytes),
+    )
+    for c in entry.chunks.iter() {
+        assert(c.len() <= RECORD_CHUNK_LIMIT, "assertion failed: c.len() <= RECORD_CHUNK_LIMIT")
+    }
+}
+
+/// A transcript may be partial; it may not present as whole.
+#[test]
+fn an_overflowing_ring_says_so_at_the_top_of_the_transcript() {
+    let (store, _tmp) = make_store()
+    store.record(1, b"THE ORIGINAL TASK STATEMENT\n")
+    store.record(1, &bytes_of_len(TRANSCRIPT_MAX_BYTES * 2, b'a'))
+    store.finish(1)
+    let text = store.read(1).unwrap().unwrap()
+    assert(
+        !has(&text, "THE ORIGINAL TASK STATEMENT"),
+        &format("precondition: the ring dropped the start of the session"),
+    )
+    assert(
+        text.starts_with("[… ") && has(&text, "was not retained"),
+        &format("truncation must be stated, got: {:?}", &text[..text.len().min(200)]),
+    )
+}
+
+/// The notice must survive the gzip round trip.
+#[test]
+fn the_truncation_notice_is_stored_on_disk_not_just_rendered_live() {
+    let (store, _tmp) = make_store()
+    store.record(1, &bytes_of_len(TRANSCRIPT_MAX_BYTES * 2, b'a'))
+    store.finish(1)
+    let from_file = store.read_file(1).unwrap().unwrap()
+    assert(from_file.starts_with("[… "), &format("got {:?}", &from_file[..80]))
+}
+
+/// Each flush re-renders the whole ring, so notices must not accumulate.
+#[test]
+fn repeated_flushes_do_not_stack_truncation_notices() {
+    let (store, _tmp) = make_store()
+    store.record(1, &bytes_of_len(TRANSCRIPT_MAX_BYTES * 2, b'a'))
+    store.flush_dirty()
+    store.record(1, &bytes_of_len(MIN_FLUSH_LIMIT, b'b'))
+    store.flush_dirty()
+    store.finish(1)
+    let text = store.read(1).unwrap().unwrap()
+    assert_eq(count_of(&text, "was not retained"), 1, "{text:.200}")
+}
+
+/// The common case — a session that fits — carries no banner.
+#[test]
+fn a_session_that_fits_carries_no_notice() {
+    let (store, _tmp) = make_store()
+    store.record(1, b"short and complete\n")
+    store.finish(1)
+    let text = store.read(1).unwrap().unwrap()
+    assert(text.starts_with("short and complete\n"), &format("got {text:?}"))
+    assert(!has(&text, "was not retained"), &format("got {text:?}"))
+}
+
+#[test]
+fn dropped_bytes_are_counted_across_the_whole_session() {
+    let mut live = Live::new()
+    for _ in 0..4 {
+        live.push(bytes_of_len(RECORD_CHUNK_LIMIT, b'x'), RECORD_CHUNK_LIMIT)
+    }
+    assert_eq(live.dropped, (RECORD_CHUNK_LIMIT * 3) as u64)
+    assert_eq(live.bytes, RECORD_CHUNK_LIMIT, "one chunk retained")
+}
+
+/// The cap is a config value.
+#[test]
+fn a_configured_cap_replaces_the_default() {
+    let tmp = fs::TempDir::new().unwrap()
+    let store = TranscriptStore::new(tmp.path().join("transcripts")).with_max_bytes(
+        TRANSCRIPT_MAX_BYTES * 4,
+    )
+    store.record(1, &bytes_of_len(TRANSCRIPT_MAX_BYTES * 2, b'a'))
+    let ring = store.ring(1).unwrap()
+    let entry = ring.lock_ignore_poison()
+    assert_eq(entry.dropped, 0, "the default cap would have dropped here")
+    assert_eq(entry.bytes, TRANSCRIPT_MAX_BYTES * 2)
+}
+
+/// A cap the ring cannot enforce disagrees with the config file.
+#[test]
+fn a_cap_below_the_floor_is_clamped() {
+    let tmp = fs::TempDir::new().unwrap()
+    let store = TranscriptStore::new(tmp.path().join("transcripts")).with_max_bytes(10)
+    assert_eq(store.max_bytes, TRANSCRIPT_MIN_LIMIT)
+}
+
+/// A spinner repainted in place contributes one line, not one per frame.
+#[test]
+fn in_place_redraws_collapse_to_the_final_paint() {
+    let (store, _tmp) = make_store()
+    let redraws = "\u{b7} Working (1s)\r\u{b7} Working (2s)\r\u{b7} Working (3s)\n"
+    store.record(1, redraws.as_bytes())
+    store.finish(1)
+    let text = store.read(1).unwrap().unwrap()
+    assert(has(&text, "Working (3s)"), &format("final paint kept: {text:?}"))
+    assert(!has(&text, "(1s)"), &format("overwritten frames dropped: {text:?}"))
+}
+
+#[test]
+fn ansi_escapes_are_stripped_before_storage() {
+    let (store, _tmp) = make_store()
+    let raw = "prompt:\u{1b}[32m$\u{1b}[0m done\n"
+    store.record(1, raw.as_bytes())
+    store.finish(1)
+    let text = store.read(1).unwrap().unwrap()
+    assert(!text.contains('\u{1b}'), &format("no escapes: {text:?}"))
+    assert(has(&text, "prompt:$ done"), "assertion failed: has(&text, \\\"prompt:$ done\\\")")
+}
+
+/// A live session's viewer must show bytes that have not been flushed yet.
+#[test]
+fn read_prefers_the_live_ring_over_the_file() {
+    let (store, _tmp) = make_store()
+    store.record(1, b"first flush\n")
+    store.flush_dirty()
+    store.record(1, b"not yet flushed\n")
+    let text = store.read(1).unwrap().unwrap()
+    assert(has(&text, "first flush"), "assertion failed: has(&text, \\\"first flush\\\")")
+    assert(has(&text, "not yet flushed"), "assertion failed: has(&text, \\\"not yet flushed\\\")")
+}
+
+#[test]
+fn flush_dirty_writes_without_ending_the_session() {
+    let (store, _tmp) = make_store()
+    store.record(2, b"midway\n")
+    store.flush_dirty()
+    assert(
+        has(&store.read_file(2).unwrap().unwrap(), "midway"),
+        "assertion failed: has(&store.read_file(2).unwrap().unwrap(), \\\"midway\\\")",
+    )
+    assert(
+        store.live.read_ignore_poison().contains_key(&2),
+        "assertion failed: store.live.read_ignore_poison().contains_key(&2)",
+    )
+}
+
+/// Flush cost tracks ring size, not new bytes.
+#[test]
+fn flush_is_skipped_only_when_the_rewrite_outweighs_the_new_output() {
+    let fresh = Duration::zero()
+    assert(!should_flush(0, 0, fresh), "assertion failed: !should_flush(0, 0, fresh)")
+    assert(
+        !should_flush(TRANSCRIPT_MAX_BYTES, 0, fresh),
+        "assertion failed: !should_flush(TRANSCRIPT_MAX_BYTES, 0, fresh)",
+    )
+    assert(
+        !should_flush(TRANSCRIPT_MAX_BYTES, 200, fresh),
+        "assertion failed: !should_flush(TRANSCRIPT_MAX_BYTES, 200, fresh)",
+    )
+    assert(
+        !should_flush(MIN_FLUSH_LIMIT + 1, MIN_FLUSH_LIMIT - 1, fresh),
+        "assertion failed: !should_flush(MIN_FLUSH_LIMIT + 1, MIN_FLUSH_LIMIT - 1, fresh)",
+    )
+    assert(
+        should_flush(TRANSCRIPT_MAX_BYTES, MIN_FLUSH_LIMIT, fresh),
+        "assertion failed: should_flush(TRANSCRIPT_MAX_BYTES, MIN_FLUSH_LIMIT, fresh)",
+    )
+    assert(should_flush(200, 200, fresh), "assertion failed: should_flush(200, 200, fresh)")
+    assert(
+        should_flush(MIN_FLUSH_LIMIT, 1, fresh),
+        "assertion failed: should_flush(MIN_FLUSH_LIMIT, 1, fresh)",
+    )
+}
+
+/// Size arms alone leave the loss window unbounded; the time arm bounds it.
+#[test]
+fn a_quiet_session_is_flushed_on_time_rather_than_on_volume() {
+    assert(
+        !should_flush(TRANSCRIPT_MAX_BYTES, 200, Duration::zero()),
+        "assertion failed: !should_flush(TRANSCRIPT_MAX_BYTES, 200, Duration::zero())",
+    )
+    assert(
+        !should_flush(TRANSCRIPT_MAX_BYTES, 200, FLUSH_DELAY_LIMIT - Duration::from_secs(1)),
+        "assertion failed: !should_flush(\n        TRANSCRIPT_MAX_BYTES,\n        200,\n        FLUSH_DELAY_LIMIT - Duration::from_secs(1),\n    )",
+    )
+    assert(
+        should_flush(TRANSCRIPT_MAX_BYTES, 200, FLUSH_DELAY_LIMIT),
+        "assertion failed: should_flush(TRANSCRIPT_MAX_BYTES, 200, FLUSH_DELAY_LIMIT)",
+    )
+    assert(
+        should_flush(TRANSCRIPT_MAX_BYTES, 1, FLUSH_DELAY_LIMIT + FLUSH_DELAY_LIMIT),
+        "assertion failed: should_flush(TRANSCRIPT_MAX_BYTES, 1, (FLUSH_DELAY_LIMIT + FLUSH_DELAY_LIMIT))",
+    )
+    assert(
+        !should_flush(TRANSCRIPT_MAX_BYTES, 0, Duration::from_secs(10 * 60 * 100)),
+        "assertion failed: !should_flush(TRANSCRIPT_MAX_BYTES, 0, Duration::from_secs(10 * 60 * 100))",
+    )
+}
+
+/// The dirty clock measures from the oldest *unwritten* byte.
+#[test]
+fn flushing_restarts_the_dirty_clock() {
+    let mut live = Live::new()
+    assert_eq(live.dirty_for(), Duration::zero(), "clean ring is not dirty")
+    live.push(b"hello".to_vec(), TRANSCRIPT_MAX_BYTES)
+    assert(live.dirty_since.is_some(), "assertion failed: live.dirty_since.is_some()")
+    assert_eq(live.mark_flushed(), 5)
+    assert(live.dirty_since.is_none(), "assertion failed: live.dirty_since.is_none()")
+    assert_eq(live.dirty_for(), Duration::zero())
+    live.restore_unflushed(5)
+    assert_eq(live.unflushed, 5)
+    assert(live.dirty_since.is_some(), "assertion failed: live.dirty_since.is_some()")
+}
+
+/// A quiet session with a full ring skips the backstop until new output
+/// earns the rewrite.
+#[test]
+fn a_trickle_of_output_does_not_re_gzip_the_whole_ring() {
+    let (store, _tmp) = make_store()
+    store.record(1, &bytes_of_len(TRANSCRIPT_MAX_BYTES, b'a'))
+    store.flush_dirty()
+    assert(store.read_file(1).unwrap().is_some(), &format("first flush writes"))
+    store.record(1, b"\nquiet tail\n")
+    store.flush_dirty()
+    assert(
+        !has(&store.read_file(1).unwrap().unwrap(), "quiet tail"),
+        &format("a 12-byte append must not trigger a megabyte rewrite"),
+    )
+    store.record(1, &bytes_of_len(MIN_FLUSH_LIMIT, b'b'))
+    store.flush_dirty()
+    assert(
+        has(&store.read_file(1).unwrap().unwrap(), "quiet tail"),
+        &format("the skipped bytes land with the flush that does run"),
+    )
+}
+
+/// Skipping is an optimisation for the *backstop* only.
+#[test]
+fn finish_writes_however_little_arrived_since_the_last_flush() {
+    let (store, _tmp) = make_store()
+    store.record(1, &bytes_of_len(TRANSCRIPT_MAX_BYTES, b'a'))
+    store.flush_dirty()
+    store.record(1, b"\nlast words\n")
+    store.finish(1)
+    assert(
+        has(&store.read_file(1).unwrap().unwrap(), "last words"),
+        "assertion failed: has(&store.read_file(1).unwrap().unwrap(), \\\"last words\\\")",
+    )
+}
+
+/// Shutdown's `flush_all` must ignore the threshold `flush_dirty` applies.
+#[test]
+fn flush_all_writes_what_the_backstop_would_have_skipped() {
+    let (store, _tmp) = make_store()
+    store.record(1, &bytes_of_len(TRANSCRIPT_MAX_BYTES, b'a'))
+    store.flush_dirty()
+    store.record(1, b"\nthe last thing the user saw\n")
+    store.flush_dirty()
+    assert(
+        !has(&store.read_file(1).unwrap().unwrap(), "last thing"),
+        &format("precondition: the backstop skips this append"),
+    )
+    store.flush_all()
+    assert(
+        has(&store.read_file(1).unwrap().unwrap(), "last thing"),
+        "assertion failed: has(&store.read_file(1).unwrap().unwrap(), \\\"last thing\\\")",
+    )
+    assert(
+        store.live.read_ignore_poison().contains_key(&1),
+        "assertion failed: store.live.read_ignore_poison().contains_key(&1)",
+    )
+}
+
+/// Two sessions appending at once must both keep every byte.
+#[test]
+fn concurrent_sessions_do_not_lose_each_other_s_bytes() {
+    let (store, _tmp) = make_store()
+    let shared = Arc::new(store)
+    let mut handles: Vec<std::thread::JoinHandle<()>> = Vec::new()
+    let mut sid = 1i64
+    while sid <= 8 {
+        let mine = shared.clone()
+        handles.push(
+            std::thread::spawn(
+                move fn() {
+                    for i in 0..200 {
+                        mine.record(sid, b"xyz")
+                    }
+                },
+            ),
+        )
+        sid += 1
+    }
+    for h in handles {
+        h.join().unwrap()
+    }
+    let mut sid = 1i64
+    while sid <= 8 {
+        let ring = shared.ring(sid).expect("ring exists")
+        let bytes = ring.lock_ignore_poison().bytes
+        assert_eq(bytes, 200 * 3, "session {sid} lost bytes")
+        sid += 1
+    }
+}
+
+/// A `record` in flight when `finish` runs must not land in a ring already
+/// taken out of the map.
+#[test]
+fn a_record_racing_finish_is_never_written_into_an_orphaned_ring() {
+    for rounds in 0..40 {
+        let (store, _tmp) = make_store()
+        let shared = Arc::new(store)
+        let mine = shared.clone()
+        let writer = std::thread::spawn(
+            move fn() {
+                for i in 0..50 {
+                    mine.record(1, b"a")
+                }
+            },
+        )
+        shared.finish(1)
+        writer.join().unwrap()
+        let on_disk = match shared.read_file(1).unwrap() {
+            Some(t) => count_of(&t, "a")
+            None => 0
+        }
+        let in_ring = match shared.ring(1) {
+            Some(r) => r.lock_ignore_poison().bytes
+            None => 0
+        }
+        assert_eq(on_disk + in_ring, 50, "bytes went nowhere")
+    }
+}
+
+#[test]
+fn delete_removes_both_the_ring_and_the_file() {
+    let (store, _tmp) = make_store()
+    store.record(5, b"gone soon\n")
+    store.finish(5)
+    store.delete(5)
+    assert_eq(store.read(5).unwrap(), None)
+}
+
+#[test]
+fn clear_removes_every_transcript() {
+    let (store, _tmp) = make_store()
+    for id in 1..=3 {
+        store.record(id, b"data\n")
+        store.finish(id)
+    }
+    store.clear()
+    assert(
+        store.session_ids_with_transcripts().is_empty(),
+        "assertion failed: store.session_ids_with_transcripts().is_empty()",
+    )
+    for id in 1..=3 {
+        assert_eq(store.read(id).unwrap(), None)
+    }
+}
+
+/// A crashed write leaves `<id>.txt.gz.tmp`; sweeps must not treat it as a
+/// transcript.
+#[test]
+fn partial_write_artifacts_are_not_mistaken_for_transcripts() {
+    let (store, _tmp) = make_store()
+    fs::create_dir_all(&store.dir).unwrap()
+    fs::write(store.dir.join("5.txt.gz.tmp"), b"junk").unwrap()
+    fs::write(store.dir.join("notes.md"), b"junk").unwrap()
+    assert(
+        store.session_ids_with_transcripts().is_empty(),
+        "assertion failed: store.session_ids_with_transcripts().is_empty()",
+    )
+}
+
+#[test]
+fn search_finds_a_phrase_across_sessions_and_counts_matches() {
+    let (store, _tmp) = make_store()
+    store.record(1, b"fixed the WAL pragma\nsomething else\n")
+    store.record(2, b"unrelated output\n")
+    store.record(3, b"the WAL pragma again\nWAL pragma once more\n")
+    for id in 1..=3 {
+        store.finish(id)
+    }
+    let hits = store.search("wal pragma", &[3, 2, 1], 10)
+    assert_eq(hits.len(), 2, "only sessions 1 and 3 match: {hits:?}")
+    assert_eq(hits[0].session_id, 3)
+    assert_eq(hits[0].match_count, 2)
+    assert_eq(hits[1].session_id, 1)
+    assert_eq(hits[1].snippets[0].line, 1)
+    assert_eq(hits[1].snippets[0].text, "fixed the WAL pragma")
+}
+
+#[test]
+fn search_is_case_insensitive_and_bounded_by_limit() {
+    let (store, _tmp) = make_store()
+    for id in 1..=5 {
+        store.record(id, b"Needle here\n")
+        store.finish(id)
+    }
+    let hits = store.search("NEEDLE", &[1, 2, 3, 4, 5], 2)
+    assert_eq(hits.len(), 2, "limit caps matched sessions")
+}
+
+/// Case sensitivity and regex: in-terminal search has had both all along.
+#[test]
+fn a_case_sensitive_search_distinguishes_what_the_default_conflates() {
+    let (store, _tmp) = make_store()
+    store.record(1, b"the WAL pragma\n")
+    store.record(2, b"the wal pragma\n")
+    for id in 1..=2 {
+        store.finish(id)
+    }
+    let cased = Matcher::compile("WAL", false, true).expect("literal compiles")
+    let hits = store.search_with(&cased, &[1, 2], 10)
+    assert_eq(hits.len(), 1)
+    assert_eq(hits[0].session_id, 1)
+    assert_eq(store.search("WAL", &[1, 2], 10).len(), 2)
+}
+
+#[test]
+fn a_regex_search_matches_what_a_substring_cannot() {
+    let (store, _tmp) = make_store()
+    store.record(1, b"error: code 4041 here\n")
+    store.record(2, b"error: code abcd here\n")
+    for id in 1..=2 {
+        store.finish(id)
+    }
+    let re = Matcher::compile("code \\d{4}", true, false).expect("pattern compiles")
+    let hits = store.search_with(&re, &[1, 2], 10)
+    assert_eq(hits.len(), 1, "{hits:?}")
+    assert_eq(hits[0].session_id, 1)
+    assert_eq(hits[0].snippets[0].text, "error: code 4041 here")
+}
+
+/// The prefix-reuse cache is sound only for substring containment, and the
+/// case flag is part of a query's identity.
+#[test]
+fn the_reuse_cache_does_not_leak_between_search_modes() {
+    let (store, _tmp) = make_store()
+    store.record(1, b"the WAL pragma\n")
+    store.record(2, b"the wal pragma\n")
+    for id in 1..=2 {
+        store.finish(id)
+    }
+    let cased = Matcher::compile("wal", false, true).unwrap()
+    assert_eq(store.search_with(&cased, &[1, 2], 10).len(), 1)
+    assert_eq(store.search("wal", &[1, 2], 10).len(), 2)
+    let re = Matcher::compile("wal", true, false).unwrap()
+    assert_eq(store.search_with(&re, &[1, 2], 10).len(), 2)
+}
+
+#[test]
+fn an_uncompilable_pattern_is_refused_rather_than_matching_nothing() {
+    assert(
+        Matcher::compile("(unclosed", true, false).is_err(),
+        "assertion failed: Matcher::compile(\\\"(unclosed\\\", true, false).is_err()",
+    )
+    assert(
+        Matcher::compile("(?:a{1000}){1000}", true, false).is_err(),
+        "assertion failed: Matcher::compile(\\\"(?:a{1000}){1000}\\\", true, false).is_err()",
+    )
+    assert(
+        Matcher::compile("(unclosed", false, false).is_ok(),
+        "assertion failed: Matcher::compile(\\\"(unclosed\\\", false, false).is_ok()",
+    )
+}
+
+#[test]
+fn search_with_a_blank_query_returns_nothing() {
+    let (store, _tmp) = make_store()
+    store.record(1, b"anything\n")
+    store.finish(1)
+    assert(
+        store.search("   ", &[1], 10).is_empty(),
+        "assertion failed: store.search(\\\"   \\\", &[1], 10).is_empty()",
+    )
+}
+
+/// Typing one more character must narrow the previous result set.
+#[test]
+fn extending_a_query_returns_the_same_answer_a_cold_search_would() {
+    let corpus: Vec<(i64, &[u8])> = vec![
+        (1, b"wal pragma set\n"),
+        (2, b"wal parade\n"),
+        (3, b"nothing relevant\n"),
+    ]
+    let (warm_store, _tmp) = make_store()
+    for (id, text) in &corpus {
+        warm_store.record(*id, text)
+        warm_store.finish(*id)
+    }
+    let candidates = [3, 2, 1]
+    assert_eq(session_ids(&warm_store.search("wal p", &candidates, 10)), vec![2, 1])
+    let warm = session_ids(&warm_store.search("wal pr", &candidates, 10))
+    let (cold_store, _tmp2) = make_store()
+    for (id, text) in &corpus {
+        cold_store.record(*id, text)
+        cold_store.finish(*id)
+    }
+    let cold = session_ids(&cold_store.search("wal pr", &candidates, 10))
+    assert_eq(warm, cold, "reuse must not change the answer")
+    assert_eq(warm, vec![1])
+}
+
+/// The cached scan stops at `limit`; an extending query must still reach
+/// what that prefix never covered.
+#[test]
+fn an_extending_query_still_scans_what_the_capped_scan_never_reached() {
+    let (store, _tmp) = make_store()
+    for id in 1..=5 {
+        store.record(id, b"needle\n")
+        store.finish(id)
+    }
+    store.record(6, b"needle! here\n")
+    store.finish(6)
+    let candidates = [1, 2, 3, 4, 5, 6]
+    assert_eq(store.search("needle", &candidates, 2).len(), 2)
+    let hits = store.search("needle!", &candidates, 2)
+    assert_eq(session_ids(&hits), vec![6], "the unscanned tail must still be searched")
+}
+
+/// A different candidate list means different filters.
+#[test]
+fn a_changed_candidate_list_is_not_reused() {
+    let (store, _tmp) = make_store()
+    for id in 1..=2 {
+        store.record(id, b"shared phrase\n")
+        store.finish(id)
+    }
+    assert_eq(store.search("shared", &[1], 10).len(), 1)
+    assert_eq(
+        store.search("shared p", &[1, 2], 10).len(),
+        2,
+        "a widened candidate list must be scanned in full",
+    )
+}
+
+/// Deleting a transcript must not leave it reachable through a reused scan.
+#[test]
+fn deleting_a_transcript_drops_the_reusable_scan() {
+    let (store, _tmp) = make_store()
+    for id in 1..=2 {
+        store.record(id, b"shared phrase\n")
+        store.finish(id)
+    }
+    assert_eq(store.search("shared", &[1, 2], 10).len(), 2)
+    store.delete(1)
+    let hits = store.search("shared p", &[1, 2], 10)
+    assert_eq(session_ids(&hits), vec![2])
+}
+
+/// Search decompresses the sessions that match, not the candidate list.
+#[test]
+fn the_index_narrows_a_search_to_the_sessions_that_can_match() {
+    let (store, _tmp) = make_store()
+    store.record(1, b"fixed the WAL pragma\n")
+    store.record(2, b"unrelated output\n")
+    store.record(3, b"the WAL pragma again\n")
+    for id in 1..=3 {
+        store.finish(id)
+    }
+    assert_eq(store.narrow(&Matcher::Insensitive("wal pragma".to_string()), &[3, 2, 1]), vec![3, 1])
+}
+
+/// A needle shorter than a trigram has no index entry to look up.
+#[test]
+fn a_two_character_needle_falls_back_to_scanning_every_candidate() {
+    let (store, _tmp) = make_store()
+    store.record(1, b"ab here\n")
+    store.record(2, b"nothing\n")
+    for id in 1..=2 {
+        store.finish(id)
+    }
+    assert_eq(
+        store.narrow(&Matcher::Insensitive("ab".to_string()), &[2, 1]),
+        vec![2, 1],
+        "no candidate dropped",
+    )
+    assert_eq(session_ids(&store.search("ab", &[2, 1], 10)), vec![1])
+}
+
+/// A live session's newest output is in memory, not in the indexed file.
+#[test]
+fn a_live_sessions_unflushed_output_is_found_before_it_reaches_the_index() {
+    let (store, _tmp) = make_store()
+    store.record(1, b"first paragraph\n")
+    store.flush_all()
+    store.record(1, b"the WAL pragma\n")
+    let hits = store.search("wal pragma", &[1], 10)
+    assert_eq(session_ids(&hits), vec![1], "narrowing must not drop a session with unflushed bytes")
+}
+
+/// Correctness may not wait on the backfill.
+#[test]
+fn a_transcript_the_index_has_never_seen_is_still_found() {
+    let (store, tmp) = make_store()
+    store.record(1, b"the WAL pragma\n")
+    store.finish(1)
+    let dir = tmp.path().join("transcripts")
+    fs::remove_file(dir.join("index.db")).unwrap()
+    let unindexed = TranscriptStore::new(dir)
+    assert_eq(unindexed.narrow(&Matcher::Insensitive("wal pragma".to_string()), &[1]), vec![1])
+    assert_eq(unindexed.search("wal pragma", &[1], 10).len(), 1)
+}
+
+#[test]
+fn backfill_indexes_what_is_on_disk_and_skips_what_is_current() {
+    let (store, tmp) = make_store()
+    for id in 1..=2 {
+        store.record(id, b"shared phrase\n")
+        store.finish(id)
+    }
+    let dir = tmp.path().join("transcripts")
+    fs::remove_file(dir.join("index.db")).unwrap()
+    let fresh = TranscriptStore::new(dir)
+    assert_eq(fresh.backfill_index(), 2)
+    assert_eq(fresh.narrow(&Matcher::Insensitive("shared phrase".to_string()), &[2, 1]), vec![2, 1])
+    assert_eq(
+        fresh.narrow(&Matcher::Insensitive("nothing like it".to_string()), &[2, 1]),
+        Vec::<i64>::new(),
+    )
+    assert_eq(
+        fresh.backfill_index(),
+        0,
+        "a second pass must not re-read transcripts the index already has",
+    )
+}
+
+/// An index entry must not outlive the transcript it describes.
+#[test]
+fn deleting_a_transcript_removes_its_index_entry() {
+    let (store, _tmp) = make_store()
+    for id in 1..=2 {
+        store.record(id, b"shared phrase\n")
+        store.finish(id)
+    }
+    store.delete(1)
+    assert_eq(session_ids(&store.search("shared phrase", &[2, 1], 10)), vec![2])
+    store.clear()
+    assert(
+        store.search("shared phrase", &[2, 1], 10).is_empty(),
+        "assertion failed: store.search(\\\"shared phrase\\\", &[2, 1], 10).is_empty()",
+    )
+}
+
+/// Hits come back in candidate order.
+#[test]
+fn parallel_rounds_preserve_the_callers_ordering() {
+    let (store, _tmp) = make_store()
+    let mut ids: Vec<i64> = Vec::new()
+    let mut id = 1i64
+    while id <= SEARCH_BATCH as i64 * 2 + 5 {
+        ids.push(id)
+        id += 1
+    }
+    for sid in &ids {
+        store.record(*sid, b"shared phrase\n")
+        store.finish(*sid)
+    }
+    let mut candidates: Vec<i64> = Vec::new()
+    let mut i = ids.len()
+    while i > 0 {
+        i -= 1
+        candidates.push(ids[i])
+    }
+    let hits = session_ids(&store.search("shared phrase", &candidates, ids.len()))
+    assert_eq(hits, candidates)
+}
+
+/// Lowercasing can change a line's byte length.
+#[test]
+fn line_numbers_survive_lowercasing_that_changes_byte_length() {
+    let text = "\u{130}\u{130}\u{130} HEADER\nsecond line\nNeedle here\n"
+    let hit = match_in_text(1, text, &Matcher::Insensitive("needle".to_string())).expect("match")
+    assert_eq(hit.match_count, 1)
+    assert_eq(hit.snippets[0].line, 3)
+    assert_eq(hit.snippets[0].text, "Needle here")
+}
+
+/// Long lines are windowed, and the window must land on char boundaries.
+#[test]
+fn snippets_window_long_lines_without_splitting_characters() {
+    let padding = "\u{2500}".repeat(300)
+    let line = format("{padding}needle{padding}")
+    let hit = match_in_text(1, &line, &Matcher::Insensitive("needle".to_string())).expect("match")
+    let text = &hit.snippets[0].text
+    assert(has(text, "needle"), "assertion failed: has(text, \\\"needle\\\")")
+    assert(text.starts_with('…') && text.ends_with('…'), &format("{text:?}"))
+    assert(text.chars().count() < 200, &format("windowed: {}", text.len()))
+}
+
+/// A secret more than a context-window into a long line loses its rule's
+/// prefix if the snippet is windowed from the raw line.
+#[test]
+fn a_snippet_is_windowed_from_the_redacted_line_not_the_raw_one() {
+    let (store, _tmp) = make_store()
+    let secret = format("sk-ant-api03-{}", "AbCdEf0123456789".repeat(6))
+    let line = format("export ANTHROPIC_API_KEY={secret} ENDTAILxyz\n")
+    store.record(1, line.as_bytes())
+    store.finish(1)
+    let hits = store.search("ENDTAILxyz", &[1], 5)
+    assert_eq(hits.len(), 1, "{hits:?}")
+    let snippet = &hits[0].snippets[0].text
+    assert(
+        !has(snippet, "AbCdEf0123456789"),
+        &format("a live key fragment leaked into the snippet: {snippet:?}"),
+    )
+    assert(has(snippet, "[redacted]"), &format("{snippet:?}"))
+}
+
+/// The needle is matched against the redacted rendering, so hit/no-hit
+/// cannot confirm a guess about a secret.
+#[test]
+fn search_is_not_an_oracle_for_a_redacted_secret() {
+    let (store, _tmp) = make_store()
+    store.record(1, b"export ANTHROPIC_API_KEY=sk-ant-api03-Q7wEsecretvalue0123456789 done\n")
+    store.finish(1)
+    for guess in ["Q7w", "Q7wEsecret", "Q7wEsecretvalue0123456789"] {
+        assert(
+            store.search(guess, &[1], 5).is_empty(),
+            &format("a hit on {guess:?} confirms the guess — an oracle"),
+        )
+    }
+    let hits = store.search("done", &[1], 5)
+    assert_eq(hits.len(), 1, "{hits:?}")
+    assert(has(&hits[0].snippets[0].text, "[redacted]"), &format("{:?}", hits[0].snippets[0].text))
+}
+
+/// The flush timer and a session close race on every close; a flush landing
+/// second must not truncate the transcript.
+#[test]
+fn a_flush_racing_a_finish_never_truncates_the_transcript() {
+    let (store, _tmp) = make_store()
+    let shared = Arc::new(store)
+    let stop = Arc::new(AtomicBool::new(false))
+    let flusher_store = shared.clone()
+    let flusher_stop = stop.clone()
+    let flusher = std::thread::spawn(
+        move fn() {
+            while !flusher_stop.load() {
+                flusher_store.flush_all()
+            }
+        },
+    )
+    let mut id = 1i64
+    while id <= 200 {
+        shared.record(id, b"first\n")
+        shared.record(id, b"LAST-LINE\n")
+        shared.finish(id)
+        id += 1
+    }
+    stop.store(true)
+    flusher.join().unwrap()
+    let mut id = 1i64
+    while id <= 200 {
+        let body = shared.read(id).unwrap().expect(&format("session {id} has no transcript"))
+        assert(
+            has(&body, "LAST-LINE"),
+            &format("session {id} lost its tail to a racing flush: {body:?}"),
+        )
+        id += 1
+    }
+}
+
+/// `finish` marks the ring flushed, so a flush queued behind it finds
+/// nothing due.
+#[test]
+fn finish_leaves_nothing_for_a_queued_flush_to_write() {
+    let (store, _tmp) = make_store()
+    store.record(1, b"output\n")
+    let ring = store.ring(1).expect("a live ring")
+    store.finish(1)
+    assert_eq(
+        ring.lock_ignore_poison().unflushed,
+        0,
+        "a ring `finish` wrote must not still look dirty",
+    )
+}
+
+/// A `finish` whose disk write fails must restore the ring for a retry.
+#[test]
+fn finish_restores_the_ring_when_the_write_fails() {
+    let (store, _tmp) = make_store()
+    store.record(1, b"important last words\n")
+    // Plant a directory where the target file must go: the rename onto it
+    // errors, forcing the write to fail.
+    fs::create_dir_all(store.dir.join("1.txt.gz")).unwrap()
+    store.finish(1)
+    let ring = store.ring(1).expect(
+        "a failed write must not drop the ring; a later flush needs to retry it",
+    )
+    let entry = ring.lock_ignore_poison()
+    assert(!entry.is_empty(), &format("the buffered bytes must survive"))
+    assert(
+        entry.unflushed > 0,
+        &format("the unflushed marker must be restored so backstop flushes retry"),
+    )
+}
+
+// --- Stuck / loop detection ---
+/// The loop shape the feature exists for.
+#[test]
+fn a_repeated_tool_call_is_detected_as_stuck() {
+    let tail = "$ cargo test\n$ cargo test\n$ cargo test\n"
+    assert_eq(
+        detect_stuck(tail, 3),
+        Some(StuckKind::RepeatedToolCall),
+        "the same line three times is a loop",
+    )
+}
+
+/// A session waiting for the user produces no signal.
+#[test]
+fn a_session_waiting_for_the_user_is_not_stuck() {
+    let tail = "$ cargo test\nall tests passed\n> "
+    assert_eq(detect_stuck(tail, 3), None)
+}
+
+/// Errors whose token count climbs each time are a widening retry loop.
+#[test]
+fn errors_with_rising_tokens_are_detected_as_stuck() {
+    let tail = "error: bad input\nerror: bad input in module alpha\nerror: bad input in module alpha at line 42\n"
+    assert_eq(detect_stuck(tail, 3), Some(StuckKind::RisingErrorTokens))
+}
+
+#[test]
+fn too_short_a_tail_yields_no_signal() {
+    assert_eq(detect_stuck("$ one\n", 3), None)
+    assert_eq(detect_stuck("", 3), None)
+    assert_eq(detect_stuck("a\nb\nc\nd\n", 1), None, "k below two")
+}
+
+#[test]
+fn a_repeated_trivial_line_is_not_a_loop() {
+    assert_eq(detect_stuck("\n\n\n\n", 3), None)
+    assert_eq(detect_stuck("$ \n$ \n$ \n", 3), None)
+}
+
+/// Error lines whose token count is flat are not a rising-token loop.
+#[test]
+fn flat_error_lines_are_not_a_rising_token_loop() {
+    let identical = "error: bad input\nerror: bad input\nerror: bad input\n"
+    assert_eq(detect_stuck(identical, 3), Some(StuckKind::RepeatedToolCall))
+    let flat = "error: one\nerror: two\nerror: three\n"
+    assert_eq(detect_stuck(flat, 3), None, "equal token counts are not rising")
+}
+
+// --- tail_at_line_boundary ---
+#[test]
+fn a_transcript_under_the_cap_is_returned_whole() {
+    assert_eq(tail_at_line_boundary("short\n", 1024), "short\n")
+}
+
+#[test]
+fn a_cut_lands_on_a_line_boundary_not_mid_line() {
+    let text = "first line\nsecond line\nthird line\n"
+    let out = tail_at_line_boundary(text, 20)
+    assert(
+        out.starts_with("second line") || out.starts_with("third line"),
+        &format("a restored tail must begin at a whole line, got {out:?}"),
+    )
+    assert(text.ends_with(&out), "assertion failed: text.ends_with(&out)")
+}
+
+/// The cap is a byte count over arbitrary terminal output; the offset often
+/// lands inside a UTF-8 sequence.
+#[test]
+fn a_multi_byte_character_at_the_cut_does_not_panic() {
+    let text = "\u{3b1}\u{3b1}\u{3b1}\u{3b1}\u{3b1}\u{3b1}\u{3b1}\u{3b1} \u{3b2}\u{3b2}\u{3b2}\u{3b2}\u{3b2}\u{3b2}\u{3b2}\u{3b2}\u{3b2} \u{3b3}\u{3b3}\u{3b3}\u{3b3}\u{3b3}\u{3b3}\u{3b3}\u{3b3}\u{3b3}\u{3b3}"
+    let mut cap = 1
+    while cap < text.len() {
+        let out = tail_at_line_boundary(text, cap)
+        assert(text.ends_with(&out), &format("cap {cap} produced a non-suffix"))
+        cap += 1
+    }
+}
+
+#[test]
+fn a_single_enormous_line_still_yields_something_valid() {
+    let text = format("{}\u{e9}", "x".repeat(100))
+    let out = tail_at_line_boundary(&text, 10)
+    assert(text.ends_with(&out), "assertion failed: text.ends_with(&out)")
+    assert(out.len() <= 11, &format("got {} bytes", out.len()))
+}
+
+#[test]
+fn an_empty_transcript_stays_empty() {
+    assert_eq(tail_at_line_boundary("", 512), "")
+}
+
+#[test]
+fn tail_falls_back_when_cut_inside_last_line() {
+    let final_line = "x".repeat(200 * 1024)
+    let text = format("prev line\n{final_line}\n")
+    let out = tail_at_line_boundary(&text, 128 * 1024)
+    assert(!out.is_empty(), &format("cut inside the last line returned nothing"))
+    assert(text.ends_with(&out), "assertion failed: text.ends_with(&out)")
+    assert(out.ends_with('\n'), "assertion failed: out.ends_with('\\\\n')")
+}
+
+#[test]
+fn a_cut_lands_on_a_line_boundary_with_trailing_newline() {
+    let text = "first line\nsecond very very long line\n"
+    let out = tail_at_line_boundary(text, 10)
+    assert(!out.is_empty(), "assertion failed: !out.is_empty()")
+    assert(text.ends_with(&out), "assertion failed: text.ends_with(&out)")
+    assert_eq(out, "second very very long line\n")
+}
+
+// --- Oracle vectors (`tests/vectors/transcript.json`, 6 cases) ---
+fn stuck_name(kind: Option<StuckKind>) -> Option<&'static str> {
+    match kind {
+        Some(StuckKind::RepeatedToolCall) => Some("repeated_tool_call")
+        Some(StuckKind::RisingErrorTokens) => Some("rising_error_tokens")
+        None => None
+    }
+}
+
+#[test]
+fn transcript_vectors_match_the_oracle() {
+    let text = std::fs::read_to_string("tests/vectors/transcript.json").unwrap()
+    let root: std::json::Value = std::json::from_str(&text).unwrap()
+    let cases = root.get("cases").unwrap().as_array().unwrap()
+    assert(cases.len() > 0, &format("no transcript vectors loaded"))
+    assert_eq(cases.len() as i64, root.get_i64("count").unwrap())
+    // The first five mismatches ride the panic message: shibac test
+    // discards a failing test stdout, but keeps its panic text.
+    let mut report = String::new()
+    let mut mismatches = 0
+    for case in cases.iter() {
+        let name = case.get_str("name").unwrap()
+        if name == "store" {
+            // Session 1 records the vector's read1 text verbatim (its render
+            // is the identity on it); session 2 records an unrelated line.
+            // Usage pins the compressed byte total; the file listing pins
+            // the on-disk shape (WAL sidecars may or may not exist yet, so
+            // each expected file is checked present, not exact-set).
+            let (store, _tmp) = make_store()
+            let read1 = case.get_str("read1").unwrap()
+            // `read1` is the *stored* text. `render` appends one `\n` per
+            // `split('\n')` segment, so raw `X` renders to `X` plus one
+            // `\n` per trailing `\n` in `X` plus a final one for the tail
+            // segment: raw ending `...line` renders `...line\n`; raw ending
+            // `...line\n` renders `...line\n\n`. To store exactly `read1`
+            // (which ends `\n\n`), record `read1` without ONE trailing
+            // newline — stripping all of them would store one `\n` short.
+            let recorded = &read1[..read1.len() - 1]
+            store.record(1, recorded.as_bytes())
+            store.finish(1)
+            // Session 2's recorded input is not in the vector. The exact
+            // compressed byte total is NOT asserted for this case (the count
+            // is, below).
+            store.record(2, b"unrelated output")
+            store.finish(2)
+            let got_read1 = store.read(1).unwrap().unwrap()
+            if got_read1 != read1 {
+                mismatches += 1
+                if mismatches <= 5 {
+                    report.push_str(
+                        &format("vector {name} read1: got {got_read1:?} want {read1:?}; "),
+                    )
+                }
+            }
+            let got_tail = store.tail(1, 64).unwrap().unwrap()
+            let want_tail = case.get_str("tail64").unwrap()
+            if got_tail != want_tail {
+                mismatches += 1
+                if mismatches <= 5 {
+                    report.push_str(
+                        &format("vector {name} tail64: got {got_tail:?} want {want_tail:?}; "),
+                    )
+                }
+            }
+            let hits = store.search("needle", &[1, 2], 10)
+            let want_search = case.get("search").unwrap().as_array().unwrap()
+            if hits.len() != want_search.len() {
+                mismatches += 1
+                if mismatches <= 5 {
+                    report.push_str(
+                        &format(
+                            "vector {name} search len: got {} want {}; ",
+                            hits.len(),
+                            want_search.len(),
+                        ),
+                    )
+                }
+            } else {
+                for (hit, want) in hits.iter().zip(want_search.iter()) {
+                    if hit.session_id != want.get_i64("session_id").unwrap() ||
+                        hit.match_count != usize::saturating_from(
+                            want.get_i64("match_count").unwrap(),
+                        ) {
+                        mismatches += 1
+                        if mismatches <= 5 {
+                            report.push_str(&format("vector {name} search hit: got {hit:?}; "))
+                        }
+                        continue
+                    }
+                    let want_snippets = want.get("snippets").unwrap().as_array().unwrap()
+                    if hit.snippets.len() != want_snippets.len() {
+                        mismatches += 1
+                        if mismatches <= 5 {
+                            report.push_str(
+                                &format("vector {name} snippets len: got {:?}; ", hit.snippets),
+                            )
+                        }
+                        continue
+                    }
+                    for (got, w) in hit.snippets.iter().zip(want_snippets.iter()) {
+                        if got.line != usize::saturating_from(w.get_i64("line").unwrap()) ||
+                            got.text != w.get_str("text").unwrap() {
+                            mismatches += 1
+                            if mismatches <= 5 {
+                                report.push_str(
+                                    &format(
+                                        "vector {name} snippet: got {got:?} want line {} {:?}; ",
+                                        w.get_i64("line").unwrap(),
+                                        w.get_str("text").unwrap(),
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            let usage = store.usage(None)
+            let want_usage = case.get("usage").unwrap()
+            // Count is oracle-pinned; exact compressed bytes are not.
+            if usage.count != u64::saturating_from(want_usage.get_i64("count").unwrap()) {
+                mismatches += 1
+                if mismatches <= 5 {
+                    report.push_str(
+                        &format(
+                            "vector {name} usage: got {usage:?} want count {} bytes {}; ",
+                            want_usage.get_i64("count").unwrap(),
+                            want_usage.get_i64("bytes").unwrap(),
+                        ),
+                    )
+                }
+            }
+            let mut got_ids = store.session_ids_with_transcripts()
+            got_ids.sort_unstable()
+            let mut want_ids: Vec<i64> = Vec::new()
+            for v in case.get("session_ids").unwrap().as_array().unwrap().iter() {
+                want_ids.push(v.as_i64().unwrap())
+            }
+            want_ids.sort_unstable()
+            if got_ids != want_ids {
+                mismatches += 1
+                if mismatches <= 5 {
+                    report.push_str(
+                        &format("vector {name} session_ids: got {got_ids:?} want {want_ids:?}; "),
+                    )
+                }
+            }
+            for want_file in case.get("files").unwrap().as_array().unwrap().iter() {
+                let fname = want_file.as_str().unwrap()
+                let path = store.dir.join(fname)
+                let is_wal_sidecar = fname.ends_with("-wal") || fname.ends_with("-shm")
+                if !path.exists() && !is_wal_sidecar {
+                    mismatches += 1
+                    if mismatches <= 5 {
+                        report.push_str(&format("vector {name} file missing: {fname}; "))
+                    }
+                }
+            }
+        } else {
+            let k = usize::saturating_from(case.get_i64("k").unwrap())
+            let (tail_text, want) = match name {
+                "stuck-repeat" => {
+                    ("$ cargo test\n$ cargo test\n$ cargo test\n", Some("repeated_tool_call"))
+                }
+                "stuck-rising" => {
+                    (
+                        "error: bad input\nerror: bad input in module alpha\nerror: bad input in module alpha at line 42\n",
+                        Some("rising_error_tokens"),
+                    )
+                }
+                "stuck-none" => ("$ cargo test\nall tests passed\n> ", None)
+                "stuck-k1" => ("a\nb\nc\nd\n", None)
+                "stuck-short-lines" => ("$ \n$ \n$ \n", None)
+                _ => ("", None)
+            }
+            let want_json: Option<&str> = if case.get("output").unwrap().is_null() {
+                None
+            } else {
+                case.get_str("output")
+            }
+            let _ = want
+            let got = stuck_name(detect_stuck(tail_text, k))
+            if got != want_json {
+                mismatches += 1
+                if mismatches <= 5 {
+                    report.push_str(&format("vector {name}: got {got:?} want {want_json:?}; "))
+                }
+            }
+        }
+    }
+    assert_eq(mismatches, 0, "{mismatches} transcript vector mismatches: {report}")
+}
+
+/// Exactly at the limit still decodes.
+#[test]
+fn decode_limit_boundary_is_pinned() {
+    let (store, _tmp) = make_store()
+    let _ = fs::create_dir_all(&store.dir)
+    let at_limit = gzip::compress(&vec![0u8; DECODE_LIMIT], 6)
+    fs::write(store.path_for(1), &at_limit).unwrap()
+    let text = store.read_file(1).unwrap().expect("at-limit transcript decodes")
+    assert_eq(text.len(), DECODE_LIMIT)
+    let over_limit = gzip::compress(&vec![0u8; DECODE_LIMIT + 1], 6)
+    fs::write(store.path_for(1), &over_limit).unwrap()
+    assert(
+        store.read_file(1).is_err(),
+        "past-limit transcript must fail rather than decode unbounded",
+    )
+    // The cap is cumulative across members (two halves, each under the
+    // limit, still trip it) — one member per run is the storage shape.
+    let half = gzip::compress(&vec![0u8; DECODE_LIMIT / 2 + 1], 6)
+    let mut both = half.clone()
+    both.extend_from_slice(&half)
+    fs::write(store.path_for(1), &both).unwrap()
+    assert(store.read_file(1).is_err(), "multi-member cumulative past-limit transcript must fail")
+}

@@ -1,0 +1,300 @@
+//! Periodic SQLite housekeeping.
+//!
+//! One thing, on a slow timer: truncate the write-ahead log. WAL frames are
+//! recycled in place, not freed, so `sessions.db-wal` settles at the
+//! high-water mark of the busiest transaction and stays there until
+//! checkpointed.
+//!
+//! Own task, not a branch of the trash sweep: that runs every second (undo
+//! window granularity), and a checkpoint on that cadence would block a pool
+//! reader sixty times a minute to reclaim nothing.
+//!
+//! Loops/one-shots run on detached `std::thread`s. The interval's first tick is
+//! skipped by sleeping one interval before the first checkpoint, and missed
+//! ticks coalesce by construction (`Delay` semantics).
+use std::fs
+use std::path::{Path, PathBuf}
+use std::process
+use std::sync::Arc
+use std::thread
+use std::time::{DateTime, Duration, SystemTime}
+
+use pkg::app::state::AppState
+use pkg::base::paths::{data_root, ensure_private_dir, harden_file}
+use pkg::db::schema::Database
+use pkg::db::shibacode_dedupe::run as shibacode_dedupe_run
+use pkg::db::timestamp_backfill::run as timestamp_backfill_run
+use pkg::db::usage_repair::run as usage_repair_run
+
+/// How often the log is truncated.
+///
+/// Slow on purpose: a large WAL costs disk (unnoticed hourly), but a
+/// `TRUNCATE` checkpoint waits for readers (noticeable mid-search). An hour
+/// bounds WAL growth across multi-day uptime while keeping query collisions
+/// unlikely.
+pub const CHECKPOINT_INTERVAL_SECS: u64 = 60 * 60
+
+/// Re-tally the Claude Code token columns from the transcripts, once per
+/// database.
+///
+/// Backgrounded: it opens every bound transcript on its first (and only) run.
+/// See `pkg::db::usage_repair` for why the stored totals cannot be trusted
+/// and what is kept so the rewrite stays reversible.
+pub fn spawn_usage_repair(state: Arc<AppState>) {
+    let db = state.storage.db.clone()
+    let _ = thread::spawn(
+        move fn() {
+            match usage_repair_run(&db) {
+                Ok(tally) if tally.already_done => {}
+                Ok(tally) => eprintln(
+                    "[db] usage repair: {} session(s) re-tallied from their transcripts, {} skipped (transcript unreadable, will retry next launch)",
+                    tally.retallied,
+                    tally.skipped,
+                )
+                Err(e) => eprintln("[db] usage repair failed: {e}")
+            }
+        },
+    )
+}
+
+/// Report any `tool` value the canonicalising migration did not cover.
+///
+/// The migration makes the column canonical; a writer that bypasses
+/// `Tool::as_str` would make it non-canonical again, and the symptom — one
+/// tool split across two `GROUP BY` buckets — is quiet enough to survive a
+/// release. Logged rather than fatal: a wrong spelling is a reporting bug,
+/// not a reason to refuse to start.
+pub fn spawn_timestamp_backfill(state: Arc<AppState>) {
+    let db = state.storage.db.clone()
+    let _ = thread::spawn(
+        move fn() {
+            match timestamp_backfill_run(&db) {
+                Ok(t) if t.already_done => {}
+                Ok(t) => eprintln(
+                    "[db] timestamp backfill: {} imported session(s) redated from their transcripts, {} left as-is (transcript pruned)",
+                    t.repaired,
+                    t.unreadable,
+                )
+                Err(e) => eprintln("[db] timestamp backfill failed: {e}")
+            }
+        },
+    )
+}
+
+/// Fold the duplicate shibacode rows a re-keying left behind, once.
+///
+/// See `pkg::db::shibacode_dedupe` for how the two ids are paired.
+pub fn spawn_shibacode_dedupe(state: Arc<AppState>) {
+    let db = state.storage.db.clone()
+    let _ = thread::spawn(
+        move fn() {
+            match shibacode_dedupe_run(&db) {
+                Ok(t) if t.already_done => {}
+                Ok(t) => eprintln(
+                    "[db] shibacode dedupe: {} merged, {} re-keyed, {} left (file gone)",
+                    t.merged,
+                    t.rekeyed,
+                    t.unresolved,
+                )
+                Err(e) => eprintln("[db] shibacode dedupe failed: {e}")
+            }
+        },
+    )
+}
+
+/// Audit the `tool` spellings stored in `sessions` for non-canonical forms.
+pub fn spawn_tool_id_audit(state: Arc<AppState>) {
+    let db = state.storage.db.clone()
+    let _ = thread::spawn(
+        move fn() {
+            match db.non_canonical_tool_spellings() {
+                Ok(found) if found.is_empty() => {}
+                Ok(found) => eprintln(
+                    "[db] non-canonical tool spellings in sessions: {found:?} —              by-tool metrics will split across them",
+                )
+                Err(e) => eprintln("[db] tool spelling audit failed: {e}")
+            }
+        },
+    )
+}
+
+/// Periodically checkpoint the main WAL and reclaim both index files.
+pub fn spawn(state: Arc<AppState>) {
+    let db = state.storage.db.clone()
+    let conversations = state.storage.conversations.clone()
+    let transcripts = state.storage.transcripts.clone()
+    let _ = thread::spawn(
+        move fn() {
+            // Skip it: a WAL that has just been opened has nothing in it to
+            // reclaim, and the startup path is already the busiest moment in
+            // the process.
+            thread::sleep(Duration::from_secs(CHECKPOINT_INTERVAL_SECS))
+            loop {
+                let db = db.clone()
+                let conversations = conversations.clone()
+                let transcripts = transcripts.clone()
+                // Worker thread: a TRUNCATE checkpoint waits for readers and then
+                // rewrites the file, neither of which belongs on the loop thread.
+                let worker = thread::spawn(
+                    move fn() {
+                        let main = db.checkpoint_wal()
+                        if let Some(index) = &conversations {
+                            if let Err(e) = index.reclaim() {
+                                eprintln("[db] conversation index reclaim failed: {e}")
+                            }
+                        }
+                        if let Err(e) = transcripts.reclaim_index() {
+                            eprintln("[db] transcript index reclaim failed: {e}")
+                        }
+                        main
+                    },
+                )
+                match worker.join() {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => eprintln("[db] wal checkpoint failed: {e}")
+                    Err(e) => eprintln("[db] wal checkpoint task join failed: {}", e.message())
+                }
+                thread::sleep(Duration::from_secs(CHECKPOINT_INTERVAL_SECS))
+            }
+        },
+    )
+}
+
+/// Daily database backups kept.
+pub const BACKUP_KEEP: usize = 7
+
+/// Delay before the first backup, clear of startup.
+const BACKUP_DELAY_SECS: u64 = 60
+
+/// How often to ask whether today's backup exists.
+const BACKUP_CHECK_SECS: u64 = 60 * 60
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackupOutcome {
+    Written
+    AlreadyDone
+    NoSpace
+}
+
+/// `sessions-YYYYMMDD.db`, exactly: the only names pruning may delete.
+fn is_backup_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("sessions-") else {
+        return false
+    }
+    let Some(date) = rest.strip_suffix(".db") else {
+        return false
+    }
+    date.len() == 8 && date.chars().all(fn(c) { c.is_ascii_digit() })
+}
+
+/// Keep `current` and the newest others, `BACKUP_KEEP` in all.
+fn prune_backups(dir: Path, current: &str) -> Result<(), String> {
+    let mut names: Vec<String> = Vec::new()
+    for entry in fs::read_dir(dir).map_err(fn(e) { e.to_string() })? {
+        let Ok(found) = entry else {
+            continue
+        }
+        let Some(name) = found.path().file_name().map(fn(n) { n.to_string() }) else {
+            continue
+        }
+        let regular = fs::symlink_metadata(&dir.join(&name)).map(fn(m) { m.is_file() })
+        if name != current && is_backup_name(&name) && regular.unwrap_or(false) {
+            names.push(name)
+        }
+    }
+    names.sort()
+    while names.len() >= BACKUP_KEEP {
+        let oldest = names.remove(0)
+        fs::remove_file(&dir.join(&oldest)).map_err(fn(e) { format("remove {oldest}: {e}") })?
+    }
+    Ok(())
+}
+
+/// Whether a copy of `need` bytes fits in `available`.
+pub fn has_room(need: u64, available: u64) -> bool {
+    available > need
+}
+
+/// Upper bound on the size of a vacuumed copy.
+fn database_bytes(db: &Database) -> Result<u64, String> {
+    let conn = db.conn().map_err(fn(e) { e.message })?
+    let bytes = conn.query_row(
+        "SELECT page_count * page_size FROM pragma_page_count(), pragma_page_size()",
+        &[],
+        fn(r) -> Result<i64, sqlite::Error> { Ok(r.i64(0)) },
+    )
+    db.pool.put(conn)
+    bytes.map(fn(b) { u64::saturating_from(b) }).map_err(fn(e) { e.message })
+}
+
+fn vacuum_into(db: &Database, target: Path) -> Result<(), String> {
+    // Refuses an existing file; a reused pid may have left one. The 0700
+    // directory covers it until it is narrowed below.
+    let _ = fs::remove_file(target)
+    let conn = db.conn().map_err(fn(e) { e.message })?
+    let done = conn.execute("VACUUM INTO ?1", &[sqlite::Value::Text(target.to_string_lossy())])
+    db.pool.put(conn)
+    let _ = done.map_err(fn(e) { e.message })?
+    harden_file(target).map_err(fn(e) { e.to_string() })?
+    let file = fs::File::open(target).map_err(fn(e) { e.to_string() })?
+    file.sync_all().map_err(fn(e) { e.to_string() })
+}
+
+/// Write `dir/sessions-<date>.db` (`date` is `YYYYMMDD`) unless it exists,
+/// then prune. Readers and writers are not blocked (WAL).
+pub fn backup_database(db: &Database, dir: Path, date: &str) -> Result<BackupOutcome, String> {
+    let name = format("sessions-{date}.db")
+    if !is_backup_name(&name) {
+        return Err(format("bad backup date: {date}"))
+    }
+    ensure_private_dir(dir).map_err(fn(e) { e.to_string() })?
+    let dest: PathBuf = dir.join(&name)
+    let outcome = if dest.exists() {
+        BackupOutcome::AlreadyDone
+    } else {
+        let free = fs::available_space(dir).map(fn(s) { s.available })
+        if !has_room(database_bytes(db)?, free.unwrap_or(u64::MAX)) {
+            return Ok(BackupOutcome::NoSpace)
+        }
+        // Per process: two instances may share the data directory.
+        let partial = dir.join(&format(".backup-{}.partial", process::id()))
+        let written = vacuum_into(db, &partial).and_then(
+            fn(_) { fs::rename(&partial, &dest).map_err(fn(e) { e.to_string() }) },
+        )
+        if let Err(e) = written {
+            let _ = fs::remove_file(&partial)
+            return Err(e)
+        }
+        BackupOutcome::Written
+    }
+    prune_backups(dir, &name)?
+    Ok(outcome)
+}
+
+/// Back the database up once per UTC day.
+pub fn spawn_backup(state: Arc<AppState>) {
+    let db = state.storage.db.clone()
+    let _ = thread::spawn(
+        move fn() {
+            thread::sleep(Duration::from_secs(BACKUP_DELAY_SECS))
+            loop {
+                match data_root() {
+                    Ok(root) => {
+                        let date = DateTime::from_system_time_utc(SystemTime::now()).format(
+                            "%Y%m%d",
+                        )
+                        match backup_database(&db, &root.join("backups"), &date) {
+                            Ok(BackupOutcome::NoSpace) => eprintln(
+                                "[db] backup skipped: not enough free disk space",
+                            )
+                            Ok(_) => {}
+                            Err(e) => eprintln("[db] backup failed: {e}")
+                        }
+                    }
+                    Err(e) => eprintln("[db] backup failed: {e}")
+                }
+                thread::sleep(Duration::from_secs(BACKUP_CHECK_SECS))
+            }
+        },
+    )
+}

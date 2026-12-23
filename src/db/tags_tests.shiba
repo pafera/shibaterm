@@ -1,0 +1,178 @@
+//! Tests for `tags.shiba`. `set_session_tags` is the real `db::sessions`
+//! method; the bulk tests seed through it and re-read the column directly.
+use pkg::db::schema::Database
+use pkg::db::tags::{TAG_LEN_LIMIT, TAG_LIMIT, format_tags, membership_needle, normalize_tag, normalize_tags, parse_tags}
+use pkg::db::test_support::{create_session_fixture_for_tests, setup}
+
+fn strings(items: &[&str]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new()
+    for s in items.iter() {
+        out.push(s.to_string())
+    }
+    out
+}
+
+/// Seed through the canonical `db::sessions::set_session_tags`.
+fn set_session_tags_sql(db: &Database, session_id: i64, tags: &[String]) {
+    let _stored = db.set_session_tags(session_id, tags).unwrap()
+}
+
+fn stored_tags(db: &Database, session_id: i64) -> Vec<String> {
+    let conn = db.conn().unwrap()
+    let out = conn.query_row(
+        "SELECT tags FROM sessions WHERE id = ?1",
+        &[sqlite::Value::Integer(session_id)],
+        fn(r) -> Result<Option<String>, sqlite::Error> {
+            if r.is_null(0) {
+                Ok(None)
+            } else {
+                Ok(Some(r.text(0)?))
+            }
+        },
+    )
+    db.pool.put(conn)
+    parse_tags(out.unwrap().as_deref())
+}
+
+#[test]
+fn normalizes_case_and_separators() {
+    assert_eq(normalize_tag("  Auth Refactor "), Some("auth-refactor".to_string()))
+    assert_eq(normalize_tag("a,,b"), Some("a-b".to_string()))
+    assert_eq(normalize_tag("---"), None)
+    assert_eq(normalize_tag(""), None)
+}
+
+/// A bidi override in a tag would reverse its reading order in the
+/// sidebar's chip editor and in `shibaterm ls --tag`.
+#[test]
+fn strips_bidi_and_zero_width_characters() {
+    assert_eq(normalize_tag("fix\u{202e}exe.evil\u{200b}"), Some("fixexe.evil".to_string()))
+}
+
+/// Truncation counts characters, not bytes: slicing a multi-byte char in
+/// half would panic on a tag typed in any non-ASCII script.
+#[test]
+fn truncates_on_char_boundaries() {
+    let long = "é".repeat(TAG_LEN_LIMIT * 2)
+    let tag = normalize_tag(&long).unwrap()
+    assert_eq(tag.chars().count(), TAG_LEN_LIMIT)
+}
+
+#[test]
+fn drops_duplicates_and_caps_the_count() {
+    assert_eq(normalize_tags(&strings(&["a", "A", "a "])), vec!["a".to_string()])
+    let mut many: Vec<String> = Vec::new()
+    for i in 0..TAG_LIMIT + 5 {
+        many.push(format("t{i}"))
+    }
+    assert_eq(normalize_tags(&many).len(), TAG_LIMIT)
+}
+
+#[test]
+fn empty_list_stores_null() {
+    assert_eq(format_tags(&[]), None)
+    assert_eq(format_tags(&strings(&["", "  "])), None)
+    assert_eq(format_tags(&strings(&["Auth", "refactor"])), Some("auth,refactor".to_string()))
+}
+
+/// The round trip is what the import path relies on: whatever an envelope
+/// carries comes back canonical.
+#[test]
+fn round_trips_through_the_column() {
+    let stored = format_tags(&strings(&["Auth Refactor", "wip", "wip"])).unwrap()
+    assert_eq(parse_tags(Some(&stored)), vec!["auth-refactor".to_string(), "wip".to_string()])
+    assert_eq(parse_tags(None), Vec::<String>::new())
+}
+
+/// The needle's commas are the whole point — without them `auth` matches
+/// `auth-refactor` and a tag search silently over-returns.
+#[test]
+fn needle_is_comma_delimited() {
+    assert_eq(membership_needle("Auth"), Some(",auth,".to_string()))
+    assert_eq(membership_needle("  "), None)
+    let stored = format(",{},", format_tags(&strings(&["auth-refactor"])).unwrap())
+    assert(
+        !stored.contains(&membership_needle("auth").unwrap().as_str()),
+        "assertion failed: !stored.contains(&membership_needle(\\\"auth\\\").unwrap().as_str())",
+    )
+    assert(
+        stored.contains(&membership_needle("auth-refactor").unwrap().as_str()),
+        "assertion failed: stored.contains(&membership_needle(\\\"auth-refactor\\\").unwrap().as_str())",
+    )
+}
+
+/// The bulk action's whole point: every ticked session gets the tag in
+/// one call, without wiping whatever it already carried.
+#[test]
+fn set_sessions_tags_adds_without_overwriting_existing_tags() {
+    let (db, proj) = setup().unwrap()
+    let a = create_session_fixture_for_tests(
+        &db,
+        proj,
+        "claude-code",
+        None,
+        None,
+        "/code/testproj",
+    ).unwrap()
+    let b = create_session_fixture_for_tests(
+        &db,
+        proj,
+        "codex",
+        None,
+        None,
+        "/code/testproj",
+    ).unwrap()
+    set_session_tags_sql(&db, a, &strings(&["wip"]))
+    let result = db.set_sessions_tags(&[a, b], &strings(&["Auth Refactor"])).unwrap()
+    assert_eq(result.get(&a), Some(&vec!["wip".to_string(), "auth-refactor".to_string()]))
+    assert_eq(result.get(&b), Some(&vec!["auth-refactor".to_string()]))
+    // Re-read from the column, not just the return value, so the test
+    // catches an update that answered right but wrote nothing.
+    assert_eq(stored_tags(&db, a), *result.get(&a).unwrap())
+    assert_eq(stored_tags(&db, b), *result.get(&b).unwrap())
+}
+
+/// Adding a tag a session already carries is a no-op for that row, not a
+/// duplicate in the comma-joined column.
+#[test]
+fn set_sessions_tags_does_not_duplicate_an_existing_tag() {
+    let (db, proj) = setup().unwrap()
+    let a = create_session_fixture_for_tests(
+        &db,
+        proj,
+        "claude-code",
+        None,
+        None,
+        "/code/testproj",
+    ).unwrap()
+    set_session_tags_sql(&db, a, &strings(&["wip"]))
+    let result = db.set_sessions_tags(&[a], &strings(&["WIP"])).unwrap()
+    assert_eq(result.get(&a), Some(&vec!["wip".to_string()]))
+}
+
+/// An id with no row is skipped, not an error — a bulk selection can
+/// outlive a session's deletion between the tick and the call.
+#[test]
+fn set_sessions_tags_omits_ids_with_no_row() {
+    let (db, proj) = setup().unwrap()
+    let a = create_session_fixture_for_tests(
+        &db,
+        proj,
+        "claude-code",
+        None,
+        None,
+        "/code/testproj",
+    ).unwrap()
+    let result = db.set_sessions_tags(&[a, 999999], &strings(&["wip"])).unwrap()
+    assert_eq(result.len(), 1)
+    assert(result.contains_key(&a), "assertion failed: result.contains_key(&a)")
+}
+
+#[test]
+fn set_sessions_tags_on_an_empty_list_is_a_no_op() {
+    let (db, _proj) = setup().unwrap()
+    assert(
+        db.set_sessions_tags(&[], &strings(&["wip"])).unwrap().is_empty(),
+        "assertion failed: db.set_sessions_tags(&[], &strings(&[\\\"wip\\\"])).unwrap().is_empty()",
+    )
+}

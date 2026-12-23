@@ -1,0 +1,167 @@
+//! Tests for `pi.shiba`.
+use std::fs
+use std::path::PathBuf
+
+use pkg::base::types::Tool
+use pkg::db::schema::Database
+use pkg::discovery::pi::PiSource
+use pkg::discovery::{SessionSource, WATERMARK_KEY_PREFIX}
+
+fn open_db() -> Database {
+    Database::open_in_memory().unwrap()
+}
+
+fn watermark_committed(db: &Database, key: &str) -> bool {
+    let conn = db.conn().unwrap()
+    let got = Database::meta_get(&conn, key).unwrap()
+    db.pool.put(conn)
+    got.is_some()
+}
+
+fn write_pi_session(
+    dir: &PathBuf,
+    filename: &str,
+    id: &str,
+    cwd: &str,
+    timestamp: &str,
+) -> PathBuf {
+    fs::create_dir_all(dir).unwrap()
+    let path = dir.join(filename)
+    let header = "{\"type\":\"session\",\"version\":3,\"id\":\"__ID__\",\"timestamp\":\"__TS__\",\"cwd\":\"__CWD__\"}".replace(
+        "__ID__",
+        id,
+    ).replace("__TS__", timestamp).replace("__CWD__", cwd)
+    fs::write(&path, format("{header}\n")).unwrap()
+    path
+}
+
+#[test]
+fn test_pi_scan_discovers_sessions() {
+    let tmp = fs::TempDir::new().unwrap()
+    let root = tmp.path().clone()
+    let project_dir = root.join("--Users-alice-projects-foo--")
+    write_pi_session(
+        &project_dir,
+        "2026-04-10T18-52-47-964Z_080e3aa1-d9e9-4d7c-aa09-827b854e1f6d.jsonl",
+        "080e3aa1-d9e9-4d7c-aa09-827b854e1f6d",
+        "/Users/alice/projects/foo",
+        "2026-04-10T18:52:47.964Z",
+    )
+    let source = PiSource { root }
+    let db = open_db()
+    let count = source.scan(&db).unwrap().imported
+    assert_eq(count, 1, "should import 1 session")
+    let projects = db.list_projects().unwrap()
+    assert_eq(projects.len(), 1, "should create exactly 1 project")
+    assert_eq(projects[0].name, "foo", "project name should be basename of cwd")
+}
+
+#[test]
+fn test_pi_scan_idempotent() {
+    let tmp = fs::TempDir::new().unwrap()
+    let root = tmp.path().clone()
+    write_pi_session(
+        &root.join("--Users-alice-projects-bar--"),
+        "2026-04-11T10-00-00-000Z_b2c3d4e5-f6a7-8901-bcde-f12345678901.jsonl",
+        "b2c3d4e5-f6a7-8901-bcde-f12345678901",
+        "/Users/alice/projects/bar",
+        "2026-04-11T10:00:00Z",
+    )
+    let source = PiSource { root }
+    let db = open_db()
+    let count1 = source.scan(&db).unwrap().imported
+    let count2 = source.scan(&db).unwrap().imported
+    assert_eq(count1, 1)
+    assert_eq(count2, 0, "second scan must be idempotent")
+}
+
+#[test]
+fn test_pi_nonexistent_root_returns_zero() {
+    let source = PiSource { root: PathBuf::from("/nonexistent/pi/agent/sessions/does/not/exist") }
+    let db = open_db()
+    let count = source.scan(&db).unwrap().imported
+    assert_eq(count, 0)
+}
+
+#[test]
+fn test_pi_skips_unparseable_files() {
+    let tmp = fs::TempDir::new().unwrap()
+    let root = tmp.path().clone()
+    let project_dir = root.join("--Users-alice-projects-baz--")
+    fs::create_dir_all(&project_dir).unwrap()
+    fs::write(project_dir.join("bad.jsonl"), "this is not valid json\n").unwrap()
+    let source = PiSource { root }
+    let db = open_db()
+    let count = source.scan(&db).unwrap().imported
+    assert_eq(count, 0, "unparseable file should be skipped")
+}
+
+#[test]
+fn external_id_keys_on_session_id_so_a_copy_dedupes() {
+    let tmp = fs::TempDir::new().unwrap()
+    let root = tmp.path().clone()
+    let id = "c3d4e5f6-a7b8-9012-cdef-123456789012"
+    write_pi_session(
+        &root.join("--Users-alice-projects-qux--"),
+        &format("2026-04-12T09-00-00-000Z_{id}.jsonl"),
+        id,
+        "/Users/alice/projects/qux",
+        "2026-04-12T09:00:00Z",
+    )
+    write_pi_session(
+        &root.join("--elsewhere--"),
+        &format("2026-04-12T10-00-00-000Z_{id}.jsonl"),
+        id,
+        "/Users/alice/projects/qux",
+        "2026-04-12T10:00:00Z",
+    )
+    let source = PiSource { root }
+    let db = open_db()
+    source.scan(&db).unwrap()
+    let projects = db.list_projects().unwrap()
+    let sessions = db.list_sessions_for_project(projects[0].id, true, 10).unwrap()
+    assert_eq(sessions.len(), 1, "copies must dedupe to one row")
+    assert_eq(
+        sessions[0].external_id.as_deref(),
+        Some(format("pi::{id}").as_str()),
+        "external_id must be pi::<header-id>, not pi::<path>",
+    )
+    assert_eq(sessions[0].tool, Tool::Pi)
+}
+
+#[test]
+fn header_parse_failure_counts_as_failed() {
+    let tmp = fs::TempDir::new().unwrap()
+    let root = tmp.path().clone()
+    let project_dir = root.join("--Users-sam-projects-foo--")
+    fs::create_dir_all(&project_dir).unwrap()
+    fs::write(project_dir.join("bad.jsonl"), "not json\n").unwrap()
+    let source = PiSource { root }
+    let db = open_db()
+    let tally = source.scan(&db).unwrap()
+    assert_eq(tally.failed, 1, "unparseable file must count as failed")
+    assert_eq(tally.imported, 0)
+    let key = format("{WATERMARK_KEY_PREFIX}{}", source.name())
+    assert(!watermark_committed(&db, &key), "a failed scan must not commit the watermark")
+}
+
+#[test]
+fn test_pi_scan_populates_title() {
+    let tmp = fs::TempDir::new().unwrap()
+    let root = tmp.path().clone()
+    let project_dir = root.join("--Users-alice-projects-with-title--")
+    fs::create_dir_all(&project_dir).unwrap()
+    let path = project_dir.join(
+        "2026-04-13T12-00-00-000Z_d4e5f6a7-b8c9-0123-defa-234567890123.jsonl",
+    )
+    let header = "{\"type\":\"session\",\"version\":3,\"id\":\"d4e5f6a7-b8c9-0123-defa-234567890123\",\"timestamp\":\"2026-04-13T12:00:00Z\",\"cwd\":\"/Users/alice/projects/with-title\"}"
+    let user_msg = "{\"type\":\"message\",\"id\":\"m1\",\"parentId\":null,\"timestamp\":\"2026-04-13T12:01:00Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"implement the new feature\"}],\"timestamp\":1}}"
+    fs::write(&path, format("{header}\n{user_msg}\n")).unwrap()
+    let source = PiSource { root }
+    let db = open_db()
+    source.scan(&db).unwrap()
+    let projects = db.list_projects().unwrap()
+    let sessions = db.list_sessions_for_project(projects[0].id, true, 10).unwrap()
+    assert_eq(sessions.len(), 1)
+    assert_eq(sessions[0].title.as_deref(), Some("implement the new feature"))
+}

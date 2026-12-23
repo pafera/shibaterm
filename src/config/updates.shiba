@@ -1,0 +1,24 @@
+//! Whether the app is allowed to ask, once a day, if a newer version exists.
+//!
+//! Passive only — no download, no self-modification: just one HTTPS GET of a
+//! small JSON file and a version comparison, made by the renderer. What stays
+//! here is the off switch, in the user's own config file.
+fn default_true() -> bool {
+    true
+}
+
+/// The `[updates]` section of `config.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdatesConfig {
+    /// Ask the update origin, at most once a day, whether a newer version
+    /// exists. On by default: the alternative is an install that can never
+    /// learn a security fix exists.
+    #[json(default = "default_true")]
+    pub check_enabled: bool
+}
+
+impl Default for UpdatesConfig {
+    fn default() -> Self {
+        UpdatesConfig { check_enabled: true }
+    }
+}

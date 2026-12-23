@@ -1,0 +1,344 @@
+//! Everything a command or background task can reach.
+//!
+//! Five groups rather than sixteen loose fields: a flat struct made every
+//! dependency look the same regardless of what a function actually touched.
+//! Grouping doesn't narrow what a command receives, but it lets helpers
+//! below a command take `&Storage` or `&Terminals` to say what they touch.
+//!
+//! `AppState::new` returns `Result<Self, String>`: the failure sources
+//! (`io::Error`, `sqlite::Error`) are flattened to their messages here, and
+//! `pkg::app::startup::fatal_startup_error` reports them.
+//!
+//! `new_with_db` binds the transcript store into a process static (see
+//! `bind_transcript_store`), and [`AppState::drain_targets`] hands
+//! `pkg::app::shutdown::DrainTargets` the bound fn plus an adapter for
+//! `cwd_from_transcript`.
+use std::collections::Map
+use std::io
+use std::path::{Path, PathBuf}
+use std::sync::atomic::{AtomicBool, AtomicI64}
+use std::sync::{Arc, Mutex, Notify, OnceLock, RwLock}
+
+use pkg::app::pane_tracker::core::{FocusedSessionMap, HookSignalQueue, SessionActivityMap, StateWatcherMap, StuckMap}
+use pkg::app::shutdown::DrainTargets
+use pkg::base::paths::{data_root, database_path, ensure_private_dir, harden_database_files}
+use pkg::base::trash::Trash
+use pkg::config::loader::Config
+use pkg::db::schema::Database
+use pkg::discovery::claude_code::cwd_from_transcript
+use pkg::monitor::conversation_index::{ConversationIndex, FILE_NAME}
+use pkg::monitor::transcript::TranscriptStore
+use pkg::pty::capture::OutputCapture
+use pkg::pty::manager::PtyManager
+use pkg::registry::tool_registry::{install_declared, set_exclude_dynamic_system_prompt_sections}
+
+/// The database and everything derived from it that outlives a command.
+///
+/// Grouped because they're acquired together, `Arc`-shared with background
+/// tasks, and usually needed together: trash defers filesystem work against
+/// rows the DB still holds; both indexes are read alongside their sessions.
+pub struct Storage {
+    pub db: Arc<Database>
+    /// Durable per-session transcripts. Shared with `Terminals::capture`
+    /// (which feeds/flushes it) so transcript commands read/search without
+    /// the capture lock PTY reader threads contend on.
+    pub transcripts: Arc<TranscriptStore>
+    /// Full-text index over the structured conversation (prompts, replies, tool
+    /// calls with files touched) — a sibling of the transcript index, not part
+    /// of it: that one indexes terminal bytes, not "which session edited this
+    /// file". Fed by `app::tasks::conversation_index`.
+    ///
+    /// `Option`: a machine where this second SQLite file can't be opened must
+    /// still get a working app. `None` means search reports unavailable, not
+    /// "no results".
+    pub conversations: Option<Arc<ConversationIndex>>
+    /// Deletes still inside their undo window. `delete_session` /
+    /// `delete_project` park rows here and defer the unrecoverable filesystem
+    /// work; a background sweep commits expirations. See `trash` module for
+    /// why this is a deferred commit, not a `deleted_at` column.
+    pub trash: Arc<Trash>
+}
+
+/// The live PTYs and the emulator reading them, grouped because the reader
+/// thread touches both on the same chunk.
+pub struct Terminals {
+    pub pty: PtyManager
+    /// Shared OutputCapture; the background task calls tick() on this.
+    ///
+    /// `Arc`, not `Arc<Mutex<_>>`: `OutputCapture` synchronizes itself per
+    /// session, and every method takes `&self`. An outer mutex would put every
+    /// PTY reader thread back on one process-wide lock across vt parsing —
+    /// the contention per-session sharding removed.
+    pub capture: Arc<OutputCapture>
+}
+
+/// The loaded config, plus the two signals about it that outlive a load.
+pub struct ConfigState {
+    pub current: Arc<RwLock<Config>>
+    /// Tells the config hot-reload task `config.toml` moved. Raised by the
+    /// `fs_wake` watcher; the reload task waits on this and keeps a slow poll
+    /// only as a backstop, rather than stat-ing the path every two seconds.
+    pub wake: Arc<Notify>
+    /// Set at startup when `Config::load()` errored and we fell back to
+    /// `Config::default()`. Frontend reads this once via
+    /// `was_config_corrupted_on_startup` and shows a sticky error banner.
+    pub was_corrupted: Arc<AtomicBool>
+    /// Where the unreadable file was moved, when it could be moved. The
+    /// banner names it, because that path is the user's only copy of the
+    /// settings they typed — "reset to defaults" without it reads as "gone".
+    pub corrupt_backup: Arc<RwLock<Option<String>>>
+}
+
+/// What the monitor tick writes and what wakes it.
+pub struct MonitorState {
+    /// Per-session `StateWatcher` registry shared with `PaneTracker`. Command
+    /// handlers call `ensure_state_watcher` at session create/resume so
+    /// transitions between the DB row appearing and the next tick aren't
+    /// dropped; `tick()`'s lazy creation remains a safety net.
+    pub state_watchers: StateWatcherMap
+    /// What each live session's tool is doing right now; written by the
+    /// monitor tick, read by `list_session_activity`.
+    ///
+    /// Shared, not tracker-owned: the tick only emits on change, so a newly
+    /// opened window needs this to avoid a blank row until the next change.
+    /// Never persisted.
+    pub session_activity: SessionActivityMap
+    /// Wakes the monitor loop early — set on session creation/resume and on the
+    /// app coming to the foreground so a long idle-sleep doesn't delay
+    /// observable progress.
+    pub wake: Arc<Notify>
+    /// Claude Code hook reports the mailbox drain hands to the monitor tick.
+    pub hook_signals: HookSignalQueue
+    /// Sessions marked stuck; written by the tick, read by
+    /// `list_stuck_sessions`. Shared for the same reason as `session_activity`.
+    pub stuck_sessions: StuckMap
+    /// Hint counter mirroring "rows with status IN ('active','waiting')".
+    /// Read each monitor tick to size the sleep without hitting the DB. NOT
+    /// authoritative — drift only affects sleep cadence, never correctness.
+    pub active_session_count: Arc<AtomicI64>
+}
+
+/// Per-window liveness and focus, all written natively (never by the
+/// renderer, since the renderer watchdog must stay observable when the
+/// renderer itself is what's stopped responding). Grouped because the
+/// watchdog reads three of the four together.
+pub struct WindowState {
+    pub app_is_frontmost: Arc<AtomicBool>
+    /// Millis-since-epoch of the last `renderer_heartbeat`, **per window
+    /// label**. Watchdog reloads a window whose beat goes stale (WebContent
+    /// died/hung). No entry means never beaten — watchdog's start-time grace
+    /// handles that, so absence never triggers a reload.
+    ///
+    /// Keyed by label, not one shared timestamp: a single counter stays fresh
+    /// as long as any window is healthy, so a dead sibling would never be
+    /// noticed — the exact failure this exists to catch.
+    pub renderer_last_heartbeat: Arc<Mutex<Map<String, u64>>>
+    /// Per window label: `Some(millis-since-epoch)` while focused (stamped at
+    /// gain), `None` while not, absent until the first transition.
+    ///
+    /// Written natively from `WindowEvent::Focused`, never by the renderer —
+    /// the watchdog needs this observable when the renderer itself hangs.
+    pub focus_since: Arc<Mutex<Map<String, Option<u64>>>>
+    /// Which sessions each window currently has on screen, keyed by window
+    /// label.
+    ///
+    /// A list, not one id: a split shows up to four panes at once. A window
+    /// reports empty when not frontmost, so an entry means "visible now", not
+    /// "open somewhere".
+    ///
+    /// Keyed by window, same reason as `renderer_last_heartbeat`.
+    ///
+    /// Read by the monitor tick for each session's "nobody is watching this"
+    /// clock.
+    pub focused_sessions: FocusedSessionMap
+}
+
+/// Rescan signal + in-flight flag for the external-session discovery watcher.
+///
+/// The startup scan runs once. This is what makes a live rescan (from a
+/// filesystem event, or a palette action) share the same coalescing loop:
+/// `wake.notify_one()` schedules a scan, and `in_progress` short-circuits
+/// concurrent attempts to a single-flight guarantee visible to tests.
+pub struct DiscoveryState {
+    pub wake: Arc<Notify>
+    pub in_progress: Arc<AtomicBool>
+}
+
+/// Everything a command or background task can reach.
+///
+/// Five groups rather than sixteen loose fields: a flat struct made every
+/// dependency look the same regardless of what a function actually touched.
+/// Grouping doesn't narrow what a command receives, but it lets helpers
+/// below a command take `&Storage` or `&Terminals` to say what they touch.
+pub struct AppState {
+    pub storage: Storage
+    pub terminals: Terminals
+    pub config: ConfigState
+    pub monitor: MonitorState
+    pub windows: WindowState
+    pub discovery: DiscoveryState
+}
+
+/// The transcript store bound for the shutdown drain's plain-fn
+/// `delete_many` seam (see the module header). Set once by the first
+/// `new_with_db`; the app constructs exactly one `AppState` per process.
+static TRANSCRIPT_STORE: OnceLock<Arc<TranscriptStore>> = OnceLock::new()
+
+/// Bind `store` as the drain's `delete_many` target. First binding wins:
+/// a second `AppState` in one process (tests) keeps the first store, which
+/// is why test processes fork per test (statics reset there).
+fn bind_transcript_store(store: Arc<TranscriptStore>) {
+    let _ = TRANSCRIPT_STORE.set(store)
+}
+
+/// The bound `delete_many`: whatever store `bind_transcript_store` captured.
+/// A no-op before any bind — there is nothing to delete from.
+fn bound_delete_many(session_ids: &[i64]) {
+    if let Some(store) = TRANSCRIPT_STORE.get() {
+        store.delete_many(session_ids)
+    }
+}
+
+/// `cwd_from_transcript` as the drain's `cwd_of` seam wants it: the seam's
+/// `Path` is a borrowed `&Path`, the discovery fn takes `&PathBuf`.
+fn cwd_of_transcript(path: Path) -> Option<String> {
+    let buf = path.to_path_buf()
+    cwd_from_transcript(&buf)
+}
+
+fn io_message(e: io::Error) -> String {
+    format("{e}")
+}
+
+impl AppState {
+    /// Resolve the real data-root paths, open the database there, and build
+    /// the state around it. Allowed to fail rather than fall back to a
+    /// relative `~` path — see `pkg::base::paths::data_root`.
+    pub fn new() -> Result<AppState, String> {
+        let root = data_root().map_err(io_message)?
+        // 0700, repaired on every startup so pre-existing installs stop
+        // being readable by other local users.
+        ensure_private_dir(&root).map_err(io_message)?
+        let db_path = database_path().map_err(io_message)?
+        let db = Arc::new(Database::open(&db_path).map_err(fn(e) { format("{e}") })?)
+        // After open: SQLite creates -wal/-shm siblings later and copies
+        // this file's mode onto them.
+        harden_database_files(&db_path).map_err(io_message)?
+        let tdir = pkg::base::paths::transcripts_dir().map_err(io_message)?
+        ensure_private_dir(&tdir).map_err(io_message)?
+        Ok(AppState::new_with_db(db, tdir))
+    }
+    /// Build an `AppState` around a caller-supplied `Database` and transcript
+    /// directory, skipping `new()`'s path resolution/directory creation. The
+    /// injection seam tests use to pass an isolated in-memory DB and temp
+    /// dir instead of the user's real `sessions.db`.
+    pub fn new_with_db(db: Arc<Database>, dir: PathBuf) -> AppState {
+        // `config_was_corrupted` is consumed once by the frontend to warn
+        // about a config reset to defaults.
+        let (config, was_corrupted, corrupt_backup): (
+            Config,
+            bool,
+            Option<String>,
+        ) = match Config::load() {
+            Ok(c) => (c, false, None)
+            Err(e) => {
+                eprintln("[startup] config load failed, falling back to defaults: {e:?}")
+                // Move it aside now, at the one moment we know it is broken:
+                // otherwise the first section save of the session writes
+                // `Config::default()` over the user's only copy.
+                let moved: Option<String> = match Config::config_path() {
+                    Ok(p) => match Config::quarantine_corrupt(&p) {
+                        Ok(dest) => Some(dest.display().to_string())
+                        Err(_) => None
+                    }
+                    Err(_) => None
+                }
+                if let Some(dest) = &moved {
+                    eprintln("[startup] unreadable config moved to {dest}")
+                }
+                (Config::default(), true, moved)
+            }
+        }
+        // Read before `config` moves into the lock: `record` consults this
+        // cap on the PTY reader thread per chunk, no place to take the lock.
+        let transcripts = Arc::new(
+            TranscriptStore::new(dir).with_max_bytes(config.transcripts.max_bytes).with_enabled(
+                config.transcripts.enabled,
+            ),
+        )
+        bind_transcript_store(transcripts.clone())
+        // Beside, not inside, the transcripts: a different index over a
+        // different source, kept together and out of the backup envelope.
+        let conversations: Option<Arc<ConversationIndex>> = match ConversationIndex::open(
+            &transcripts.dir().join(FILE_NAME),
+        ) {
+            Ok(index) => Some(Arc::new(index))
+            Err(e) => {
+                eprintln(
+                    "[conversation] index unavailable ({e}); conversation search is off for this run",
+                )
+                None
+            }
+        }
+        let capture = OutputCapture::new().with_transcripts(transcripts.clone())
+        // DB opens before config is read, so the filter is applied here, not
+        // at `open` — no scan (startup discovery included) sees the default
+        // list once config says otherwise.
+        db.set_ignored_path_components(config.session_discovery.ignore_path_components.clone())
+        // Before any window exists, so no code path sees a registry holding
+        // only built-ins when the user declared more. Rejections surface via
+        // `Config::warnings`.
+        let _rejected = install_declared(&config.ai_tools)
+        // Must follow `install_declared`: that call rebuilds claude-code's
+        // entry from the built-in and would otherwise erase this.
+        set_exclude_dynamic_system_prompt_sections(
+            config.claude_code.exclude_dynamic_system_prompt_sections,
+        )
+        AppState {
+            storage: Storage {
+                db,
+                transcripts,
+                conversations,
+                trash: Arc::new(Trash::new()),
+            },
+            terminals: Terminals {
+                pty: PtyManager::new(),
+                capture: Arc::new(capture),
+            },
+            config: ConfigState {
+                current: Arc::new(RwLock::new(config)),
+                wake: Arc::new(Notify::new()),
+                was_corrupted: Arc::new(AtomicBool::new(was_corrupted)),
+                corrupt_backup: Arc::new(RwLock::new(corrupt_backup)),
+            },
+            monitor: MonitorState {
+                state_watchers: Arc::new(Mutex::new(Map::new())),
+                session_activity: Arc::new(Mutex::new(Map::new())),
+                hook_signals: Arc::new(Mutex::new(Vec::new())),
+                stuck_sessions: Arc::new(Mutex::new(Map::new())),
+                wake: Arc::new(Notify::new()),
+                active_session_count: Arc::new(AtomicI64::new(0)),
+            },
+            windows: WindowState {
+                app_is_frontmost: Arc::new(AtomicBool::new(false)),
+                renderer_last_heartbeat: Arc::new(Mutex::new(Map::new())),
+                focus_since: Arc::new(Mutex::new(Map::new())),
+                focused_sessions: Arc::new(Mutex::new(Map::new())),
+            },
+            discovery: DiscoveryState {
+                wake: Arc::new(Notify::new()),
+                in_progress: Arc::new(AtomicBool::new(false)),
+            },
+        }
+    }
+    pub fn drain_targets(&self) -> DrainTargets {
+        bind_transcript_store(self.storage.transcripts.clone())
+        DrainTargets {
+            pty: self.terminals.pty.clone(),
+            transcripts: self.storage.transcripts.clone(),
+            trash: self.storage.trash.clone(),
+            delete_many: bound_delete_many,
+            cwd_of: cwd_of_transcript,
+        }
+    }
+}

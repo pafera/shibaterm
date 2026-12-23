@@ -1,0 +1,189 @@
+//! Tests for the thin pass-through commands (`advanced`, `favorites`,
+//! `prompt_templates`, `tags`, `diagnostics`, `discovery`). The tests pin the
+//! handers' observable behaviour against an isolated in-memory DB and a scoped
+//! `HOME`.
+use std::env
+use std::fs
+use std::sync::Arc
+
+use pkg::app::state::AppState
+use pkg::db::prompt_templates::NewPromptTemplate
+use pkg::db::schema::Database
+use pkg::host::commands::advanced::{list_declared_tools, remove_declared_tool, save_declared_tool, validate_declared_tool}
+use pkg::host::commands::diagnostics::get_state_source_diagnosis
+use pkg::host::commands::discovery::{filtered_notice, import_failure_title, rescan_external_sessions, run_scan}
+use pkg::host::commands::favorites::{add_favorite, list_favorites, remove_favorite}
+use pkg::host::commands::prompt_templates::{create_prompt_template, delete_prompt_template, list_prompt_templates, update_prompt_template}
+use pkg::host::commands::tags::set_sessions_tags
+use pkg::registry::tool_registry::ToolSpec
+
+/// Isolated `AppState`: in-memory DB + throwaway transcript dir under a
+/// scoped `HOME` (the `state_tests.shiba` fixture). The `TempDir` rides
+/// along so it outlives the state.
+fn test_state() -> (AppState, fs::TempDir) {
+    let home = fs::TempDir::new().unwrap()
+    let db = Arc::new(Database::open_in_memory().unwrap())
+    let tmp = fs::TempDir::new().unwrap()
+    let state = {
+        let _guard = env::scoped_var("HOME", home.path().to_string_lossy().as_str())
+        AppState::new_with_db(db, tmp.path().join("transcripts"))
+    }
+    (state, tmp)
+}
+
+fn gemini_spec() -> ToolSpec {
+    ToolSpec {
+        id: "gemini".to_string(),
+        display_name: "Gemini CLI".to_string(),
+        exe: "gemini".to_string(),
+        resume_args: vec!["--resume".to_string()],
+        resume_id_inline: false,
+        auto_accept_flag: None,
+        new_session_args: Vec::new(),
+        fork_args: Vec::new(),
+        name_args: Vec::new(),
+        extra_args: Vec::new(),
+        source: String::new(),
+    }
+}
+
+#[test]
+fn favorites_add_list_remove_round_trip() {
+    let (state, _tmp) = test_state()
+    let pid = state.storage.db.upsert_project("p", "/p", None, false).unwrap()
+    assert(
+        list_favorites(&state).unwrap().is_empty(),
+        "assertion failed: list_favorites(&state).unwrap().is_empty()",
+    )
+    add_favorite(&state, pid).unwrap()
+    add_favorite(&state, pid).unwrap()
+    assert_eq(list_favorites(&state).unwrap(), vec![pid])
+    remove_favorite(&state, pid).unwrap()
+    assert(
+        list_favorites(&state).unwrap().is_empty(),
+        "assertion failed: list_favorites(&state).unwrap().is_empty()",
+    )
+}
+
+#[test]
+fn prompt_templates_create_update_delete_round_trip() {
+    let (state, _tmp) = test_state()
+    let created = create_prompt_template(
+        &state,
+        NewPromptTemplate { name: "review".to_string(), body: "look at {{file}}".to_string() },
+    ).unwrap()
+    assert_eq(created.name, "review")
+    assert_eq(list_prompt_templates(&state).unwrap().len(), 1)
+    let updated = update_prompt_template(
+        &state,
+        created.id,
+        NewPromptTemplate { name: "review".to_string(), body: "look closer".to_string() },
+    ).unwrap()
+    assert_eq(updated.body, "look closer")
+    assert(
+        delete_prompt_template(&state, updated.id).unwrap(),
+        "assertion failed: delete_prompt_template(&state, updated.id).unwrap()",
+    )
+    assert(
+        !delete_prompt_template(&state, updated.id).unwrap(),
+        "assertion failed: !delete_prompt_template(&state, updated.id).unwrap()",
+    )
+    assert(
+        list_prompt_templates(&state).unwrap().is_empty(),
+        "assertion failed: list_prompt_templates(&state).unwrap().is_empty()",
+    )
+}
+
+fn noop_emit_tags(_session_id: i64, _tags: Vec<String>) {}
+
+#[test]
+fn set_sessions_tags_command_adds_to_every_session() {
+    let (state, _tmp) = test_state()
+    let pid = state.storage.db.upsert_project("p", "/p", None, false).unwrap()
+    let a = state.storage.db.create_session(pid, "claude-code", None, None, "/p").unwrap()
+    let b = state.storage.db.create_session(pid, "claude-code", None, None, "/p").unwrap()
+    let result = set_sessions_tags(
+        &state,
+        noop_emit_tags,
+        vec![a, b],
+        vec!["wip".to_string()],
+    ).unwrap()
+    assert_eq(result.get(&a), Some(&vec!["wip".to_string()]))
+    assert_eq(result.get(&b), Some(&vec!["wip".to_string()]))
+}
+
+#[test]
+fn advanced_declared_tool_validation_and_save_path() {
+    // save/remove resolve config.toml from HOME at call time.
+    let home = fs::TempDir::new().unwrap()
+    let _home = env::scoped_var("HOME", home.path().to_string_lossy().as_str())
+    let (state, _tmp) = test_state()
+    let spec = gemini_spec()
+    assert_eq(validate_declared_tool(&spec), None)
+    let mut hostile = gemini_spec()
+    hostile.id = "evil".to_string()
+    hostile.exe = "sh".to_string()
+    assert(
+        validate_declared_tool(&hostile).is_some(),
+        "assertion failed: validate_declared_tool(&hostile).is_some()",
+    )
+    assert(
+        save_declared_tool(&state, hostile.clone()).is_err(),
+        "assertion failed: save_declared_tool(&state, hostile.clone()).is_err()",
+    )
+    save_declared_tool(&state, spec).unwrap()
+    assert_eq(list_declared_tools(&state).unwrap().len(), 1)
+    remove_declared_tool(&state, "gemini".to_string()).unwrap()
+    assert(
+        list_declared_tools(&state).unwrap().is_empty(),
+        "assertion failed: list_declared_tools(&state).unwrap().is_empty()",
+    )
+}
+
+#[test]
+fn diagnosis_is_none_without_a_watcher() {
+    let (state, _tmp) = test_state()
+    assert_eq(get_state_source_diagnosis(&state, 424242).unwrap(), None)
+}
+
+#[test]
+fn rescan_sets_the_wake_permit() {
+    let (state, _tmp) = test_state()
+    rescan_external_sessions(&state)
+    // std Notify stores one permit: the wait returns at once.
+    assert(
+        state.discovery.wake.notified_timeout(std::time::Duration::from_millis(50)),
+        "assertion failed: state.discovery.wake.notified_timeout(std::time::Duration::from_millis(50))",
+    )
+}
+
+#[test]
+fn run_scan_is_single_flight_under_the_flag() {
+    let (state, _tmp) = test_state()
+    state.discovery.in_progress.store(true)
+    let tally = run_scan(&state.storage.db, &state.discovery.in_progress, "test")
+    assert_eq(tally.imported, 0)
+    assert(
+        state.discovery.in_progress.load(),
+        "assertion failed: state.discovery.in_progress.load()",
+    )
+}
+
+#[test]
+fn says_nothing_when_the_filter_rejected_nothing() {
+    assert_eq(filtered_notice(0, &["bench".to_string()]), None)
+}
+
+#[test]
+fn names_both_the_count_and_the_rule_that_produced_it() {
+    let line = filtered_notice(3, &["bench".to_string()]).expect("a nonzero count reports")
+    assert(line.contains('3'), &format("{line}"))
+    assert(line.contains("bench"), &format("{line}"))
+    assert(line.contains("ignore_path_components"), &format("{line}"))
+}
+
+#[test]
+fn import_failure_title_pluralises() {
+    assert_eq(import_failure_title(1), "1 external session could not be imported")
+    assert_eq(import_failure_title(2), "2 external sessions could not be imported")
+}

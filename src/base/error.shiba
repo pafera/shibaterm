@@ -1,0 +1,244 @@
+//! Structured error taxonomy for every command handler. Serializes as `{"kind":
+//! ..., "details": {...}}`; the frontend error union mirrors this shape
+//! exactly.
+use std::json::{JsonError, Object, Serialize, Value}
+
+#[derive(Clone, Debug)]
+pub enum ShibatermError {
+    ToolNotFound { pub tool: String }
+    Database { pub message: String }
+    Io {
+        pub path: Option<String>
+        pub message: String
+    }
+    Pty { pub message: String }
+    Config { pub message: String }
+    PathRejected { pub reason: String }
+    BackupFormat { pub message: String }
+    NotFound { pub resource: String }
+    InvalidResumeId {
+        pub id: String
+        pub reason: String
+    }
+    TerminalLimitReached {
+        pub live: usize
+        pub limit: usize
+    }
+    Other { pub message: String }
+}
+
+/// The `db` layer maps its errors through this).
+pub fn from_sqlite_error(message: String) -> ShibatermError {
+    ShibatermError::Database { message }
+}
+
+/// An `io::Error` as its message, with no path (the error carries none;
+/// callers that know the path build the `Io` variant directly).
+pub fn from_io_error(message: String) -> ShibatermError {
+    ShibatermError::Io {
+        path: None,
+        message,
+    }
+}
+
+fn put(o: &mut Object, k: &str, v: Value) {
+    let _ = o.insert(String::from(k), v)
+}
+
+fn opt_text(v: &Option<String>) -> Value {
+    match v {
+        Some(s) => Value::text(s)
+        None => Value::Null
+    }
+}
+
+fn debug_str(s: &str) -> String {
+    let mut out = String::from("\"")
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\"")
+            '\\' => out.push_str("\\\\")
+            '\n' => out.push_str("\\n")
+            '\r' => out.push_str("\\r")
+            '\t' => out.push_str("\\t")
+            _ => {
+                if c == '\'' {
+                    out.push(c)
+                } else {
+                    for escaped in c.escape_debug() {
+                        out.push(escaped)
+                    }
+                }
+            }
+        }
+    }
+    out.push('"')
+    out
+}
+
+fn debug_opt(v: &Option<String>) -> String {
+    match v {
+        Some(s) => format("Some({})", debug_str(s))
+        None => "None"
+    }
+}
+
+impl std::fmt::Display for ShibatermError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) {
+        let text = match self {
+            ShibatermError::ToolNotFound { tool } => format("tool not found: {tool}")
+            ShibatermError::Database { message } => format("database error: {message}")
+            ShibatermError::Io { path, message } => {
+                format("io error at {}: {message}", debug_opt(path))
+            }
+            ShibatermError::Pty { message } => format("pty error: {message}")
+            ShibatermError::Config { message } => format("config error: {message}")
+            ShibatermError::PathRejected { reason } => format("invalid path: {reason}")
+            ShibatermError::BackupFormat { message } => {
+                format("backup format error: {message}")
+            }
+            ShibatermError::NotFound { resource } => format("{resource} not found")
+            ShibatermError::InvalidResumeId { id, reason } => {
+                format("invalid resume id {}: {reason}", debug_str(id))
+            }
+            ShibatermError::TerminalLimitReached { live, limit } => {
+                format("terminal limit reached: {live} live terminals, limit is {limit}")
+            }
+            ShibatermError::Other { message } => message.clone()
+        }
+        f.write_str(&text)
+    }
+}
+
+impl std::json::Serialize for ShibatermError {
+    fn to_json(&self) -> Value {
+        let mut details = Object::new()
+        let kind = match self {
+            ShibatermError::ToolNotFound { tool } => {
+                put(&mut details, "tool", Value::text(tool))
+                "tool_not_found"
+            }
+            ShibatermError::Database { message } => {
+                put(&mut details, "message", Value::text(message))
+                "database"
+            }
+            ShibatermError::Io { path, message } => {
+                put(&mut details, "path", opt_text(path))
+                put(&mut details, "message", Value::text(message))
+                "io"
+            }
+            ShibatermError::Pty { message } => {
+                put(&mut details, "message", Value::text(message))
+                "pty"
+            }
+            ShibatermError::Config { message } => {
+                put(&mut details, "message", Value::text(message))
+                "config"
+            }
+            ShibatermError::PathRejected { reason } => {
+                put(&mut details, "reason", Value::text(reason))
+                "path_rejected"
+            }
+            ShibatermError::BackupFormat { message } => {
+                put(&mut details, "message", Value::text(message))
+                "backup_format"
+            }
+            ShibatermError::NotFound { resource } => {
+                put(&mut details, "resource", Value::text(resource))
+                "not_found"
+            }
+            ShibatermError::InvalidResumeId { id, reason } => {
+                put(&mut details, "id", Value::text(id))
+                put(&mut details, "reason", Value::text(reason))
+                "invalid_resume_id"
+            }
+            ShibatermError::TerminalLimitReached { live, limit } => {
+                put(&mut details, "live", live.to_json())
+                put(&mut details, "limit", limit.to_json())
+                "terminal_limit_reached"
+            }
+            ShibatermError::Other { message } => {
+                put(&mut details, "message", Value::text(message))
+                "other"
+            }
+        }
+        let mut o = Object::new()
+        put(&mut o, "kind", Value::text(kind))
+        put(&mut o, "details", Value::object(details))
+        Value::object(o)
+    }
+}
+
+fn req_str(v: &Value, key: &str) -> Result<String, JsonError> {
+    match v.get_str(key) {
+        Some(s) => Ok(s.to_string())
+        None => Err(JsonError::of(&format("missing or non-string `{key}`")))
+    }
+}
+
+fn opt_str_field(v: &Value, key: &str) -> Result<Option<String>, JsonError> {
+    match v.get(key) {
+        None => Ok(None)
+        Some(x) => {
+            if x.is_null() {
+                return Ok(None)
+            }
+            match x.as_str() {
+                Some(s) => Ok(Some(s.to_string()))
+                None => Err(JsonError::of(&format("non-string `{key}`")))
+            }
+        }
+    }
+}
+
+fn req_usize(v: &Value, key: &str) -> Result<usize, JsonError> {
+    match v.get_u64(key) {
+        Some(n) => Ok(usize::saturating_from(n))
+        None => Err(JsonError::of(&format("missing or non-unsigned `{key}`")))
+    }
+}
+
+impl std::json::Deserialize for ShibatermError {
+    fn from_json(value: &Value) -> Result<Self, JsonError> {
+        let kind = req_str(value, "kind")?
+        let Some(d) = value.get("details") else {
+            return Err(JsonError::of("missing `details`"))
+        }
+        let details = d.clone()
+        match kind {
+            "tool_not_found" => Ok(
+                ShibatermError::ToolNotFound { tool: req_str(&details, "tool")? },
+            )
+            "database" => Ok(ShibatermError::Database { message: req_str(&details, "message")? })
+            "io" => Ok(
+                ShibatermError::Io {
+                    path: opt_str_field(&details, "path")?,
+                    message: req_str(&details, "message")?,
+                },
+            )
+            "pty" => Ok(ShibatermError::Pty { message: req_str(&details, "message")? })
+            "config" => Ok(ShibatermError::Config { message: req_str(&details, "message")? })
+            "path_rejected" => Ok(
+                ShibatermError::PathRejected { reason: req_str(&details, "reason")? },
+            )
+            "backup_format" => Ok(
+                ShibatermError::BackupFormat { message: req_str(&details, "message")? },
+            )
+            "not_found" => Ok(ShibatermError::NotFound { resource: req_str(&details, "resource")? })
+            "invalid_resume_id" => Ok(
+                ShibatermError::InvalidResumeId {
+                    id: req_str(&details, "id")?,
+                    reason: req_str(&details, "reason")?,
+                },
+            )
+            "terminal_limit_reached" => Ok(
+                ShibatermError::TerminalLimitReached {
+                    live: req_usize(&details, "live")?,
+                    limit: req_usize(&details, "limit")?,
+                },
+            )
+            "other" => Ok(ShibatermError::Other { message: req_str(&details, "message")? })
+            _ => Err(JsonError::of(&format("unknown kind `{kind}`")))
+        }
+    }
+}

@@ -1,0 +1,52 @@
+//! Path-based discovery filters: directories that hold throwaway working copies
+//! (e.g. a benchmark harness's `bench/` tree), not real projects, so
+//! `db::insert_external_session` skips them. Components are configurable via
+//! `[session_discovery] ignore_path_components` (default `["bench"]`), since
+//! "bench" is an ordinary name a real project could use.
+use std::path::Component
+
+/// Directory name marking a benchmark tree; the sole default of [`DEFAULT_IGNORED_COMPONENTS`].
+pub const BENCH_DIR: &str = "bench"
+
+/// Component list used when config doesn't override it — exactly the historical hardcoded behavior.
+pub const DEFAULT_IGNORED_COMPONENTS: &[&str] = &[BENCH_DIR]
+
+/// True if any *parent* (not the leaf) directory of `path` exactly matches a
+/// name in `components`. Empty `components` matches nothing — how a user
+/// turns the filter off entirely (`ignore_path_components = []`).
+pub fn has_ignored_ancestor(path: &str, components: &[String]) -> bool {
+    if components.is_empty() {
+        return false
+    }
+    let p = std::path::Path::new(path)
+    let comps = p.component_list()
+    if comps.len() < 2 {
+        return false
+    }
+    for comp in comps[..comps.len() - 1].iter() {
+        // `RootDir`/`CurDir`/`ParentDir` have no file name, so a configured
+        // component of `/` or `..` matches nothing — reading `as_str()` would
+        // match them.
+        let Component::Normal(name) = comp else {
+            continue
+        }
+        if name.is_empty() {
+            continue
+        }
+        for c in components.iter() {
+            if c.as_str() == *name {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// [`has_ignored_ancestor`] against [`DEFAULT_IGNORED_COMPONENTS`], for
+/// callers with no config in reach (tests, backup restore).
+pub fn has_bench_ancestor(path: &str) -> bool {
+    has_ignored_ancestor(
+        path,
+        &DEFAULT_IGNORED_COMPONENTS.iter().map(fn(c) { c.to_string() }).collect::<Vec<String>>(),
+    )
+}

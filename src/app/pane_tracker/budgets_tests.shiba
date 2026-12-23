@@ -1,0 +1,530 @@
+//! Tests for `budgets.shiba`.
+use std::sync::{Arc, RwLock}
+use std::time::DateTime
+
+use pkg::app::notifications::{BudgetAlert, BudgetAlertKey, NotificationManager, NotifySurface}
+use pkg::app::pane_tracker::budgets::{day_start_utc, month_start_utc}
+use pkg::app::pane_tracker::core::PaneTracker
+use pkg::app::pane_tracker::core_tests::{SpendingSource, FullRecorder, insert_watcher, make_in_memory_db_with_active_session, run_tick}
+use pkg::base::types::TokenTotals
+use pkg::config::budgets::BudgetsConfig
+use pkg::config::loader::{Config, NotificationsConfig}
+use pkg::config::pricing::PricingConfig
+use pkg::db::schema::Database
+use pkg::monitor::state_watcher::StateWatcher
+use pkg::monitor::usage::UsageSample
+
+/// Enough tokens on a priced model to cost real money: 1M output on
+/// `claude-opus-4-6` is $25 at the shipped rates.
+fn expensive() -> TokenTotals {
+    TokenTotals {
+        input: 0,
+        output: 1_000_000,
+        cached: 0,
+        cache_write_1h: 0,
+        cache_write: 0,
+    }
+}
+
+/// The shipped price of [`expensive`], so a price-table change cannot
+/// silently move the budget bands these tests assert.
+fn expensive_usd() -> f64 {
+    PricingConfig::default().cost_of("claude-opus-4-6", expensive()).expect(
+        "claude-opus-4-6 is priced",
+    )
+}
+
+/// A tracker wired for budget tests: an active session, a notification
+/// manager, and whatever ceilings the caller wants.
+fn budget_tracker(budgets: BudgetsConfig) -> (PaneTracker, Arc<Database>, i64) {
+    let (db, sid) = make_in_memory_db_with_active_session("claude", "/tmp")
+    let config = Arc::new(RwLock::new(Config { budgets, ..Config::default() }))
+    let nm = NotificationManager::new(NotificationsConfig::default())
+    let tracker = PaneTracker::new(db.clone(), config).with_notification_manager(nm)
+    (tracker, db, sid)
+}
+
+fn tick_once(tracker: &mut PaneTracker) {
+    let emitter = FullRecorder::new()
+    run_tick(tracker, &emitter)
+}
+
+fn session_alerted(tracker: &PaneTracker, session_id: i64) -> bool {
+    tracker.notification_manager.as_ref().unwrap().budget_already_alerted(
+        &BudgetAlertKey::Session(session_id),
+    )
+}
+
+fn warn_alerted(tracker: &PaneTracker, key: BudgetAlertKey) -> bool {
+    tracker.notification_manager.as_ref().unwrap().budget_already_alerted(&key)
+}
+
+fn day_alerted(tracker: &PaneTracker) -> bool {
+    let day = DateTime::from_system_time_local(std::time::SystemTime::now()).format("%Y-%m-%d")
+    tracker.notification_manager.as_ref().unwrap().budget_already_alerted(&BudgetAlertKey::Day(day))
+}
+
+fn spend_watcher(tracker: &PaneTracker, sid: i64, tokens: TokenTotals, model: Option<&str>) {
+    insert_watcher(
+        tracker,
+        sid,
+        StateWatcher::with_source(Box::new(SpendingSource::new(tokens, model))),
+    )
+}
+
+/// One unpriced model in the ledger must not switch the ceiling off: the
+/// priced part of the spend alone can already be over budget.
+#[test]
+fn an_unpriced_subagent_model_does_not_disable_the_session_ceiling() {
+    let (mut tracker, db, sid) = budget_tracker(
+        BudgetsConfig {
+            session_usd: Some(10.0),
+            ..BudgetsConfig::default()
+        },
+    )
+    db.add_session_usage(sid, expensive(), Some("claude-opus-4-6"), 0).unwrap()
+    spend_watcher(
+        &tracker,
+        sid,
+        TokenTotals { output: 10, ..TokenTotals::default() },
+        Some("unpriced-model-xyz"),
+    )
+    tick_once(&mut tracker)
+    assert(session_alerted(&tracker, sid), &format("priced spend alone is over the ceiling"))
+}
+
+/// The window the other two ceilings leave open: spend that is under any
+/// single session's limit and nowhere near a month's.
+#[test]
+fn a_days_spend_crosses_the_daily_ceiling_with_no_other_budget_set() {
+    let (mut tracker, _db, sid) = budget_tracker(
+        BudgetsConfig {
+            daily_usd: Some(10.0),
+            ..BudgetsConfig::default()
+        },
+    )
+    spend_watcher(&tracker, sid, expensive(), Some("claude-opus-4-6"))
+    tick_once(&mut tracker)
+    assert(day_alerted(&tracker), &format("$75 today crossed a $10 daily ceiling"))
+    assert(
+        !session_alerted(&tracker, sid),
+        &format("no session ceiling was set, so no session alert"),
+    )
+}
+
+#[test]
+fn a_day_under_its_ceiling_raises_nothing() {
+    let (mut tracker, _db, sid) = budget_tracker(
+        BudgetsConfig {
+            daily_usd: Some(1000.0),
+            ..BudgetsConfig::default()
+        },
+    )
+    spend_watcher(&tracker, sid, expensive(), Some("claude-opus-4-6"))
+    tick_once(&mut tracker)
+    assert(!day_alerted(&tracker), "assertion failed: !day_alerted(&tracker)")
+}
+
+#[test]
+fn the_day_window_starts_at_local_midnight() {
+    let now = DateTime::from_system_time_local(std::time::SystemTime::now())
+    let Some(start) = day_start_utc(&now) else {
+        // A DST transition skipped local midnight today. That is the case
+        // the `None` arm exists for, and skipping the check is the intended
+        // behaviour — there is nothing further to assert.
+        return
+    }
+    assert(
+        start.unix_seconds() <= now.to_utc().unix_seconds(),
+        "assertion failed: start.unix_seconds() <= now.to_utc().unix_seconds()",
+    )
+    // Read the instant back in the local zone: `from_unix` alone reads UTC
+    // fields.
+    let local_start = DateTime::from_system_time_local(
+        std::time::SystemTime::from_unix(start.unix_seconds(), 0),
+    )
+    assert_eq(local_start.hour(), 0)
+    assert_eq(local_start.minute(), 0)
+    assert_eq(local_start.second(), 0)
+    assert_eq(local_start.day(), now.day())
+    assert_eq(local_start.month(), now.month())
+    assert_eq(local_start.year(), now.year())
+}
+
+#[test]
+fn a_session_that_crosses_its_ceiling_raises_one_alert() {
+    let (mut tracker, _db, sid) = budget_tracker(
+        BudgetsConfig {
+            session_usd: Some(10.0),
+            ..BudgetsConfig::default()
+        },
+    )
+    spend_watcher(&tracker, sid, expensive(), Some("claude-opus-4-6"))
+    tick_once(&mut tracker)
+    assert(session_alerted(&tracker, sid), &format("$75 crossed a $10 ceiling"))
+}
+
+#[test]
+fn a_session_halfway_to_its_ceiling_warns_at_50_percent() {
+    let (mut tracker, _db, sid) = budget_tracker(
+        BudgetsConfig {
+            session_usd: Some(expensive_usd() / 0.70),
+            ..BudgetsConfig::default()
+        },
+    )
+    spend_watcher(&tracker, sid, expensive(), Some("claude-opus-4-6"))
+    tick_once(&mut tracker)
+    assert(
+        warn_alerted(&tracker, BudgetAlertKey::SessionWarn50(sid)),
+        "assertion failed: warn_alerted(&tracker, BudgetAlertKey::SessionWarn50(sid))",
+    )
+    assert(
+        !warn_alerted(&tracker, BudgetAlertKey::SessionWarn80(sid)),
+        "assertion failed: !warn_alerted(&tracker, BudgetAlertKey::SessionWarn80(sid))",
+    )
+    assert(!session_alerted(&tracker, sid), &format("75% is not over the ceiling"))
+}
+
+/// Spending 85% of the ceiling is in the 80% band, and only that band.
+#[test]
+fn a_session_past_eighty_percent_warns_at_80_and_not_at_50() {
+    let (mut tracker, _db, sid) = budget_tracker(
+        BudgetsConfig {
+            session_usd: Some(expensive_usd() / 0.85),
+            ..BudgetsConfig::default()
+        },
+    )
+    spend_watcher(&tracker, sid, expensive(), Some("claude-opus-4-6"))
+    tick_once(&mut tracker)
+    assert(
+        warn_alerted(&tracker, BudgetAlertKey::SessionWarn80(sid)),
+        "assertion failed: warn_alerted(&tracker, BudgetAlertKey::SessionWarn80(sid))",
+    )
+    assert(
+        !warn_alerted(&tracker, BudgetAlertKey::SessionWarn50(sid)),
+        "assertion failed: !warn_alerted(&tracker, BudgetAlertKey::SessionWarn50(sid))",
+    )
+    assert(!session_alerted(&tracker, sid), "assertion failed: !session_alerted(&tracker, sid)")
+}
+
+#[test]
+fn a_session_under_its_ceiling_raises_nothing() {
+    let (mut tracker, _db, sid) = budget_tracker(
+        BudgetsConfig {
+            session_usd: Some(1000.0),
+            ..BudgetsConfig::default()
+        },
+    )
+    spend_watcher(&tracker, sid, expensive(), Some("claude-opus-4-6"))
+    tick_once(&mut tracker)
+    assert(!session_alerted(&tracker, sid), "assertion failed: !session_alerted(&tracker, sid)")
+}
+
+/// The contract that runs through every cost readout in the app: an
+/// unpriced model reports tokens and no cost, so it cannot move a budget.
+/// Silent by design, which is why `BudgetsConfig::warnings` says so.
+#[test]
+fn a_session_on_an_unpriced_model_cannot_cross_a_budget() {
+    let (mut tracker, db, sid) = budget_tracker(
+        BudgetsConfig {
+            session_usd: Some(0.01),
+            ..BudgetsConfig::default()
+        },
+    )
+    spend_watcher(&tracker, sid, expensive(), Some("some-model-nobody-has-heard-of"))
+    tick_once(&mut tracker)
+    assert(!session_alerted(&tracker, sid), "assertion failed: !session_alerted(&tracker, sid)")
+    assert_eq(
+        db.get_session(sid).unwrap().usage().output,
+        1_000_000,
+        "the tokens are still recorded — only the cost is unknown",
+    )
+}
+
+/// A budget set against a model the price table doesn't cover says so,
+/// rather than silently enforcing nothing (regression guard: a stale price
+/// table once left every session unpriced with no ceiling ever reachable,
+/// silently).
+#[test]
+fn a_budget_against_an_unpriced_model_warns_that_it_cannot_fire() {
+    let (mut tracker, _db, sid) = budget_tracker(
+        BudgetsConfig {
+            session_usd: Some(0.01),
+            ..BudgetsConfig::default()
+        },
+    )
+    spend_watcher(&tracker, sid, expensive(), Some("some-model-nobody-has-heard-of"))
+    tick_once(&mut tracker)
+    assert(
+        tracker.notification_manager.as_ref().expect(
+            "tracker has a notification manager",
+        ).budget_already_alerted(
+            &BudgetAlertKey::UnpricedModel("some-model-nobody-has-heard-of".to_string()),
+        ),
+        &format("an unenforceable budget must announce itself"),
+    )
+}
+
+#[test]
+fn the_unpriced_warning_fires_once_per_model_not_once_per_tick() {
+    // Keyed by model, so a machine running ten tabs on the same unpriced
+    // model gets one line, not ten — and not one per tick forever.
+    let (mut tracker, _db, sid) = budget_tracker(
+        BudgetsConfig {
+            session_usd: Some(0.01),
+            ..BudgetsConfig::default()
+        },
+    )
+    spend_watcher(&tracker, sid, expensive(), Some("mystery"))
+    tick_once(&mut tracker)
+    tick_once(&mut tracker)
+    let key = BudgetAlertKey::UnpricedModel("mystery".to_string())
+    assert(
+        tracker.notification_manager.as_ref().unwrap().budget_already_alerted(&key),
+        "assertion failed: tracker.notification_manager.as_ref().unwrap().budget_already_alerted(&key)",
+    )
+}
+
+/// A model id one point release ahead of anything in the shipped table
+/// still gets *a* price (longest-prefix falls back to the family's base
+/// row), just possibly the wrong one — distinct from `UnpricedModel`,
+/// which is for when nothing resolves at all.
+#[test]
+fn a_budget_priced_from_an_older_generations_row_warns_that_it_may_be_stale() {
+    let (mut tracker, _db, sid) = budget_tracker(
+        BudgetsConfig {
+            session_usd: Some(0.01),
+            ..BudgetsConfig::default()
+        },
+    )
+    spend_watcher(&tracker, sid, expensive(), Some("claude-opus-4-9-20261201"))
+    tick_once(&mut tracker)
+    assert(
+        tracker.notification_manager.as_ref().expect(
+            "tracker has a notification manager",
+        ).budget_already_alerted(
+            &BudgetAlertKey::StaleGenerationModel("claude-opus-4-9-20261201".to_string()),
+        ),
+        &format("a price resolved through an older generation's row must say so"),
+    )
+}
+
+#[test]
+fn no_budget_means_no_unpriced_warning() {
+    // An unpriced model costs a user with no budget nothing but a blank
+    // cost column, which the readouts already report honestly. Warning them
+    // would be noise about a feature they are not using.
+    let (mut tracker, _db, sid) = budget_tracker(BudgetsConfig::default())
+    spend_watcher(&tracker, sid, expensive(), Some("mystery"))
+    tick_once(&mut tracker)
+    let key = BudgetAlertKey::UnpricedModel("mystery".to_string())
+    assert(
+        !tracker.notification_manager.as_ref().unwrap().budget_already_alerted(&key),
+        "assertion failed: !tracker.notification_manager.as_ref().unwrap().budget_already_alerted(&key)",
+    )
+}
+
+/// Fires once per session: a second alert about the same runaway loop tells
+/// the user nothing they did not learn from the first.
+#[test]
+fn a_crossed_session_budget_does_not_alert_again_on_the_next_tick() {
+    let (mut tracker, _db, sid) = budget_tracker(
+        BudgetsConfig {
+            session_usd: Some(10.0),
+            ..BudgetsConfig::default()
+        },
+    )
+    spend_watcher(&tracker, sid, expensive(), Some("claude-opus-4-6"))
+    tick_once(&mut tracker)
+    assert(session_alerted(&tracker, sid), "assertion failed: session_alerted(&tracker, sid)")
+    // `on_budget_exceeded` reports whether it actually raised anything, and
+    // the second call on the same key must not.
+    let nm = tracker.notification_manager.as_mut().unwrap()
+    assert(
+        !nm.on_budget_exceeded(
+            BudgetAlert {
+                key: BudgetAlertKey::Session(sid),
+                session_id: sid,
+                pane_id: None,
+                summary: "s".to_string(),
+                body: "b".to_string(),
+            },
+            NotifySurface { sink: None, is_banner: false },
+        ),
+        &format("the same crossing must not be announced twice"),
+    )
+}
+
+#[test]
+fn a_project_that_crosses_its_monthly_ceiling_raises_one_alert() {
+    let (mut tracker, db, sid) = budget_tracker(
+        BudgetsConfig {
+            monthly_usd: Some(10.0),
+            ..BudgetsConfig::default()
+        },
+    )
+    spend_watcher(&tracker, sid, expensive(), Some("claude-opus-4-6"))
+    tick_once(&mut tracker)
+    let project_id = db.get_session(sid).unwrap().project_id
+    let month = DateTime::from_system_time_local(std::time::SystemTime::now()).format("%Y-%m")
+    assert(
+        tracker.notification_manager.as_ref().unwrap().budget_already_alerted(
+            &BudgetAlertKey::ProjectMonth(project_id, month),
+        ),
+        "assertion failed: tracker\n            .notification_manager\n            .as_ref()\n            .unwrap()\n            .budget_already_alerted(&BudgetAlertKey::ProjectMonth(project_id, month))",
+    )
+}
+
+/// The month is part of the dedup key precisely so a new month re-arms
+/// without anything having to notice midnight on the 1st.
+#[test]
+fn a_monthly_budget_rearms_when_the_month_rolls_over() {
+    let mut nm = NotificationManager::new(NotificationsConfig::default())
+    let july = BudgetAlertKey::ProjectMonth(1, "2026-07".to_string())
+    let august = BudgetAlertKey::ProjectMonth(1, "2026-08".to_string())
+    assert(
+        nm.on_budget_exceeded(
+            BudgetAlert {
+                key: july.clone(),
+                session_id: 1,
+                pane_id: None,
+                summary: "s".to_string(),
+                body: "b".to_string(),
+            },
+            NotifySurface { sink: None, is_banner: false },
+        ),
+        "assertion failed: nm.on_budget_exceeded(\n        BudgetAlert {\n            key: july.clone(),\n            session_id: 1,\n            pane_id: None,\n            summary: \\\"s\\\".to_string(),\n            body: \\\"b\\\".to_string(),\n        },\n        NotifySurface { sink: None, is_banner: false },\n    )",
+    )
+    assert(nm.budget_already_alerted(&july), "assertion failed: nm.budget_already_alerted(&july)")
+    assert(!nm.budget_already_alerted(&august), &format("next month starts clean"))
+}
+
+/// The gate that keeps the tick free for everyone who set no budget: with
+/// nothing configured, no pricing happens and no alert can be raised.
+#[test]
+fn no_configured_budget_means_no_check_at_all() {
+    let (mut tracker, _db, sid) = budget_tracker(BudgetsConfig::default())
+    spend_watcher(&tracker, sid, expensive(), Some("claude-opus-4-6"))
+    tick_once(&mut tracker)
+    assert(!session_alerted(&tracker, sid), "assertion failed: !session_alerted(&tracker, sid)")
+}
+
+/// Local midnight on the 1st, not `None` rather than a substituted UTC
+/// midnight on the rare day local midnight-of-the-month doesn't exist —
+/// same contract as `day_start_utc`, and for the same reason: the query
+/// this feeds scopes by when tokens were banked in the user's own zone.
+#[test]
+fn the_month_window_starts_at_local_midnight_on_the_first() {
+    let now = DateTime::from_system_time_local(std::time::SystemTime::now())
+    let Some(start) = month_start_utc(&now) else {
+        return
+    }
+    assert(
+        start.unix_seconds() <= now.to_utc().unix_seconds(),
+        "assertion failed: start.unix_seconds() <= now.to_utc().unix_seconds()",
+    )
+    let local_start = DateTime::from_system_time_local(
+        std::time::SystemTime::from_unix(start.unix_seconds(), 0),
+    )
+    assert_eq(local_start.day(), 1)
+    assert_eq(local_start.hour(), 0)
+    assert_eq(local_start.minute(), 0)
+    assert_eq(local_start.second(), 0)
+    assert_eq(local_start.month(), now.month())
+    assert_eq(local_start.year(), now.year())
+}
+
+fn tokens(input: i64) -> TokenTotals {
+    TokenTotals { input, output: 0, cached: 0, cache_write: 0, cache_write_1h: 0 }
+}
+
+fn delta(input: i64, model: &str) -> UsageSample {
+    UsageSample {
+        tokens: tokens(input),
+        model: Some(model.to_string()),
+        subagent: TokenTotals::default(),
+        by_model: std::collections::Map::new(),
+    }
+}
+
+/// The cache serves a second read from memory: a sample banked between
+/// calls is not seen, and the tick's own delta is folded into the cached
+/// figure instead of the window being re-read.
+#[test]
+fn the_month_spend_cache_serves_a_second_read_without_re_reading() {
+    let (mut tracker, db, sid) = budget_tracker(BudgetsConfig::default())
+    let project_id = db.get_session(sid).unwrap().project_id
+    // A day ago: tokens bank at `now` must fall inside the window.
+    let now_utc = DateTime::from_system_time_utc(std::time::SystemTime::now())
+    let month_start = DateTime::from_unix(now_utc.unix_seconds() - 86400, now_utc.nanosecond())
+    db.add_session_usage(sid, tokens(1_000_000), Some("claude-opus-4-6"), 0).unwrap()
+    let first = tracker.project_month_spend(project_id, "2026-07", &month_start, &delta(0, "x"))
+    let mut first_input: i64 = 0
+    for b in first.iter() {
+        first_input += b.usage.input
+    }
+    assert_eq(first_input, 1_000_000)
+    // A re-read would now see 8M; a cache hit keeps the first figure and
+    // folds in this tick's delta.
+    db.add_session_usage(sid, tokens(7_000_000), Some("claude-opus-4-6"), 0).unwrap()
+    let second = tracker.project_month_spend(project_id, "2026-07", &month_start, &delta(5, "x"))
+    let mut second_input: i64 = 0
+    for b in second.iter() {
+        second_input += b.usage.input
+    }
+    assert_eq(
+        second_input,
+        1_000_005,
+        "the second read is served from the cache, plus the tick's own delta",
+    )
+}
+
+/// A new month re-reads rather than carrying last month's running total
+/// forward — the month is part of the cache key for exactly this reason.
+#[test]
+fn a_month_rollover_re_reads_instead_of_carrying_the_old_total() {
+    let (mut tracker, db, sid) = budget_tracker(BudgetsConfig::default())
+    let project_id = db.get_session(sid).unwrap().project_id
+    let now_utc = DateTime::from_system_time_utc(std::time::SystemTime::now())
+    let month_start = DateTime::from_unix(now_utc.unix_seconds() - 86400, now_utc.nanosecond())
+    db.add_session_usage(sid, tokens(1_000_000), Some("claude-opus-4-6"), 0).unwrap()
+    let july = tracker.project_month_spend(project_id, "2026-07", &month_start, &delta(0, "x"))
+    let mut july_input: i64 = 0
+    for b in july.iter() {
+        july_input += b.usage.input
+    }
+    assert_eq(july_input, 1_000_000)
+    db.add_session_usage(sid, tokens(7_000_000), Some("claude-opus-4-6"), 0).unwrap()
+    let august = tracker.project_month_spend(project_id, "2026-08", &month_start, &delta(0, "x"))
+    let mut august_input: i64 = 0
+    for b in august.iter() {
+        august_input += b.usage.input
+    }
+    assert_eq(
+        august_input,
+        8_000_000,
+        "the new month re-reads the database, not last month's cache",
+    )
+}
+
+#[test]
+fn a_day_and_a_month_at_eighty_percent_warn_once_before_the_ceiling() {
+    let near = expensive_usd() / 0.85
+    let (mut tracker, db, sid) = budget_tracker(
+        BudgetsConfig {
+            daily_usd: Some(near),
+            monthly_usd: Some(near),
+            ..BudgetsConfig::default()
+        },
+    )
+    spend_watcher(&tracker, sid, expensive(), Some("claude-opus-4-6"))
+    tick_once(&mut tracker)
+    let now = DateTime::from_system_time_local(std::time::SystemTime::now())
+    let project_id = db.get_session(sid).unwrap().project_id
+    assert(!day_alerted(&tracker), "85% is not over")
+    assert(warn_alerted(&tracker, BudgetAlertKey::DayWarn80(now.format("%Y-%m-%d"))), "day warned")
+    assert(
+        warn_alerted(&tracker, BudgetAlertKey::ProjectMonthWarn80(project_id, now.format("%Y-%m"))),
+        "month warned",
+    )
+}

@@ -1,0 +1,58 @@
+//! Tests for `window.shiba`. The other three port unchanged.
+use std::fs
+
+use pkg::host::commands::window::{MAX_WINDOWS, SECONDARY_LABEL_PREFIX, SECONDARY_WINDOW_SIZE, SECONDARY_WINDOW_TITLE, is_secondary_label, next_window_label, secondary_label, window_url_for}
+
+#[test]
+fn window_creation_runs_in_an_async_command() {
+    // WebView2 deadlocks when a webview is built inside a synchronous command.
+    // The shiba seam guard: this module must not grow a synchronous builder —
+    // the host builds off its UI thread with these parameters.
+    let src = fs::read_to_string("src/host/commands/window.shiba").unwrap()
+    assert(
+        src.contains("pub const SECONDARY_WINDOW_TITLE"),
+        &format("the host-seam title parameter must stay named in window.shiba"),
+    )
+    assert(
+        src.contains("pub use pkg::base::limits::MAX_WINDOWS"),
+        &format("the window ceiling must stay named in window.shiba"),
+    )
+    assert_eq(SECONDARY_WINDOW_TITLE, "ShibaTerm")
+    assert_eq(SECONDARY_WINDOW_SIZE, (1200.0, 800.0))
+    assert_eq(MAX_WINDOWS, 8)
+    assert_eq(window_url_for(None), "index.html")
+    assert_eq(window_url_for(Some(42)), "index.html?session=42")
+}
+
+#[test]
+fn generated_labels_match_the_capability_pattern() {
+    // Outside `shiba-*` means no IPC permissions — looks like a blank
+    // window, not a permissions error.
+    for n in [1, 2, 7, u32::MAX] {
+        let label = secondary_label(n)
+        assert(label.starts_with(SECONDARY_LABEL_PREFIX), &format(&format("{label}")))
+        assert(is_secondary_label(&label), &format(&format("{label}")))
+    }
+}
+
+#[test]
+fn the_main_window_is_not_a_secondary_one() {
+    assert(!is_secondary_label("main"), "assertion failed: !is_secondary_label(\\\"main\\\")")
+    assert(!is_secondary_label("shiba-"), "assertion failed: !is_secondary_label(\\\"shiba-\\\")")
+    assert(
+        !is_secondary_label("shiba-abc"),
+        "assertion failed: !is_secondary_label(\\\"shiba-abc\\\")",
+    )
+}
+
+#[test]
+fn labels_are_not_reused_after_a_window_closes() {
+    // Reuse would inherit the closed window's saved geometry.
+    let first = next_window_label(0).unwrap()
+    let second = next_window_label(0).unwrap()
+    assert_ne(first, second, "the counter must only ever move forward")
+    assert(is_secondary_label(&second), "assertion failed: is_secondary_label(&second)")
+    // And the ceiling refuses before drawing another label.
+    let refused = next_window_label(MAX_WINDOWS)
+    assert(refused.is_err(), &format("at the ceiling, no new label is drawn"))
+}

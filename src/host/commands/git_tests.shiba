@@ -1,0 +1,187 @@
+//! Tests for `git.shiba`. Fixture per `src/app/state_tests.shiba`: scoped HOME
+//! + in-memory DB. The `session_spend` tests drive the pure fn over a
+//! fabricated context.
+use std::env
+use std::fs
+use std::sync::Arc
+
+use pkg::app::state::AppState
+use pkg::base::types::{ModelUsage, TokenTotals}
+use pkg::config::pricing::PricingConfig
+use pkg::db::schema::Database
+use pkg::gitctx::{GitCommit, SessionGitContext}
+use pkg::host::commands::git::{capture_start_context, session_spend}
+
+fn test_state() -> (AppState, fs::TempDir) {
+    let home = fs::TempDir::new().unwrap()
+    let db = Arc::new(Database::open_in_memory().unwrap())
+    let tmp = fs::TempDir::new().unwrap()
+    let state = {
+        let _guard = env::scoped_var("HOME", home.path().display().to_string())
+        AppState::new_with_db(db, tmp.path().join("transcripts"))
+    }
+    (state, tmp)
+}
+
+/// Capture is a no-op outside a worktree — writing a NULL-only row per
+/// shell session would be pure churn.
+#[test]
+fn a_non_repository_leaves_the_columns_null() {
+    let (state, _tmp) = test_state()
+    let tmp = fs::TempDir::new().unwrap()
+    let tmp_path = tmp.path().display().to_string()
+    let project = state.storage.db.upsert_project("t", &tmp_path, None, false).unwrap()
+    let sid = state.storage.db.create_session(project, "shell", None, None, &tmp_path).unwrap()
+    let (branch, head) = pkg::gitctx::start_context(pkg::gitctx::GitWorktree::local(tmp.path()))
+    assert_eq((branch.as_deref(), head.as_deref()), (None, None))
+    // And through the command's capture fn: still nothing recorded.
+    capture_start_context(&state, sid, &tmp.path().display().to_string())
+    let s = state.storage.db.get_session(sid).unwrap()
+    assert_eq(s.git_branch, None)
+    assert_eq(s.git_head_start, None)
+}
+
+/// Write-once by SQL: a resume re-running capture against a moved-on tree
+/// must not shrink the session's diff to "since the last resume".
+#[test]
+fn a_second_capture_does_not_overwrite_the_first() {
+    let db = Database::open_in_memory().unwrap()
+    let project = db.upsert_project("t", "/tmp/t", None, false).unwrap()
+    let sid = db.create_session(project, "claude-code", None, None, "/tmp/t").unwrap()
+    let first = "0123456789abcdef0123456789abcdef01234567"
+    let second = "fedcba9876543210fedcba9876543210fedcba98"
+    db.set_session_git_start(sid, Some("main"), Some(first)).unwrap()
+    db.set_session_git_start(sid, Some("feature"), Some(second)).unwrap()
+    let s = db.get_session(sid).unwrap()
+    assert_eq(s.git_branch.as_deref(), Some("main"))
+    assert_eq(s.git_head_start.as_deref(), Some(first))
+}
+
+/// A partial capture fills the other column in later — a repo with no
+/// commits has a branch but no HEAD, gaining one on the first commit.
+#[test]
+fn a_later_capture_fills_a_column_the_first_one_could_not() {
+    let db = Database::open_in_memory().unwrap()
+    let project = db.upsert_project("t", "/tmp/t", None, false).unwrap()
+    let sid = db.create_session(project, "claude-code", None, None, "/tmp/t").unwrap()
+    db.set_session_git_start(sid, Some("main"), None).unwrap()
+    let sha = "0123456789abcdef0123456789abcdef01234567"
+    db.set_session_git_start(sid, Some("main"), Some(sha)).unwrap()
+    let s = db.get_session(sid).unwrap()
+    assert_eq(s.git_branch.as_deref(), Some("main"))
+    assert_eq(s.git_head_start.as_deref(), Some(sha))
+}
+
+/// A helper that builds a context carrying `n` commits and nothing else.
+fn context_with_commits(n: usize, truncated: bool) -> SessionGitContext {
+    let mut commits: Vec<GitCommit> = Vec::new()
+    for i in 0..n {
+        commits.push(
+            GitCommit {
+                sha: format("{i:040}"),
+                short_sha: format("{i:08}"),
+                subject: "a commit".to_string(),
+                author: "dev".to_string(),
+                timestamp: "2026-08-23T00:00:00Z".to_string(),
+            },
+        )
+    }
+    SessionGitContext {
+        is_repo: true,
+        commits,
+        commits_truncated: truncated,
+        ..SessionGitContext::default()
+    }
+}
+
+fn ledger(entries: &[(&str, i64, i64)]) -> Vec<ModelUsage> {
+    let mut out: Vec<ModelUsage> = Vec::new()
+    for (model, input, output) in entries {
+        out.push(
+            ModelUsage {
+                model: Some(model.to_string()),
+                sessions: 1,
+                usage: TokenTotals {
+                    input: *input,
+                    output: *output,
+                    cached: 0,
+                    cache_write_1h: 0,
+                    cache_write: 0,
+                },
+            },
+        )
+    }
+    out
+}
+
+/// No recorded usage means no spend block, not `$0.00` — an unmeasured
+/// tool and a free session look identical in the data.
+#[test]
+fn a_session_with_no_recorded_usage_has_no_spend_block() {
+    let pricing = PricingConfig::default()
+    assert(
+        session_spend(&pricing, &[], &context_with_commits(3, false)).is_none(),
+        "assertion failed: session_spend(&pricing, &[], &context_with_commits(3, false)).is_none()",
+    )
+}
+
+#[test]
+fn a_single_commit_session_reports_an_exact_per_commit_figure() {
+    let pricing = PricingConfig::default()
+    let spend = session_spend(
+        &pricing,
+        &ledger(&[("claude-opus-5", 1_000_000, 100_000)]),
+        &context_with_commits(1, false),
+    ).expect("usage was recorded")
+    assert_eq(spend.commits, 1)
+    assert_eq(spend.per_commit_usd, spend.usd)
+    assert(
+        spend.usd.expect("priced") > 0.0,
+        "assertion failed: spend.usd.expect(\\\"priced\\\") > 0.0",
+    )
+}
+
+/// Nothing records which tokens went to which commit, so several commits
+/// get a session total and no per-commit number.
+#[test]
+fn a_multi_commit_session_reports_no_per_commit_figure() {
+    let pricing = PricingConfig::default()
+    let spend = session_spend(
+        &pricing,
+        &ledger(&[("claude-opus-5", 1_000_000, 100_000)]),
+        &context_with_commits(4, false),
+    ).expect("usage was recorded")
+    assert_eq(spend.commits, 4)
+    assert_eq(spend.per_commit_usd, None)
+    assert(spend.usd.is_some(), &format("the session total is still known"))
+}
+
+/// A truncated list's length is a cap, not a count — even a list of one
+/// can't support a per-commit figure.
+#[test]
+fn a_truncated_commit_list_supports_no_per_commit_figure() {
+    let pricing = PricingConfig::default()
+    let spend = session_spend(
+        &pricing,
+        &ledger(&[("claude-opus-5", 1_000_000, 0)]),
+        &context_with_commits(1, true),
+    ).expect("usage was recorded")
+    assert_eq(spend.per_commit_usd, None)
+}
+
+/// An unpriced model yields tokens and no money, never a partial total
+/// formatted as a complete one.
+#[test]
+fn an_unpriced_model_leaves_the_money_unknown_and_keeps_the_breakdown() {
+    let pricing = PricingConfig::default()
+    let spend = session_spend(
+        &pricing,
+        &ledger(
+            &[("claude-opus-5", 1_000_000, 0), ("a-model-nobody-published-a-price-for", 500, 500)],
+        ),
+        &context_with_commits(1, false),
+    ).expect("usage was recorded")
+    assert_eq(spend.usd, None, "one unpriced model makes the total unknown")
+    assert_eq(spend.per_commit_usd, None)
+    assert_eq(spend.by_model.len(), 2, "the breakdown still names both")
+}

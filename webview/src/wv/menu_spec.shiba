@@ -1,0 +1,229 @@
+//! The native application menu: the same ids, the same titles, the same order,
+//! the same (lack of) accelerators.
+//!
+//! Two deliberate gaps, both the package's rather than this spec's.
+//!
+//! Renderer-answered items carry no accelerator: AppKit consumes one via
+//! `performKeyEquivalent:` before the page sees the keydown, stealing the
+//! chord from the rebindable in-page table. Only Settings, New Window and
+//! Quit carry one, because they must work before a renderer exists. The
+//! tests in `menu_spec_tests.shiba` pin both halves of that rule.
+//!
+//! `new_window` appears twice -- in the app menu and in the Window menu --,
+//! where one item is installed in both submenus.
+use webview::menu::MenuEntry
+use webview::menu::MenuItemSpec
+use webview::menu::Predefined
+use webview::menu::SubmenuSpec
+
+/// A renderer-answered item: no accelerator, enabled.
+fn item(id: &str, title: &str) -> MenuEntry {
+    MenuEntry::Item(
+        MenuItemSpec {
+            id: id.to_string(),
+            title: title.to_string(),
+            accelerator: None,
+            enabled: true,
+        },
+    )
+}
+
+/// A host-global item (Settings/New Window/Quit): the only kind that may
+/// carry an accelerator.
+fn acc_item(id: &str, title: &str, accelerator: &str) -> MenuEntry {
+    MenuEntry::Item(
+        MenuItemSpec {
+            id: id.to_string(),
+            title: title.to_string(),
+            accelerator: Some(accelerator.to_string()),
+            enabled: true,
+        },
+    )
+}
+
+fn separator() -> MenuEntry {
+    MenuEntry::Separator
+}
+
+fn predefined(which: Predefined) -> MenuEntry {
+    MenuEntry::Predefined(which)
+}
+
+/// New Window, as it appears in both the app menu and the Window menu.
+fn new_window_item() -> MenuEntry {
+    acc_item("new_window", "New Window", "CmdOrCtrl+Shift+N")
+}
+
+pub fn file_items() -> Vec<MenuEntry> {
+    vec![
+        item("new_session", "New Session..."),
+        item("new_shell_tab", "New Shell Tab"),
+        item("fan_out", "Fan Out..."),
+        separator(),
+        item("close_tab", "Close Tab"),
+        item("reopen_closed_tab", "Reopen Closed Tab"),
+        separator(),
+        item("rescan_external", "Rescan External Sessions"),
+    ]
+}
+
+pub fn edit_items() -> Vec<MenuEntry> {
+    vec![
+        item("find_in_terminal", "Find in Terminal"),
+        item("search_history", "Search History..."),
+        item("search_failed_this_week", "Failed Sessions This Week"),
+    ]
+}
+
+pub fn view_items() -> Vec<MenuEntry> {
+    vec![
+        item("open_palette", "Command Palette..."),
+        separator(),
+        item("toggle_sidebar", "Toggle Sidebar"),
+        item("toggle_overview", "Tab Overview"),
+        item("toggle_mission_control", "Mission Control"),
+        item("toggle_attention_inbox", "Attention Inbox"),
+        item("next_waiting", "Next Waiting Session"),
+        item("toggle_digest", "Digest"),
+        item("toggle_trends", "Trends"),
+        separator(),
+        item("show_notification_centre", "Notification Centre"),
+        separator(),
+        item("font_bigger", "Bigger Terminal Text"),
+        item("font_smaller", "Smaller Terminal Text"),
+        item("font_reset", "Reset Terminal Text Size"),
+    ]
+}
+
+pub fn prompts_items() -> Vec<MenuEntry> {
+    vec![
+        item("insert_prompt_template", "Insert Prompt Template..."),
+        item("manage_prompt_templates", "Manage Prompt Templates"),
+        separator(),
+        item("broadcast_prompt", "Broadcast Prompt..."),
+    ]
+}
+
+pub fn pane_items() -> Vec<MenuEntry> {
+    vec![
+        item("split_pane_right", "Split Right"),
+        item("split_pane_down", "Split Down"),
+        item("unsplit_panes", "Unsplit"),
+        separator(),
+        item("focus_next_pane", "Next Pane"),
+        item("focus_prev_pane", "Previous Pane"),
+        item("zoom_pane", "Zoom Pane"),
+        separator(),
+        item("toggle_broadcast_input", "Broadcast Input to All Panes"),
+    ]
+}
+
+pub fn window_items() -> Vec<MenuEntry> {
+    vec![item("next_tab", "Next Tab"), item("prev_tab", "Previous Tab")]
+}
+
+pub fn help_items() -> Vec<MenuEntry> {
+    vec![
+        item("show_tutorial", "ShibaTerm Tutorial"),
+        item("start_tour", "Show Me Around"),
+        item("show_shortcuts", "Keyboard Shortcuts"),
+        item("show_integrations", "MCP Server & CLI"),
+        item("reveal_config", "Reveal Config File"),
+        item("reveal_logs", "Reveal Logs Folder"),
+    ]
+}
+
+/// Every renderer-answered entry, in menu order: the custom tables, separators
+/// included, with New Window/Settings/Quit excluded -- those are host-global,
+/// not renderer-answered.
+pub fn renderer_items() -> Vec<MenuEntry> {
+    let mut out: Vec<MenuEntry> = Vec::new()
+    for entry in file_items().iter() {
+        out.push(entry.clone())
+    }
+    for entry in edit_items().iter() {
+        out.push(entry.clone())
+    }
+    for entry in view_items().iter() {
+        out.push(entry.clone())
+    }
+    for entry in prompts_items().iter() {
+        out.push(entry.clone())
+    }
+    for entry in pane_items().iter() {
+        out.push(entry.clone())
+    }
+    for entry in window_items().iter() {
+        out.push(entry.clone())
+    }
+    for entry in help_items().iter() {
+        out.push(entry.clone())
+    }
+    out
+}
+
+/// Every custom id a click can answer: the renderer tables' ids, plus the
+/// host-global Settings/New Window/Quit. `new_window` is listed once here
+/// even though `spec()` installs it twice (app and Window menus).
+pub fn menu_ids() -> Vec<String> {
+    let mut out: Vec<String> = Vec::new()
+    for entry in renderer_items().iter() {
+        if let MenuEntry::Item(item) = entry {
+            out.push(item.id.clone())
+        }
+    }
+    out.push("settings".to_string())
+    out.push("new_window".to_string())
+    out.push("quit".to_string())
+    out
+}
+
+/// The whole menu bar, as `App::set_menu` installs it.
+pub fn spec() -> Vec<SubmenuSpec> {
+    let mut edit: Vec<MenuEntry> = vec![
+        predefined(Predefined::Undo),
+        predefined(Predefined::Redo),
+        separator(),
+        predefined(Predefined::Cut),
+        predefined(Predefined::Copy),
+        predefined(Predefined::Paste),
+        predefined(Predefined::SelectAll),
+        separator(),
+    ]
+    for entry in edit_items().iter() {
+        edit.push(entry.clone())
+    }
+    let mut window: Vec<MenuEntry> = vec![
+        predefined(Predefined::Minimize),
+        // The package's Zoom is the macOS zoom/maximize item.
+        predefined(Predefined::Zoom),
+        separator(),
+        new_window_item(),
+        separator(),
+    ]
+    for entry in window_items().iter() {
+        window.push(entry.clone())
+    }
+    vec![
+        SubmenuSpec {
+            title: "ShibaTerm".to_string(),
+            // The package has no such Predefined variants, so they are omitted
+            // -- see the module doc.
+            items: vec![
+                predefined(Predefined::About),
+                separator(),
+                new_window_item(),
+                acc_item("settings", "Settings...", "CmdOrCtrl+,"),
+                separator(),
+                acc_item("quit", "Quit ShibaTerm", "CmdOrCtrl+Q"),
+            ],
+        },
+        SubmenuSpec { title: "File".to_string(), items: file_items() },
+        SubmenuSpec { title: "Edit".to_string(), items: edit },
+        SubmenuSpec { title: "View".to_string(), items: view_items() },
+        SubmenuSpec { title: "Prompts".to_string(), items: prompts_items() },
+        SubmenuSpec { title: "Pane".to_string(), items: pane_items() },
+        SubmenuSpec { title: "Window".to_string(), items: window },
+        SubmenuSpec { title: "Help".to_string(), items: help_items() },
+    ]
+}

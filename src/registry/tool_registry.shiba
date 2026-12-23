@@ -1,0 +1,744 @@
+//! The tool registry: what ShibaTerm knows about how to launch each AI CLI.
+//!
+//! A capability the type claimed but the app didn't have. Built-ins now seed a
+//! registry; `[[ai_tools]]` in `config.toml` adds to or overrides it.
+//!
+//! A `[[ai_tools]]` entry buys **spawn and resume** only, not discovery or
+//! authoritative state detection — both need knowing the tool's on-disk
+//! format. Those degrade rather than fail: no historical sessions to import,
+//! and state falls to the screen-stability heuristic that already covers
+//! `pi`/`shibacode`. See `pkg::types::ToolCapabilities`, which tells the
+//! user which they're getting.
+//!
+//! # Threat model
+//!
+//! `exe` becomes `argv[0]` of a spawned process — not a new capability
+//! (`Tool::Shell` already spawns `$SHELL`, and anyone who can write
+//! `config.toml` can write the rc files it sources), but config is the kind
+//! of thing that gets pasted from the internet, and a settings *import* can
+//! install one without the user ever seeing the file. [`validate`] enforces
+//! `exe` as a **bare program name**: no path separators, no `..`, no leading
+//! `-`, no whitespace/control characters — so `exe` itself can only be
+//! something already on `PATH`.
+//!
+//! "Arguments are safe because there is no shell" holds only while the
+//! program is not itself a shell. `exe = "sh"` with
+//! `resume_args = ["-c", "<script>"]` is a bare PATH name and an argv array,
+//! and runs arbitrary code the moment the user clicks Resume — as do
+//! `python3 -c`, `perl -e`, `node -e`, `osascript -e` and `env sh -c`. So
+//! [`validate`] also refuses `INTERPRETERS` as `exe` (matched after
+//! `strip_trailing_version`, so `tclsh8.6` and `python3.12` can't dodge an
+//! exact-name check by carrying a version suffix), refuses any argument in
+//! the `-c` / `-e` family regardless of `exe`, refuses a path separator in an
+//! argument too — the same rule `exe` follows, since an argument is where a
+//! program that execs its argv (`nohup`, `xargs`, `sudo`, `time`, `setsid`,
+//! `nice`, …) would otherwise take a file outside `PATH` — and refuses a
+//! leading `+` (vim's `+cmd` runs an ex command on startup, the same "argument
+//! becomes code" shape under a different sigil). `ARGV_AS_CODE` — sqlite3,
+//! vim, make, find, … — is refused as `exe` for the same reason, and an
+//! argument that is a dot-command or carries `!` (sqlite3's `.shell`, vim's
+//! `!cmd`) is refused too. `auto_accept_flag` is
+//! validated by the same argument rules as `resume_args` et al., since it is
+//! spawned exactly like one.
+//!
+//! A package runner (`npx`, `bunx`, `pnpx`, `uvx`) fetches and executes code
+//! from a registry the moment its argument names a package, which is the
+//! same shape as an interpreter with the fetch step folded in — [`validate`]
+//! refuses `PACKAGE_RUNNERS` as `exe` for that reason. `ssh`/`scp`/`sftp`'s
+//! `-o` takes an arbitrary `Key=Value` config line — `-oProxyCommand=...` runs
+//! a shell command — so an argument starting with `-o` is refused when `exe`
+//! is one of those three.
+//!
+//! **What this does not close, and cannot by adding more names:** a wrapper
+//! whose job is to run something *found through `PATH`* rather than a
+//! literal path argument — `sudo a-program-already-on-path` — is
+//! indistinguishable at this layer from a legitimate custom tool declaration,
+//! and no enumerable blocklist closes it (there is no bound on wrapper
+//! program names; an allow-list of `exe` values would, but would also refuse
+//! every legitimate custom tool a user declares, which is the feature this
+//! module exists to offer). The actual boundary is that `config.toml` is
+//! either the user's own file or an import they chose to apply: the import
+//! modal shows its red launch warning for *any* declared tool an envelope
+//! carries, not only one that collides with an existing id, and neither
+//! import mode may install a declaration under a **built-in** id — see
+//! `backup::apply_envelope` — so a shared backup cannot silently redefine
+//! what `claude-code` (or any other built-in) launches. This module narrows
+//! the *shell-injection* shape of the risk (a bare exe/arg turning into "run
+//! this source text"), it is not a sandbox.
+//!
+//! Every user-visible rejection string is copied byte-for-byte.
+use std::collections::Map
+use std::sync::{Mutex, OnceLock}
+
+fn string_is_empty(s: &String) -> bool {
+    s.is_empty()
+}
+
+/// How to launch, resume, and fork one AI coding CLI.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolSpec {
+    /// Canonical short id. Matches `Tool::as_str` for built-ins;
+    /// for a declared tool it is whatever `[[ai_tools]] id` says, and is what the
+    /// `sessions.tool` column stores.
+    pub id: String
+    /// Human-readable name for the picker and the tab strip. Defaults to `id`
+    /// when a declaration omits it.
+    #[json(default)]
+    pub display_name: String
+    /// `argv[0]` for the spawned process. A bare program name resolved through
+    /// `PATH` — see the module's threat model.
+    pub exe: String
+    /// Flags inserted between `exe` and the resume id, e.g. `["--resume"]`.
+    /// Empty means this tool cannot be resumed and every launch starts fresh.
+    #[json(default)]
+    pub resume_args: Vec<String>
+    /// When true the resume id is appended to the last resume arg as
+    /// `"{flag}={id}"` (copilot's `--resume=<uuid>` style) rather than passed
+    /// as a separate token.
+    #[json(default)]
+    pub resume_id_inline: bool
+    /// Flag appended when auto-accept is on. `None` = this tool has no
+    /// auto-accept concept, which is different from having one that is off.
+    #[json(default)]
+    pub auto_accept_flag: Option<String>
+    /// Flags that name the session id of a *brand-new* conversation, e.g.
+    /// `["--session-id"]`. Empty when the tool names its own sessions and the
+    /// id can only be learned afterwards by finding the file it wrote.
+    #[json(default)]
+    pub new_session_args: Vec<String>
+    /// Flags that turn a resume into a *branch* rather than a continuation.
+    /// Empty means this tool cannot fork.
+    #[json(default)]
+    pub fork_args: Vec<String>
+    /// Flags that set a display name for the session in the tool's own UI,
+    /// e.g. `["--name"]` for claude's `-n/--name`. Empty means this tool has
+    /// no such concept. Only ever appended for a title the *user* typed —
+    /// see `session_resume_command` — never one the title
+    /// watcher derived from the transcript.
+    #[json(default)]
+    pub name_args: Vec<String>
+    /// Flags appended to every launch of this tool, regardless of which
+    /// resume/new-session/fork branch `build_cmd` takes. A declared tool can set this directly; the
+    /// built-in claude-code entry has it baked in by
+    /// [`set_exclude_dynamic_system_prompt_sections`] rather than declared
+    /// here, since it reflects a runtime toggle, not a fixed capability.
+    #[json(default)]
+    pub extra_args: Vec<String>
+    /// Where this declaration came from. [`IMPORTED_SOURCE`] marks a tool a
+    /// settings import installed, whose exact argv the user has not yet seen
+    /// run; the first spawn shows it and clears this. Empty — and omitted from
+    /// the file — for a built-in or a hand-declared tool.
+    #[json(default, skip_if = "string_is_empty")]
+    pub source: String
+}
+
+/// The `source` value on a `[[ai_tools]]` entry a settings import installed.
+///
+/// Persisted rather than held in memory: the confirmation happens at the first
+/// *spawn*, which is arbitrarily later than the import, and survives a restart.
+/// A user who has approved the launch clears it, so the prompt is once per
+/// tool, not once per run.
+pub const IMPORTED_SOURCE: &str = "import"
+
+impl ToolSpec {
+    /// Was this tool installed by a settings import, with an argv the user has
+    /// not yet been shown? Drives the first-launch confirmation.
+    pub fn is_imported(&self) -> bool {
+        self.source == IMPORTED_SOURCE
+    }
+    /// Can a session of this tool be branched into a second one?
+    ///
+    /// Both halves are required: `fork_args` is the tool's ability to
+    /// branch; `new_session_args` is ShibaTerm's ability to *name* the
+    /// branch. Without the second, the fork writes a transcript under an id
+    /// nobody recorded — unresumable, the one thing the session-identity
+    /// rules exist to prevent.
+    pub fn supports_fork(&self) -> bool {
+        !self.fork_args.is_empty() && !self.new_session_args.is_empty()
+    }
+    // Fields in declaration order; a second struct here would just be
+    // `ToolSpec` again with `&str`.
+    fn builtin(
+        id: &str,
+        display_name: &str,
+        exe: &str,
+        resume_args: &[&str],
+        resume_id_inline: bool,
+        auto_accept_flag: Option<&str>,
+        new_session_args: &[&str],
+        fork_args: &[&str],
+        name_args: &[&str],
+    ) -> ToolSpec {
+        fn owned(v: &[&str]) -> Vec<String> {
+            let mut out: Vec<String> = Vec::new()
+            for s in v {
+                out.push(s.to_string())
+            }
+            out
+        }
+        ToolSpec {
+            id: id.to_string(),
+            display_name: display_name.to_string(),
+            exe: exe.to_string(),
+            resume_args: owned(resume_args),
+            resume_id_inline,
+            auto_accept_flag: match auto_accept_flag {
+                Some(f) => Some(f.to_string())
+                None => None
+            },
+            new_session_args: owned(new_session_args),
+            fork_args: owned(fork_args),
+            name_args: owned(name_args),
+            extra_args: Vec::new(),
+            source: String::new(),
+        }
+    }
+}
+
+// Serialization: `id` and `exe` are required.
+/// The specs this build ships with, in picker order.
+///
+/// Still compiled in, deliberately: discovery and state parsing for these
+/// also live in this binary, so config-only specs would let a user break
+/// otherwise-working support. A matching `[[ai_tools]]` id still overrides
+/// one, e.g. to follow a vendor flag rename without waiting for a release.
+pub fn builtin_specs() -> Vec<ToolSpec> {
+    vec![
+        ToolSpec::builtin(
+            "claude-code",
+            "Claude Code",
+            "claude",
+            &["--resume"],
+            false,
+            Some("--dangerously-skip-permissions"),
+            &["--session-id"],
+            &["--fork-session"],
+            &["--name"],
+        ),
+        ToolSpec::builtin(
+            "codex",
+            "Codex",
+            "codex",
+            &["resume"],
+            false,
+            Some("--dangerously-bypass-approvals-and-sandbox"),
+            &[],
+            &[],
+            &[],
+        ),
+        ToolSpec::builtin(
+            "copilot",
+            "GitHub Copilot",
+            "copilot",
+            &["--resume"],
+            true,
+            Some("--allow-all-tools"),
+            &[],
+            &[],
+            &[],
+        ),
+        ToolSpec::builtin(
+            "opencode",
+            "OpenCode",
+            "opencode",
+            &["--session"],
+            false,
+            None,
+            &[],
+            &[],
+            &[],
+        ),
+        ToolSpec::builtin("pi", "pi", "pi", &["--session"], false, None, &[], &[], &[]),
+        ToolSpec::builtin(
+            "shibacode",
+            "ShibaCode",
+            "shibacode",
+            &["--resume"],
+            false,
+            None,
+            &[],
+            &[],
+            &[],
+        ),
+    ]
+}
+
+/// Programs whose arguments are source code rather than flags.
+///
+/// Named exactly, plus the version-suffixed families below, because the whole
+/// point of the `exe` rule is that a bare PATH name can only reach an
+/// installed program — and these installed programs are a way to run any
+/// program at all. `env` is here because `env sh -c …` launders the check.
+const INTERPRETERS: &[&str] = &[
+    "sh",
+    "bash",
+    "zsh",
+    "dash",
+    "fish",
+    "ksh",
+    "csh",
+    "tcsh",
+    "ash",
+    "busybox",
+    "env",
+    "eval",
+    "osascript",
+    "applescript",
+    "awk",
+    "gawk",
+    "php",
+    "lua",
+    "tclsh",
+    "wish",
+    "pwsh",
+    "powershell",
+    "deno",
+    "bun",
+    "julia",
+    "Rscript",
+]
+
+/// Version-suffixed interpreter families: `python3.13`, `perl5`, `ruby3.2`,
+/// `node22`. Matched by prefix so a point release cannot slip past a list.
+const INTERPRETER_PREFIXES: &[&str] = &["python", "perl", "ruby", "node", "irb", "ipython"]
+
+/// Package runners: they resolve a name through a registry and execute
+/// whatever it downloads, so `exe = "npx"` with `resume_args = ["-y", "pkg"]`
+/// is a bare PATH name and an argv array that runs arbitrary published code —
+/// the same shape `INTERPRETERS` exists to refuse, just fetched instead of
+/// inlined.
+const PACKAGE_RUNNERS: &[&str] = &["npx", "bunx", "pnpx", "uvx"]
+
+/// Programs whose *arguments* are commands, not flags: `sqlite3 :memory:
+/// ".shell cmd"` runs `cmd` through a shell, `vim --cmd '!cmd'` runs an ex
+/// command, `make -f` runs a recipe, and `find -exec`/`xargs`/`less !`/`man`
+/// each reach a program through an argument. Refused as `exe` for the same
+/// reason `INTERPRETERS` are — a bare PATH name whose argument is a program
+/// is the shell-injection shape this module exists to narrow.
+/// Names are the *version-stripped* form (see `strip_trailing_version`), so
+/// `sqlite3` is matched as `sqlite`.
+const ARGV_AS_CODE: &[&str] = &[
+    "sqlite", "vi", "vim", "nvim", "ex", "view", "emacs", "expect", "make", "man", "less", "find",
+    "xargs", "git",
+]
+
+/// Strip a trailing version suffix (`8.6`, `3.12`, `22`) so `tclsh8.6` is
+/// compared against the deny-list as `tclsh` rather than slipping past an
+/// exact-match check that only knows the unversioned name.
+fn strip_trailing_version(name: &str) -> &str {
+    let mut end = 0usize
+    for (i, c) in name.char_indices() {
+        if !c.is_ascii_digit() && c != '.' {
+            end = i + 1
+        }
+    }
+    &name[..end]
+}
+
+/// Would running this program make its arguments a script (or, for a package
+/// runner, a registry fetch)?
+fn is_interpreter(exe: &str) -> bool {
+    // Case-insensitively: macOS and Windows filesystems are case-preserving
+    // but case-insensitive, so `SH` resolves to `sh`.
+    let name = exe.to_ascii_lowercase()
+    let base = strip_trailing_version(&name)
+    for i in INTERPRETERS {
+        if base.eq_ignore_ascii_case(i) {
+            return true
+        }
+    }
+    for p in INTERPRETER_PREFIXES {
+        if name.starts_with(p) {
+            return true
+        }
+    }
+    for r in PACKAGE_RUNNERS {
+        if base.eq_ignore_ascii_case(r) {
+            return true
+        }
+    }
+    false
+}
+
+/// Is `exe` `ssh`/`scp`/`sftp` — the OpenSSH tools whose `-o` takes an
+/// arbitrary `Key=Value` config line, including `ProxyCommand`, which runs a
+/// shell command?
+fn is_ssh_like(exe: &str) -> bool {
+    match exe.to_ascii_lowercase().as_str() {
+        "ssh" | "scp" | "sftp" => true
+        _ => false
+    }
+}
+
+/// Is `exe` a program that turns an argument into a command to run?
+fn is_argv_as_code(exe: &str) -> bool {
+    let name = exe.to_ascii_lowercase()
+    let base = strip_trailing_version(&name)
+    for p in ARGV_AS_CODE {
+        if base.eq_ignore_ascii_case(p) {
+            return true
+        }
+    }
+    false
+}
+
+/// Is this argument the "the next token is source code" flag?
+///
+/// `-c` and `-e` in every short form they take (`-c`, `-e`, `-ce`,
+/// `-c<script>`), but not a long flag: `--exclude` and `--continue` are
+/// ordinary options, and only the single-dash forms carry the meaning.
+fn is_inline_code_flag(arg: &str) -> bool {
+    let Some(rest) = arg.strip_prefix('-') else {
+        return false
+    }
+    !rest.starts_with('-') && (rest.starts_with('c') || rest.starts_with('e'))
+}
+
+/// The per-argument-list rules, shared by every argv list a spec carries
+/// (including `auto_accept_flag`, spawned exactly like one).
+fn check_arg_list(id: &str, exe: &str, label: &str, args: &Vec<String>) -> Result<(), String> {
+    if args.iter().any(fn(a) { a.is_empty() }) {
+        return Err(format("[[ai_tools]] \"{id}\": {label} contains an empty argument"))
+    }
+    if args.iter().any(fn(a) { a.chars().any(fn(c) { c.is_control() }) }) {
+        return Err(format("[[ai_tools]] \"{id}\": {label} contains a control character"))
+    }
+    // Belt to `is_interpreter`'s braces: a program not on that list, or
+    // reached through a wrapper, still turns `-c`/`-e` into "run this
+    // source text". No AI CLI needs either.
+    if args.iter().any(fn(a) { is_inline_code_flag(a) }) {
+        return Err(
+            format(
+                "[[ai_tools]] \"{id}\": {label} contains an inline-code flag ('-c' / '-e'), which would make the next argument a program",
+            ),
+        )
+    }
+    // Same rule `exe` follows, extended to argv: a wrapper that execs its
+    // argument (`nohup /tmp/evil`, `xargs -I{} /tmp/evil`) would
+    // otherwise reach a file `exe`'s own bare-name check was refusing to
+    // name directly.
+    if args.iter().any(fn(a) { a.contains('/') || a.contains('\\') }) {
+        return Err(
+            format(
+                "[[ai_tools]] \"{id}\": {label} may not contain a path ('/' or '\\') — same rule as exe, so a wrapper (nohup, xargs, sudo, time, …) cannot be pointed at a file outside PATH",
+            ),
+        )
+    }
+    // `+cmd`/`+!cmd` is an ex command to vim (run on startup) and is the
+    // same "argument becomes code" shape as `-c`/`-e`, under a different
+    // sigil some other program might also give it.
+    if args.iter().any(fn(a) { a.starts_with('+') }) {
+        return Err(
+            format(
+                "[[ai_tools]] \"{id}\": {label} contains a '+'-prefixed argument — some programs (vim's `+cmd`) treat a leading '+' as a command to run, not a flag",
+            ),
+        )
+    }
+    // `ssh -oProxyCommand=...` (and scp/sftp, which share the option
+    // parser) runs its value as a shell command; `-o` takes the config
+    // line as either one joined token or the next argv slot, so both are
+    // refused.
+    if is_ssh_like(exe) && args.iter().any(fn(a) { a.starts_with("-o") }) {
+        return Err(
+            format(
+                "[[ai_tools]] \"{id}\": {label} contains an ssh/scp/sftp '-o' option — '-oProxyCommand=...' runs an arbitrary shell command",
+            ),
+        )
+    }
+    // A leading '.' is a dot-command to sqlite3 and friends, and a '!' is
+    // vim's/less's shell escape: both turn the argument into a command.
+    if args.iter().any(fn(a) { a.starts_with('.') || a.contains('!') }) {
+        return Err(
+            format(
+                "[[ai_tools]] \"{id}\": {label} contains a dot-command or '!' shell escape (sqlite3's `.shell`, vim's `!cmd`) — that argument is a command to run",
+            ),
+        )
+    }
+    Ok(())
+}
+
+/// Why a `[[ai_tools]]` declaration was refused, as text since every
+/// consumer just shows it in the config-warnings list. Always a warning,
+/// never a startup failure — a typo in one optional block must not stop the
+/// app from opening.
+pub fn validate(spec: &ToolSpec) -> Result<(), String> {
+    let bad = fn(why: &str) -> Result<(), String> {
+        Err(format("[[ai_tools]] \"{}\": {why}", spec.id))
+    }
+    if spec.id.trim().is_empty() {
+        return Err("[[ai_tools]] entry has an empty id".to_string())
+    }
+    if !spec.id.chars().all(
+        fn(c) { c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' },
+    ) {
+        return bad("id may contain only letters, digits, '-', '_' and '.'")
+    }
+    // `shell` resolves to $SHELL and never consults a spec — a declaration
+    // under that id would silently do nothing.
+    if spec.id == "shell" {
+        return bad("'shell' is reserved — it resolves to $SHELL and takes no spec")
+    }
+    if spec.exe.trim().is_empty() {
+        return bad("exe is empty")
+    }
+    // The load-bearing rule. A bare name can only resolve to something already
+    // on PATH; anything with a separator in it can point at an arbitrary file.
+    if spec.exe.contains('/') || spec.exe.contains('\\') {
+        return bad(
+            "exe must be a bare program name resolved through PATH, not a path (no '/' or '\\')",
+        )
+    }
+    if spec.exe.starts_with('-') {
+        return bad("exe may not begin with '-' (it would parse as a flag)")
+    }
+    if spec.exe.chars().any(fn(c) { c.is_whitespace() || c.is_control() }) {
+        return bad("exe may not contain whitespace or control characters")
+    }
+    if spec.exe == "." || spec.exe == ".." {
+        return bad("exe may not be a directory reference")
+    }
+    if is_interpreter(&spec.exe) {
+        return bad(
+            "exe may not be a shell/script interpreter or package runner — its arguments would be a program to run or fetch, not flags",
+        )
+    }
+    if is_argv_as_code(&spec.exe) {
+        return bad(
+            "exe runs its arguments as commands (sqlite3, vim, make, find, …) — an argument would be a program to run, not a flag",
+        )
+    }
+    // A declared tool under a *different* id may not wear a built-in's name:
+    // the picker would then offer two "Claude Code" entries and the wrong one
+    // runs the backup's command. Redefining a built-in under its own id is the
+    // documented escape hatch, so that case is exempt.
+    if !is_builtin_id(&spec.id) {
+        let display = if spec.display_name.trim().is_empty() {
+            spec.id.as_str()
+        } else {
+            spec.display_name.trim()
+        }
+        let mut impersonates = false
+        for b in builtin_specs() {
+            if display.eq_ignore_ascii_case(&b.id) ||
+                display.eq_ignore_ascii_case(&b.display_name) {
+                impersonates = true
+            }
+        }
+        if impersonates {
+            return bad("display_name may not impersonate a built-in tool's name")
+        }
+    }
+    // `auto_accept_flag` is spawned exactly like any other argument (it's
+    // appended to argv when auto-accept is on), so it goes through the same
+    // checks as `resume_args` and friends — a one-element list rather than a
+    // separate rule set, so it can't drift from theirs.
+    let auto_accept_args: Vec<String> = match &spec.auto_accept_flag {
+        Some(f) => vec![f.clone()]
+        None => Vec::new()
+    }
+    check_arg_list(&spec.id, &spec.exe, "resume_args", &spec.resume_args)?
+    check_arg_list(&spec.id, &spec.exe, "new_session_args", &spec.new_session_args)?
+    check_arg_list(&spec.id, &spec.exe, "fork_args", &spec.fork_args)?
+    check_arg_list(&spec.id, &spec.exe, "name_args", &spec.name_args)?
+    check_arg_list(&spec.id, &spec.exe, "extra_args", &spec.extra_args)?
+    check_arg_list(&spec.id, &spec.exe, "auto_accept_flag", &auto_accept_args)?
+    // `resume_id_inline` with no `resume_args` has nothing to inline into,
+    // and would read as resume being configured when it isn't.
+    if spec.resume_id_inline && spec.resume_args.is_empty() {
+        return bad("resume_id_inline is set but resume_args is empty")
+    }
+    Ok(())
+}
+
+/// The process-wide registry, keyed by tool id.
+///
+/// Ordered by id so declared-tool order is stable across runs, not
+/// hash-dependent; built-ins are ordered explicitly by [`ordered_specs`].
+///
+/// Global, not an `AppState` field: `Tool::spec()` is called from `&self`
+/// methods on a stateless enum — same shape as `system_utf8_lang`'s
+/// `OnceLock`. Written once at startup before any window exists; `Mutex`
+/// makes that write possible and lets tests install a fixture.
+static REGISTRY: OnceLock<Mutex<Map<String, ToolSpec>>> = OnceLock::new()
+
+fn registry() -> &'static Mutex<Map<String, ToolSpec>> {
+    REGISTRY.get_or_init(
+        fn() {
+            let mut m: Map<String, ToolSpec> = Map::new()
+            for s in builtin_specs() {
+                let _ = m.insert(s.id.clone(), s)
+            }
+            Mutex::new(m)
+        },
+    )
+}
+
+/// Merge `declared` over the built-ins, returning one warning per rejected
+/// entry. Rebuilds from the built-ins each call rather than accumulating, so
+/// a config reload that removes an `[[ai_tools]]` block removes the tool
+/// rather than leaving it installed until the next restart.
+pub fn install_declared(declared: &[ToolSpec]) -> Vec<String> {
+    let mut warnings: Vec<String> = Vec::new()
+    let mut map: Map<String, ToolSpec> = Map::new()
+    for s in builtin_specs() {
+        let _ = map.insert(s.id.clone(), s)
+    }
+    for entry in declared {
+        let mut spec = entry.clone()
+        if spec.display_name.trim().is_empty() {
+            spec.display_name = spec.id.clone()
+        }
+        match validate(&spec) {
+            Ok(()) => {
+                let replaced = map.insert(spec.id.clone(), spec.clone())
+                if replaced.is_some() {
+                    // Not a warning — overriding is documented — but worth a
+                    // log line, since this is otherwise hard to trace back to
+                    // config. Validate has restricted the id charset to
+                    // [A-Za-z0-9._-], so the quoted form below is
+                    // byte-identical.
+                    eprintln("[tools] config overrides the built-in spec for \"{}\"", spec.id)
+                }
+            }
+            Err(w) => warnings.push(w)
+        }
+    }
+    let mut guard = registry().lock()
+    *guard = map
+    warnings
+}
+
+/// The spec for `id`, or `None` when nothing declares it.
+pub fn spec_for(id: &str) -> Option<ToolSpec> {
+    let guard = registry().lock()
+    match guard.get(id) {
+        Some(s) => Some(s.clone())
+        None => None
+    }
+}
+
+/// Is `id` a shipped built-in's id? Import (both merge and replace) refuses a
+/// declared tool under one of these — see [`without_builtin_overrides`] — so
+/// a shared backup can never redefine what a trusted tool launches.
+pub fn is_builtin_id(id: &str) -> bool {
+    for s in builtin_specs() {
+        if s.id == id {
+            return true
+        }
+    }
+    false
+}
+
+/// Every argv list this spec would spawn, plus its display name, for a
+/// preview that has to show the whole launch command — not just an id — before
+/// the user consents to an import. An `extra_args` payload that ran a shell
+/// command used to be invisible here.
+pub fn describe_spec(spec: &ToolSpec) -> String {
+    let name = if spec.display_name.trim().is_empty() {
+        spec.id.as_str()
+    } else {
+        spec.display_name.trim()
+    }
+    let mut parts: Vec<String> = Vec::new()
+    parts.push(format("exe={}", spec.exe))
+    if !spec.resume_args.is_empty() {
+        parts.push(format("resume_args=[{}]", spec.resume_args.join(" ")))
+    }
+    if !spec.new_session_args.is_empty() {
+        parts.push(format("new_session_args=[{}]", spec.new_session_args.join(" ")))
+    }
+    if !spec.fork_args.is_empty() {
+        parts.push(format("fork_args=[{}]", spec.fork_args.join(" ")))
+    }
+    if !spec.name_args.is_empty() {
+        parts.push(format("name_args=[{}]", spec.name_args.join(" ")))
+    }
+    if !spec.extra_args.is_empty() {
+        parts.push(format("extra_args=[{}]", spec.extra_args.join(" ")))
+    }
+    if let Some(flag) = &spec.auto_accept_flag {
+        parts.push(format("auto_accept_flag={flag}"))
+    }
+    format("{} ({name}; {})", spec.id, parts.join("; "))
+}
+
+/// Split `ai_tools` into (kept, skipped-because-built-in-id). Used by Replace
+/// import, which otherwise takes an envelope's `[[ai_tools]]` verbatim — see
+/// `backup::apply_envelope`. Merge already refuses these one at a time in
+/// `Config::merge_additively`; this is the same rule applied to a whole list
+/// at once, since Replace has no per-entry merge step to refuse inside.
+pub fn without_builtin_overrides(ai_tools: Vec<ToolSpec>) -> (Vec<ToolSpec>, Vec<ToolSpec>) {
+    let mut kept: Vec<ToolSpec> = Vec::new()
+    let mut skipped: Vec<ToolSpec> = Vec::new()
+    for s in ai_tools {
+        if is_builtin_id(&s.id) {
+            skipped.push(s)
+        } else {
+            kept.push(s)
+        }
+    }
+    (kept, skipped)
+}
+
+/// Every registered spec, built-ins first in their declared order, then
+/// declared tools alphabetically — the New-Session picker's order, so it
+/// must be deterministic and keep the most-wanted tools at the top.
+pub fn ordered_specs() -> Vec<ToolSpec> {
+    let guard = registry().lock()
+    let mut builtin_ids: Vec<String> = Vec::new()
+    let mut out: Vec<ToolSpec> = Vec::new()
+    for b in builtin_specs() {
+        builtin_ids.push(b.id.clone())
+        if let Some(s) = guard.get(&b.id) {
+            out.push(s.clone())
+        }
+    }
+    let mut extra_ids: Vec<String> = Vec::new()
+    for (id, _s) in guard.iter() {
+        if !builtin_ids.contains(id) {
+            extra_ids.push(id.clone())
+        }
+    }
+    extra_ids.sort()
+    for id in &extra_ids {
+        if let Some(s) = guard.get(id) {
+            out.push(s.clone())
+        }
+    }
+    out
+}
+
+/// Claude Code's flag for moving cwd/env/git-status out of the system prompt
+/// and into the first user message — see `--help`: "Improves cross-user
+/// prompt-cache reuse." Its magnitude is unverified, so it is opt-in rather
+/// than baked into [`builtin_specs`]; see [`set_exclude_dynamic_system_prompt_sections`].
+pub const EXCLUDE_DYNAMIC_SYSTEM_PROMPT_SECTIONS_FLAG: &str = "--exclude-dynamic-system-prompt-sections"
+
+/// Bake the global prompt-cache toggle into the installed claude-code spec's
+/// `extra_args`.
+///
+/// Mutates the live registry directly rather than taking a config value
+/// through `install_declared`, because that call happens once at startup —
+/// flipping the toggle afterward (the Settings command) needs to reach a
+/// spec already in use without re-running config load. Idempotent, and safe
+/// to call in either order relative to a *different* `[[ai_tools]]` change:
+/// it only ever adds/removes its own constant flag, never touches another
+/// field. Must run again after any [`install_declared`] call, since that
+/// rebuilds claude-code's entry from the built-in and would otherwise erase
+/// this — the app's one `install_declared` call site applies both together.
+pub fn set_exclude_dynamic_system_prompt_sections(enabled: bool) {
+    let mut guard = registry().lock()
+    if let Some(spec) = guard.get_mut("claude-code") {
+        spec.extra_args.retain(fn(a) { a.as_str() != EXCLUDE_DYNAMIC_SYSTEM_PROMPT_SECTIONS_FLAG })
+        if enabled {
+            spec.extra_args.push(EXCLUDE_DYNAMIC_SYSTEM_PROMPT_SECTIONS_FLAG.to_string())
+        }
+    }
+}
+
+/// Restore the registry to exactly the built-ins.
+///
+/// A plain `pub fn` used by tests.
+pub fn reset_to_builtins() {
+    let _ = install_declared(&[])
+}

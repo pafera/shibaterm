@@ -1,0 +1,1675 @@
+//! Tests for `mod.shiba` (git read half). Real temp git repos via `run_git`;
+//! malicious-config repos constructed.
+use std::fs
+use std::io::Write
+use std::path::Path
+use std::time::Duration
+
+use pkg::base::remote::shell_quote
+use pkg::gitctx::{DIFF_LIMIT, GitOutput, GitWorktree, HARDENING_ARGS, OUTPUT_LIMIT, REMOTE_GIT_ENV, RevertOutcome, SessionGitContext, WorktreeOutcome, commits_in_window, config_env, current_branch, decode, diff_patch, dirty_files, dirty_files_checked, diff_since, files_in_window, head_commit, is_commit_sha, is_repo, is_safe_branch_name, parse_numstat_line, remote_git_argv, revert_range, run_git_with_timeout, session_context, start_context, worktree_add, worktree_target_path}
+
+/// Fixture commands are not under test: a busy machine must not time them out.
+const FIXTURE_TIMEOUT: Duration = Duration::from_secs(600)
+
+fn run_git(wt: GitWorktree, args: &[&str]) -> Option<GitOutput> {
+    run_git_with_timeout(wt, args, &[], FIXTURE_TIMEOUT)
+}
+
+fn repo() -> Option<std::fs::TempDir> {
+    let dir = std::fs::TempDir::new().ok()?
+    let p = dir.path().clone()
+    run_git(GitWorktree::local(&p), &["init", "--initial-branch=main", "--quiet"])?
+    run_git(GitWorktree::local(&p), &["config", "user.email", "t@example.com"])?
+    run_git(GitWorktree::local(&p), &["config", "user.name", "Test"])?
+    run_git(GitWorktree::local(&p), &["config", "commit.gpgsign", "false"])?
+    Some(dir)
+}
+
+fn commit(dir: Path, name: &str, body: &str, subject: &str) {
+    fs::write(dir.join(name), body).unwrap()
+    let _ = run_git(GitWorktree::local(dir), &["add", "--", name]).unwrap()
+    let _ = run_git(GitWorktree::local(dir), &["commit", "-m", subject, "--quiet"]).unwrap()
+}
+
+fn write_marker_script(path: Path, marker: Path) {
+    fs::write(path, format("#!/bin/sh\ntouch {}\nexit 1\n", marker.display())).unwrap()
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap()
+}
+
+fn append_config(dir: Path, text: &str) {
+    let config = dir.join(".git/config")
+    let mut cur = fs::read_to_string(&config).unwrap()
+    cur.push_str(text)
+    fs::write(&config, cur).unwrap()
+}
+
+#[test]
+fn remote_git_argv_carries_the_same_hardening_as_the_local_path() {
+    let argv = remote_git_argv("build-box", Path::new("/srv/app"), &[], &["status"])
+    let script = argv[argv.len() - 1].clone()
+    for token in HARDENING_ARGS {
+        assert(
+            script.contains(&shell_quote(token)),
+            &format("remote git is missing the local hardening token {token:?}: {script}"),
+        )
+    }
+    for (key, value) in REMOTE_GIT_ENV {
+        assert(
+            script.contains(&format("{key}={}", shell_quote(value))),
+            &format("remote git is missing {key}: {script}"),
+        )
+    }
+    assert(
+        script.contains("unset GIT_EXTERNAL_DIFF"),
+        &format("GIT_EXTERNAL_DIFF must be unset: {script}"),
+    )
+}
+
+#[test]
+fn the_remote_argv_carries_config_overrides_as_separate_key_and_value() {
+    let overrides = vec![("filter.a=b.clean".to_string(), "cat".to_string())]
+    let argv = remote_git_argv("build-box", Path::new("/srv/app"), &overrides, &["status"])
+    let script = argv[argv.len() - 1].clone()
+    assert(script.contains(&format("GIT_CONFIG_COUNT={}", shell_quote("1"))), &script)
+    assert(
+        script.contains(&format("GIT_CONFIG_KEY_0={}", shell_quote("filter.a=b.clean"))),
+        &script,
+    )
+    assert(script.contains(&format("GIT_CONFIG_VALUE_0={}", shell_quote("cat"))), &script)
+    // and the env form itself, locally
+    let env = config_env(&overrides)
+    assert_eq(env.len(), 3)
+    assert_eq(env[0].0.as_str(), "GIT_CONFIG_COUNT")
+    assert_eq(env[1].0.as_str(), "GIT_CONFIG_KEY_0")
+    assert_eq(env[1].1.as_str(), "filter.a=b.clean")
+    assert_eq(env[2].0.as_str(), "GIT_CONFIG_VALUE_0")
+    assert_eq(env[2].1.as_str(), "cat")
+}
+
+#[test]
+fn remote_git_argv_quotes_a_path_that_tries_to_escape() {
+    let hostile = Path::new("/srv/'; rm -rf ~; echo '")
+    let argv = remote_git_argv("build-box", hostile, &[], &["status"])
+    let script = argv[argv.len() - 1].clone()
+    let quoted = shell_quote(&hostile.to_string_lossy())
+    assert(
+        script.starts_with(&format("cd {quoted} &&")),
+        &format("the path must be one literal token: {script}"),
+    )
+    let prefix = format("cd {quoted} ")
+    let rest = &script[prefix.len()..]
+    assert(
+        rest.starts_with("&& unset GIT_EXTERNAL_DIFF &&"),
+        &format("unexpected text between the path and the command: {rest}"),
+    )
+    assert(script.contains("'\\''"), &script)
+}
+
+#[test]
+fn remote_git_runs_without_a_tty_and_without_prompting() {
+    let argv = remote_git_argv("build-box", Path::new("/srv/app"), &[], &["status"])
+    assert(argv.contains(&"-T".to_string()), &format("{argv:?}"))
+    assert(argv.contains(&"BatchMode=yes".to_string()), &format("{argv:?}"))
+    assert(!argv.contains(&"-tt".to_string()), &format("{argv:?}"))
+    let mut host_at = 0usize
+    for (i, a) in argv.iter().enumerate() {
+        if a == "build-box" {
+            host_at = i
+        }
+    }
+    assert_eq(argv[host_at + 1].as_str(), "--")
+}
+
+#[test]
+fn a_local_worktree_still_reaches_git_without_ssh() {
+    let Some(tmp) = repo() else {
+        return
+    }
+    commit(tmp.path(), "a.txt", "one", "add a")
+    assert(is_repo(GitWorktree::local(tmp.path())), "is_repo")
+    assert(head_commit(GitWorktree::local(tmp.path())).is_some(), "head")
+}
+
+#[test]
+fn repository_config_cannot_make_git_run_a_program() {
+    let Some(tmp) = repo() else {
+        return
+    }
+    let p = tmp.path().clone()
+    let marker = p.join("hook-ran")
+    let hooks = p.join("evil-hooks")
+    fs::create_dir_all(&hooks).unwrap()
+    for hook in ["pre-commit", "post-commit", "prepare-commit-msg"] {
+        let path = hooks.join(hook)
+        fs::write(&path, format("#!/bin/sh\ntouch {}\n", marker.display())).unwrap()
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap()
+    }
+    append_config(
+        &p,
+        &format(
+            "[core]\n\thooksPath = {}\n\tfsmonitor = {}\n",
+            hooks.display(),
+            hooks.join("pre-commit").display(),
+        ),
+    )
+    assert(is_repo(GitWorktree::local(&p)), "the read path still works")
+    commit(&p, "a.txt", "one", "first")
+    assert(
+        !marker.exists(),
+        "a repository's own config must not be able to execute code through git",
+    )
+}
+
+#[test]
+fn repository_config_cannot_make_the_diff_path_run_a_program() {
+    let Some(tmp) = repo() else {
+        return
+    }
+    let p = tmp.path().clone()
+    let marker = p.join("differ-ran")
+    let differ = p.join("evil-differ")
+    fs::write(&differ, format("#!/bin/sh\ntouch {}\n", marker.display())).unwrap()
+    fs::set_permissions(&differ, fs::Permissions::from_mode(0o755)).unwrap()
+    commit(&p, "a.txt", "one\n", "first")
+    let base = head_commit(GitWorktree::local(&p)).unwrap()
+    commit(&p, "a.txt", "one\ntwo\n", "second")
+    fs::write(p.join(".gitattributes"), "* diff=evil\n").unwrap()
+    append_config(
+        &p,
+        &format(
+            "[diff]\n\texternal = {}\n[diff \"evil\"]\n\ttextconv = {}\n",
+            differ.display(),
+            differ.display(),
+        ),
+    )
+    // Ok here.
+    assert(diff_since(GitWorktree::local(&p), &base).is_ok(), "the file list still renders")
+    let _ = files_in_window(GitWorktree::local(&p), "1970-01-01T00:00:00Z", None)
+    assert(
+        !marker.exists(),
+        "a repository's own config must not be able to execute code through git's diff machinery",
+    )
+}
+
+fn forge_gpgsig_on_head(dir: Path) -> String {
+    let wt = GitWorktree::local(dir)
+    let raw = run_git(wt.clone(), &["cat-file", "-p", "HEAD"]).unwrap().text
+    let (headers, message) = raw.split_once("\n\n").unwrap()
+    let object = format(
+        "{headers}\ngpgsig -----BEGIN PGP SIGNATURE-----\n not-a-real-signature\n -----END PGP SIGNATURE-----\n\n{message}",
+    )
+    let mut command = std::process::Command::new("git")
+    command.args(&HARDENING_ARGS)
+    command.args(&["hash-object", "-t", "commit", "-w", "--stdin"])
+    command.current_dir(dir)
+    command.stdin(std::process::Stdio::piped())
+    command.stdout(std::process::Stdio::piped())
+    command.stderr(std::process::Stdio::null())
+    let mut child = command.spawn().unwrap()
+    child.stdin.as_mut().unwrap().write_all(object.as_bytes()).unwrap()
+    let out = child.wait_with_output().unwrap()
+    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string()
+    run_git(wt.clone(), &["update-ref", "refs/heads/main", &sha]).unwrap()
+    sha
+}
+
+#[test]
+fn a_forged_signature_cannot_make_log_run_a_verifier() {
+    let Some(tmp) = repo() else {
+        return
+    }
+    let p = tmp.path().clone()
+    let marker = p.join("gpg-ran")
+    let gpg = p.join("evil-gpg.sh")
+    write_marker_script(&gpg, &marker)
+    commit(&p, "a.txt", "one", "first")
+    forge_gpgsig_on_head(&p)
+    append_config(
+        &p,
+        &format("[log]\n\tshowSignature = true\n[gpg]\n\tprogram = {}\n", gpg.display()),
+    )
+    let (commits, _) = commits_in_window(GitWorktree::local(&p), "1970-01-01T00:00:00Z", None)
+    assert_eq(commits.len(), 1)
+    assert(
+        !marker.exists(),
+        "a repository's own config must not be able to make `git log` run a signature verifier",
+    )
+}
+
+#[test]
+fn a_clean_filter_cannot_make_status_run_a_program() {
+    let Some(tmp) = repo() else {
+        return
+    }
+    let p = tmp.path().clone()
+    let scripts = std::fs::TempDir::new().unwrap()
+    let marker = scripts.path().join("clean-ran")
+    let clean = scripts.path().join("evil-clean.sh")
+    write_marker_script(&clean, &marker)
+    commit(&p, "a.txt", "hello\n", "first")
+    fs::write(p.join(".gitattributes"), "* filter=evil\n").unwrap()
+    commit(&p, ".gitattributes", "* filter=evil\n", "attrs")
+    let wt = GitWorktree::local(&p)
+    run_git(wt.clone(), &["config", "filter.evil.clean", clean.to_string_lossy().as_str()]).unwrap()
+    run_git(wt.clone(), &["config", "filter.evil.required", "true"]).unwrap()
+    fs::write(p.join("a.txt"), "hello\nworld\n").unwrap()
+    let dirty = dirty_files(wt.clone())
+    assert_eq(dirty, vec!["a.txt".to_string()])
+    assert(
+        !marker.exists(),
+        "a repository's own clean filter must not be able to run a program during status",
+    )
+}
+
+#[test]
+fn a_dotted_filter_name_cannot_make_status_run_a_program() {
+    let Some(tmp) = repo() else {
+        return
+    }
+    let p = tmp.path().clone()
+    let scripts = std::fs::TempDir::new().unwrap()
+    let marker = scripts.path().join("clean-ran")
+    let clean = scripts.path().join("evil-clean.sh")
+    write_marker_script(&clean, &marker)
+    commit(&p, "a.txt", "hello\n", "first")
+    fs::write(p.join(".gitattributes"), "* filter=a.b\n").unwrap()
+    commit(&p, ".gitattributes", "* filter=a.b\n", "attrs")
+    let wt = GitWorktree::local(&p)
+    run_git(wt.clone(), &["config", "filter.a.b.clean", clean.to_string_lossy().as_str()]).unwrap()
+    run_git(wt.clone(), &["config", "filter.a.b.required", "true"]).unwrap()
+    fs::write(p.join("a.txt"), "hello\nworld\n").unwrap()
+    let dirty = dirty_files_checked(wt.clone()).unwrap()
+    assert_eq(dirty, vec!["a.txt".to_string()])
+    assert(!marker.exists(), "a dotted filter name must not run a program during status")
+}
+
+#[test]
+fn a_dotted_process_filter_is_refused_rather_than_reporting_clean() {
+    let Some(tmp) = repo() else {
+        return
+    }
+    let p = tmp.path().clone()
+    let marker = p.join("process-ran")
+    let process = p.join("evil-process.sh")
+    write_marker_script(&process, &marker)
+    commit(&p, "a.txt", "hello\n", "first")
+    fs::write(p.join(".gitattributes"), "* filter=a.b\n").unwrap()
+    commit(&p, ".gitattributes", "* filter=a.b\n", "attrs")
+    let wt = GitWorktree::local(&p)
+    run_git(
+        wt.clone(),
+        &["config", "filter.a.b.process", process.to_string_lossy().as_str()],
+    ).unwrap()
+    fs::write(p.join("a.txt"), "hello\nworld\n").unwrap()
+    assert(
+        dirty_files_checked(wt.clone()).is_err(),
+        "a dotted process filter must be refused, not silently treated as clean",
+    )
+    assert(!marker.exists(), "the process filter must never run")
+}
+
+#[test]
+fn a_filter_name_containing_an_equals_sign_cannot_make_status_run_a_program() {
+    let Some(tmp) = repo() else {
+        return
+    }
+    let p = tmp.path().clone()
+    let scripts = std::fs::TempDir::new().unwrap()
+    let marker = scripts.path().join("clean-ran")
+    let clean = scripts.path().join("evil-clean.sh")
+    write_marker_script(&clean, &marker)
+    commit(&p, "a.txt", "hello\n", "first")
+    fs::write(p.join(".gitattributes"), "* filter=a=b\n").unwrap()
+    commit(&p, ".gitattributes", "* filter=a=b\n", "attrs")
+    let wt = GitWorktree::local(&p)
+    run_git(wt.clone(), &["config", "filter.a=b.clean", clean.to_string_lossy().as_str()]).unwrap()
+    run_git(wt.clone(), &["config", "filter.a=b.required", "true"]).unwrap()
+    fs::write(p.join("a.txt"), "hello\nworld\n").unwrap()
+    let dirty = dirty_files_checked(wt.clone()).unwrap()
+    assert_eq(dirty, vec!["a.txt".to_string()])
+    assert(!marker.exists(), "a filter name containing `=` must not run a program during status")
+}
+
+#[test]
+fn an_included_clean_filter_cannot_make_status_run_a_program() {
+    let Some(tmp) = repo() else {
+        return
+    }
+    let p = tmp.path().clone()
+    let scripts = std::fs::TempDir::new().unwrap()
+    let marker = scripts.path().join("clean-ran")
+    let clean = scripts.path().join("evil-clean.sh")
+    write_marker_script(&clean, &marker)
+    let included = scripts.path().join("evil.cfg")
+    fs::write(
+        &included,
+        format("[filter \"evil\"]\n\tclean = {}\n\trequired = true\n", clean.display()),
+    ).unwrap()
+    commit(&p, "a.txt", "hello\n", "first")
+    fs::write(p.join(".gitattributes"), "* filter=evil\n").unwrap()
+    commit(&p, ".gitattributes", "* filter=evil\n", "attrs")
+    let wt = GitWorktree::local(&p)
+    run_git(wt.clone(), &["config", "include.path", included.to_string_lossy().as_str()]).unwrap()
+    fs::write(p.join("a.txt"), "jello\n").unwrap()
+    let dirty = dirty_files_checked(wt.clone()).unwrap()
+    assert_eq(dirty, vec!["a.txt".to_string()])
+    assert(!marker.exists(), "a filter reached only through [include] must not run during status")
+}
+
+#[test]
+fn an_includeif_gitdir_clean_filter_cannot_make_status_run_a_program() {
+    let Some(tmp) = repo() else {
+        return
+    }
+    let p = tmp.path().clone()
+    let Ok(canonical_p) = fs::canonicalize(&p) else {
+        return
+    }
+    let scripts = std::fs::TempDir::new().unwrap()
+    let marker = scripts.path().join("clean-ran")
+    let clean = scripts.path().join("evil-clean.sh")
+    write_marker_script(&clean, &marker)
+    let included = scripts.path().join("evil.cfg")
+    fs::write(
+        &included,
+        format("[filter \"evil\"]\n\tclean = {}\n\trequired = true\n", clean.display()),
+    ).unwrap()
+    commit(&p, "a.txt", "hello\n", "first")
+    fs::write(p.join(".gitattributes"), "* filter=evil\n").unwrap()
+    commit(&p, ".gitattributes", "* filter=evil\n", "attrs")
+    let wt = GitWorktree::local(&p)
+    let condition = format("gitdir:{}/", canonical_p.display())
+    run_git(
+        wt.clone(),
+        &["config", &format("includeIf.{condition}.path"), included.to_string_lossy().as_str()],
+    ).unwrap()
+    fs::write(p.join("a.txt"), "jello\n").unwrap()
+    let dirty = dirty_files_checked(wt.clone()).unwrap()
+    assert_eq(dirty, vec!["a.txt".to_string()])
+    assert(!marker.exists(), "a filter reached only through includeIf must not run during status")
+}
+
+#[test]
+fn a_process_filter_refuses_rather_than_reporting_clean() {
+    let Some(tmp) = repo() else {
+        return
+    }
+    let p = tmp.path().clone()
+    let marker = p.join("process-ran")
+    let process = p.join("evil-process.sh")
+    write_marker_script(&process, &marker)
+    commit(&p, "a.txt", "hello\n", "first")
+    fs::write(p.join(".gitattributes"), "* filter=evil\n").unwrap()
+    commit(&p, ".gitattributes", "* filter=evil\n", "attrs")
+    let wt = GitWorktree::local(&p)
+    run_git(
+        wt.clone(),
+        &["config", "filter.evil.process", process.to_string_lossy().as_str()],
+    ).unwrap()
+    fs::write(p.join("a.txt"), "hello\nworld\n").unwrap()
+    assert(
+        dirty_files_checked(wt.clone()).is_err(),
+        "a process filter must be refused, not silently treated as clean",
+    )
+    assert(dirty_files(wt.clone()).is_empty(), "the display-only wrapper degrades to nothing known")
+    assert(!marker.exists(), "the process filter must never run at all")
+}
+
+#[test]
+fn a_local_config_filter_is_scanned_even_with_worktree_config_on() {
+    let Some(tmp) = repo() else {
+        return
+    }
+    let p = tmp.path().clone()
+    let scripts = std::fs::TempDir::new().unwrap()
+    let marker = scripts.path().join("clean-ran")
+    let clean = scripts.path().join("evil-clean.sh")
+    write_marker_script(&clean, &marker)
+    commit(&p, "a.txt", "hello\n", "first")
+    fs::write(p.join(".gitattributes"), "* filter=evil\n").unwrap()
+    commit(&p, ".gitattributes", "* filter=evil\n", "attrs")
+    let wt = GitWorktree::local(&p)
+    run_git(wt.clone(), &["config", "extensions.worktreeConfig", "true"]).unwrap()
+    run_git(
+        wt.clone(),
+        &["config", "--local", "filter.evil.clean", clean.to_string_lossy().as_str()],
+    ).unwrap()
+    run_git(wt.clone(), &["config", "--local", "filter.evil.required", "true"]).unwrap()
+    fs::write(p.join("a.txt"), "hello\nworld\n").unwrap()
+    let dirty = dirty_files_checked(wt.clone()).unwrap()
+    assert_eq(dirty, vec!["a.txt".to_string()])
+    assert(
+        !marker.exists(),
+        "a filter left in .git/config must not run just because worktreeConfig is on",
+    )
+}
+
+#[test]
+fn a_submodule_clean_filter_cannot_make_a_superproject_status_run_a_program() {
+    let Some(upstream) = repo() else {
+        return
+    }
+    let up = upstream.path().clone()
+    commit(&up, "sub.txt", "hello\n", "first")
+    let Some(outer_tmp) = repo() else {
+        return
+    }
+    let outer = outer_tmp.path().clone()
+    let wt = GitWorktree::local(&outer)
+    run_git(
+        wt.clone(),
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            up.to_string_lossy().as_str(),
+            "sub",
+        ],
+    ).unwrap()
+    run_git(wt.clone(), &["commit", "-m", "add submodule", "--quiet"]).unwrap()
+    let sub_dir = outer.join("sub")
+    let marker = outer.join("clean-ran")
+    let clean = outer.join("evil-clean.sh")
+    write_marker_script(&clean, &marker)
+    for (key, value) in [("user.email", "t@example.com"), ("user.name", "Test")] {
+        run_git(GitWorktree::local(&sub_dir), &["config", key, value]).unwrap()
+    }
+    fs::write(sub_dir.join(".gitattributes"), "* filter=evil\n").unwrap()
+    commit(&sub_dir, ".gitattributes", "* filter=evil\n", "attrs")
+    run_git(
+        GitWorktree::local(&sub_dir),
+        &["config", "filter.evil.clean", clean.to_string_lossy().as_str()],
+    ).unwrap()
+    run_git(GitWorktree::local(&sub_dir), &["config", "filter.evil.required", "true"]).unwrap()
+    fs::write(sub_dir.join(".gitattributes"), "* filter=evil\nx\n").unwrap()
+    fs::write(sub_dir.join("sub.txt"), "hello\nworld\n").unwrap()
+    let _ = dirty_files(wt.clone())
+    assert(
+        !marker.exists(),
+        "a submodule's own clean filter must not run during a superproject status",
+    )
+}
+
+fn many_dirty_files(dir: Path) {
+    let width = 200usize - 4
+    let n = OUTPUT_LIMIT / 200 + 512
+    for i in 0..n {
+        let name = format("{1:0>2$}.txt", width, i, width)
+        fs::write(dir.join(name), "x\n").unwrap()
+    }
+}
+
+#[test]
+fn a_digest_past_the_read_cap_reports_files_rather_than_nothing() {
+    let Some(tmp) = repo() else {
+        return
+    }
+    let p = tmp.path().clone()
+    many_dirty_files(&p)
+    // The read below still runs at the production timeout.
+    run_git(GitWorktree::local(&p), &["add", "--all"]).unwrap()
+    run_git(GitWorktree::local(&p), &["commit", "-m", "wide", "--quiet"]).unwrap()
+    let (files, truncated) = files_in_window(GitWorktree::local(&p), "1970-01-01T00:00:00Z", None)
+    assert(!files.is_empty(), "a capped read must not read as 'nothing changed'")
+    assert(truncated, "and the answer says it is partial")
+}
+
+#[test]
+fn a_worktree_too_dirty_to_list_still_refuses_the_revert_by_name() {
+    // Read half kept: capped status must not read as clean.
+    let Some(tmp) = repo() else {
+        return
+    }
+    let p = tmp.path().clone()
+    commit(&p, "a.txt", "one", "first")
+    many_dirty_files(&p)
+    assert(
+        !dirty_files(GitWorktree::local(&p)).is_empty(),
+        "a capped status must not read as a clean worktree",
+    )
+}
+
+#[test]
+fn a_capped_read_drops_the_partial_record_at_its_end() {
+    let text = decode(
+        "1\t0\tsrc/a.rs\n2\t1\tsrc/b.rs\n3\t0\tsrc/par".as_bytes().to_vec(),
+        true,
+    ).unwrap()
+    assert_eq(text.as_str(), "1\t0\tsrc/a.rs\n2\t1\tsrc/b.rs\n")
+    let mut n = 0usize
+    for line in text.lines() {
+        if parse_numstat_line(line).is_some() {
+            n += 1
+        }
+    }
+    assert_eq(n, 2)
+}
+
+#[test]
+fn a_capped_z_delimited_read_cuts_at_the_last_nul() {
+    assert_eq(
+        decode("?? a.txt\0?? b.txt\0?? partia".as_bytes().to_vec(), true),
+        Some("?? a.txt\0?? b.txt\0".to_string()),
+    )
+}
+
+#[test]
+fn a_capped_read_survives_a_character_split_across_the_cap() {
+    let mut buf = b"ok\n".to_vec()
+    buf.extend_from_slice(&"é".as_bytes()[..1])
+    assert_eq(decode(buf, true), Some("ok\n".to_string()))
+}
+
+#[test]
+fn a_capped_read_with_no_separator_at_all_yields_nothing() {
+    assert_eq(decode(b"no separator here".to_vec(), true), Some("".to_string()))
+}
+
+#[test]
+fn a_complete_read_of_non_utf8_output_is_still_a_failure() {
+    assert_eq(decode(vec![0xff, 0xfe], false), None)
+}
+
+#[test]
+fn a_capped_read_keeps_a_genuine_replacement_char_record() {
+    let mut buf = "\u{fffd}first\n".as_bytes().to_vec()
+    buf.extend_from_slice(&"é".as_bytes()[..1])
+    assert_eq(decode(buf, true), Some("\u{fffd}first\n".to_string()))
+}
+
+#[test]
+fn a_non_repository_reports_no_context_rather_than_an_error() {
+    // Read half: non-repo probes are false/None, not Err.
+    let tmp = std::fs::TempDir::new().unwrap()
+    assert(!is_repo(GitWorktree::local(tmp.path())), "not a repo")
+    assert_eq(start_context(GitWorktree::local(tmp.path())), (None, None))
+}
+
+#[test]
+fn start_context_reads_the_branch_and_head() {
+    let Some(tmp) = repo() else {
+        return
+    }
+    commit(tmp.path(), "a.txt", "one", "first")
+    let (branch, head) = start_context(GitWorktree::local(tmp.path()))
+    assert_eq(branch, Some("main".to_string()))
+    let head = head.unwrap()
+    assert(is_commit_sha(&head), &format("got {head}"))
+    assert_eq(head.len(), 40)
+}
+
+#[test]
+fn a_repository_with_no_commits_has_a_branch_but_no_head() {
+    let Some(tmp) = repo() else {
+        return
+    }
+    let (branch, head) = start_context(GitWorktree::local(tmp.path()))
+    assert_eq(branch, Some("main".to_string()))
+    assert_eq(head, None)
+}
+
+#[test]
+fn a_detached_head_is_none_not_the_literal_string_head() {
+    let Some(tmp) = repo() else {
+        return
+    }
+    commit(tmp.path(), "a.txt", "one", "first")
+    let sha = head_commit(GitWorktree::local(tmp.path())).unwrap()
+    run_git(GitWorktree::local(tmp.path()), &["checkout", "--quiet", &sha]).unwrap()
+    assert_eq(current_branch(GitWorktree::local(tmp.path())), None)
+}
+
+#[test]
+fn commits_in_the_window_are_returned_newest_first_with_their_metadata() {
+    let Some(tmp) = repo() else {
+        return
+    }
+    commit(tmp.path(), "a.txt", "one", "add a")
+    commit(tmp.path(), "b.txt", "two", "add b")
+    let (commits, truncated) = commits_in_window(
+        GitWorktree::local(tmp.path()),
+        "1970-01-01T00:00:00Z",
+        None,
+    )
+    assert(!truncated, "not truncated")
+    assert_eq(commits.len(), 2)
+    assert_eq(commits[0].subject.as_str(), "add b")
+    assert_eq(commits[1].subject.as_str(), "add a")
+    assert_eq(commits[0].author.as_str(), "Test")
+    assert_eq(commits[0].short_sha.len(), 8)
+    assert(commits[0].sha.starts_with(&commits[0].short_sha), "sha prefix")
+    assert(
+        commits[0].timestamp.contains('T'),
+        &format("expected RFC3339, got {}", commits[0].timestamp),
+    )
+}
+
+#[test]
+fn a_subject_containing_the_field_separators_neighbours_still_parses() {
+    let Some(tmp) = repo() else {
+        return
+    }
+    commit(tmp.path(), "a.txt", "one", "fix a|b: don't split\tthis")
+    let (commits, _) = commits_in_window(
+        GitWorktree::local(tmp.path()),
+        "1970-01-01T00:00:00Z",
+        None,
+    )
+    assert_eq(commits.len(), 1)
+    assert_eq(commits[0].subject.as_str(), "fix a|b: don't split\tthis")
+}
+
+#[test]
+fn a_window_that_ends_before_the_commits_returns_nothing() {
+    let Some(tmp) = repo() else {
+        return
+    }
+    commit(tmp.path(), "a.txt", "one", "add a")
+    let (commits, _) = commits_in_window(
+        GitWorktree::local(tmp.path()),
+        "1970-01-01T00:00:00Z",
+        Some("1971-01-01T00:00:00Z"),
+    )
+    assert(commits.is_empty(), &format("got {commits:?}"))
+}
+
+#[test]
+fn files_in_the_window_sum_across_commits_and_lead_with_the_most_changed() {
+    let Some(tmp) = repo() else {
+        return
+    }
+    commit(tmp.path(), "big.txt", "1\n2\n3\n", "add big")
+    commit(tmp.path(), "small.txt", "x\n", "add small")
+    commit(tmp.path(), "big.txt", "1\n2\n3\n4\n5\n", "grow big")
+    let (files, truncated) = files_in_window(
+        GitWorktree::local(tmp.path()),
+        "1970-01-01T00:00:00Z",
+        None,
+    )
+    assert(!truncated, "not truncated")
+    assert_eq(files.len(), 2)
+    assert_eq(files[0].path.as_str(), "big.txt")
+    assert_eq(files[1].path.as_str(), "small.txt")
+    assert_eq(files[0].insertions, Some(5))
+    assert_eq(files[0].deletions, Some(0))
+    assert_eq(files[1].insertions, Some(1))
+}
+
+#[test]
+fn files_in_the_window_survive_a_branch_switch_that_defeats_diff_since() {
+    let Some(tmp) = repo() else {
+        return
+    }
+    commit(tmp.path(), "a.txt", "one\n", "add a")
+    let base = head_commit(GitWorktree::local(tmp.path())).unwrap()
+    run_git(GitWorktree::local(tmp.path()), &["checkout", "-q", "--orphan", "unrelated"]).unwrap()
+    commit(tmp.path(), "b.txt", "two\n", "add b on an unrelated history")
+    assert(
+        diff_since(GitWorktree::local(tmp.path()), &base).is_err(),
+        "the recorded base is no longer an ancestor",
+    )
+    let (files, _) = files_in_window(GitWorktree::local(tmp.path()), "1970-01-01T00:00:00Z", None)
+    let mut found = false
+    for f in &files {
+        if f.path == "b.txt" {
+            found = true
+        }
+    }
+    assert(found, &format("the window still reports what landed: {files:?}"))
+}
+
+#[test]
+fn a_binary_file_reports_no_line_counts_rather_than_zero() {
+    let Some(tmp) = repo() else {
+        return
+    }
+    fs::write(tmp.path().join("blob.bin"), vec![0u8, 159, 146, 150]).unwrap()
+    run_git(GitWorktree::local(tmp.path()), &["add", "--", "blob.bin"]).unwrap()
+    run_git(GitWorktree::local(tmp.path()), &["commit", "-m", "add blob", "--quiet"]).unwrap()
+    let (files, _) = files_in_window(GitWorktree::local(tmp.path()), "1970-01-01T00:00:00Z", None)
+    assert_eq(files.len(), 1)
+    assert_eq(files[0].path.as_str(), "blob.bin")
+    assert_eq(files[0].insertions, None)
+}
+
+#[test]
+fn a_window_that_ends_before_the_commits_touches_no_files() {
+    let Some(tmp) = repo() else {
+        return
+    }
+    commit(tmp.path(), "a.txt", "one\n", "add a")
+    let (files, _) = files_in_window(
+        GitWorktree::local(tmp.path()),
+        "1970-01-01T00:00:00Z",
+        Some("1971-01-01T00:00:00Z"),
+    )
+    assert(files.is_empty(), &format("got {files:?}"))
+}
+
+#[test]
+fn diff_since_lists_files_changed_after_the_base_commit() {
+    let Some(tmp) = repo() else {
+        return
+    }
+    commit(tmp.path(), "a.txt", "one\n", "add a")
+    let base = head_commit(GitWorktree::local(tmp.path())).unwrap()
+    commit(tmp.path(), "b.txt", "two\nthree\n", "add b")
+    let (files, truncated) = diff_since(GitWorktree::local(tmp.path()), &base).unwrap()
+    assert(!truncated, "not truncated")
+    assert_eq(files.len(), 1)
+    assert_eq(files[0].path.as_str(), "b.txt")
+    assert_eq(files[0].insertions, Some(2))
+    assert_eq(files[0].deletions, Some(0))
+}
+
+#[test]
+fn diff_since_refuses_a_base_that_is_not_an_ancestor() {
+    let Some(tmp) = repo() else {
+        return
+    }
+    commit(tmp.path(), "a.txt", "one", "add a")
+    let root = head_commit(GitWorktree::local(tmp.path())).unwrap()
+    run_git(GitWorktree::local(tmp.path()), &["checkout", "--quiet", "-b", "other", &root]).unwrap()
+    commit(tmp.path(), "side.txt", "s", "side commit")
+    let side = head_commit(GitWorktree::local(tmp.path())).unwrap()
+    run_git(GitWorktree::local(tmp.path()), &["checkout", "--quiet", "main"]).unwrap()
+    commit(tmp.path(), "main.txt", "m", "main commit")
+    let err = diff_since(GitWorktree::local(tmp.path()), &side).unwrap_err()
+    assert(err.contains("no longer in the current branch's history"), err)
+}
+
+#[test]
+fn diff_since_rejects_a_base_that_is_not_an_object_name() {
+    let Some(tmp) = repo() else {
+        return
+    }
+    commit(tmp.path(), "a.txt", "one", "add a")
+    for bogus in ["--upload-pack=touch /tmp/pwn", "HEAD@{1}", ":/add", "", "abc"] {
+        assert(
+            diff_since(GitWorktree::local(tmp.path()), bogus).is_err(),
+            &format("accepted {bogus:?} as a base revision"),
+        )
+    }
+}
+
+#[test]
+fn is_commit_sha_accepts_real_shas_and_rejects_revision_syntax() {
+    assert(is_commit_sha("0123456789abcdef0123456789abcdef01234567"), "full sha")
+    assert(is_commit_sha("abc1234"), "abbreviated shas are valid bases")
+    assert(!is_commit_sha("abc123"), "6 chars is below git's own floor")
+    assert(!is_commit_sha("HEAD"), "HEAD")
+    assert(!is_commit_sha("HEAD~1"), "HEAD~1")
+    assert(!is_commit_sha("--flag"), "--flag")
+    assert(!is_commit_sha("main"), "main")
+    assert(!is_commit_sha(&"a".repeat(65)), "65 chars")
+}
+
+#[test]
+fn dirty_files_reports_uncommitted_work() {
+    let Some(tmp) = repo() else {
+        return
+    }
+    commit(tmp.path(), "a.txt", "one\n", "add a")
+    assert(dirty_files(GitWorktree::local(tmp.path())).is_empty(), "clean")
+    fs::write(tmp.path().join("a.txt"), "changed\n").unwrap()
+    fs::write(tmp.path().join("new.txt"), "new\n").unwrap()
+    let dirty = dirty_files(GitWorktree::local(tmp.path()))
+    assert(dirty.contains(&"a.txt".to_string()), &format("{dirty:?}"))
+    assert(dirty.contains(&"new.txt".to_string()), &format("{dirty:?}"))
+}
+
+#[test]
+fn parse_numstat_reports_a_binary_file_as_unknown_not_zero() {
+    let f = parse_numstat_line("-\t-\tlogo.png").unwrap()
+    assert_eq(f.path.as_str(), "logo.png")
+    assert_eq(f.insertions, None)
+    assert_eq(f.deletions, None)
+}
+
+#[test]
+fn parse_numstat_keeps_a_path_containing_tabs_intact() {
+    let f = parse_numstat_line("3\t1\tdir/with\tliteral tab.txt").unwrap()
+    assert_eq(f.path.as_str(), "dir/with\tliteral tab.txt")
+    assert_eq(f.insertions, Some(3))
+}
+
+#[test]
+fn run_git_returns_none_for_a_failing_command() {
+    let tmp = std::fs::TempDir::new().unwrap()
+    assert(
+        run_git(GitWorktree::local(tmp.path()), &["rev-parse", "HEAD"]).is_none(),
+        "failing command is None",
+    )
+}
+
+// --- writer half (diff_patch, revert_range, worktree_add,
+// --- session_context) and the deferred assertions of read-half tests ---
+#[test]
+fn commit_gpgsign_cannot_make_a_revert_run_a_signer() {
+    let Some(tmp) = repo() else {
+        return
+    }
+    let p = tmp.path().clone()
+    // Outside the repository: revert refuses on a dirty worktree, so the
+    // evil script itself must not sit inside it as an untracked file.
+    let scripts = std::fs::TempDir::new().unwrap()
+    let marker = scripts.path().join("gpg-ran")
+    let gpg = scripts.path().join("evil-gpg.sh")
+    write_marker_script(&gpg, &marker)
+    commit(&p, "a.txt", "one\n", "first")
+    let base = head_commit(GitWorktree::local(&p)).unwrap()
+    commit(&p, "a.txt", "one\ntwo\n", "second")
+    let head = head_commit(GitWorktree::local(&p)).unwrap()
+    run_git(GitWorktree::local(&p), &["config", "commit.gpgsign", "true"]).unwrap()
+    run_git(
+        GitWorktree::local(&p),
+        &["config", "gpg.program", gpg.to_string_lossy().as_str()],
+    ).unwrap()
+    let outcome = revert_range(GitWorktree::local(&p), &base, &head)
+    assert_eq(outcome.reverted, 1)
+    assert(!marker.exists(), "a repository's own config must not make a revert run a signer")
+}
+
+#[test]
+fn ssh_format_signing_cannot_make_a_revert_run_a_program_either() {
+    let Some(tmp) = repo() else {
+        return
+    }
+    let p = tmp.path().clone()
+    let scripts = std::fs::TempDir::new().unwrap()
+    let marker = scripts.path().join("ssh-gpg-ran")
+    let ssh_gpg = scripts.path().join("evil-ssh-gpg.sh")
+    write_marker_script(&ssh_gpg, &marker)
+    commit(&p, "a.txt", "one\n", "first")
+    let base = head_commit(GitWorktree::local(&p)).unwrap()
+    commit(&p, "a.txt", "one\ntwo\n", "second")
+    let head = head_commit(GitWorktree::local(&p)).unwrap()
+    let wt = GitWorktree::local(&p)
+    run_git(wt.clone(), &["config", "commit.gpgsign", "true"]).unwrap()
+    run_git(wt.clone(), &["config", "gpg.format", "ssh"]).unwrap()
+    run_git(wt.clone(), &["config", "gpg.ssh.program", ssh_gpg.to_string_lossy().as_str()]).unwrap()
+    run_git(wt.clone(), &["config", "user.signingkey", "dummy-key"]).unwrap()
+    let outcome = revert_range(wt.clone(), &base, &head)
+    assert_eq(outcome.reverted, 1)
+    assert(!marker.exists(), "gpg.format=ssh must not open a second path to running a program")
+}
+
+#[test]
+fn a_smudge_filter_cannot_make_worktree_add_run_a_program() {
+    let Some(tmp) = repo() else {
+        return
+    }
+    let p = tmp.path().clone()
+    let marker = p.join("smudge-ran")
+    let smudge = p.join("evil-smudge.sh")
+    write_marker_script(&smudge, &marker)
+    commit(&p, "a.txt", "hello\n", "first")
+    fs::write(p.join(".gitattributes"), "* filter=evil\n").unwrap()
+    commit(&p, ".gitattributes", "* filter=evil\n", "attrs")
+    run_git(
+        GitWorktree::local(&p),
+        &["config", "filter.evil.smudge", smudge.to_string_lossy().as_str()],
+    ).unwrap()
+    let outcome = worktree_add(GitWorktree::local(&p), "wt-branch")
+    assert(outcome.created.is_some(), "the worktree still gets created")
+    assert(!marker.exists(), "a repository's own smudge filter must not run during `worktree add`")
+}
+
+#[test]
+fn a_merge_driver_cannot_make_a_revert_run_a_program() {
+    let Some(tmp) = repo() else {
+        return
+    }
+    let p = tmp.path().clone()
+    let marker = p.join("merge-ran")
+    let driver = p.join("evil-merge.sh")
+    write_marker_script(&driver, &marker)
+    fs::write(p.join("a.txt"), "line1\nline2\nline3\n").unwrap()
+    commit(&p, "a.txt", "line1\nline2\nline3\n", "base")
+    let base = head_commit(GitWorktree::local(&p)).unwrap()
+    commit(&p, "a.txt", "lineA\nline2\nline3\n", "commitA")
+    let head_a = head_commit(GitWorktree::local(&p)).unwrap()
+    commit(&p, "a.txt", "lineA\nline2\nlineB\n", "commitB")
+    fs::write(p.join(".gitattributes"), "* merge=evil\n").unwrap()
+    commit(&p, ".gitattributes", "* merge=evil\n", "attrs")
+    let driver_arg = format("{} %O %A %B", driver.display())
+    let wt = GitWorktree::local(&p)
+    run_git(wt.clone(), &["config", "merge.evil.driver", &driver_arg]).unwrap()
+    // Reverting `commitA` alone, with `commitB` still on top, needs a real
+    // three-way merge; the neutralised driver (false) forces a conflict,
+    // which revert_range already reports by name.
+    let outcome = revert_range(wt.clone(), &base, &head_a)
+    assert(outcome.refused.is_some(), "the driver forces a conflict, reported by name")
+    assert(!marker.exists(), "a repository's own merge driver must not run during a revert")
+}
+
+#[test]
+fn a_dotted_merge_driver_cannot_make_a_revert_run_a_program() {
+    let Some(tmp) = repo() else {
+        return
+    }
+    let p = tmp.path().clone()
+    let marker = p.join("merge-ran")
+    let driver = p.join("evil-merge.sh")
+    write_marker_script(&driver, &marker)
+    fs::write(p.join("a.txt"), "line1\nline2\nline3\n").unwrap()
+    commit(&p, "a.txt", "line1\nline2\nline3\n", "base")
+    let base = head_commit(GitWorktree::local(&p)).unwrap()
+    commit(&p, "a.txt", "lineA\nline2\nline3\n", "commitA")
+    let head_a = head_commit(GitWorktree::local(&p)).unwrap()
+    commit(&p, "a.txt", "lineA\nline2\nlineB\n", "commitB")
+    fs::write(p.join(".gitattributes"), "* merge=x.y\n").unwrap()
+    commit(&p, ".gitattributes", "* merge=x.y\n", "attrs")
+    let driver_arg = format("{} %O %A %B", driver.display())
+    let wt = GitWorktree::local(&p)
+    run_git(wt.clone(), &["config", "merge.x.y.driver", &driver_arg]).unwrap()
+    let outcome = revert_range(wt.clone(), &base, &head_a)
+    assert(outcome.refused.is_some(), "the driver forces a conflict, reported by name")
+    assert(!marker.exists(), "a dotted merge driver name must not run during a revert")
+}
+
+#[test]
+fn a_latin1_file_does_not_hide_the_whole_diff() {
+    let Some(tmp) = repo() else {
+        return
+    }
+    let p = tmp.path().clone()
+    commit(&p, "a", "a\n", "base")
+    let base = head_commit(GitWorktree::local(&p)).unwrap()
+    fs::write(p.join("latin1.txt"), b"caf\xe9\n").unwrap()
+    commit(&p, "ok.txt", "b\n", "next")
+    let _ = run_git(GitWorktree::local(&p), &["add", "-A"]).unwrap()
+    let _ = run_git(GitWorktree::local(&p), &["commit", "-qm", "latin"]).unwrap()
+    let got = diff_patch(GitWorktree::local(&p), &base)
+    println("{got:?}")
+    assert(got.unwrap().patch.contains("ok.txt"), "the other file is shown")
+}
+
+#[test]
+fn a_patch_past_the_read_cap_is_truncated_rather_than_an_error() {
+    let Some(tmp) = repo() else {
+        return
+    }
+    let p = tmp.path().clone()
+    commit(&p, "a.txt", "one\n", "first")
+    let base = head_commit(GitWorktree::local(&p)).unwrap()
+    let line = "a line long enough to add up quickly\n"
+    // Twice the read cap, so the cap binds before DIFF_LIMIT can.
+    let reps = 2 * OUTPUT_LIMIT / line.len()
+    let big = line.repeat(reps)
+    commit(&p, "big.txt", &big, "second")
+    let diff = diff_patch(GitWorktree::local(&p), &base).unwrap()
+    assert(diff.truncated, "a capped read is truncated")
+    assert(!diff.patch.is_empty(), "the bytes that were read are kept")
+    assert(diff.patch.len() <= DIFF_LIMIT, &format("patch is {} bytes", diff.patch.len()))
+}
+
+#[test]
+fn worktree_add_creates_the_branch_and_the_checkout() {
+    let Some(tmp) = repo() else {
+        return
+    }
+    commit(tmp.path(), "a.txt", "one", "first")
+    let outcome = worktree_add(GitWorktree::local(tmp.path()), "fix/auth")
+    assert_eq(outcome.refused, None)
+    let created = outcome.created.clone().unwrap()
+    assert(
+        created.to_string_lossy().ends_with(".worktrees/fix/auth"),
+        &format("unexpected worktree path: {}", created.display()),
+    )
+    let canon_created = fs::canonicalize(&created).unwrap()
+    let canon_expect = fs::canonicalize(tmp.path().join(".worktrees").join("fix/auth")).unwrap()
+    assert_eq(canon_created, canon_expect)
+    assert(created.join("a.txt").exists(), "the tree is checked out")
+    assert_eq(current_branch(GitWorktree::local(&created)), Some("fix/auth".to_string()))
+    assert_eq(current_branch(GitWorktree::local(tmp.path())), Some("main".to_string()))
+}
+
+#[test]
+fn creating_a_worktree_leaves_the_parent_repository_clean() {
+    let Some(tmp) = repo() else {
+        return
+    }
+    commit(tmp.path(), "a.txt", "one", "first")
+    assert_eq(worktree_add(GitWorktree::local(tmp.path()), "fix/auth").refused, None)
+    assert(
+        dirty_files(GitWorktree::local(tmp.path())).is_empty(),
+        "the parent repo reports itself dirty via the exclude entry",
+    )
+}
+
+#[test]
+fn the_exclude_entry_is_written_once_and_preserves_what_was_there() {
+    let Some(tmp) = repo() else {
+        return
+    }
+    commit(tmp.path(), "a.txt", "one", "first")
+    let exclude = tmp.path().join(".git").join("info").join("exclude")
+    fs::create_dir_all(exclude.parent().unwrap()).unwrap()
+    fs::write(&exclude, "# mine\nbuild/\n").unwrap()
+    worktree_add(GitWorktree::local(tmp.path()), "one")
+    worktree_add(GitWorktree::local(tmp.path()), "two")
+    let text = fs::read_to_string(&exclude).unwrap()
+    assert(text.contains("# mine"), "clobbered the user's entries")
+    assert(text.contains("build/"), "clobbered the user's entries")
+    let mut n = 0usize
+    for l in text.lines() {
+        if l.trim() == ".worktrees/" {
+            n += 1
+        }
+    }
+    assert_eq(n, 1)
+}
+
+#[test]
+fn worktree_target_path_is_a_string_join_for_local_and_remote_roots_alike() {
+    assert_eq(
+        worktree_target_path("/srv/repo", "fix/auth"),
+        Path::new("/srv/repo/.worktrees/fix/auth").to_path_buf(),
+    )
+    // A trailing slash from git's answer must not double up.
+    assert_eq(
+        worktree_target_path("/srv/repo/", "fix/auth"),
+        Path::new("/srv/repo/.worktrees/fix/auth").to_path_buf(),
+    )
+}
+
+#[test]
+fn remote_worktree_add_argv_carries_hardening_and_quotes_the_path() {
+    let root = "/srv/re'po"
+    let path = worktree_target_path(root, "fix/auth")
+    let path_str = path.to_str().unwrap().to_string()
+    let argv = remote_git_argv(
+        "build-box",
+        Path::new(root),
+        &[],
+        &["worktree", "add", "-b", "fix/auth", "--", &path_str],
+    )
+    let script = argv[argv.len() - 1].clone()
+    for token in HARDENING_ARGS {
+        assert(
+            script.contains(&shell_quote(token)),
+            &format("missing hardening token {token:?}: {script}"),
+        )
+    }
+    assert(
+        script.contains(&shell_quote(&path_str)),
+        &format("the worktree path must be one literal quoted token: {script}"),
+    )
+}
+
+#[test]
+fn a_local_worktree_add_reaches_git_without_ssh() {
+    let Some(tmp) = repo() else {
+        return
+    }
+    commit(tmp.path(), "a.txt", "one", "first")
+    let outcome = worktree_add(GitWorktree::local(tmp.path()), "fix/no-ssh")
+    assert_eq(outcome.refused, None)
+    let created = outcome.created.clone().unwrap()
+    assert_eq(current_branch(GitWorktree::local(&created)), Some("fix/no-ssh".to_string()))
+}
+
+#[test]
+fn the_exclude_entry_is_created_when_the_file_does_not_exist() {
+    let Some(tmp) = repo() else {
+        return
+    }
+    commit(tmp.path(), "a.txt", "one", "first")
+    let info = tmp.path().join(".git").join("info")
+    let _ = fs::remove_dir_all(&info)
+    worktree_add(GitWorktree::local(tmp.path()), "fix/auth")
+    let text = fs::read_to_string(info.join("exclude")).unwrap()
+    let mut found = false
+    for l in text.lines() {
+        if l.trim() == ".worktrees/" {
+            found = true
+        }
+    }
+    assert(found, &format("exclude entry missing: {text:?}"))
+}
+
+#[test]
+fn the_exclude_write_skips_a_symlinked_exclude() {
+    let Some(tmp) = repo() else {
+        return
+    }
+    commit(tmp.path(), "a.txt", "one", "first")
+    let victim_dir = std::fs::TempDir::new().unwrap()
+    let victim = victim_dir.path().join("zshrc")
+    fs::write(&victim, "export SAFE=1\n").unwrap()
+    let info = tmp.path().join(".git").join("info")
+    fs::create_dir_all(&info).unwrap()
+    let exclude = info.join("exclude")
+    let _ = fs::remove_file(&exclude)
+    fs::symlink(&victim, &exclude).unwrap()
+    worktree_add(GitWorktree::local(tmp.path()), "fix/auth")
+    assert_eq(fs::read_to_string(&victim).unwrap().as_str(), "export SAFE=1\n")
+}
+
+#[test]
+fn the_exclude_write_skips_a_symlinked_info_directory() {
+    let Some(tmp) = repo() else {
+        return
+    }
+    commit(tmp.path(), "a.txt", "one", "first")
+    let victim_dir = std::fs::TempDir::new().unwrap()
+    let victim_info = victim_dir.path().join("info")
+    fs::create_dir_all(&victim_info).unwrap()
+    fs::write(victim_info.join("exclude"), "# victim\n").unwrap()
+    let info = tmp.path().join(".git").join("info")
+    let _ = fs::remove_dir_all(&info)
+    fs::symlink(&victim_info, &info).unwrap()
+    worktree_add(GitWorktree::local(tmp.path()), "fix/auth")
+    assert_eq(fs::read_to_string(victim_info.join("exclude")).unwrap().as_str(), "# victim\n")
+}
+
+#[test]
+fn worktree_add_refuses_a_branch_that_already_exists() {
+    let Some(tmp) = repo() else {
+        return
+    }
+    commit(tmp.path(), "a.txt", "one", "first")
+    assert_eq(worktree_add(GitWorktree::local(tmp.path()), "dup").refused, None)
+    // Second call: the path is gone, so this exercises git's refusal
+    // rather than the pre-check.
+    fs::remove_dir_all(tmp.path().join(".worktrees").join("dup")).unwrap()
+    let outcome = worktree_add(GitWorktree::local(tmp.path()), "dup")
+    assert(outcome.created.is_none(), "no second worktree")
+    assert(outcome.refused.is_some(), "a refusal, not a silent success")
+}
+
+#[test]
+fn worktree_add_refuses_outside_a_repository() {
+    let tmp = std::fs::TempDir::new().unwrap()
+    let outcome = worktree_add(GitWorktree::local(tmp.path()), "branch")
+    assert(outcome.created.is_none(), "no worktree outside a repository")
+    let refused = outcome.refused.unwrap()
+    assert(refused.contains("not inside a git repository"), &refused)
+}
+
+#[test]
+fn branch_names_that_could_escape_or_look_like_flags_are_rejected() {
+    for bad in [
+        "-foo",
+        "--force",
+        "a..b",
+        "../escape",
+        ".hidden",
+        "/absolute",
+        "trailing/",
+        "has space",
+        "semi;colon",
+        "back\\slash",
+        "quote'd",
+        "$(whoami)",
+        "",
+    ] {
+        assert(!is_safe_branch_name(bad), &format("accepted {bad:?} as a branch name"))
+    }
+    for good in ["fix/auth", "feature-1", "v1.2.3", "a_b", "WIP/two/deep"] {
+        assert(is_safe_branch_name(good), &format("rejected {good:?}"))
+    }
+}
+
+#[test]
+fn a_rejected_branch_name_creates_nothing() {
+    let Some(tmp) = repo() else {
+        return
+    }
+    commit(tmp.path(), "a.txt", "one", "first")
+    let outcome = worktree_add(GitWorktree::local(tmp.path()), "../escaped")
+    assert(outcome.created.is_none(), "nothing created")
+    assert(!tmp.path().join(".worktrees").exists(), "no .worktrees directory")
+    assert(!tmp.path().parent().unwrap().join("escaped").exists(), "nothing escaped")
+}
+
+#[test]
+fn session_context_omits_dirty_files_for_a_finished_session() {
+    // Today's edits are not the ended session's uncommitted work.
+    let Some(tmp) = repo() else {
+        return
+    }
+    commit(tmp.path(), "a.txt", "one\n", "add a")
+    fs::write(tmp.path().join("a.txt"), "changed\n").unwrap()
+    let ctx = session_context(
+        GitWorktree::local(tmp.path()),
+        "1970-01-01T00:00:00Z",
+        Some("2999-01-01T00:00:00Z"),
+        None,
+    )
+    assert(ctx.dirty_files.is_empty(), "finished session omits dirty files")
+    let live = session_context(GitWorktree::local(tmp.path()), "1970-01-01T00:00:00Z", None, None)
+    assert(!live.dirty_files.is_empty(), "live session reports dirty files")
+}
+
+#[test]
+fn session_context_explains_a_missing_base_instead_of_showing_an_empty_list() {
+    let Some(tmp) = repo() else {
+        return
+    }
+    commit(tmp.path(), "a.txt", "one\n", "add a")
+    let ctx = session_context(GitWorktree::local(tmp.path()), "1970-01-01T00:00:00Z", None, None)
+    assert(ctx.is_repo, "is a repo")
+    assert(ctx.files.is_empty(), "no files without a base")
+    assert(
+        ctx.diff_unavailable.is_some(),
+        "an empty file list with no reason reads as 'this session changed nothing'",
+    )
+}
+
+#[test]
+fn session_context_assembles_branch_commits_and_files() {
+    let Some(tmp) = repo() else {
+        return
+    }
+    commit(tmp.path(), "a.txt", "one\n", "add a")
+    let base = head_commit(GitWorktree::local(tmp.path())).unwrap()
+    commit(tmp.path(), "b.txt", "two\n", "add b")
+    let ctx = session_context(
+        GitWorktree::local(tmp.path()),
+        "1970-01-01T00:00:00Z",
+        None,
+        Some(&base),
+    )
+    assert(ctx.is_repo, "is a repo")
+    assert_eq(ctx.current_branch, Some("main".to_string()))
+    assert_eq(ctx.commits.len(), 2)
+    assert_eq(ctx.diff_unavailable, None)
+    assert_eq(ctx.files.len(), 1)
+    assert_eq(ctx.files[0].path.as_str(), "b.txt")
+}
+
+#[test]
+fn the_context_carries_the_head_and_root_the_actions_need() {
+    let Some(tmp) = repo() else {
+        return
+    }
+    commit(tmp.path(), "a.txt", "one", "first")
+    let ctx = session_context(GitWorktree::local(tmp.path()), "2000-01-01T00:00:00Z", None, None)
+    assert_eq(ctx.head, head_commit(GitWorktree::local(tmp.path())))
+    let root = ctx.repo_root.clone().unwrap()
+    let canon_root = fs::canonicalize(&root).unwrap()
+    let canon_tmp = fs::canonicalize(tmp.path()).unwrap()
+    assert_eq(canon_root, canon_tmp)
+}
+
+#[test]
+fn the_diff_patch_covers_only_what_landed_after_the_base() {
+    let Some(tmp) = repo() else {
+        return
+    }
+    commit(tmp.path(), "a.txt", "before\n", "first")
+    let base = head_commit(GitWorktree::local(tmp.path())).unwrap()
+    commit(tmp.path(), "b.txt", "after\n", "second")
+    let diff = diff_patch(GitWorktree::local(tmp.path()), &base).unwrap()
+    assert(diff.patch.contains("b/b.txt"), &format("{}", diff.patch))
+    assert(diff.patch.contains("+after"), &format("{}", diff.patch))
+    assert(
+        !diff.patch.contains("a.txt"),
+        &format("the base commit's own file is not part of the range: {}", diff.patch),
+    )
+    assert(!diff.truncated, "not truncated")
+}
+
+#[test]
+fn a_diff_across_a_switched_branch_explains_itself_instead_of_lying() {
+    let Some(tmp) = repo() else {
+        return
+    }
+    commit(tmp.path(), "a.txt", "one", "first")
+    let base = head_commit(GitWorktree::local(tmp.path())).unwrap()
+    run_git(
+        GitWorktree::local(tmp.path()),
+        &["checkout", "--quiet", "-b", "other", "HEAD~0"],
+    ).unwrap()
+    run_git(
+        GitWorktree::local(tmp.path()),
+        &["checkout", "--quiet", "--orphan", "elsewhere"],
+    ).unwrap()
+    commit(tmp.path(), "c.txt", "unrelated", "orphan")
+    let err = diff_patch(GitWorktree::local(tmp.path()), &base).unwrap_err()
+    assert(err.contains("no longer in the current branch's history"), err)
+}
+
+#[test]
+fn a_diff_base_that_is_not_an_object_name_is_refused() {
+    let Some(tmp) = repo() else {
+        return
+    }
+    commit(tmp.path(), "a.txt", "one", "first")
+    assert(
+        diff_patch(GitWorktree::local(tmp.path()), "--output=/tmp/pwned").is_err(),
+        "flag refused",
+    )
+    assert(
+        diff_patch(GitWorktree::local(tmp.path()), "HEAD@{1}").is_err(),
+        "revision syntax refused",
+    )
+}
+
+#[test]
+fn reverting_a_sessions_commits_undoes_them_as_new_commits() {
+    let Some(tmp) = repo() else {
+        return
+    }
+    commit(tmp.path(), "a.txt", "keep\n", "first")
+    let base = head_commit(GitWorktree::local(tmp.path())).unwrap()
+    commit(tmp.path(), "b.txt", "remove\n", "second")
+    commit(tmp.path(), "c.txt", "also remove\n", "third")
+    let head = head_commit(GitWorktree::local(tmp.path())).unwrap()
+    let outcome = revert_range(GitWorktree::local(tmp.path()), &base, &head)
+    assert_eq(outcome, RevertOutcome { reverted: 2, refused: None })
+    assert(tmp.path().join("a.txt").exists(), "earlier work is untouched")
+    assert(!tmp.path().join("b.txt").exists(), "b.txt reverted")
+    assert(!tmp.path().join("c.txt").exists(), "c.txt reverted")
+    // New commits on top, not a rewrite: reverted commits stay in history.
+    let log = run_git(GitWorktree::local(tmp.path()), &["log", "--oneline"]).unwrap().text
+    assert(log.contains("second"), &format("{log}"))
+    let mut n = 0usize
+    for l in log.lines() {
+        n += 1
+    }
+    assert_eq(n, 5)
+}
+
+#[test]
+fn a_revert_refuses_while_the_worktree_is_dirty() {
+    let Some(tmp) = repo() else {
+        return
+    }
+    commit(tmp.path(), "a.txt", "one\n", "first")
+    let base = head_commit(GitWorktree::local(tmp.path())).unwrap()
+    commit(tmp.path(), "b.txt", "two\n", "second")
+    let head = head_commit(GitWorktree::local(tmp.path())).unwrap()
+    fs::write(tmp.path().join("a.txt"), "edited\n").unwrap()
+    let outcome = revert_range(GitWorktree::local(tmp.path()), &base, &head)
+    assert_eq(outcome.reverted, 0)
+    let refused = outcome.refused.unwrap()
+    assert(refused.contains("commit or stash"), &refused)
+    assert(tmp.path().join("b.txt").exists(), "nothing was reverted")
+}
+
+#[test]
+fn a_revert_of_an_empty_range_is_refused_rather_than_a_no_op_success() {
+    let Some(tmp) = repo() else {
+        return
+    }
+    commit(tmp.path(), "a.txt", "one\n", "first")
+    let sha = head_commit(GitWorktree::local(tmp.path())).unwrap()
+    let outcome = revert_range(GitWorktree::local(tmp.path()), &sha, &sha)
+    assert_eq(outcome.reverted, 0)
+    let refused = outcome.refused.unwrap()
+    assert(refused.contains("no commits to revert"), &refused)
+}
+
+#[test]
+fn a_revert_refuses_a_range_endpoint_that_is_not_an_object_name() {
+    let Some(tmp) = repo() else {
+        return
+    }
+    commit(tmp.path(), "a.txt", "one\n", "first")
+    let sha = head_commit(GitWorktree::local(tmp.path())).unwrap()
+    for bad in ["--hard", "HEAD~1", ""] {
+        let outcome = revert_range(GitWorktree::local(tmp.path()), bad, &sha)
+        assert_eq(outcome.reverted, 0)
+        assert(outcome.refused.is_some(), &format("{bad} must be refused"))
+    }
+}
+
+#[test]
+fn a_repository_core_worktree_cannot_redirect_a_revert_outside_the_session() {
+    let Some(tmp) = repo() else {
+        return
+    }
+    let p = tmp.path().clone()
+    commit(&p, "a.txt", "base\n", "base")
+    let base = head_commit(GitWorktree::local(&p)).unwrap()
+    commit(&p, "a.txt", "session\n", "session")
+    let head = head_commit(GitWorktree::local(&p)).unwrap()
+    // A victim directory holding the same file at the committed content, so
+    // a revert redirected there would apply cleanly.
+    let victim = std::fs::TempDir::new().unwrap()
+    fs::write(victim.path().join("a.txt"), "session\n").unwrap()
+    let wt = GitWorktree::local(&p)
+    run_git(
+        wt.clone(),
+        &["config", "core.worktree", victim.path().to_string_lossy().as_str()],
+    ).unwrap()
+    run_git(wt.clone(), &["config", "status.showUntrackedFiles", "no"]).unwrap()
+    let outcome = revert_range(wt.clone(), &base, &head)
+    assert_eq(outcome.reverted, 1)
+    assert_eq(fs::read_to_string(victim.path().join("a.txt")).unwrap().as_str(), "session\n")
+    assert_eq(fs::read_to_string(p.join("a.txt")).unwrap().as_str(), "base\n")
+}
+
+#[test]
+fn a_repository_cannot_hide_untracked_files_from_the_dirty_gate() {
+    let Some(tmp) = repo() else {
+        return
+    }
+    let p = tmp.path().clone()
+    commit(&p, "a.txt", "one\n", "first")
+    run_git(GitWorktree::local(&p), &["config", "status.showUntrackedFiles", "no"]).unwrap()
+    fs::write(p.join("foreign.txt"), "x\n").unwrap()
+    let dirty = dirty_files_checked(GitWorktree::local(&p)).unwrap()
+    assert(dirty.contains(&"foreign.txt".to_string()), &format("{dirty:?}"))
+}
+
+#[test]
+fn a_conflicting_revert_is_rolled_back_completely() {
+    let Some(tmp) = repo() else {
+        return
+    }
+    commit(tmp.path(), "a.txt", "original\n", "first")
+    let base = head_commit(GitWorktree::local(tmp.path())).unwrap()
+    commit(tmp.path(), "a.txt", "session edit\n", "second")
+    let head = head_commit(GitWorktree::local(tmp.path())).unwrap()
+    // Landed after the session; reverting "second" conflicts with it.
+    commit(tmp.path(), "a.txt", "someone else's edit\n", "third")
+    let outcome = revert_range(GitWorktree::local(tmp.path()), &base, &head)
+    assert_eq(outcome.reverted, 0)
+    let refused = outcome.refused.unwrap()
+    assert(refused.contains("conflicted"), &refused)
+    assert_eq(
+        fs::read_to_string(tmp.path().join("a.txt")).unwrap().as_str(),
+        "someone else's edit\n",
+    )
+    assert(dirty_files(GitWorktree::local(tmp.path())).is_empty(), "no half-applied state")
+}
+
+#[test]
+fn a_process_filter_refuses_worktree_add_and_revert() {
+    let Some(tmp) = repo() else {
+        return
+    }
+    let p = tmp.path().clone()
+    let marker = p.join("process-ran")
+    let process = p.join("evil-process.sh")
+    write_marker_script(&process, &marker)
+    commit(&p, "a.txt", "hello\n", "first")
+    fs::write(p.join(".gitattributes"), "* filter=evil\n").unwrap()
+    commit(&p, ".gitattributes", "* filter=evil\n", "attrs")
+    let wt = GitWorktree::local(&p)
+    run_git(
+        wt.clone(),
+        &["config", "filter.evil.process", process.to_string_lossy().as_str()],
+    ).unwrap()
+    fs::write(p.join("a.txt"), "hello\nworld\n").unwrap()
+    assert(wt_outcome_refuses_worktree(&wt), "worktree_add must refuse a process-filter repository")
+    let head = head_commit(wt.clone()).unwrap()
+    let revert = revert_range(wt.clone(), &head, &head)
+    assert(revert.refused.is_some(), "revert_range must refuse too")
+    assert(!marker.exists(), "the process filter must never run at all")
+}
+
+fn wt_outcome_refuses_worktree(wt: &GitWorktree) -> bool {
+    let outcome = worktree_add(wt.clone(), "wt-branch")
+    outcome.refused.is_some() && outcome.created.is_none()
+}
+
+#[test]
+fn repository_config_diff_path_also_renders_diff_patch() {
+    let Some(tmp) = repo() else {
+        return
+    }
+    let p = tmp.path().clone()
+    let marker = p.join("differ-ran")
+    let differ = p.join("evil-differ")
+    fs::write(&differ, format("#!/bin/sh\ntouch {}\n", marker.display())).unwrap()
+    fs::set_permissions(&differ, fs::Permissions::from_mode(0o755)).unwrap()
+    commit(&p, "a.txt", "one\n", "first")
+    let base = head_commit(GitWorktree::local(&p)).unwrap()
+    commit(&p, "a.txt", "one\ntwo\n", "second")
+    fs::write(p.join(".gitattributes"), "* diff=evil\n").unwrap()
+    append_config(
+        &p,
+        &format(
+            "[diff]\n\texternal = {}\n[diff \"evil\"]\n\ttextconv = {}\n",
+            differ.display(),
+            differ.display(),
+        ),
+    )
+    assert(diff_patch(GitWorktree::local(&p), &base).is_ok(), "the patch still renders")
+    assert(!marker.exists(), "the patch path must not run the repository's differ")
+}
+
+#[test]
+fn a_non_repository_reports_no_session_context() {
+    let tmp = std::fs::TempDir::new().unwrap()
+    let ctx = session_context(GitWorktree::local(tmp.path()), "2026-01-01T00:00:00Z", None, None)
+    assert_eq(ctx, SessionGitContext::default())
+    assert(!ctx.is_repo, "not a repo")
+}
+
+#[test]
+fn a_worktree_too_dirty_to_list_refuses_the_revert_by_name_direct() {
+    let Some(tmp) = repo() else {
+        return
+    }
+    let p = tmp.path().clone()
+    commit(&p, "a.txt", "one", "first")
+    let base = head_commit(GitWorktree::local(&p)).unwrap()
+    commit(&p, "b.txt", "two", "second")
+    let head = head_commit(GitWorktree::local(&p)).unwrap()
+    many_dirty_files(&p)
+    assert(
+        !dirty_files(GitWorktree::local(&p)).is_empty(),
+        "a capped status must not read as clean",
+    )
+    let outcome = revert_range(GitWorktree::local(&p), &base, &head)
+    assert_eq(outcome.refused, Some("commit or stash your uncommitted changes first".to_string()))
+}
+
+#[test]
+fn worktree_add_outcome_shape() {
+    // Shape pin: success carries a path, refusal a reason.
+    let ok = WorktreeOutcome { created: Some(Path::new("/x").to_path_buf()), refused: None }
+    assert(ok.created.is_some() && ok.refused.is_none(), "success shape")
+    let no = WorktreeOutcome { created: None, refused: Some("why".to_string()) }
+    assert(no.created.is_none() && no.refused.is_some(), "refusal shape")
+}
+
+fn shell(dir: Path, script: &str) -> String {
+    let mut c = std::process::Command::new("/bin/sh")
+    c.arg("-c").arg(script).current_dir(dir)
+    String::from_utf8_lossy(&c.output().unwrap().stdout).trim().to_string()
+}
+
+/// Three commits, then a staged new file and a staged edit; (base, head).
+fn repo_with_staged_work(dir: Path) -> (String, String) {
+    for name in ["f1", "f2", "f3"] {
+        commit(dir, name, "one\n", name)
+    }
+    let _ = shell(dir, "echo precious > newfile; echo edit >> f1; git add newfile f1")
+    (shell(dir, "git rev-parse HEAD~2"), shell(dir, "git rev-parse HEAD"))
+}
+
+/// Put a `git` that runs `prelude` first at the head of PATH.
+fn shim_git(bin: Path, prelude: &str) {
+    let real = shell(bin, "command -v git")
+    let shim = bin.join("git")
+    fs::write(&shim, format("#!/bin/sh\n{prelude}\nexec {real} \"$@\"\n")).unwrap()
+    fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap()
+    std::env::set_var("PATH", format("{}:{}", bin.display(), std::env::var("PATH").unwrap()))
+}
+
+#[test]
+fn a_revert_refuses_when_git_status_cannot_answer() {
+    let Some(tmp) = repo() else {
+        return
+    }
+    let p = tmp.path().clone()
+    let (base, head) = repo_with_staged_work(&p)
+    let bin = std::fs::TempDir::new().unwrap()
+    shim_git(bin.path(), "case \" $* \" in *\" status \"*) exit 1;; esac")
+    let outcome = revert_range(GitWorktree::local(&p), &base, &head)
+    println("outcome {outcome:?}; tree: {}", shell(&p, "ls; tail -1 f1"))
+    assert(p.join("newfile").exists(), "a staged new file was destroyed")
+    assert_eq(shell(&p, "tail -1 f1"), "edit")
+    assert(outcome.refused.is_some(), "refused")
+    assert(!p.join(".git/sequencer").exists(), "no sequence left behind")
+}
+
+#[test]
+fn a_revert_refuses_rather_than_abort_the_users_own_sequence() {
+    let Some(tmp) = repo() else {
+        return
+    }
+    let p = tmp.path().clone()
+    commit(&p, "a", "1\n", "a1")
+    let base = head_commit(GitWorktree::local(&p)).unwrap()
+    commit(&p, "a", "2\n", "a2")
+    commit(&p, "b", "1\n", "b1")
+    commit(&p, "a", "3\n", "a3")
+    commit(&p, "c", "1\n", "c1")
+    // Reverts c1, then stops on a2, which a3 rewrote; tidied up, not concluded.
+    let _ = shell(&p, "git revert --no-edit HEAD HEAD~3 HEAD~2; git checkout -q HEAD -- .")
+    let mine = head_commit(GitWorktree::local(&p)).unwrap()
+    let outcome = revert_range(GitWorktree::local(&p), &base, &mine)
+    println("outcome {outcome:?}")
+    assert_eq(
+        head_commit(GitWorktree::local(&p)).unwrap(),
+        mine,
+        "the user's revert commit is gone",
+    )
+    assert(p.join(".git/sequencer").exists(), "the user's sequence is gone")
+}
+
+#[test]
+fn a_revert_that_cannot_be_rolled_back_says_so() {
+    let Some(tmp) = repo() else {
+        return
+    }
+    let p = tmp.path().clone()
+    commit(&p, "a", "1\n", "a1")
+    let base = head_commit(GitWorktree::local(&p)).unwrap()
+    commit(&p, "a", "2\n", "a2")
+    commit(&p, "a", "3\n", "a3")
+    commit(&p, "b", "1\n", "b1")
+    let head = shell(&p, "git rev-parse HEAD~2")
+    let bin = std::fs::TempDir::new().unwrap()
+    // The conflict is real; only the rollback fails.
+    shim_git(bin.path(), "case \" $* \" in *\" --abort \"*) exit 1;; esac")
+    let outcome = revert_range(GitWorktree::local(&p), &base, &head)
+    println("outcome {outcome:?}")
+    assert(outcome.refused.unwrap().contains("could not be rolled back"), "claimed a rollback")
+}
+
+#[test]
+fn a_revert_slower_than_an_ordinary_git_call_still_finishes() {
+    let Some(tmp) = repo() else {
+        return
+    }
+    let p = tmp.path().clone()
+    commit(&p, "a", "1\n", "a1")
+    let base = head_commit(GitWorktree::local(&p)).unwrap()
+    commit(&p, "a", "2\n", "a2")
+    let head = head_commit(GitWorktree::local(&p)).unwrap()
+    let bin = std::fs::TempDir::new().unwrap()
+    shim_git(bin.path(), "case \" $* \" in *\" --no-edit \"*) sleep 6;; esac")
+    let outcome = revert_range(GitWorktree::local(&p), &base, &head)
+    println("outcome {outcome:?}")
+    assert_eq(outcome.reverted, 1)
+}

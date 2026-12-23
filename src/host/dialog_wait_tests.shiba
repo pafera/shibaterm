@@ -1,0 +1,52 @@
+//! A dialog waits for the human, and wakes when the helper dies.
+use std::fs
+use std::json::Value
+use std::sync::Arc
+use std::time::Duration
+
+use pkg::app::state::AppState
+use pkg::db::schema::Database
+use pkg::host::ctx::GuiCtx
+
+fn test_state() -> (Arc<AppState>, fs::TempDir) {
+    let home = fs::TempDir::new().unwrap()
+    let db = Arc::new(Database::open_in_memory().unwrap())
+    let tmp = fs::TempDir::new().unwrap()
+    let state = {
+        let _guard = std::env::scoped_var("HOME", home.path().to_string_lossy().as_str())
+        Arc::new(AppState::new_with_db(db, tmp.path().join("transcripts")))
+    }
+    (state, tmp)
+}
+
+fn ctx_with_fake_helper() -> (Arc<GuiCtx>, std::process::Child) {
+    let (state, _t) = test_state()
+    let ctx = Arc::new(GuiCtx::new(state))
+    let mut cmd = std::process::Command::new("/bin/cat")
+    cmd.stdin(std::process::Stdio::piped())
+    cmd.stdout(std::process::Stdio::piped())
+    let mut child = cmd.spawn().unwrap()
+    let out = child.stdout.take().unwrap()
+    let pipe = child.stdin.take().unwrap()
+    ctx.helper.attach(pipe, out)
+    (ctx, child)
+}
+
+#[test]
+fn a_dialog_waits_and_wakes_on_helper_death() {
+    let (ctx, mut child) = ctx_with_fake_helper()
+    let link = ctx.helper.clone()
+    let _t = std::thread::spawn(
+        move fn() {
+            std::thread::sleep(Duration::from_millis(300))
+            let _ = link.deliver("{\"event\":\"reply\",\"id\":1,\"ok\":\"/picked\"}")
+            std::thread::sleep(Duration::from_millis(300))
+            link.abandon()
+        },
+    )
+    let first = ctx.helper.request_human("dialog.open", std::json::Object::new())
+    let second = ctx.helper.request_human("dialog.open", std::json::Object::new())
+    let _ = child.kill()
+    assert_eq(first, Ok(Value::text("/picked")))
+    assert_eq(second, Err(pkg::host::ctx::HelperError::Gone))
+}

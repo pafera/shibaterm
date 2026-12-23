@@ -1,0 +1,915 @@
+//! Startup scanners for AI-tool sessions that ShibaTerm didn't spawn itself.
+//!
+//! The per-tool sources (`claude_code`, `codex`, `copilot`, `opencode`,
+//! `pi`, `shibacode`) are the sibling files; `SourceScanner::default_sources()`
+//! below registers all six unconditionally. `discovery::title` readers are
+//! in the sibling `title.shiba`.
+use std::collections::{Map, Set}
+use std::fs
+use std::io
+use std::json
+use std::panic
+use std::path::{Path, PathBuf}
+use std::sync::Arc
+use std::sync::atomic::AtomicBool
+use std::time::{DateTime, Duration, Instant, UNIX_EPOCH}
+
+use pkg::base::paths
+use pkg::base::types::{TokenTotals, Tool}
+use pkg::db::schema::{Database, meta_get, meta_set}
+use pkg::db::sessions::ImportOutcome
+
+/// Per-source (or summed) result of a discovery scan.
+///
+/// Three counters. Expected non-imports (already present, user-deleted) are
+/// not counted at all — a steady-state launch re-sees every prior import, so
+/// counting those would swamp the number that matters. `failed` counts only
+/// sessions that exist on disk and should have imported but didn't; it is
+/// what raises a banner.
+///
+/// `filtered` is separate: a path rejected by `path_filter` is an expected
+/// non-import too, so it must not raise a banner — but it's the product of a
+/// rule the user can get wrong and that fails closed silently, so it's
+/// counted and logged once per scan to make an over-broad rule discoverable
+/// without making a correct one noisy.
+///
+/// `skipped` counts files the per-file [`ImportCursor`] skipped because their
+/// byte length was unchanged since the last parse — the work the cursor saved,
+/// reported in Diagnostics so the saving is visible rather than assumed.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ScanTally {
+    pub imported: usize
+    pub failed: usize
+    pub filtered: usize
+    pub skipped: usize
+}
+
+impl ScanTally {
+    /// Fold one `insert_external_session` result into the tally.
+    ///
+    /// Unifies the two failure shapes: a soft `ImportOutcome::Failed`
+    /// (refused with a stated reason) and a hard `Err` (the DB call blew up)
+    /// are both "a session the user expected is missing", so both land in
+    /// `failed`.
+    pub fn record(
+        &mut self,
+        source: &str,
+        external_id: &str,
+        result: Result<ImportOutcome, sqlite::Error>,
+    ) {
+        match result {
+            Ok(ImportOutcome::Imported) => self.imported += 1
+            Ok(ImportOutcome::Filtered) => self.filtered += 1
+            Ok(ImportOutcome::AlreadyPresent) | Ok(ImportOutcome::Blocked) => {}
+            Ok(ImportOutcome::Failed(reason)) => {
+                self.failed += 1
+                eprintln("[discovery] {source}: dropping {external_id}: {reason}")
+            }
+            Err(e) => {
+                self.failed += 1
+                eprintln("[discovery] {source}: DB error for {external_id}: {e}")
+            }
+        }
+    }
+    /// Sum another source's tally into this one.
+    pub fn merge(&mut self, other: ScanTally) {
+        self.imported += other.imported
+        self.failed += other.failed
+        self.filtered += other.filtered
+        self.skipped += other.skipped
+    }
+}
+
+/// Is there a startup-discovery scanner for `tool`?
+///
+/// Exhaustive, not derived from `default_sources()`: that list is keyed by
+/// display name, not `Tool`, so adding a variant should be a compile error
+/// here rather than a silent `false`.
+pub fn has_source_for(tool: &Tool) -> bool {
+    match tool {
+        Tool::ClaudeCode | Tool::Codex | Tool::Copilot | Tool::OpenCode | Tool::Pi | Tool::ShibaCode => true
+        // A declared tool's on-disk format is unknown to this binary, and a
+        // shell writes no session records at all.
+        Tool::Shell | Tool::Custom(_) => false
+    }
+}
+
+/// Prefix for the per-source `app_meta` key holding the incremental-scan
+/// watermark. See [`ScanWatermark`].
+pub const WATERMARK_KEY_PREFIX: &str = "discovery_watermark::"
+
+/// `app_meta` key naming the `ignore_path_components` list every watermark
+/// was committed under. Global rather than per-source because the setting
+/// itself is global; when it changes, every source's watermark is stale.
+pub const IGNORE_COMPONENTS_KEY: &str = "discovery_ignore_components"
+
+/// Stable canonical form of `ignore_path_components` so a load-time equality
+/// check can detect the user relaxing (or tightening) the filter.
+///
+/// Sorted first — the list is a set, order isn't user-visible — then joined
+/// with `\0` so ordinary path components (which never contain NUL) can't
+/// alias each other.
+fn ignore_components_signature(components: &[String]) -> String {
+    let mut sorted: Vec<&str> = components.iter().map(fn(s) { s.as_str() }).collect()
+    sorted.sort()
+    sorted.join("\0")
+}
+
+/// Format the log line for a source that couldn't parse one of its files.
+///
+/// A tool changing the shape of its record is indistinguishable from
+/// corruption unless the log line names the tool version it saw — that
+/// version is what turns a mystery "why did this file disappear" into
+/// "shibaterm needs to grow support for `foo-cli` 2.x".
+pub fn unparseable_log(source: &str, path: Path, version: Option<&str>) -> String {
+    let shown = version.unwrap_or("unknown")
+    // Match that so the log line is unambiguous for paths containing spaces.
+    let shown_path = path.to_string_lossy()
+    format("[{source}] skipping unparseable file (version={shown}): {shown_path:?}")
+}
+
+/// The user's home, or a literal `~` when no home resolves — the fallback every
+/// per-tool source shares.
+pub fn home_fallback() -> PathBuf {
+    paths::resolved_home().unwrap_or_else(fn() { PathBuf::from("~") })
+}
+
+/// Display name for a project path: its final component, or the whole path when
+/// it has none.
+pub fn project_name_of(project_path: &str) -> String {
+    match PathBuf::from(project_path).file_name() {
+        Some(n) => n.to_string()
+        None => project_path.to_string()
+    }
+}
+
+/// Every `external_id` already stored under this source's id prefix. See
+/// [`ScanWatermark::must_process`].
+///
+/// Keyed on the `external_id` prefix, not on `tool`: the prefix is minted by
+/// the source itself and is the same string in every row it ever wrote, while
+/// the display name a source reports is one of several spellings a row's
+/// `tool` column has historically held — and a row whose spelling did not
+/// match was re-parsed on every scan for ever.
+///
+/// Errors — including a missing `external_id` column — return an empty set,
+/// which just falls back to the pure-mtime fast path; discovery must never
+/// abort because a bookkeeping query failed.
+fn load_known_external_ids(db: &Database, id_prefix: &str) -> Set<String> {
+    let Ok(conn) = db.conn() else {
+        return Set::new()
+    }
+    // Skip bad rows whole and keep the rest; prepare/bind failure still yields
+    // the empty set (pure-mtime fast path), as does a terminal `step()` error.
+    let mut set: Set<String> = Set::new()
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT external_id FROM sessions WHERE external_id IS NOT NULL AND substr(external_id, 1, ?2) = ?1",
+    ) {
+        // `?2` is the prefix's CHARACTER count: sqlite `substr` counts
+        // characters, not bytes — equal only while every prefix is ASCII, which
+        // the other spelling would silently break for a future non-ASCII
+        // prefix.
+        let bound = stmt.bind_text(1, id_prefix).is_ok() &&
+            stmt.bind_i64(2, i64::saturating_from(id_prefix.chars().count())).is_ok()
+        if bound {
+            loop {
+                match stmt.step() {
+                    Ok(true) => {}
+                    Ok(false) => break
+                    Err(_) => break
+                }
+                if stmt.column_type(0) != sqlite::ColumnType::Text {
+                    continue
+                }
+                if let Ok(id) = stmt.column_text(0) {
+                    set.insert(id)
+                }
+            }
+        }
+    }
+    db.pool.put(conn)
+    set
+}
+
+/// Which of a source's transcripts are still on disk.
+///
+/// A scan sees only the files that exist, so "this row's transcript is gone"
+/// cannot be observed one row at a time — it is the complement of what the
+/// walk enumerated. Collected here and applied in one statement at the end of
+/// a **clean** scan; a scan that failed, or one whose root was unreadable,
+/// commits nothing, so a transient permissions problem never reads as "every
+/// transcript was pruned".
+pub struct TranscriptCensus {
+    id_prefix: &'static str
+    seen: Vec<String>
+}
+
+impl TranscriptCensus {
+    pub fn new(id_prefix: &'static str) -> TranscriptCensus {
+        TranscriptCensus {
+            id_prefix,
+            seen: Vec::new(),
+        }
+    }
+    /// Record that this `external_id`'s file was enumerated by the walk —
+    /// whether or not the watermark let it be re-read.
+    pub fn saw(&mut self, external_id: &str) {
+        self.seen.push(external_id.to_string())
+    }
+    pub fn commit(self, db: &Database, tally: &ScanTally) {
+        if tally.failed > 0 || self.seen.is_empty() {
+            return
+        }
+        if let Err(e) = db.mark_transcript_presence(self.id_prefix, &self.seen) {
+            eprintln("[discovery] could not record transcript presence for {}: {e}", self.id_prefix)
+        }
+    }
+}
+
+/// Prefix for the per-source `app_meta` key holding remembered parse
+/// failures. See [`FailureMemory`].
+pub const FAILURE_MEMORY_KEY_PREFIX: &str = "discovery_known_failed::"
+
+fn meta_load_map_i64(db: &Database, key: &str) -> Map<String, i64> {
+    let Ok(conn) = db.conn() else {
+        return Map::new()
+    }
+    let raw = meta_get(&conn, key)
+    db.pool.put(conn)
+    match raw {
+        Ok(Some(text)) => json::from_str::<Map<String, i64>>(&text).unwrap_or_else(
+            fn(_) { Map::new() },
+        )
+        _ => Map::new()
+    }
+}
+
+/// Remembers which unparseable files a source has already reported, keyed by
+/// path and mtime, so an unchanged corrupt file raises its "could not be
+/// imported" banner once rather than on every rescan.
+///
+/// Persisted independently of [`ScanWatermark`]: the watermark only commits
+/// after a clean scan, and a scan with a known-bad file is never clean, so if
+/// this rode along with the watermark it would never save either — the
+/// exact loop this type exists to break.
+pub struct FailureMemory {
+    key: String
+    known: Map<String, i64>
+}
+
+impl FailureMemory {
+    pub fn load(db: &Database, source: &str) -> FailureMemory {
+        let key = format("{FAILURE_MEMORY_KEY_PREFIX}{source}")
+        let known = meta_load_map_i64(db, &key)
+        FailureMemory {
+            key,
+            known,
+        }
+    }
+    /// Has this exact (path, mtime) already been reported as unparseable?
+    pub fn already_known(&self, path: Path, mtime_unix: i64) -> bool {
+        match self.known.get(&path.to_string_lossy()) {
+            Some(v) => *v == mtime_unix
+            None => false
+        }
+    }
+    /// Record a new failure. A later call with a changed `mtime_unix`
+    /// overwrites it — a changed file is a new failure to report, not the
+    /// same one repeating.
+    pub fn record(&mut self, path: Path, mtime_unix: i64) {
+        self.known.insert(path.to_string_lossy(), mtime_unix)
+    }
+    /// Persist. Called unconditionally, unlike [`ScanWatermark::commit`] —
+    /// this must save even on a scan that just found a new failure, or the
+    /// failure it logged this time gets logged again next time.
+    pub fn commit(self, db: &Database) {
+        let Ok(conn) = db.conn() else {
+            return
+        }
+        let text = json::to_string(&self.known)
+        let _ = meta_set(&conn, &self.key, &text)
+        db.pool.put(conn)
+    }
+}
+
+/// mtime of `path` as whole seconds since the Unix epoch, or `0` when the
+/// file is gone or the clock is unreadable — never a reason to fail a scan.
+pub fn mtime_unix(path: Path) -> i64 {
+    match fs::metadata(path) {
+        Ok(m) => {
+            let t = m.modified()
+            match t.duration_since(UNIX_EPOCH) {
+                Some(d) => i64::saturating_from(d.as_secs())
+                None => 0
+            }
+        }
+        Err(_) => 0
+    }
+}
+
+/// Prefix for the per-source `app_meta` key holding the per-file import cursor.
+/// See [`ImportCursor`].
+pub const IMPORT_CURSOR_KEY_PREFIX: &str = "discovery_import_cursor::"
+
+/// What one file's last parse consumed and produced. Serialised into
+/// `app_meta` under [`IMPORT_CURSOR_KEY_PREFIX`].
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CursorEntry {
+    /// File length when the file was last parsed. An append-only log whose
+    /// length is unchanged is the same bytes, so re-parsing it would only
+    /// re-derive what the last scan already banked.
+    pub size: u64
+    /// Byte offset the last parse consumed. Equal to `size` for a whole-file
+    /// parse; carried so a future incremental tail can resume from it.
+    pub byte_offset: u64
+    /// The token tallies the last parse produced.
+    pub input: i64
+    pub output: i64
+    pub cached: i64
+    pub cache_write: i64
+    pub cache_write_1h: i64
+}
+
+impl CursorEntry {
+    fn totals(&self) -> TokenTotals {
+        TokenTotals {
+            input: self.input,
+            output: self.output,
+            cached: self.cached,
+            cache_write: self.cache_write,
+            cache_write_1h: self.cache_write_1h,
+        }
+    }
+}
+
+fn meta_load_cursor_entries(db: &Database, key: &str) -> Map<String, CursorEntry> {
+    let Ok(conn) = db.conn() else {
+        return Map::new()
+    }
+    let raw = meta_get(&conn, key)
+    db.pool.put(conn)
+    match raw {
+        Ok(Some(text)) => json::from_str::<Map<String, CursorEntry>>(&text).unwrap_or_else(
+            fn(_) { Map::new() },
+        )
+        _ => Map::new()
+    }
+}
+
+/// Per-file import cursor, persisted in `app_meta`.
+///
+/// The scan's other bookkeeping is per-*source*: [`ScanWatermark`] is a single
+/// mtime cutoff for a whole tree, so a file whose mtime moved — an append, a
+/// touch, a clock skew — is re-parsed in full however little of it changed. The
+/// cursor is per-*file*: it remembers each file's byte length at its last parse,
+/// so a file whose length is unchanged is skipped without re-reading it — the
+/// same idea `JsonlTailFollower` uses to tail an append-only log by byte offset.
+///
+/// Committed unconditionally, like [`FailureMemory`] and unlike
+/// [`ScanWatermark`]: a scan that failed leaves the watermark put, but the files
+/// it *did* finish parsing must still be recorded, or the next scan re-parses
+/// them.
+pub struct ImportCursor {
+    key: String
+    entries: Map<String, CursorEntry>
+}
+
+impl ImportCursor {
+    pub fn load(db: &Database, source: &str) -> ImportCursor {
+        let key = format("{IMPORT_CURSOR_KEY_PREFIX}{source}")
+        let entries = meta_load_cursor_entries(db, &key)
+        ImportCursor {
+            key,
+            entries,
+        }
+    }
+    /// Has this file already been parsed at exactly this length? Only an
+    /// unchanged append-only file answers yes — a grown or truncated one does
+    /// not, so it is re-parsed.
+    pub fn unchanged(&self, path: Path, size: u64) -> bool {
+        match self.entries.get(&path.to_string_lossy()) {
+            Some(e) => e.size == size
+            None => false
+        }
+    }
+    /// Record a completed parse of `path`: its length, how far the parse
+    /// consumed, and the tallies it produced.
+    pub fn record(&mut self, path: Path, size: u64, byte_offset: u64, totals: TokenTotals) {
+        self.entries.insert(
+            path.to_string_lossy(),
+            CursorEntry {
+                size,
+                byte_offset,
+                input: totals.input,
+                output: totals.output,
+                cached: totals.cached,
+                cache_write: totals.cache_write,
+                cache_write_1h: totals.cache_write_1h,
+            },
+        )
+    }
+    /// How many files the cursor is tracking — reported in Diagnostics.
+    pub fn tracked_files(&self) -> usize {
+        self.entries.len()
+    }
+    /// Total tokens the tracked files last banked, so the cursor's coverage is
+    /// visible rather than assumed.
+    pub fn banked_tokens(&self) -> i64 {
+        // Saturating on purpose: a diagnostics total must never panic
+        // discovery.
+        let mut total: i64 = 0
+        for (_, e) in self.entries.iter() {
+            total = total.saturating_add(e.totals().total())
+        }
+        total
+    }
+    /// Persist. Called unconditionally — see the type docs.
+    pub fn commit(self, db: &Database) {
+        let Ok(conn) = db.conn() else {
+            return
+        }
+        let text = json::to_string(&self.entries)
+        let _ = meta_set(&conn, &self.key, &text)
+        db.pool.put(conn)
+    }
+}
+
+/// `app_meta` key holding [`ScanStats`] — what the last completed scan cost.
+pub const SCAN_STATS_KEY: &str = "discovery_last_scan"
+
+/// What the last completed discovery scan cost, for Diagnostics.
+///
+/// A scan walks every tool's session tree and re-parses whatever changed; on a
+/// deep history that is the app's slowest startup step, and its cost was
+/// previously invisible — a regression in it (a lost cursor, a filter that
+/// stopped skipping) would show only as a slower launch. Persisted to
+/// `app_meta` so the panel can read it without holding scan state.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanStats {
+    pub duration_ms: u64
+    pub imported: usize
+    pub failed: usize
+    pub filtered: usize
+    /// Files skipped because their byte length was unchanged since the last
+    /// parse — the work the per-file cursor saved.
+    pub skipped: usize
+    /// Files the cursor is tracking (one entry per parsed file).
+    pub tracked_files: usize
+    /// Total tokens the tracked files last banked.
+    pub banked_tokens: i64
+}
+
+impl Database {
+    /// The last scan's [`ScanStats`], or `None` if no scan has completed yet.
+    pub fn last_scan_stats(&self) -> Option<ScanStats> {
+        let Ok(conn) = self.conn() else {
+            return None
+        }
+        let raw = meta_get(&conn, SCAN_STATS_KEY)
+        self.pool.put(conn)
+        match raw {
+            Ok(Some(text)) => json::from_str::<ScanStats>(&text).ok()
+            _ => None
+        }
+    }
+}
+
+/// How far a file's mtime can trail the wall clock at the moment it was
+/// written. Linux stamps mtimes from a coarse kernel clock that runs a few
+/// milliseconds behind `Utc::now()`, and FAT rounds to two seconds, so a file
+/// written just after a scan began can carry an mtime before it.
+pub const MTIME_GRANULARITY_SECS: u64 = 2
+
+pub fn mtime_datetime(path: Path) -> Option<DateTime> {
+    match fs::metadata(path) {
+        Ok(m) => Some(DateTime::from_system_time_utc(m.modified()))
+        Err(_) => None
+    }
+}
+
+/// Incremental-scan bookkeeping for one [`SessionSource`].
+///
+/// Without it, discovery walks a tool's entire session-storage tree every
+/// launch — linear in the user's whole history to find, in the steady state,
+/// nothing new. The watermark is the mtime of the newest file the last
+/// **clean** scan saw; anything no newer was already offered to the
+/// database, so this scan can skip it and stay linear in what's new.
+///
+/// Two rules keep that safe:
+///
+/// * **Only a clean scan commits.** A scan that failed to import something
+///   leaves the watermark where it was, so the next launch retries the
+///   failure instead of skipping past it forever.
+/// * **The watermark never reaches the scan's own start time.** Files
+///   modified at or after the scan began — or within [`MTIME_GRANULARITY_SECS`]
+///   before it, which a file written after it can still be stamped with — are
+///   excluded, so a session written *while* the scan runs (or stamped at
+///   coarse mtime granularity) sits strictly above the next cutoff and gets
+///   examined. Without this the skip test would need `<` instead of `<=`, and
+///   a single-file source like OpenCode would never skip anything.
+///
+/// Bulk deletions reset every watermark — see
+/// `Database::reset_discovery_watermarks` — since deleting a project makes
+/// its already-scanned files eligible for import again.
+pub struct ScanWatermark {
+    key: String
+    /// Watermark from the last clean scan; `None` on a first-ever scan, which
+    /// therefore examines everything.
+    cutoff: Option<DateTime>
+    /// Newest mtime seen this scan that predates `started`. Becomes the next
+    /// cutoff.
+    newest: Option<DateTime>
+    /// When this scan began. See the type docs.
+    started: DateTime
+    /// Files older than this were settled when the scan began and may raise
+    /// the watermark: `started` less `MTIME_GRANULARITY_SECS`.
+    settled_before: DateTime
+    /// `external_id`s already in `sessions` for this source. A file whose mtime
+    /// falls below the watermark but whose id isn't in this set was never
+    /// imported (restored / rsynced) and must be re-examined.
+    known: Set<String>
+}
+
+fn dt_lt(a: &DateTime, b: &DateTime) -> bool {
+    if a.unix_seconds() != b.unix_seconds() {
+        return a.unix_seconds() < b.unix_seconds()
+    }
+    a.nanosecond() < b.nanosecond()
+}
+
+fn dt_lte(a: &DateTime, b: &DateTime) -> bool {
+    if a.unix_seconds() != b.unix_seconds() {
+        return a.unix_seconds() < b.unix_seconds()
+    }
+    a.nanosecond() <= b.nanosecond()
+}
+
+impl ScanWatermark {
+    /// `source` names the watermark; `id_prefix` is the `external_id` prefix
+    /// the source mints, which is how its already-imported rows are found.
+    pub fn load(db: &Database, source: &str, id_prefix: &str) -> ScanWatermark {
+        let key = format("{WATERMARK_KEY_PREFIX}{source}")
+        let current_signature = ignore_components_signature(&db.ignored_path_components())
+        let mut stored_signature: Option<String> = None
+        let mut stored_cutoff: Option<String> = None
+        let Ok(conn) = db.conn() else {
+            let started_dt = DateTime::from_system_time_utc(std::time::SystemTime::now())
+            let settled_before = match started_dt.to_system_time().checked_sub(
+                Duration::from_secs(MTIME_GRANULARITY_SECS),
+            ) {
+                Some(t) => DateTime::from_system_time_utc(t)
+                None => started_dt.clone()
+            }
+            return ScanWatermark {
+                key,
+                cutoff: None,
+                newest: None,
+                started: started_dt,
+                settled_before,
+                known: Set::new(),
+            }
+        }
+        if let Ok(v) = meta_get(&conn, IGNORE_COMPONENTS_KEY) {
+            stored_signature = v
+        }
+        if let Ok(v) = meta_get(&conn, &key) {
+            stored_cutoff = v
+        }
+        db.pool.put(conn)
+        // A change to `ignore_path_components` moves what "already seen" means,
+        // so every prior watermark is stale — the files a tightened rule used
+        // to skip now need to be filtered out, and the files a relaxed rule
+        // used to skip now need to be imported. The cutoff is treated as absent
+        // so this scan re-examines the whole tree; commit rewrites the
+        // signature.
+        let ignore_changed = match &stored_signature {
+            Some(s) => s != &current_signature
+            None => true
+        }
+        let cutoff = if ignore_changed {
+            None
+        } else {
+            match stored_cutoff {
+                Some(raw) => match DateTime::parse_rfc3339(&raw) {
+                    Ok(dt) => Some(dt.to_utc())
+                    Err(_) => None
+                }
+                None => None
+            }
+        }
+        let known = load_known_external_ids(db, id_prefix)
+        let started_dt = DateTime::from_system_time_utc(std::time::SystemTime::now())
+        let settled_before = match started_dt.to_system_time().checked_sub(
+            Duration::from_secs(MTIME_GRANULARITY_SECS),
+        ) {
+            Some(t) => DateTime::from_system_time_utc(t)
+            None => started_dt.clone()
+        }
+        ScanWatermark {
+            key,
+            cutoff,
+            newest: None,
+            started: started_dt,
+            settled_before,
+            known,
+        }
+    }
+    fn note_newest(&mut self, mtime: &DateTime) {
+        if dt_lt(mtime, &self.settled_before) {
+            match &self.newest {
+                Some(n) => {
+                    if dt_lte(n, mtime) {
+                        self.newest = Some(mtime.clone())
+                    }
+                }
+                None => self.newest = Some(mtime.clone())
+            }
+        }
+    }
+    /// mtime gate reconciled against the known-id set.
+    ///
+    /// Behaves like [`Self::mtime_if_new`] when the file is above the cutoff or
+    /// its `external_id` has been imported before. The one difference is a
+    /// file whose mtime is below the cutoff but whose id isn't in the known
+    /// set — that's a restored / rsynced / back-dated file the last watermark
+    /// never actually saw, so the fast-path skip would lose it forever.
+    /// Returning `Some(mtime)` there forces re-examination.
+    pub fn must_process(&mut self, path: Path, external_id: &str) -> Option<DateTime> {
+        self.must_process_at(mtime_datetime(path), external_id)
+    }
+    /// [`Self::must_process`], with the activity time supplied by the caller.
+    ///
+    /// A source whose activity spans sibling files (shibacode's snapshot,
+    /// journal and meta sidecar) passes the newest of them: a journal
+    /// appended after the snapshot must re-open the session even though the
+    /// `.json` itself never moved. `None` means no mtime could be read.
+    pub fn must_process_at(
+        &mut self,
+        mtime: Option<DateTime>,
+        external_id: &str,
+    ) -> Option<DateTime> {
+        let Some(mtime) = mtime else {
+            // An unreadable stat is not evidence the file is old, so process
+            // it. `newest` stays put because no observed mtime backs it.
+            return Some(self.started.clone())
+        }
+        self.note_newest(&mtime)
+        match &self.cutoff {
+            Some(cutoff) => {
+                if dt_lte(&mtime, cutoff) {
+                    if self.known.contains(external_id) {
+                        None
+                    } else {
+                        Some(mtime)
+                    }
+                } else {
+                    Some(mtime)
+                }
+            }
+            None => Some(mtime)
+        }
+    }
+    /// The file's mtime if this scan must process it, or `None` if a previous
+    /// clean scan already covered it. Records the mtime toward the next
+    /// watermark either way — skipped files still describe how far the tree has
+    /// been walked.
+    ///
+    /// A file whose mtime can't be read is always processed: an unreadable stat
+    /// is not evidence that the file is old.
+    pub fn mtime_if_new(&mut self, path: Path) -> Option<DateTime> {
+        let Some(mtime) = mtime_datetime(path) else {
+            // An unreadable stat is not evidence the file is old, so process
+            // it. `newest` stays put because no observed mtime backs it.
+            return Some(self.started.clone())
+        }
+        // Only files that were already settled when the scan began can raise
+        // the watermark; anything newer (or clock-skewed into the future) stays
+        // above the next cutoff and gets re-examined. See the type docs.
+        self.note_newest(&mtime)
+        match &self.cutoff {
+            Some(cutoff) => {
+                if dt_lte(&mtime, cutoff) {
+                    None
+                } else {
+                    Some(mtime)
+                }
+            }
+            None => Some(mtime)
+        }
+    }
+    /// Persist the new watermark, but only for a scan that imported everything
+    /// it should have. See the type docs.
+    pub fn commit(self, db: &Database, tally: &ScanTally) {
+        if tally.failed > 0 {
+            return
+        }
+        let Some(n) = &self.newest else {
+            return
+        }
+        let newest = n.to_rfc3339()
+        let signature = ignore_components_signature(&db.ignored_path_components())
+        let Ok(conn) = db.conn() else {
+            eprintln("[discovery] could not persist watermark {}: no connection", self.key)
+            return
+        }
+        let first = meta_set(&conn, &self.key, &newest)
+        // Overwrite the ignore-list signature only after the watermark itself
+        // persisted, so the paired invariant — "this watermark was committed
+        // under this filter" — never holds for a watermark that was not
+        // written.
+        match first {
+            Ok(()) => {
+                let second = meta_set(&conn, IGNORE_COMPONENTS_KEY, &signature)
+                db.pool.put(conn)
+                if let Err(e) = second {
+                    eprintln("[discovery] could not persist watermark {}: {e}", self.key)
+                }
+            }
+            Err(e) => {
+                db.pool.put(conn)
+                eprintln("[discovery] could not persist watermark {}: {e}", self.key)
+            }
+        }
+    }
+}
+
+pub trait SessionSource: Send + Sync {
+    /// Display name, shown to the user and used as the watermark key.
+    fn name(&self) -> &str
+    /// The `external_id` prefix every row this source writes carries, e.g.
+    /// `"claude-code::"`. It, not [`Self::name`], is what identifies a
+    /// source's rows in the database: the display name is one of several
+    /// spellings the `tool` column has historically held.
+    fn id_prefix(&self) -> &'static str
+    /// Scan the source's on-disk storage and insert any sessions not already
+    /// in the DB. Returns what happened, per [`ScanTally`]. Sources should
+    /// return an empty tally when their root dir is missing or unreadable
+    /// rather than `Err` — `Err` is for a scan that could not run at all.
+    fn scan(&self, db: &Database) -> Result<ScanTally, io::Error>
+}
+
+pub struct SourceScanner { pub sources: Vec<Box<dyn SessionSource>> }
+
+impl SourceScanner {
+    /// Build a scanner over an explicit source list.
+    pub fn new(sources: Vec<Box<dyn SessionSource>>) -> SourceScanner {
+        SourceScanner { sources }
+    }
+    /// Build the default set of sources: Claude Code, Codex, Copilot,
+    /// OpenCode, Pi, and ShibaCode. All six are registered unconditionally;
+    /// sources whose root directory is absent return an empty tally from
+    /// `scan()` rather than `Err`.
+    pub fn default_sources() -> SourceScanner {
+        SourceScanner { sources: vec![
+            Box::new(pkg::discovery::claude_code::ClaudeCodeSource::new_default()),
+            Box::new(pkg::discovery::codex::CodexSource::new_default()),
+            Box::new(pkg::discovery::copilot::CopilotSource::new_default()),
+            Box::new(pkg::discovery::opencode::OpenCodeSource::new_default()),
+            Box::new(pkg::discovery::pi::PiSource::new_default()),
+            Box::new(pkg::discovery::shibacode::ShibacodeSource::new_default()),
+        ] }
+    }
+    /// Run every registered source in order. Per-source errors are logged
+    /// and swallowed so one broken source can't block the others.
+    ///
+    /// Returns the summed tally; the caller tells the user when `failed` is
+    /// non-zero — otherwise a missing session is invisible except in a log
+    /// file nobody opens.
+    pub fn scan_all(&self, db: &Database) -> ScanTally {
+        let started = Instant::now()
+        let mut total = ScanTally {
+            imported: 0,
+            failed: 0,
+            filtered: 0,
+            skipped: 0,
+        }
+        for source in &self.sources {
+            match source.scan(db) {
+                Ok(tally) => {
+                    if tally.imported > 0 {
+                        eprintln(
+                            "[discovery] {}: imported {} session(s)",
+                            source.name(),
+                            tally.imported,
+                        )
+                    }
+                    if tally.failed > 0 {
+                        eprintln(
+                            "[discovery] {}: {} session(s) could not be imported",
+                            source.name(),
+                            tally.failed,
+                        )
+                    }
+                    total.merge(tally)
+                }
+                // The source couldn't run at all — an unexplained gap in the
+                // session list, so it counts as a failure too, or a source
+                // dying on its first step would report a clean scan.
+                Err(e) => {
+                    eprintln("[discovery] {} scan failed: {e}", source.name())
+                    total.failed += 1
+                }
+            }
+        }
+        // The cursors each source just committed hold the coverage figures;
+        // re-read them rather than threading a second return value through
+        // every source's scan signature.
+        let mut tracked_files: usize = 0
+        let mut banked_tokens: i64 = 0
+        for source in &self.sources {
+            let cursor = ImportCursor::load(db, source.name())
+            tracked_files += cursor.tracked_files()
+            banked_tokens = banked_tokens.saturating_add(cursor.banked_tokens())
+        }
+        let stats = ScanStats {
+            duration_ms: started.elapsed().as_millis_u64(),
+            imported: total.imported,
+            failed: total.failed,
+            filtered: total.filtered,
+            skipped: total.skipped,
+            tracked_files,
+            banked_tokens,
+        }
+        // ScanStats is persisted even on partial failure: only a failure to
+        // serialise/route it skips the write.
+        let Ok(conn) = db.conn() else {
+            return total
+        }
+        let text = json::to_string(&stats)
+        let _ = meta_set(&conn, SCAN_STATS_KEY, &text)
+        db.pool.put(conn)
+        total
+    }
+}
+
+/// Title for the banner shown when the discovery scan found sessions on disk
+/// that it could not import. Pure helper so the pluralisation is unit-testable.
+pub fn import_failure_title(failed: usize) -> String {
+    if failed == 1 {
+        "1 external session could not be imported".to_string()
+    } else {
+        format("{failed} external sessions could not be imported")
+    }
+}
+
+/// One log line naming how many sessions the path filter rejected and
+/// which components it was applying, or `None` when it rejected nothing.
+///
+/// A log line, not a banner: a filtered path is an *expected* non-import,
+/// so interrupting the user every launch would be wrong. But the rule can
+/// be wrong too (`bench` is an ordinary directory name), so the answer
+/// waits in the log for whoever goes looking for missing sessions.
+///
+/// Pure helper for testable wording and the empty case.
+pub fn filtered_notice(filtered: usize, components: &[String]) -> Option<String> {
+    if filtered == 0 {
+        return None
+    }
+    Some(
+        format(
+            "[discovery] {filtered} session(s) skipped: their project path has an ancestor directory named one of {components:?}. Change or clear [session_discovery] ignore_path_components in config.toml if that is not what you want.",
+        ),
+    )
+}
+
+/// Run one `scan_all` pass under the `in_progress` single-flight guard.
+///
+/// A call landing while another scan is running returns immediately. The
+/// rescan watcher relies on Notify's queued-permit semantics to trigger
+/// the follow-up scan, so a skipped call here does not lose the work.
+/// Emits (`recent_projects_updated`, the import-failure banner) are the
+/// caller's — `app::tasks::discovery` makes them off the returned tally.
+pub fn run_scan(db: &Database, in_progress: &Arc<AtomicBool>, label: &str) -> ScanTally {
+    if in_progress.compare_exchange(false, true).is_err() {
+        eprintln("[discovery] {label} scan skipped: another scan is in progress")
+        return ScanTally::default()
+    }
+    // The flag must clear even when `scan_all` panics: the joined-worker
+    // supervision in `app::tasks::discovery` degrades a panic to a default
+    // tally and loops on, but a stuck `true` would make every later scan
+    // skip and `scan_now` spin forever. `panic::catch` clears it on the
+    // way out (debug-profile caveat in `pty::reader`); the panic itself
+    // still propagates to the supervising join.
+    let db_ref = db
+    let caught = panic::catch(fn() { SourceScanner::default_sources().scan_all(db_ref) })
+    in_progress.store(false)
+    let tally = match caught {
+        Ok(t) => t
+        Err(e) => std::panic::resume_unwind(e)
+    }
+    // Only a scan that changed something is logged: discovery runs on every
+    // filesystem event under six tool directories, so an unconditional line
+    // here is the log's dominant term and carries no information.
+    if tally != ScanTally::default() {
+        eprintln(
+            "[discovery] {label} scan finished: {} imported, {} filtered, {} failed",
+            tally.imported,
+            tally.filtered,
+            tally.failed,
+        )
+    }
+    if let Some(line) = filtered_notice(tally.filtered, &db.ignored_path_components_for_report()) {
+        eprintln("{line}")
+    }
+    tally
+}

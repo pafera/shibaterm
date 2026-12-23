@@ -1,0 +1,66 @@
+//! Undo-window sweeper.
+//!
+//! The loop runs on a detached `std::thread`. `Trash::staged()` already
+//! blocks on its condvar until a `put` lands (the daytime poll is the
+//! `thread::sleep(until)` arm), so a delete staged mid-sleep is picked up at
+//! the expiry wake rather than interrupting the sleep — same commit time, since
+//! expiry is 10 s after staging and the sleep target is the soonest expiry.
+//! `spawn_blocking` is a worker thread + `join`, preserving the join-error log
+//! line.
+use std::sync::Arc
+use std::thread
+use std::time::Instant
+
+use pkg::app::state::AppState
+
+/// Format the log line for a failed commit worker. Pulled out so the branch
+/// is testable without capturing stderr — the write is one `eprintln!` on
+/// the caller side.
+pub fn format_join_error(err: &str) -> String {
+    format("[trash] commit task join failed: {err}")
+}
+
+/// Commit deletions whose undo window has expired.
+///
+/// `delete_session`/`delete_project` drop DB rows immediately but hold back
+/// transcript files and the tool's session directory — a restore with
+/// shredded transcripts is a hollow undo. This is the only thing that
+/// performs those deletions. Own task, not a branch of the monitor loop: the
+/// monitor's sleep stretches when idle, which would tie the undo window's
+/// real length to unrelated session state.
+pub fn spawn(state: Arc<AppState>) {
+    let trash = state.storage.trash.clone()
+    let targets = state.drain_targets()
+    let delete_many = targets.delete_many
+    let cwd_of = targets.cwd_of
+    let _ = thread::spawn(
+        move fn() {
+            loop {
+                // Sleep to the deadline, not a 1 Hz poll: expiry is known when
+                // staged, and the trash is empty almost always. With nothing
+                // staged, block in `staged()` until a delete lands.
+                match trash.next_expiry(Instant::now()) {
+                    None => trash.staged()
+                    Some(until) if !until.is_zero() => thread::sleep(until)
+                    Some(_) => {}
+                }
+                let expired = trash.take_expired(Instant::now())
+                if expired.is_empty() {
+                    continue
+                }
+                // Blocking filesystem work (a `remove_dir_all` over a large
+                // project tree) off the loop thread.
+                let worker = thread::spawn(
+                    move fn() {
+                        for entry in expired.iter() {
+                            entry.commit_with(delete_many, cwd_of)
+                        }
+                    },
+                )
+                if let Err(e) = worker.join() {
+                    eprintln("{}", format_join_error(e.message()))
+                }
+            }
+        },
+    )
+}

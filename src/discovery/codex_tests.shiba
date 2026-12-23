@@ -1,0 +1,225 @@
+//! Tests for `codex.shiba`.
+use std::fs
+use std::path::PathBuf
+use std::time::{Duration, SystemTime}
+
+use pkg::db::schema::Database
+use pkg::discovery::codex::{CodexSource, extract_cli_version}
+use pkg::discovery::{SessionSource, WATERMARK_KEY_PREFIX, unparseable_log}
+
+fn open_db() -> Database {
+    Database::open_in_memory().unwrap()
+}
+
+fn watermark_committed(db: &Database, key: &str) -> bool {
+    let conn = db.conn().unwrap()
+    let got = Database::meta_get(&conn, key).unwrap()
+    db.pool.put(conn)
+    got.is_some()
+}
+
+fn write_session_jsonl(path: &PathBuf, id: &str, cwd: &str, timestamp: &str) {
+    let meta = "{\"timestamp\":\"2026-04-07T20:58:52.840Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"__ID__\",\"timestamp\":\"__TS__\",\"cwd\":\"__CWD__\",\"originator\":\"codex-tui\",\"cli_version\":\"0.118.0\"}}".replace(
+        "__ID__",
+        id,
+    ).replace("__TS__", timestamp).replace("__CWD__", cwd)
+    fs::write(path, format("{meta}\n")).unwrap()
+}
+
+fn make_session_file(
+    root: &PathBuf,
+    filename: &str,
+    id: &str,
+    cwd: &str,
+    timestamp: &str,
+) -> PathBuf {
+    let dir = root.join("2026").join("04").join("07")
+    fs::create_dir_all(&dir).unwrap()
+    let path = dir.join(filename)
+    write_session_jsonl(&path, id, cwd, timestamp)
+    path
+}
+
+#[test]
+fn test_codex_scan_discovers_sessions() {
+    let tmp = fs::TempDir::new().unwrap()
+    let root = tmp.path().clone()
+    make_session_file(
+        &root,
+        "rollout-2026-04-07T20-58-39-971Z-019d69bd-7fd5-79f2-bdbc-c2ea9fb291ba.jsonl",
+        "019d69bd-7fd5-79f2-bdbc-c2ea9fb291ba",
+        "/Users/alice/repos/starling",
+        "2026-04-07T20:58:39.971Z",
+    )
+    let source = CodexSource { root }
+    let db = open_db()
+    let count = source.scan(&db).unwrap().imported
+    assert_eq(count, 1, "should import 1 session")
+    let projects = db.list_projects().unwrap()
+    assert_eq(projects.len(), 1, "should create exactly 1 project")
+    assert_eq(projects[0].name, "starling")
+}
+
+#[test]
+fn test_codex_scan_idempotent() {
+    let tmp = fs::TempDir::new().unwrap()
+    let root = tmp.path().clone()
+    make_session_file(
+        &root,
+        "rollout-2026-04-09T09-21-41-583Z-019d718c-1ecc-7442-8116-4db71f2b3ceb.jsonl",
+        "019d718c-1ecc-7442-8116-4db71f2b3ceb",
+        "/Users/alice/projects/shibaterm",
+        "2026-04-09T09:21:41.583Z",
+    )
+    let source = CodexSource { root }
+    let db = open_db()
+    let count1 = source.scan(&db).unwrap().imported
+    let count2 = source.scan(&db).unwrap().imported
+    assert_eq(count1, 1)
+    assert_eq(count2, 0, "second scan must be idempotent")
+}
+
+#[test]
+fn test_codex_nonexistent_root_returns_zero() {
+    let source = CodexSource { root: PathBuf::from("/nonexistent/codex/sessions/does/not/exist") }
+    let db = open_db()
+    let count = source.scan(&db).unwrap().imported
+    assert_eq(count, 0)
+}
+
+#[test]
+fn test_codex_skips_unparseable_files() {
+    let tmp = fs::TempDir::new().unwrap()
+    let root = tmp.path().clone()
+    let dir = root.join("2026").join("04").join("07")
+    fs::create_dir_all(&dir).unwrap()
+    fs::write(dir.join("rollout-bad-file.jsonl"), "this is not valid json\n").unwrap()
+    let source = CodexSource { root }
+    let db = open_db()
+    let count = source.scan(&db).unwrap().imported
+    assert_eq(count, 0, "unparseable file should be skipped, count=0")
+}
+
+#[test]
+fn header_parse_failure_counts_as_failed() {
+    let tmp = fs::TempDir::new().unwrap()
+    let root = tmp.path().clone()
+    let dir = root.join("2026").join("04").join("07")
+    fs::create_dir_all(&dir).unwrap()
+    fs::write(dir.join("rollout-bad.jsonl"), "not json at all\n").unwrap()
+    let source = CodexSource { root }
+    let db = open_db()
+    let tally = source.scan(&db).unwrap()
+    assert_eq(tally.failed, 1, "unparseable file must count as failed")
+    assert_eq(tally.imported, 0)
+    let key = format("{WATERMARK_KEY_PREFIX}{}", source.name())
+    assert(!watermark_committed(&db, &key), "a failed scan must not commit the watermark")
+}
+
+#[test]
+fn an_unchanged_corrupt_file_fails_once_then_is_remembered() {
+    let tmp = fs::TempDir::new().unwrap()
+    let root = tmp.path().clone()
+    let dir = root.join("2026").join("04").join("07")
+    fs::create_dir_all(&dir).unwrap()
+    let bad = dir.join("rollout-bad.jsonl")
+    fs::write(&bad, "not json at all\n").unwrap()
+    let source = CodexSource { root }
+    let db = open_db()
+    let first = source.scan(&db).unwrap()
+    assert_eq(first.failed, 1, "first scan discovers and reports it")
+    let second = source.scan(&db).unwrap()
+    assert_eq(second.failed, 0, "an unchanged corrupt file must not be re-reported")
+    fs::write(&bad, "still not json, but different\n").unwrap()
+    let later = SystemTime::now() + Duration::from_secs(2)
+    fs::set_modified(&bad, later).unwrap()
+    let third = source.scan(&db).unwrap()
+    assert_eq(third.failed, 1, "a changed file is a new failure")
+}
+
+#[test]
+fn an_empty_rollout_file_is_skipped_not_failed() {
+    let tmp = fs::TempDir::new().unwrap()
+    let root = tmp.path().clone()
+    let dir = root.join("2026").join("04").join("07")
+    fs::create_dir_all(&dir).unwrap()
+    fs::write(dir.join("rollout-empty.jsonl"), "").unwrap()
+    let source = CodexSource { root }
+    let db = open_db()
+    let tally = source.scan(&db).unwrap()
+    assert_eq(tally.failed, 0, "an empty file is a race, not corruption")
+    assert_eq(tally.imported, 0)
+}
+
+#[test]
+fn unparseable_log_names_the_cli_version() {
+    let tmp = fs::TempDir::new().unwrap()
+    let dir = tmp.path().join("2026").join("04").join("07")
+    fs::create_dir_all(&dir).unwrap()
+    let path = dir.join("rollout-broken.jsonl")
+    fs::write(
+        &path,
+        "{\"type\":\"different\",\"payload\":{\"cli_version\":\"99.99.0-alpha\"}}",
+    ).unwrap()
+    let version = extract_cli_version(&path)
+    assert_eq(version.as_deref(), Some("99.99.0-alpha"))
+    let line = unparseable_log("codex", path.as_path(), version.as_deref())
+    assert(line.contains("99.99.0-alpha"), &format("log line: {line}"))
+    assert(line.contains("codex"), &format("log line: {line}"))
+    assert(line.contains("rollout-broken.jsonl\""), &format("log line must quote the path: {line}"))
+}
+
+#[test]
+fn test_codex_scan_populates_title() {
+    let tmp = fs::TempDir::new().unwrap()
+    let root = tmp.path().clone()
+    let dir = root.join("2026").join("04").join("13")
+    fs::create_dir_all(&dir).unwrap()
+    let path = dir.join("rollout-2026-04-13T10-00-00-test-title-uuid.jsonl")
+    let meta = "{\"timestamp\":\"2026-04-13T10:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"test-title-uuid\",\"timestamp\":\"2026-04-13T10:00:00Z\",\"cwd\":\"/Users/alice/projects/myproject\",\"originator\":\"codex-tui\",\"cli_version\":\"0.118.0\"}}"
+    fs::write(
+        &path,
+        format("{meta}\n{{\"role\":\"user\",\"content\":\"build the new dashboard\"}}\n"),
+    ).unwrap()
+    let source = CodexSource { root }
+    let db = open_db()
+    source.scan(&db).unwrap()
+    let projects = db.list_projects().unwrap()
+    let sessions = db.list_sessions_for_project(projects[0].id, true, 10).unwrap()
+    assert_eq(sessions.len(), 1)
+    assert_eq(sessions[0].title, Some("build the new dashboard".to_string()))
+}
+
+#[test]
+fn a_rollout_imports_its_tokens_and_model() {
+    let tmp = fs::TempDir::new().unwrap()
+    let root = tmp.path().clone()
+    let dir = root.join("2026").join("04").join("07")
+    fs::create_dir_all(&dir).unwrap()
+    let path = dir.join(
+        "rollout-2026-04-07T20-58-39-971Z-019d69bd-7fd5-79f2-bdbc-c2ea9fb291ba.jsonl",
+    )
+    let meta = "{\"timestamp\":\"2026-04-07T20:58:52.840Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"019d69bd-7fd5-79f2-bdbc-c2ea9fb291ba\",\"timestamp\":\"2026-04-07T20:58:39.971Z\",\"cwd\":\"/Users/alice/starling\",\"originator\":\"codex-tui\",\"cli_version\":\"0.118.0\"}}"
+    let turn_context = "{\"timestamp\":\"2026-04-07T20:58:40.000Z\",\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-5.5\",\"cwd\":\"/Users/alice/starling\"}}"
+    let token_count = "{\"timestamp\":\"2026-04-07T20:59:00.000Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":17343,\"cached_input_tokens\":9000,\"output_tokens\":87,\"total_tokens\":17430}}}}"
+    fs::write(&path, format("{meta}\n{turn_context}\n{token_count}\n")).unwrap()
+    let source = CodexSource { root }
+    let db = open_db()
+    assert_eq(source.scan(&db).unwrap().imported, 1)
+    let projects = db.list_projects().unwrap()
+    let sessions = db.list_sessions_for_project(projects[0].id, true, 10).unwrap()
+    assert_eq(sessions.len(), 1)
+    let s = &sessions[0]
+    assert_eq(s.usage().input, 17343 - 9000, "fresh input excludes cached")
+    assert_eq(s.usage().cached, 9000)
+    assert_eq(s.usage().output, 87)
+    assert(s.ended_at.is_some(), "the rollout's last event dates the end")
+    let conn = db.conn().unwrap()
+    let model: String = conn.query_row(
+        "SELECT model FROM session_model_usage WHERE session_id = ?1",
+        &[sqlite::Value::Integer(s.id)],
+        fn(r) { Ok(r.text(0)?) },
+    ).unwrap()
+    db.pool.put(conn)
+    assert_eq(model, "gpt-5.5")
+}

@@ -1,0 +1,76 @@
+//! Transcript crash backstop, and the one-shot search-index backfill.
+//!
+//! Each spawn detaches a `std::thread`. The interval's first tick is skipped by
+//! sleeping one `FLUSH_INTERVAL` before the first flush, and missed ticks
+//! coalesce by construction (`Delay` semantics: each sleep starts after the
+//! flush finishes).
+use std::sync::Arc
+use std::thread
+
+use pkg::app::startup::sweep_transcripts
+use pkg::app::state::AppState
+use pkg::monitor::transcript::FLUSH_INTERVAL
+
+/// Collect transcripts nothing references, off the pre-window path.
+///
+/// One-shot, not a step of `reconcile_previous_run` — see
+/// `pkg::app::startup::sweep_transcripts`: the walk is proportional to
+/// history size and unrelated to painting a window.
+pub fn spawn_orphan_sweep(state: Arc<AppState>) {
+    let _ = thread::spawn(
+        move fn() {
+            let worker = thread::spawn(move fn() { sweep_transcripts(&state) })
+            if let Err(e) = worker.join() {
+                eprintln("[transcript] orphan sweep join failed: {}", e.message())
+            }
+        },
+    )
+}
+
+/// Index any stored transcript the search index does not already describe.
+///
+/// One-shot, not a step of `reconcile_previous_run`: it decompresses every
+/// unindexed transcript, and startup runs on the main thread ahead of the
+/// first window. Search stays correct throughout — an unindexed candidate is
+/// scanned directly, so this only changes how much the first few queries
+/// scan.
+pub fn spawn_index_backfill(state: Arc<AppState>) {
+    let transcripts = state.storage.transcripts.clone()
+    let _ = thread::spawn(
+        move fn() {
+            let worker = thread::spawn(move fn() { transcripts.backfill_index() })
+            match worker.join() {
+                Ok(0) => {}
+                Ok(n) => eprintln("[transcript] backfilled the search index with {n} transcript(s)")
+                Err(e) => eprintln("[transcript] index backfill join failed: {}", e.message())
+            }
+        },
+    )
+}
+
+/// Periodically flush transcripts for sessions with unwritten output.
+///
+/// Persist-on-end (via `OutputCapture::remove`) covers every orderly close;
+/// this covers the app being killed mid-session. Separate task, not a step of
+/// the monitor tick: compression isn't free, and gzip cost proportional to
+/// output must not land on the mechanism that surfaces "your AI is waiting for
+/// you".
+pub fn spawn(state: Arc<AppState>) {
+    let transcripts = state.storage.transcripts.clone()
+    let _ = thread::spawn(
+        move fn() {
+            // The backstop wants a full period of output first.
+            thread::sleep(FLUSH_INTERVAL)
+            loop {
+                let store = transcripts.clone()
+                // Worker thread: this renders and gzips up to a megabyte per
+                // dirty session and must not run on the loop thread.
+                let worker = thread::spawn(move fn() { store.flush_dirty() })
+                if let Err(e) = worker.join() {
+                    eprintln("[transcript] flush task join failed: {}", e.message())
+                }
+                thread::sleep(FLUSH_INTERVAL)
+            }
+        },
+    )
+}

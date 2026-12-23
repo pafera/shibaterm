@@ -1,0 +1,111 @@
+//! Assistant markdown is untrusted (a prompt-injected `[text](url)` reaches the
+//! page), and a plain `<a href>` click would navigate the *whole app webview*
+//! to that URL -- losing the app, not just opening a tab. The page already
+//! blocks the click in JS; this is the native-side backstop for anything that
+//! reaches navigation another way (a `window.location` write, a redirect, a
+//! `<form>` submit).
+//!
+//! Every window loads one page from one loopback origin, so "the app origin"
+//! is that origin.
+use std::option::Option
+use std::string::String
+
+/// Where a URL points.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Origin {
+    pub scheme: String
+    pub host: String
+    pub port: Option<u16>
+}
+
+/// Parse `text` into its origin, or `None` when it is not `scheme://host`.
+///
+/// The port is `None` when the text does not name one, so an origin written
+/// without a port compares equal only to another written without one.
+pub fn parse_origin(text: &str) -> Option<Origin> {
+    let text = text.trim()
+    let split = text.find("://")?
+    let scheme = text[..split].to_ascii_lowercase()
+    if scheme.is_empty() {
+        return None
+    }
+    let rest = &text[split + 3..]
+    let mut end = rest.len()
+    for sep in ["/", "?", "#"].iter() {
+        if let Some(at) = rest.find(sep) {
+            if at < end {
+                end = at
+            }
+        }
+    }
+    let authority = &rest[..end]
+    if authority.is_empty() {
+        return None
+    }
+    let mut host = authority
+    let mut port = None
+    if let Some(at) = authority.rfind(":") {
+        let digits = &authority[at + 1..]
+        // WHATWG parses a port as ASCII digits only, so `+51234` is not a port
+        // and the whole URL is invalid. `parse::<u16>` would accept the
+        // `+`, which would let `http://127.0.0.1:+51234/` pass as the app.
+        if !digits.is_empty() && digits.bytes().all(fn(b) { b.is_ascii_digit() }) {
+            if let Ok(found) = digits.parse::<u16>() {
+                host = &authority[..at]
+                port = Some(found)
+            }
+        }
+    }
+    if host.is_empty() {
+        return None
+    }
+    Some(Origin { scheme, host: host.to_ascii_lowercase(), port })
+}
+
+/// The path `text` names, without its query or fragment. A URL with no path
+/// is the empty string, which is one of the shell paths.
+pub fn path_of(text: &str) -> String {
+    let Some(split) = text.find("://") else {
+        return String::new()
+    }
+    let rest = &text[split + 3..]
+    let rest = match rest.find("#") {
+        Some(at) => &rest[..at]
+        None => rest
+    }
+    let rest = match rest.find("?") {
+        Some(at) => &rest[..at]
+        None => rest
+    }
+    match rest.find("/") {
+        Some(at) => String::from(&rest[at..])
+        None => String::new()
+    }
+}
+
+/// The three paths that *are* the app: the root, and the shell's entry page.
+///
+/// A relative markdown link resolves against the app origin, and the server
+/// answers an unknown path with `index.html`, so allowing any other path would
+/// reload the whole app and orphan every live session.
+pub fn is_shell_path(path: &str) -> bool {
+    path.is_empty() || path == "/" || path == "/index.html"
+}
+
+/// True if `url` is the app origin with a shell path -- the bundled page.
+///
+/// Everything else is refused, including a URL that satisfies the scheme or
+/// the host but not both: `http://localhost/index.html` is not the app when
+/// the app is `http://127.0.0.1:<port>`.
+pub fn is_allowed_navigation(url: &str, app_origin: &str) -> bool {
+    let Some(seen) = parse_origin(url) else {
+        return false
+    }
+    if let Some(app) = parse_origin(app_origin) {
+        if seen.scheme == app.scheme && seen.host == app.host && seen.port == app.port &&
+            is_shell_path(&path_of(url)) {
+            return true
+        }
+    }
+    false
+}

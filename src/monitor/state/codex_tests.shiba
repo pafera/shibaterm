@@ -1,0 +1,342 @@
+//! Tests for `codex.shiba`.
+//!
+//! Shiba's equivalent is `std::fs::set_modified` (see
+//! `jsonl_tail_tests.shiba`).
+use std::fs
+use std::io::Write
+use std::path::PathBuf
+use std::time::{Duration, SystemTime}
+
+use pkg::base::types::Tool
+use pkg::monitor::state::codex::{CodexSource, approval_prompt_question, classify_codex_activity, classify_codex_line}
+use pkg::monitor::state_watcher::{Activity, ActivityKind, StateSource, ToolState}
+
+fn bump_mtime_forward(path: &PathBuf, secs: u64) {
+    let t = SystemTime::now().checked_add(Duration::from_secs(secs)).unwrap()
+    fs::set_modified(path, t).unwrap()
+}
+
+fn append_text(path: &PathBuf, text: &str) {
+    let mut file = fs::OpenOptions::new().append(true).open(path).unwrap()
+    file.write_all(text.as_bytes()).unwrap()
+}
+
+/// `(keep_dir_alive, file_path)` — the TempDir handle must outlive the test.
+fn temp_jsonl(contents: &str) -> (fs::TempDir, PathBuf) {
+    let tmp = fs::TempDir::new().unwrap()
+    let path = tmp.path().join("rollout.jsonl")
+    fs::write(&path, contents).unwrap()
+    (tmp, path)
+}
+
+fn usage_line(total_input: i64, total_output: i64) -> String {
+    format(
+        "{{\"payload\":{{\"model\":\"gpt-5-codex\",\"info\":{{\"total_token_usage\":{{\"input_tokens\":{total_input},\"cached_input_tokens\":0,\"output_tokens\":{total_output}}}}}}}}}",
+    )
+}
+
+// ---- activity tests (5) ----
+#[test]
+fn a_final_answer_reports_what_the_tool_last_said() {
+    let line = "{\"type\":\"response_item\",\"payload\":{\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[{\"type\":\"output_text\",\"text\":\"Done — want me to push?\"}]}}"
+    assert_eq(
+        classify_codex_activity(line),
+        Some(
+            Activity {
+                kind: ActivityKind::AwaitingInput,
+                detail: Some("Done — want me to push?".to_string()),
+            },
+        ),
+    )
+}
+
+#[test]
+fn commentary_reports_thinking() {
+    let line = "{\"role\":\"assistant\",\"phase\":\"commentary\",\"content\":\"Checking the tests\"}"
+    assert_eq(
+        classify_codex_activity(line),
+        Some(
+            Activity {
+                kind: ActivityKind::Thinking,
+                detail: Some("Checking the tests".to_string()),
+            },
+        ),
+    )
+}
+
+/// No `role` is why state ignores function_call items — and why they're
+/// the most useful line for activity.
+#[test]
+fn a_function_call_reports_the_tool_the_state_classifier_ignores() {
+    let line = "{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call\",\"name\":\"shell\"}}"
+    assert_eq(classify_codex_line(line), None, "state stays untouched")
+    assert_eq(
+        classify_codex_activity(line),
+        Some(
+            Activity {
+                kind: ActivityKind::RunningTool,
+                detail: Some("shell".to_string()),
+            },
+        ),
+    )
+}
+
+#[test]
+fn a_turn_complete_event_reports_awaiting_input() {
+    let line = "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\"}}"
+    assert_eq(
+        classify_codex_activity(line),
+        Some(Activity { kind: ActivityKind::AwaitingInput, detail: None }),
+    )
+}
+
+#[test]
+fn unrecognised_lines_contribute_nothing() {
+    assert_eq(classify_codex_activity("not json"), None)
+    assert_eq(
+        classify_codex_activity("{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\"}}"),
+        None,
+    )
+    assert_eq(classify_codex_activity("{\"role\":\"system\"}"), None)
+}
+
+// ---- classifier tests (16) ----
+#[test]
+fn codex_top_level_user_role_is_active() {
+    let line = "{\"role\":\"user\",\"content\":\"hi\"}"
+    assert_eq(classify_codex_line(line), Some(ToolState::Active))
+}
+
+/// A phase-less assistant message is mid-turn narration, not the end of a
+/// turn — `task_complete` is what ends one.
+#[test]
+fn codex_top_level_assistant_role_is_active() {
+    let line = "{\"role\":\"assistant\",\"content\":\"hello\"}"
+    assert_eq(classify_codex_line(line), Some(ToolState::Active))
+}
+
+#[test]
+fn codex_payload_role_user_is_active() {
+    let line = "{\"type\":\"event\",\"payload\":{\"role\":\"user\",\"content\":\"q\"}}"
+    assert_eq(classify_codex_line(line), Some(ToolState::Active))
+}
+
+#[test]
+fn codex_payload_role_assistant_is_active() {
+    let line = "{\"type\":\"event\",\"payload\":{\"role\":\"assistant\",\"content\":\"a\"}}"
+    assert_eq(classify_codex_line(line), Some(ToolState::Active))
+}
+
+/// The shape the corpus actually has: narration, then a tool call in the
+/// same turn. The tab must stay Active across both.
+#[test]
+fn a_phaseless_narration_before_a_tool_call_stays_active() {
+    let narration = "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"I'll inspect\"}]}}"
+    assert_eq(classify_codex_line(narration), Some(ToolState::Active))
+    let kind = match classify_codex_activity(narration) {
+        Some(a) => Some(a.kind)
+        None => None
+    }
+    assert_eq(kind, Some(ActivityKind::Thinking))
+    assert_eq(
+        classify_codex_line("{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\"}}"),
+        Some(ToolState::Waiting),
+    )
+}
+
+#[test]
+fn codex_response_item_message_assistant_commentary_is_active() {
+    // commentary phase is mid-turn and must not flip to Waiting (same bug
+    // class as Claude's tool_use).
+    let line = "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"let me check\"}],\"phase\":\"commentary\"}}"
+    assert_eq(classify_codex_line(line), Some(ToolState::Active))
+}
+
+#[test]
+fn codex_response_item_message_assistant_final_answer_is_waiting() {
+    let line = "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"done\"}],\"phase\":\"final_answer\"}}"
+    assert_eq(classify_codex_line(line), Some(ToolState::Waiting))
+}
+
+#[test]
+fn codex_response_item_function_call_is_skipped() {
+    // No role field — mid-turn tool calls must produce no state signal.
+    let line = "{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call\",\"name\":\"shell\",\"arguments\":\"{}\",\"call_id\":\"c1\"}}"
+    assert_eq(classify_codex_line(line), None)
+}
+
+#[test]
+fn codex_response_item_reasoning_is_skipped() {
+    let line = "{\"type\":\"response_item\",\"payload\":{\"type\":\"reasoning\",\"summary\":[],\"content\":[]}}"
+    assert_eq(classify_codex_line(line), None)
+}
+
+#[test]
+fn codex_event_msg_task_complete_is_waiting() {
+    let line = "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\",\"last_agent_message\":\"done\"}}"
+    assert_eq(classify_codex_line(line), Some(ToolState::Waiting))
+}
+
+#[test]
+fn codex_event_msg_turn_aborted_is_waiting() {
+    let line = "{\"timestamp\":\"2026-04-15T12:14:17.982Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"turn_aborted\",\"turn_id\":\"t\",\"reason\":\"interrupted\",\"completed_at\":1776255257,\"duration_ms\":1803}}"
+    assert_eq(classify_codex_line(line), Some(ToolState::Waiting))
+    let kind = match classify_codex_activity(line) {
+        Some(a) => Some(a.kind)
+        None => None
+    }
+    assert_eq(kind, Some(ActivityKind::AwaitingInput))
+}
+
+#[test]
+fn codex_event_msg_turn_complete_alias_is_waiting() {
+    // The protocol alias — accepted on read for forward compat with v2 wire.
+    let line = "{\"type\":\"event_msg\",\"payload\":{\"type\":\"turn_complete\",\"last_agent_message\":\"done\"}}"
+    assert_eq(classify_codex_line(line), Some(ToolState::Waiting))
+}
+
+#[test]
+fn codex_event_msg_other_variants_are_skipped() {
+    let line = "{\"type\":\"event_msg\",\"payload\":{\"type\":\"agent_message_delta\",\"delta\":\"hi\"}}"
+    assert_eq(classify_codex_line(line), None)
+}
+
+#[test]
+fn codex_session_meta_is_skipped() {
+    let line = "{\"type\":\"session_meta\",\"payload\":{\"id\":\"x\",\"cwd\":\"/foo\"}}"
+    assert_eq(classify_codex_line(line), None)
+}
+
+#[test]
+fn codex_malformed_json_is_skipped() {
+    assert_eq(classify_codex_line("garbage"), None)
+}
+
+/// MON-FEAT-1: Codex writes nothing to the rollout while an approval
+/// dialog is up, so the screen is the only witness.
+#[test]
+fn codex_approval_prompt_is_read_off_the_screen() {
+    let boxed = "│ Allow command?                      │\n│                                     │\n│ ▌ Yes                               │\n│   No                                │"
+    assert_eq(approval_prompt_question(boxed), Some("Allow command?".to_string()))
+    let long = "Would you like to run the following command?\n  cargo test\n> Yes\n  No"
+    assert_eq(
+        approval_prompt_question(long),
+        Some("Would you like to run the following command?".to_string()),
+    )
+    let patch = "Allow Codex to apply this patch?\n  Yes (y)\n  No (n)"
+    assert_eq(approval_prompt_question(patch), Some("Allow Codex to apply this patch?".to_string()))
+}
+
+/// Both halves are required: the question alone is prose an assistant can
+/// print, and a `Yes` row alone is any menu.
+#[test]
+fn codex_approval_prompt_needs_both_the_question_and_a_yes_row() {
+    assert_eq(approval_prompt_question("Allow command?\n  (no choices yet)"), None)
+    assert_eq(approval_prompt_question("Yes\nNo"), None)
+    assert_eq(
+        approval_prompt_question("The docs say: allow command? eventually\n Yes"),
+        None,
+        "mid-line text is not the dialog's own line",
+    )
+}
+
+// ---- source tests (6) ----
+#[test]
+fn codex_source_emits_active_on_user_line() {
+    let (_keep, path) = temp_jsonl("")
+    let mut src = CodexSource::new_with_path(Tool::Codex, "/some/cwd".to_string(), path.clone())
+    assert(src.try_find(), "finds")
+    // First poll: seek-to-end; appended bytes should classify.
+    assert_eq(src.poll_state(), None)
+    bump_mtime_forward(&path, 2)
+    append_text(&path, "{\"role\":\"assistant\",\"content\":\"hi\"}\n")
+    append_text(&path, "{\"role\":\"user\",\"content\":\"q\"}\n")
+    assert_eq(src.poll_state(), Some(ToolState::Active))
+}
+
+#[test]
+fn codex_source_first_poll_ignores_pre_existing_lines() {
+    // Regression: a fresh session must not flip to Waiting on tick 1 from
+    // a prior session's terminal line.
+    let (_keep, path) = temp_jsonl("{\"role\":\"assistant\",\"content\":\"prev\"}\n")
+    let mut src = CodexSource::new_with_path(Tool::Codex, "/some/cwd".to_string(), path.clone())
+    assert(src.try_find(), "finds")
+    assert_eq(src.poll_state(), None, "pre-existing assistant line must be ignored")
+    bump_mtime_forward(&path, 2)
+    append_text(&path, "{\"role\":\"user\",\"content\":\"new\"}\n")
+    assert_eq(src.poll_state(), Some(ToolState::Active))
+}
+
+#[test]
+fn codex_source_does_not_recredit_pre_attach_total_on_first_line() {
+    // Regression: attaching mid-session must not re-bill the cumulative
+    // total already reached before attach.
+    let (_keep, path) = temp_jsonl(&format("{}\n", usage_line(1000000, 0)))
+    let mut src = CodexSource::new_with_path(Tool::Codex, "/some/cwd".to_string(), path.clone())
+    assert(src.try_find(), "finds")
+    // First poll seeds the baseline from the pre-existing line and seeks
+    // the tail to EOF; nothing new yet.
+    let _polled = src.poll_state()
+    assert_eq(src.take_usage(), None, "no usage before any new line")
+    bump_mtime_forward(&path, 2)
+    append_text(&path, &format("{}\n", usage_line(1000100, 0)))
+    let _polled2 = src.poll_state()
+    let usage = src.take_usage().unwrap()
+    assert_eq(usage.tokens.input, 100, "only the genuinely new tokens")
+}
+
+/// The plan's rate-limit windows ride the `token_count` event, the same
+/// line a token count does, and are drained on the same path.
+#[test]
+fn codex_source_surfaces_the_plan_rate_limits_from_a_token_count_event() {
+    let (_keep, path) = temp_jsonl("")
+    let mut src = CodexSource::new_with_path(Tool::Codex, "/some/cwd".to_string(), path.clone())
+    assert(src.try_find(), "finds")
+    assert_eq(src.poll_state(), None, "first poll seeds the baseline")
+    bump_mtime_forward(&path, 2)
+    append_text(
+        &path,
+        "{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":200000,\"cached_input_tokens\":150000,\"output_tokens\":4000}},\"rate_limits\":{\"primary\":{\"used_percent\":4.0,\"window_minutes\":300,\"resets_at\":1776255257},\"secondary\":{\"used_percent\":1.0,\"window_minutes\":10080,\"resets_at\":1776855257}}}}\n",
+    )
+    let _polled = src.poll_state()
+    let limits = src.take_rate_limits().unwrap()
+    assert_eq(limits.primary.unwrap().used_percent, 4.0)
+    assert_eq(limits.secondary.unwrap().window_minutes, 10080)
+    assert(src.take_usage().is_some(), "the same line still banks its tokens")
+}
+
+/// Real Codex rollouts name the model on the `turn_context` line and carry
+/// no model on the `token_count` line. The tokens must be attributed to
+/// that model, not booked under no model at all.
+#[test]
+fn codex_live_tokens_are_attributed_to_the_turn_context_model() {
+    let (_keep, path) = temp_jsonl("")
+    let mut src = CodexSource::new_with_path(Tool::Codex, "/some/cwd".to_string(), path.clone())
+    assert(src.try_find(), "finds")
+    // First poll seeds the baseline and seeks the tail to EOF.
+    assert_eq(src.poll_state(), None)
+    bump_mtime_forward(&path, 2)
+    append_text(
+        &path,
+        "{\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-5.5\",\"cwd\":\"/tmp\"}}\n",
+    )
+    append_text(
+        &path,
+        "{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":200000,\"cached_input_tokens\":150000,\"output_tokens\":4000}}}}\n",
+    )
+    let _polled = src.poll_state()
+    let usage = src.take_usage().unwrap()
+    assert_eq(usage.tokens.input, 200000 - 150000, "fresh input")
+    assert_eq(usage.tokens.cached, 150000)
+    assert_eq(usage.tokens.output, 4000)
+    assert_eq(usage.model, Some("gpt-5.5".to_string()))
+    assert_eq(
+        match usage.by_model.get("gpt-5.5") {
+            Some(t) => Some(t.output)
+            None => None
+        },
+        Some(4000),
+        "the tokens are attributed to the model the rollout named",
+    )
+    assert(!usage.by_model.contains_key(""), "nothing is left in the unattributed bucket")
+}

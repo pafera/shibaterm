@@ -1,0 +1,431 @@
+//! Process-table monitor.
+//!
+//! Direct libproc/sysctl FFI instead of sysinfo: `proc_listallpids` +
+//! per-pid `proc_pidinfo` flavor `PROC_PIDTBSDINFO` (3, `sys/proc_info.h`),
+//! and `sysctl(KERN_PROCARGS2)` for argv. `struct proc_bsdinfo` offsets:
+//! `pbi_status` @4 (u32; `SZOMB` = 5 from `sys/proc.h` means zombie),
+//! `pbi_pid` @12, `pbi_comm` @48 (16 bytes), `pbi_name` @64 (32 bytes),
+//! `pbi_start_tvsec` @120 (u64, seconds since epoch — same unit sysinfo
+//! reported, so persisted PID-reuse baselines stay comparable).
+//! `PROC_PIDTBSDINFO_SIZE` is 136 bytes.
+use std::collections::Map
+use std::process
+
+extern "c" {
+    fn proc_listallpids(buffer: *mut u8, size: i32) -> i32
+    fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, buffer: *mut u8, size: i32) -> i32
+    fn sysctl(
+        name: *mut i32,
+        namelen: u32,
+        oldp: *mut u8,
+        oldlenp: *mut usize,
+        newp: *mut u8,
+        newlen: usize,
+    ) -> i32
+}
+
+/// `proc_pidinfo` flavor for `struct proc_bsdinfo` (`PROC_PIDTBSDINFO`).
+const PROC_PIDTBSDINFO: i32 = 3
+
+/// `sizeof(struct proc_bsdinfo)`.
+const PROC_PIDTBSDINFO_SIZE: i32 = 136
+
+const BSD_STATUS_OFF: usize = 4
+
+const BSD_PID_OFF: usize = 12
+
+const BSD_COMM_OFF: usize = 48
+
+const BSD_COMM_LEN: usize = 16
+
+const BSD_NAME_OFF: usize = 64
+
+const BSD_NAME_LEN: usize = 32
+
+const BSD_START_TVSEC_OFF: usize = 120
+
+/// `SZOMB` from `sys/proc.h`: awaiting collection by parent (a zombie).
+const SZOMB: u32 = 5
+
+/// `CTL_KERN` / `KERN_PROCARGS2` from `sys/sysctl.h`.
+const CTL_KERN: i32 = 1
+
+const KERN_PROCARGS2: i32 = 49
+
+/// One process-table row: what the refreshes in this module read.
+pub struct ProcInfo {
+    /// `pbi_start_tvsec`: seconds since the UNIX epoch the process started.
+    pub start_time: u64
+    /// `pbi_status == SZOMB`.
+    pub zombie: bool
+    /// argv from `KERN_PROCARGS2`; `None` when the sysctl read failed.
+    pub cmd_line: Option<Vec<String>>
+    /// `pbi_name`, falling back to `pbi_comm` (sysinfo's process name).
+    pub name: String
+}
+
+/// Read a little-endian-native u32 at `off` in a u64-word buffer.
+fn read_u32(buf: &[u64], off: usize) -> u32 {
+    unsafe {
+        std::ptr::read((buf.as_ptr() as *const u8).add(off) as *const u32)
+    }
+}
+
+/// Read a u64 at `off` in a u64-word buffer.
+fn read_u64(buf: &[u64], off: usize) -> u64 {
+    unsafe {
+        std::ptr::read((buf.as_ptr() as *const u8).add(off) as *const u64)
+    }
+}
+
+/// Exact UTF-8 when valid, else each invalid sequence replaced with U+FFFD
+/// (process names/comm are ASCII in practice, so this is display-only).
+fn bytes_to_string(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes)
+}
+
+/// NUL-terminated field of `len` bytes at `off` in a u64-word buffer.
+fn c_field(buf: &[u64], off: usize, len: usize) -> String {
+    let raw: Vec<u8> = Vec::new()
+    let mut bytes = raw
+    for i in 0..len {
+        let b = unsafe {
+            std::ptr::read((buf.as_ptr() as *const u8).add(off + i))
+        }
+        if b == 0 {
+            break
+        }
+        bytes.push(b)
+    }
+    bytes_to_string(&bytes)
+}
+
+/// argv of `pid` via `sysctl(KERN_PROCARGS2)`: buffer is `int argc`, the
+/// exe path as a cstr, NUL padding to the argv strings, then `argc` cstrs.
+/// `None` on any failure (caller falls back to the process name).
+fn argv_of(pid: u32) -> Option<Vec<String>> {
+    let mut name = vec![CTL_KERN, KERN_PROCARGS2, i32::saturating_from(pid)]
+    // Size query: NULL oldp with a length pointer returns the needed size.
+    let mut size_holder = vec![0usize]
+    let r = unsafe {
+        sysctl(
+            name.as_mut_ptr(),
+            3,
+            std::ptr::null_mut(),
+            size_holder.as_mut_ptr(),
+            std::ptr::null_mut(),
+            0,
+        )
+    }
+    if r != 0 || size_holder[0] == 0 {
+        return None
+    }
+    let mut buf = vec![0u8; size_holder[0]]
+    let mut len_holder = vec![size_holder[0]]
+    let r = unsafe {
+        sysctl(
+            name.as_mut_ptr(),
+            3,
+            buf.as_mut_ptr(),
+            len_holder.as_mut_ptr(),
+            std::ptr::null_mut(),
+            0,
+        )
+    }
+    if r != 0 {
+        return None
+    }
+    let len = len_holder[0]
+    if len < 4 {
+        return None
+    }
+    let argc = unsafe {
+        std::ptr::read(buf.as_ptr() as *const i32)
+    }
+    if argc < 0 {
+        return None
+    }
+    // Skip the exe-path cstr, then the NUL padding before argv[0].
+    let mut pos: usize = 4
+    while pos < len && buf[pos] != 0 {
+        pos += 1
+    }
+    if pos >= len {
+        return None
+    }
+    pos += 1
+    while pos < len && buf[pos] == 0 {
+        pos += 1
+    }
+    let mut argv: Vec<String> = Vec::new()
+    for i in 0..argc {
+        if pos >= len {
+            break
+        }
+        let start = pos
+        while pos < len && buf[pos] != 0 {
+            pos += 1
+        }
+        argv.push(bytes_to_string(&buf[start..pos]))
+        pos += 1
+    }
+    Some(argv)
+}
+
+/// Probe one pid. `None` when the process is gone (or the pid cannot be
+/// handed to the kernel as an `i32`, e.g. `u32::MAX - 1`).
+fn probe(pid: u32) -> Option<ProcInfo> {
+    if pid == 0 || pid > 2147483647 {
+        return None
+    }
+    let mut buf = vec![0u64; 17]
+    let n = unsafe {
+        proc_pidinfo(
+            pid as i32,
+            PROC_PIDTBSDINFO,
+            0,
+            buf.as_mut_ptr() as *mut u8,
+            PROC_PIDTBSDINFO_SIZE,
+        )
+    }
+    if n < PROC_PIDTBSDINFO_SIZE {
+        return None
+    }
+    // The row must name the pid asked for (guards a reuse race mid-probe).
+    if read_u32(&buf, BSD_PID_OFF) != pid {
+        return None
+    }
+    let name = c_field(&buf, BSD_NAME_OFF, BSD_NAME_LEN)
+    let name = if name.is_empty() {
+        c_field(&buf, BSD_COMM_OFF, BSD_COMM_LEN)
+    } else {
+        name
+    }
+    // argv is filled in by the refresh (`OnlyIfNotSet` semantics below), not
+    // here, so a cached argv survives a refresh.
+    Some(
+        ProcInfo {
+            start_time: read_u64(&buf, BSD_START_TVSEC_OFF),
+            zombie: read_u32(&buf, BSD_STATUS_OFF) == SZOMB,
+            cmd_line: None,
+            name,
+        },
+    )
+}
+
+/// Every pid on the system, via the two-call `proc_listallpids` sizing:
+/// a NULL/0 first call returns the needed byte count.
+fn list_all_pids() -> Vec<u32> {
+    let needed = unsafe {
+        proc_listallpids(std::ptr::null_mut(), 0)
+    }
+    if needed <= 0 {
+        return Vec::new()
+    }
+    let mut buf = vec![0u32; needed as usize / 4]
+    let n = unsafe {
+        proc_listallpids(buf.as_mut_ptr() as *mut u8, needed)
+    }
+    if n <= 0 {
+        return Vec::new()
+    }
+    // The second call returns the PID *count*, not a byte count (the sizing
+    // call returns bytes); dividing by 4 would silently drop 3/4 of the table.
+    // Clamp to the buffer: nothing guarantees the table did not grow between
+    // sizing and filling, and an unclamped count reads out of bounds. The fill
+    // size is the sizing byte count, so the cap is `needed / 4` pids —
+    // `buf.len()`.
+    let count = (n as usize).min(buf.len())
+    let mut pids: Vec<u32> = Vec::new()
+    for i in 0..count {
+        pids.push(buf[i])
+    }
+    pids
+}
+
+/// Format a process as a display command line. Falls back to the process name
+/// if argv is empty/absent.
+fn format_cmd(info: &ProcInfo) -> String {
+    // Strip the leading path from argv[0] so a shebang-script invocation
+    // like ["/bin/zsh", "/home/alice/bin/fs", "fe"] reads as
+    // "zsh /home/alice/bin/fs fe" rather than "/bin/zsh /…", which
+    // matters because the frontend truncates to ~10 chars.
+    if let Some(argv) = &info.cmd_line {
+        if !argv.is_empty() {
+            let head = &argv[0]
+            let stripped = match std::path::Path::new(head).file_name() {
+                Some(f) => f.to_string()
+                None => head.clone()
+            }
+            let mut parts = vec![stripped]
+            for i in 1..argv.len() {
+                parts.push(argv[i].clone())
+            }
+            return parts.join(" ")
+        }
+    }
+    info.name.clone()
+}
+
+/// The process table. Holds only what the last refresh read; liveness and
+/// start-time answers come from that snapshot, exactly as under sysinfo.
+pub struct ProcessMonitor { table: Map<u32, ProcInfo> }
+
+impl Default for ProcessMonitor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ProcessMonitor {
+    pub fn new() -> Self {
+        // One whole-table walk populates the table; a second walk on top would
+        // double startup cost for no new information.
+        let mut this = ProcessMonitor { table: Map::new() }
+        this.refresh_all()
+        this
+    }
+    /// A monitor that has read only `pids`: a one-off lookup that must not
+    /// pay for the whole-table walk `new` does.
+    pub fn for_pids(pids: &[u32]) -> Self {
+        let mut this = ProcessMonitor { table: Map::new() }
+        this.refresh_pids(pids)
+        this
+    }
+    /// Refresh the whole process table.
+    ///
+    /// Expensive: a `proc_listallpids` sweep plus per-process argv reads for
+    /// several hundred processes. Prefer `refresh_pids` when the caller only
+    /// needs liveness of known PIDs.
+    pub fn refresh_all(&mut self) {
+        let mut table: Map<u32, ProcInfo> = Map::new()
+        for pid in list_all_pids() {
+            if let Some(mut info) = probe(pid) {
+                // sysinfo `OnlyIfNotSet`: argv is read once per process and
+                // cached. Same pid with a new start_time is a reused pid: fetch
+                // fresh.
+                let cached = match self.table.get(&pid) {
+                    Some(old) => {
+                        // `start_time != 0` guards the theoretical 0==0
+                        // sentinel reuse; probe() only yields 0 on a full
+                        // 136-byte read, so this is belt-and-braces, matching
+                        // refresh_pids.
+                        if old.start_time == info.start_time && info.start_time != 0 {
+                            old.cmd_line.clone()
+                        } else {
+                            None
+                        }
+                    }
+                    None => None
+                }
+                info.cmd_line = match cached {
+                    Some(argv) => Some(argv)
+                    None => argv_of(pid)
+                }
+                table.insert(pid, info)
+            }
+        }
+        self.table = table
+    }
+    /// Refresh only `pids` — enough for `is_process_alive`, `is_pid_running`,
+    /// and `process_start_time`.
+    ///
+    /// The refresh is scoped to the PIDs being updated, so a listed PID that
+    /// has exited is evicted from the table (and therefore reads as dead)
+    /// while unlisted entries are left untouched. That asymmetry is
+    /// load-bearing: entries for processes outside `pids` go stale here, so
+    /// a caller reads only what it listed.
+    pub fn refresh_pids(&mut self, pids: &[u32]) {
+        if pids.is_empty() {
+            return
+        }
+        let mut sorted: Vec<u32> = Vec::new()
+        for pid in pids {
+            sorted.push(*pid)
+        }
+        // sysinfo 0.39 treats a duplicate in the update list as the PID
+        // going away (present, then absent), so a repeated caller-supplied
+        // PID reads as dead even though it's live. Dedup here, not at each
+        // call site, so every caller is covered.
+        sorted.sort_unstable()
+        sorted.dedup()
+        for pid in sorted {
+            let cached = match self.table.get(&pid) {
+                Some(old) => (old.start_time, old.cmd_line.clone())
+                None => (0, None)
+            }
+            match probe(pid) {
+                Some(mut info) => {
+                    // `OnlyIfNotSet`, as in `refresh_all`.
+                    let keep = cached.0 == info.start_time && cached.1.is_some()
+                    info.cmd_line = if keep {
+                        cached.1.clone()
+                    } else {
+                        argv_of(pid)
+                    }
+                    self.table.insert(pid, info)
+                }
+                None => {
+                    self.table.remove(&pid)
+                }
+            }
+        }
+    }
+    /// Check if a process with the given PID is still running.
+    ///
+    /// Zombies (state 'Z' on Linux: dead processes whose parent hasn't
+    /// reaped them yet) are reported as "not running" — they no longer
+    /// execute code and treating them as live causes pane_tracker to
+    /// create duplicate sessions for tools that have already exited.
+    pub fn is_pid_running(&mut self, pid: u32) -> bool {
+        self.is_process_alive(pid, None)
+    }
+    /// Liveness check that also defends against PID reuse.
+    ///
+    /// True only if a live (non-zombie) process with `pid` exists AND, when
+    /// `expected_start_time` is `Some`, its `start_time()` matches. `None` (no
+    /// baseline captured yet) degrades to the plain exists-and-not-a-zombie
+    /// check.
+    pub fn is_process_alive(&self, pid: u32, expected_start_time: Option<u64>) -> bool {
+        match self.table.get(&pid) {
+            Some(p) => {
+                if p.zombie {
+                    return false
+                }
+                match expected_start_time {
+                    Some(expected) => p.start_time == expected
+                    None => true
+                }
+            }
+            None => false
+        }
+    }
+    /// `start_time()` (seconds since the UNIX epoch) of the live (non-zombie)
+    /// process with `pid`, or `None` if no such process exists. Callers capture
+    /// this once when a session's PID is first seen alive and later feed it back
+    /// to `is_process_alive` as the PID-reuse baseline.
+    pub fn process_start_time(&self, pid: u32) -> Option<u64> {
+        match self.table.get(&pid) {
+            Some(p) => {
+                if p.zombie {
+                    None
+                } else {
+                    Some(p.start_time)
+                }
+            }
+            None => None
+        }
+    }
+    /// Display command line of `pid` (argv, leading path stripped), for a shell
+    /// tab's foreground-job label. Needs `pid` in the last refresh. Number of
+    /// rows in the last refresh, for tests.
+    pub fn table_len_for_test(&self) -> usize {
+        self.table.len()
+    }
+    pub fn command_line(&self, pid: u32) -> Option<String> {
+        match self.table.get(&pid) {
+            Some(info) => Some(format_cmd(info))
+            None => None
+        }
+    }
+}

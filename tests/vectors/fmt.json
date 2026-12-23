@@ -1,0 +1,126 @@
+{
+  "family": "fmt",
+  "count": 24,
+  "cases": [
+    {
+      "name": "group:0",
+      "input": 0,
+      "output": "0"
+    },
+    {
+      "name": "group:7",
+      "input": 7,
+      "output": "7"
+    },
+    {
+      "name": "group:999",
+      "input": 999,
+      "output": "999"
+    },
+    {
+      "name": "group:1000",
+      "input": 1000,
+      "output": "1,000"
+    },
+    {
+      "name": "group:1234567",
+      "input": 1234567,
+      "output": "1,234,567"
+    },
+    {
+      "name": "group:-1234",
+      "input": -1234,
+      "output": "-1,234"
+    },
+    {
+      "name": "group:-7",
+      "input": -7,
+      "output": "-7"
+    },
+    {
+      "name": "group:-9223372036854775808",
+      "input": -9223372036854775808,
+      "output": "-9,223,372,036,854,775,808"
+    },
+    {
+      "name": "group:9223372036854775807",
+      "input": 9223372036854775807,
+      "output": "9,223,372,036,854,775,807"
+    },
+    {
+      "name": "bytes:0",
+      "input": 0,
+      "output": "0 bytes"
+    },
+    {
+      "name": "bytes:512",
+      "input": 512,
+      "output": "512 bytes"
+    },
+    {
+      "name": "bytes:1024",
+      "input": 1024,
+      "output": "1.0 KB"
+    },
+    {
+      "name": "bytes:2048",
+      "input": 2048,
+      "output": "2.0 KB"
+    },
+    {
+      "name": "bytes:1572864",
+      "input": 1572864,
+      "output": "1.5 MB"
+    },
+    {
+      "name": "bytes:5368709120",
+      "input": 5368709120,
+      "output": "5.0 GB"
+    },
+    {
+      "name": "dur:0",
+      "input": 0,
+      "output": "—"
+    },
+    {
+      "name": "dur:-5",
+      "input": -5,
+      "output": "—"
+    },
+    {
+      "name": "dur:30",
+      "input": 30,
+      "output": "1m"
+    },
+    {
+      "name": "dur:59",
+      "input": 59,
+      "output": "1m"
+    },
+    {
+      "name": "dur:60",
+      "input": 60,
+      "output": "1m"
+    },
+    {
+      "name": "dur:720",
+      "input": 720,
+      "output": "12m"
+    },
+    {
+      "name": "dur:14400",
+      "input": 14400,
+      "output": "4h 0m"
+    },
+    {
+      "name": "dur:15120",
+      "input": 15120,
+      "output": "4h 12m"
+    },
+    {
+      "name": "dur:90061",
+      "input": 90061,
+      "output": "25h 1m"
+    }
+  ]
+}

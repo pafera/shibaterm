@@ -1,0 +1,1246 @@
+//! Session CRUD and listings.
+//!
+//! Shiba shape notes: `db.conn()` is an owned checkout returned with
+//! `db.pool.put(conn)`; multi-statement writes go through `with_tx`. Tag
+//! normalisation lives in `tags.shiba`; the `db/bump` generation likewise comes
+//! from the schema layer's `Database::bump_supporting_terminals_generation`.
+use std::cmp::Ordering
+use std::collections::{Map, Set}
+use std::path::Path
+use std::time::{DateTime, SystemTime}
+
+use pkg::base::types::{RecentProjectEntry, Session, SessionLabel, SessionStatus, Tool}
+use pkg::db::schema::query_all
+use pkg::db::schema::{Database, WideCache, chrono_rfc3339, spend_source}
+use pkg::db::tags::{format_tags, membership_needle, parse_tags}
+
+type SqlResult<T> = Result<T, sqlite::Error>
+
+fn tv(v: &str) -> sqlite::Value {
+    sqlite::Value::Text(v.to_string())
+}
+
+fn iv(v: i64) -> sqlite::Value {
+    sqlite::Value::Integer(v)
+}
+
+fn nv(v: Option<String>) -> sqlite::Value {
+    match v {
+        Some(s) => sqlite::Value::Text(s)
+        None => sqlite::Value::Null
+    }
+}
+
+fn ivn(v: Option<i64>) -> sqlite::Value {
+    match v {
+        Some(x) => sqlite::Value::Integer(x)
+        None => sqlite::Value::Null
+    }
+}
+
+fn opt_text(row: &sqlite::Row, name: &str) -> Option<String> {
+    match row.get_value_by_name(name) {
+        Ok(sqlite::Value::Text(s)) => Some(s)
+        _ => None
+    }
+}
+
+fn opt_i64(row: &sqlite::Row, name: &str) -> Option<i64> {
+    match row.get_value_by_name(name) {
+        Ok(sqlite::Value::Integer(v)) => Some(v)
+        _ => None
+    }
+}
+
+fn req_text(row: &sqlite::Row, name: &str) -> SqlResult<String> {
+    row.get_text_by_name(name)
+}
+
+fn req_i64(row: &sqlite::Row, name: &str) -> SqlResult<i64> {
+    row.get_i64_by_name(name)
+}
+
+/// Now, in the one encoding this database stores timestamps in:
+/// `YYYY-MM-DDTHH:MM:SS.sssZ`.
+pub fn now_db_timestamp() -> String {
+    let now = DateTime::from_system_time_utc(SystemTime::now())
+    let base = now.format("%Y-%m-%dT%H:%M:%S")
+    format("{base}.{:03}Z", now.nanosecond() / 1000000)
+}
+
+/// Parses the two timestamp encodings: RFC 3339 (`...T...+00:00` / `Z`) and
+/// SQLite's naive `YYYY-MM-DD HH:MM:SS`.
+pub fn parse_db_timestamp(s: &str) -> Option<DateTime> {
+    match DateTime::parse_rfc3339(s) {
+        Ok(d) => Some(d.to_utc())
+        Err(_) => {
+            // Naive form: `%Y-%m-%d %H:%M:%S` (+ optional fraction).
+            let bytes = s.as_bytes()
+            if bytes.len() >= 19 && bytes[4] == b'-' && bytes[7] == b'-' && bytes[10] == b' ' {
+                let year: i64 = s[0..4].parse().ok()?
+                let month: i64 = s[5..7].parse().ok()?
+                let day: i64 = s[8..10].parse().ok()?
+                let hour: i64 = s[11..13].parse().ok()?
+                let minute: i64 = s[14..16].parse().ok()?
+                let second: i64 = s[17..19].parse().ok()?
+                let mut nanos: i64 = 0
+                if bytes.len() > 19 && bytes[19] == b'.' {
+                    let frac = &s[20..]
+                    let mut digits = String::new()
+                    for c in frac.chars() {
+                        if c.is_ascii_digit() {
+                            digits.push(c)
+                        } else {
+                            break
+                        }
+                    }
+                    while digits.len() < 9 {
+                        digits.push('0')
+                    }
+                    if digits.len() > 9 {
+                        digits.truncate(9)
+                    }
+                    if digits.is_empty() {
+                        return None
+                    }
+                    nanos = digits.parse().ok()?
+                }
+                let base = DateTime::from_parts(year, month, day, hour, minute, second, Some(0))?
+                return Some(DateTime::from_unix(base.unix_seconds(), u32::saturating_from(nanos)))
+            }
+            None
+        }
+    }
+}
+
+/// What happened to one external-session import attempt.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ImportOutcome {
+    Imported
+    AlreadyPresent
+    Blocked
+    Filtered
+    Failed(String)
+}
+
+/// Every column `row_to_session` reads, in SELECT order (the INSERT
+/// contract for undo restore: `session_values` follows the same order).
+pub const SESSION_COLUMNS: &str = "id, project_id, tool, pane_id, pid, cwd, bg_color, started_at, ended_at, status, external_id, title, exit_code, tab_position, auto_accept, input_tokens, output_tokens, cached_tokens, cache_write_tokens, subagent_tokens, model, git_branch, git_head_start, parent_session_id, remote_host, fan_out_group, tags, transcript_missing, pending_approval"
+
+const SESSION_COLUMNS_QUALIFIED: &str = "s.id, s.project_id, s.tool, s.pane_id, s.pid, s.cwd, s.bg_color, s.started_at, s.ended_at, s.status, s.external_id, s.title, s.exit_code, s.tab_position, s.auto_accept, s.input_tokens, s.output_tokens, s.cached_tokens, s.cache_write_tokens, s.subagent_tokens, s.model, s.git_branch, s.git_head_start, s.parent_session_id, s.remote_host, s.fan_out_group, s.tags, s.transcript_missing, s.pending_approval"
+
+/// One session's column values in `SESSION_COLUMNS` order.
+pub fn session_values(s: &Session) -> Vec<sqlite::Value> {
+    vec![
+        iv(s.id),
+        iv(s.project_id),
+        tv(s.tool.as_str()),
+        ivn(s.pane_id.map(fn(v) { v as i64 })),
+        ivn(s.pid.map(fn(v) { v as i64 })),
+        tv(&s.cwd),
+        nv(s.bg_color.clone()),
+        tv(&chrono_rfc3339(&s.started_at)),
+        nv(s.ended_at.clone().map(fn(d) { chrono_rfc3339(&d) })),
+        tv(status_str(&s.status)),
+        nv(s.external_id.clone()),
+        nv(s.title.clone()),
+        ivn(s.exit_code.map(fn(v) { v as i64 })),
+        ivn(s.tab_position.map(fn(v) { v as i64 })),
+        iv(
+            if s.auto_accept {
+                1
+            } else {
+                0
+            },
+        ),
+        iv(s.input_tokens),
+        iv(s.output_tokens),
+        iv(s.cached_tokens),
+        iv(s.cache_write_tokens),
+        iv(s.subagent_tokens),
+        nv(s.model.clone()),
+        nv(s.git_branch.clone()),
+        nv(s.git_head_start.clone()),
+        ivn(s.parent_session_id),
+        nv(s.remote_host.clone()),
+        nv(s.fan_out_group.clone()),
+        nv(s.tags.clone()),
+        iv(
+            if s.transcript_missing {
+                1
+            } else {
+                0
+            },
+        ),
+        nv(s.pending_approval.clone()),
+    ]
+}
+
+/// One session the conversation indexer may have work for.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IndexTarget {
+    pub session_id: i64
+    pub tool: String
+    pub cwd: String
+    pub remote_host: Option<String>
+    pub external_id: Option<String>
+}
+
+/// The age-based purge's eligibility predicate, shared verbatim by the preview
+/// and the delete.
+pub const PURGEABLE_SESSION_IDS: &str = "
+    SELECT id FROM sessions
+    WHERE status NOT IN ('active', 'waiting')
+      AND tab_position IS NULL
+      AND datetime(COALESCE(ended_at, started_at)) < datetime(?1)
+    ORDER BY datetime(COALESCE(ended_at, started_at)) DESC, id DESC
+"
+
+/// Optional narrowing for `list_recent_session_labels`. Every field defaults to
+/// "no constraint".
+#[derive(Debug, Clone)]
+pub struct SessionLabelFilters {
+    pub project_id: Option<i64>
+    pub tool: Option<String>
+    pub since: Option<DateTime>
+    pub until: Option<DateTime>
+    pub tag: Option<String>
+    pub failed_only: bool
+    pub status: Option<String>
+    pub branch: Option<String>
+}
+
+impl Default for SessionLabelFilters {
+    fn default() -> Self {
+        SessionLabelFilters {
+            project_id: None,
+            tool: None,
+            since: None,
+            until: None,
+            tag: None,
+            failed_only: false,
+            status: None,
+            branch: None,
+        }
+    }
+}
+
+// --- Status helpers -----------------------------------------------------
+pub fn parse_status(s: &str) -> SessionStatus {
+    SessionStatus::from(s)
+}
+
+pub fn status_str(s: &SessionStatus) -> &str {
+    s.as_str()
+}
+
+/// Shared session row-mapper. Reads by column NAME.
+pub fn row_to_session(row: &sqlite::Row) -> SqlResult<Session> {
+    let started_str = req_text(row, "started_at")?
+    let ended_str = opt_text(row, "ended_at")
+    let status_str_val = req_text(row, "status")?
+    let started_at = parse_db_timestamp(&started_str).unwrap_or_else(
+        fn() { DateTime::from_system_time_utc(SystemTime::now()) },
+    )
+    let ended_at = match ended_str {
+        Some(text) => parse_db_timestamp(&text)
+        None => None
+    }
+    let pending = opt_text(row, "pending_approval")
+    let pending_approval = match pending {
+        Some(q) => {
+            if status_str_val == "waiting" {
+                Some(q)
+            } else {
+                None
+            }
+        }
+        None => None
+    }
+    Ok(
+        Session {
+            transcript_missing: opt_i64(row, "transcript_missing").unwrap_or(0) != 0,
+            id: req_i64(row, "id")?,
+            project_id: req_i64(row, "project_id")?,
+            tool: Tool::from(req_text(row, "tool")?.as_str()),
+            pane_id: opt_i64(row, "pane_id").map(fn(v) { u32::saturating_from(v) }),
+            pid: opt_i64(row, "pid").map(fn(v) { u32::saturating_from(v) }),
+            cwd: req_text(row, "cwd")?,
+            bg_color: opt_text(row, "bg_color"),
+            started_at,
+            ended_at,
+            external_id: opt_text(row, "external_id"),
+            title: opt_text(row, "title"),
+            exit_code: opt_i64(row, "exit_code").map(fn(v) { i32::saturating_from(v) }),
+            tab_position: opt_i64(row, "tab_position").map(fn(v) { i32::saturating_from(v) }),
+            auto_accept: req_i64(row, "auto_accept")? != 0,
+            input_tokens: req_i64(row, "input_tokens")?,
+            output_tokens: req_i64(row, "output_tokens")?,
+            cached_tokens: req_i64(row, "cached_tokens")?,
+            cache_write_tokens: req_i64(row, "cache_write_tokens")?,
+            subagent_tokens: req_i64(row, "subagent_tokens")?,
+            model: opt_text(row, "model"),
+            git_branch: opt_text(row, "git_branch"),
+            git_head_start: opt_text(row, "git_head_start"),
+            parent_session_id: opt_i64(row, "parent_session_id"),
+            remote_host: opt_text(row, "remote_host"),
+            fan_out_group: opt_text(row, "fan_out_group"),
+            tags: opt_text(row, "tags"),
+            pending_approval,
+            status: parse_status(&status_str_val),
+        },
+    )
+}
+
+fn row_to_label(row: &sqlite::Row) -> SqlResult<SessionLabel> {
+    let started_str = row.text(5)?
+    let started_at = parse_db_timestamp(&started_str).unwrap_or_else(
+        fn() { DateTime::from_system_time_utc(SystemTime::now()) },
+    )
+    Ok(
+        SessionLabel {
+            id: row.i64(0),
+            project_id: row.i64(1),
+            project_name: row.text(2)?,
+            tool: row.text(3)?,
+            title: opt_text(row, "title"),
+            started_at,
+        },
+    )
+}
+
+/// The statement and bound values behind `list_recent_session_labels`.
+pub fn recent_session_labels_sql(limit: u32, filters: &SessionLabelFilters) -> (
+    String,
+    Vec<sqlite::Value>,
+) {
+    let mut sql = String::from(
+        "SELECT s.id, s.project_id, p.name, s.tool, s.title, s.started_at\n             FROM sessions s\n             JOIN projects p ON p.id = s.project_id",
+    )
+    let mut args: Vec<sqlite::Value> = Vec::new()
+    let mut wheres: Vec<&str> = Vec::new()
+    if let Some(project_id) = filters.project_id {
+        wheres.push("s.project_id = ?")
+        args.push(iv(project_id))
+    }
+    if let Some(tool) = &filters.tool {
+        wheres.push("s.tool = ?")
+        args.push(tv(Tool::from(tool.as_str()).as_str()))
+    }
+    if let Some(since) = &filters.since {
+        wheres.push("datetime(COALESCE(s.ended_at, s.started_at)) >= datetime(?)")
+        args.push(tv(&chrono_rfc3339(&since)))
+    }
+    if let Some(until) = &filters.until {
+        wheres.push("datetime(COALESCE(s.ended_at, s.started_at)) <= datetime(?)")
+        args.push(tv(&chrono_rfc3339(&until)))
+    }
+    if let Some(tag_text) = &filters.tag {
+        if let Some(needle) = membership_needle(tag_text) {
+            wheres.push("instr(',' || s.tags || ',', ?) > 0")
+            args.push(tv(&needle))
+        }
+    }
+    if filters.failed_only {
+        wheres.push(
+            "(s.status = 'crashed' OR (s.status = 'ended' AND s.exit_code IS NOT NULL AND s.exit_code <> 0))",
+        )
+    }
+    if let Some(status) = &filters.status {
+        if !status.is_empty() {
+            let canonical = SessionStatus::from(status.to_lowercase().as_str())
+            wheres.push("s.status = ?")
+            args.push(tv(canonical.as_str()))
+        }
+    }
+    if let Some(branch) = &filters.branch {
+        if !branch.is_empty() {
+            wheres.push("s.git_branch = ?")
+            args.push(tv(branch))
+        }
+    }
+    if !wheres.is_empty() {
+        sql.push_str(" WHERE ")
+        sql.push_str(&wheres.join(" AND "))
+    }
+    sql.push_str(" ORDER BY datetime(COALESCE(s.ended_at, s.started_at)) DESC, s.id DESC")
+    sql.push_str(" LIMIT ?")
+    args.push(iv(limit as i64))
+    (sql, args)
+}
+
+// --- rollup helpers ---
+fn rollup_scope_tx(tx: &sqlite::Connection, ids: &str) -> SqlResult<Vec<(
+    i64,
+    String,
+    Vec<String>,
+)>> {
+    let sql = format(
+        "SELECT s.project_id, COALESCE(s.git_branch, ''), date(u.bucket_start, 'unixepoch')\n               FROM session_usage_samples u JOIN sessions s ON s.id = u.session_id\n              WHERE u.session_id IN ({ids}) GROUP BY 1, 2, 3",
+    )
+    let rows = query_all(
+        tx,
+        &sql,
+        &[],
+        fn(r) -> SqlResult<(i64, String, String)> { Ok((r.i64(0), r.text(1)?, r.text(2)?)) },
+    )?
+    let mut keys: Vec<(i64, String)> = Vec::new()
+    let mut map: Map<(i64, String), Vec<String>> = Map::new()
+    for (project, branch, day) in rows {
+        let key = (project, branch)
+        if !keys.contains(&key) {
+            keys.push(key.clone())
+        }
+        let entry = map.entry(key).or_insert_with(fn() { Vec::new() })
+        if !entry.contains(&day) {
+            entry.push(day)
+        }
+    }
+    keys.sort()
+    let mut out: Vec<(i64, String, Vec<String>)> = Vec::new()
+    for key in keys {
+        let days = map.remove(&key).unwrap_or_default()
+        out.push((key.0, key.1, days))
+    }
+    Ok(out)
+}
+
+fn resync_usage_daily_partitions_tx(
+    tx: &sqlite::Connection,
+    project_id: i64,
+    branch: &str,
+    days: &[String],
+) -> SqlResult<()> {
+    for day in days {
+        tx.execute(
+            "DELETE FROM usage_daily\n                  WHERE day = ?1 AND project_id = ?2 AND branch = ?3",
+            &[tv(day), iv(project_id), tv(branch)],
+        )?
+        tx.execute(
+            "INSERT INTO usage_daily\n                     (day, project_id, branch, model,\n                      input, output, cached, cache_write, cache_write_1h, sessions)\n                 SELECT ?1, ?2, ?3, u.model,\n                        COALESCE(SUM(u.input), 0),\n                        COALESCE(SUM(u.output), 0),\n                        COALESCE(SUM(u.cached), 0),\n                        COALESCE(SUM(u.cache_write), 0),\n                        COALESCE(SUM(u.cache_write_1h), 0),\n                        COUNT(DISTINCT u.session_id)\n                   FROM session_usage_samples u\n                   JOIN sessions s ON s.id = u.session_id\n                  WHERE s.project_id = ?2\n                    AND COALESCE(s.git_branch, '') = ?3\n                    AND u.bucket_start >= unixepoch(?1) AND u.bucket_start < unixepoch(?1) + 86400\n                  GROUP BY u.model",
+            &[tv(day), iv(project_id), tv(branch)],
+        )?
+    }
+    Ok(())
+}
+
+impl Database {
+    pub fn create_session(
+        &self,
+        project_id: i64,
+        tool: &str,
+        pane_id: Option<u32>,
+        pid: Option<u32>,
+        cwd: &str,
+    ) -> SqlResult<i64> {
+        let conn = self.conn()?
+        let result = conn.execute(
+            "INSERT INTO sessions (project_id, tool, pane_id, pid, cwd, started_at, status)\n             VALUES (?1, ?2, ?3, ?4, ?5, ?6, CASE WHEN ?2 = 'shell' THEN 'active' ELSE 'waiting' END)",
+            &[
+                iv(project_id),
+                tv(tool),
+                ivn(pane_id.map(fn(v) { v as i64 })),
+                ivn(pid.map(fn(v) { v as i64 })),
+                tv(cwd),
+                tv(&now_db_timestamp()),
+            ],
+        )
+        let id = conn.last_insert_rowid()
+        self.pool.put(conn)
+        result?
+        Ok(id)
+    }
+    pub fn set_session_remote_host(&self, session_id: i64, host: &str) -> SqlResult<()> {
+        let conn = self.conn()?
+        let result = conn.execute(
+            "UPDATE sessions SET remote_host = ?2 WHERE id = ?1",
+            &[iv(session_id), tv(host)],
+        )
+        self.pool.put(conn)
+        result?
+        Ok(())
+    }
+    pub fn set_session_fan_out_group(&self, session_id: i64, group: &str) -> SqlResult<()> {
+        let conn = self.conn()?
+        let result = conn.execute(
+            "UPDATE sessions SET fan_out_group = ?2 WHERE id = ?1",
+            &[iv(session_id), tv(group)],
+        )
+        self.pool.put(conn)
+        result?
+        Ok(())
+    }
+    pub fn add_session_reported_cost_cents(
+        &self,
+        session_id: i64,
+        delta_cents: i64,
+    ) -> SqlResult<()> {
+        let conn = self.conn()?
+        let result = conn.execute(
+            "UPDATE sessions SET reported_cost_cents = reported_cost_cents + ?2 WHERE id = ?1",
+            &[iv(session_id), iv(delta_cents)],
+        )
+        self.pool.put(conn)
+        result?
+        Ok(())
+    }
+    pub fn list_fan_out_group(&self, group: &str) -> SqlResult<Vec<Session>> {
+        let conn = self.conn()?
+        let sql = format(
+            "SELECT {SESSION_COLUMNS} FROM sessions\n             WHERE fan_out_group = ?1\n             ORDER BY started_at ASC, id ASC",
+        )
+        let result = query_all(&conn, &sql, &[tv(group)], fn(r) { row_to_session(&r) })
+        self.pool.put(conn)
+        result
+    }
+    pub fn list_session_children(&self, parent_id: i64) -> SqlResult<Vec<Session>> {
+        let conn = self.conn()?
+        let sql = format(
+            "SELECT {SESSION_COLUMNS} FROM sessions\n             WHERE parent_session_id = ?1\n             ORDER BY started_at ASC, id ASC",
+        )
+        let result = query_all(&conn, &sql, &[iv(parent_id)], fn(r) { row_to_session(&r) })
+        self.pool.put(conn)
+        result
+    }
+    pub fn set_session_tags(&self, session_id: i64, tags: &[String]) -> SqlResult<Vec<String>> {
+        let stored = format_tags(tags)
+        let conn = self.conn()?
+        let result = conn.execute(
+            "UPDATE sessions SET tags = ?2 WHERE id = ?1",
+            &[iv(session_id), nv(stored.clone())],
+        )
+        self.pool.put(conn)
+        result?
+        Ok(parse_tags(stored.as_ref().map(fn(s) { s.as_str() })))
+    }
+    pub fn list_session_tags(&self) -> SqlResult<Vec<(String, i64)>> {
+        let conn = self.conn()?
+        let rows = query_all(
+            &conn,
+            "SELECT tags FROM sessions WHERE tags IS NOT NULL",
+            &[],
+            fn(r) { Ok::<Option<String>, sqlite::Error>(opt_text(&r, "tags")) },
+        )
+        self.pool.put(conn)
+        let stored_rows = rows?
+        let mut counts: Map<String, i64> = Map::new()
+        for stored in stored_rows {
+            for tag in parse_tags(stored.as_ref().map(fn(s) { s.as_str() })) {
+                let current = match counts.get(&tag) {
+                    Some(v) => *v
+                    None => 0
+                }
+                counts.insert(tag, current.saturating_add(1))
+            }
+        }
+        let mut out: Vec<(String, i64)> = Vec::new()
+        for (tag, count) in counts.iter() {
+            out.push((tag.clone(), *count))
+        }
+        out.sort_by(fn(a, b) { b.1.cmp(&a.1).then_with(fn() { a.0.cmp(&b.0) }) })
+        Ok(out)
+    }
+    pub fn list_sessions_by_tag(&self, tag: &str, limit: u32) -> SqlResult<Vec<SessionLabel>> {
+        // An unusable tag must return nothing, not everything.
+        if membership_needle(tag).is_none() {
+            return Ok(Vec::new())
+        }
+        let filters = SessionLabelFilters {
+            tag: Some(tag.to_string()),
+            ..Default::default()
+        }
+        self.list_recent_session_labels(limit, &filters)
+    }
+    pub fn list_failed_sessions(
+        &self,
+        since: DateTime,
+        limit: u32,
+    ) -> SqlResult<Vec<SessionLabel>> {
+        let filters = SessionLabelFilters {
+            since: Some(since),
+            failed_only: true,
+            ..Default::default()
+        }
+        self.list_recent_session_labels(limit, &filters)
+    }
+    pub fn list_sessions_by_branch(
+        &self,
+        branch: &str,
+        limit: u32,
+    ) -> SqlResult<Vec<SessionLabel>> {
+        if branch.is_empty() {
+            return Ok(Vec::new())
+        }
+        let filters = SessionLabelFilters {
+            branch: Some(branch.to_string()),
+            ..Default::default()
+        }
+        self.list_recent_session_labels(limit, &filters)
+    }
+    pub fn set_session_parent(&self, session_id: i64, parent_id: i64) -> SqlResult<()> {
+        let conn = self.conn()?
+        let result = conn.execute(
+            "UPDATE sessions SET parent_session_id = ?2 WHERE id = ?1",
+            &[iv(session_id), iv(parent_id)],
+        )
+        self.pool.put(conn)
+        result?
+        Ok(())
+    }
+    pub fn end_session(&self, session_id: i64, exit_code: Option<i32>) -> SqlResult<bool> {
+        let conn = self.conn()?
+        let status = match exit_code {
+            Some(0) => "ended"
+            _ => "crashed"
+        }
+        let result = conn.execute(
+            "UPDATE sessions\n             SET status = ?1,\n                 ended_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),\n                 exit_code = ?2,\n                 pending_approval = NULL\n             WHERE id = ?3 AND status IN ('active', 'waiting')",
+            &[tv(status), ivn(exit_code.map(fn(v) { v as i64 })), iv(session_id)],
+        )
+        self.pool.put(conn)
+        let rows = result?
+        Ok(rows == 1)
+    }
+    pub fn end_sessions_interrupted_by_shutdown(&self) -> SqlResult<i64> {
+        let conn = self.conn()?
+        let result = conn.execute(
+            "UPDATE sessions\n             SET status = 'ended',\n                 ended_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),\n                 pending_approval = NULL\n             WHERE status IN ('active', 'waiting')",
+            &[],
+        )
+        self.pool.put(conn)
+        result
+    }
+    pub fn delete_session(&self, session_id: i64) -> SqlResult<()> {
+        let outcome = self.with_tx(
+            fn(tx) -> SqlResult<()> {
+                let external_id = match tx.query_row(
+                    "SELECT external_id FROM sessions WHERE id = ?1",
+                    &[iv(session_id)],
+                    fn(r) { Ok::<Option<String>, sqlite::Error>(opt_text(&r, "external_id")) },
+                ) {
+                    Ok(v) => v
+                    Err(e) => {
+                        if e.code == 101 {
+                            None
+                        } else {
+                            return Err(e)
+                        }
+                    }
+                }
+                if let Some(eid) = external_id {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO deleted_external_ids (external_id) VALUES (?1)",
+                        &[tv(&eid)],
+                    )?
+                }
+                tx.execute(
+                    "DELETE FROM supporting_terminals WHERE session_id = ?1",
+                    &[iv(session_id)],
+                )?
+                tx.execute("DELETE FROM active_panes WHERE session_id = ?1", &[iv(session_id)])?
+                let rollup = rollup_scope_tx(tx, &session_id.to_string())?
+                tx.execute("DELETE FROM sessions WHERE id = ?1", &[iv(session_id)])?
+                for (project_id, branch, days) in rollup.iter() {
+                    resync_usage_daily_partitions_tx(tx, *project_id, branch, days)?
+                }
+                Ok(())
+            },
+        )
+        outcome?
+        // Only after the commit: cached views of supporting_terminals are stale.
+        self.bump_supporting_terminals_generation()
+        Ok(())
+    }
+    pub fn set_session_status(&self, session_id: i64, status: &SessionStatus) -> SqlResult<()> {
+        let conn = self.conn()?
+        let result = conn.execute(
+            "UPDATE sessions SET status = ?1, pending_approval = NULL WHERE id = ?2",
+            &[tv(status_str(status)), iv(session_id)],
+        )
+        self.pool.put(conn)
+        result?
+        Ok(())
+    }
+    pub fn mark_session_resumed(&self, session_id: i64, pid: Option<u32>) -> SqlResult<()> {
+        let conn = self.conn()?
+        let result = conn.execute(
+            "UPDATE sessions\n             SET status = CASE WHEN tool = 'shell' THEN 'active' ELSE 'waiting' END,\n                 ended_at = NULL, exit_code = NULL, pid = ?1, pending_approval = NULL\n             WHERE id = ?2",
+            &[ivn(pid.map(fn(v) { v as i64 })), iv(session_id)],
+        )
+        self.pool.put(conn)
+        result?
+        Ok(())
+    }
+    pub fn list_recent_session_labels(
+        &self,
+        limit: u32,
+        filters: &SessionLabelFilters,
+    ) -> SqlResult<Vec<SessionLabel>> {
+        // Up to `SEARCH_CANDIDATE_LIMIT` rows; see `WIDE_QUERY_CACHE_SIZE_KIB`.
+        let wide = WideCache::raise(self)?
+        let (sql, args) = recent_session_labels_sql(limit, filters)
+        let result = query_all(wide.conn(), &sql, &args, fn(r) { row_to_label(&r) })
+        let _ = wide.finish()
+        result
+    }
+    pub fn session_labels_for(&self, ids: &[i64]) -> SqlResult<Vec<SessionLabel>> {
+        if ids.is_empty() {
+            return Ok(Vec::new())
+        }
+        let parts: Vec<String> = ids.iter().map(fn(id) { id.to_string() }).collect()
+        let list = parts.join(",")
+        let conn = self.conn()?
+        let sql = format(
+            "SELECT s.id, s.project_id, p.name, s.tool, s.title, s.started_at\n               FROM sessions s\n               JOIN projects p ON p.id = s.project_id\n              WHERE s.id IN ({list})",
+        )
+        let result = query_all(&conn, &sql, &[], fn(r) { row_to_label(&r) })
+        self.pool.put(conn)
+        result
+    }
+    pub fn list_sessions_for_project(
+        &self,
+        project_id: i64,
+        include_ended: bool,
+        limit: u32,
+    ) -> SqlResult<Vec<Session>> {
+        let conn = self.conn()?
+        let sql = if include_ended {
+            format(
+                "SELECT {SESSION_COLUMNS}\n                 FROM sessions\n                 WHERE project_id = ?1\n                 ORDER BY datetime(started_at) DESC, id DESC\n                 LIMIT ?2",
+            )
+        } else {
+            format(
+                "SELECT {SESSION_COLUMNS}\n                 FROM sessions\n                 WHERE project_id = ?1 AND status != 'ended' AND status != 'crashed'\n                 ORDER BY datetime(started_at) DESC, id DESC\n                 LIMIT ?2",
+            )
+        }
+        let result = query_all(
+            &conn,
+            &sql,
+            &[iv(project_id), iv(limit as i64)],
+            fn(r) { row_to_session(&r) },
+        )
+        self.pool.put(conn)
+        result
+    }
+    pub fn list_remote_hosts(&self, limit: u32) -> SqlResult<Vec<String>> {
+        let conn = self.conn()?
+        let result = query_all(
+            &conn,
+            "SELECT remote_host\n             FROM sessions\n             WHERE remote_host IS NOT NULL AND remote_host != ''\n             GROUP BY remote_host\n             ORDER BY MAX(datetime(started_at)) DESC\n             LIMIT ?1",
+            &[iv(limit as i64)],
+            fn(r) { r.text(0) },
+        )
+        self.pool.put(conn)
+        result
+    }
+    pub fn list_recent_projects(&self, limit: u32) -> SqlResult<Vec<RecentProjectEntry>> {
+        let conn = self.conn()?
+        let sql = "
+            SELECT
+                p.id, p.name, p.path, p.bg_color, p.terminal_theme, p.discovered, p.auto_accept,
+                s.id, s.project_id, s.tool, s.pane_id, s.pid, s.cwd, s.bg_color,
+                s.started_at, s.ended_at, s.status, s.external_id, s.title,
+                datetime(COALESCE(s.ended_at, s.started_at)) AS last_active_at
+            FROM projects p
+            JOIN sessions s ON s.id = (
+                SELECT s2.id
+                FROM sessions s2
+                WHERE s2.project_id = p.id
+                  AND s2.tool != 'shell'
+                ORDER BY datetime(COALESCE(s2.ended_at, s2.started_at)) DESC, s2.id DESC
+                LIMIT 1
+            )
+            ORDER BY last_active_at DESC, p.id DESC
+            LIMIT ?1
+        "
+        let result = query_all(
+            &conn,
+            &sql,
+            &[iv(limit as i64)],
+            fn(r) -> SqlResult<RecentProjectEntry> {
+                let project = pkg::base::types::Project {
+                    id: r.i64(0),
+                    name: r.text(1)?,
+                    path: r.text(2)?,
+                    bg_color: opt_text(&r, "bg_color"),
+                    terminal_theme: opt_text(&r, "terminal_theme"),
+                    discovered: r.i64(5) != 0,
+                    auto_accept: r.i64(6) != 0,
+                    transcripts_enabled: None,
+                    notifications_mode: None,
+                    created_at: None,
+                    updated_at: None,
+                    workspace: None,
+                    archived: false,
+                }
+                let started_str = r.text(14)?
+                let ended_str = opt_text(&r, "ended_at")
+                let status_str_val = r.text(16)?
+                let started_at = parse_db_timestamp(&started_str).unwrap_or_else(
+                    fn() { DateTime::from_system_time_utc(SystemTime::now()) },
+                )
+                let ended_at = match ended_str {
+                    Some(text) => parse_db_timestamp(&text)
+                    None => None
+                }
+                let latest_session = Session {
+                    id: r.i64(7),
+                    project_id: r.i64(8),
+                    tool: Tool::from(r.text(9)?.as_str()),
+                    pane_id: opt_by_index(&r, 10).map(fn(v) { u32::saturating_from(v) }),
+                    pid: opt_by_index(&r, 11).map(fn(v) { u32::saturating_from(v) }),
+                    cwd: r.text(12)?,
+                    bg_color: opt_by_index_text(&r, 13),
+                    started_at,
+                    ended_at,
+                    status: parse_status(&status_str_val),
+                    external_id: opt_by_index_text(&r, 17),
+                    title: opt_by_index_text(&r, 18),
+                    exit_code: None,
+                    tab_position: None,
+                    auto_accept: false,
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    cached_tokens: 0,
+                    cache_write_tokens: 0,
+                    subagent_tokens: 0,
+                    model: None,
+                    git_branch: None,
+                    git_head_start: None,
+                    parent_session_id: None,
+                    remote_host: None,
+                    fan_out_group: None,
+                    tags: None,
+                    transcript_missing: false,
+                    pending_approval: None,
+                }
+                let last_active_at = match latest_session.ended_at {
+                    Some(d) => d
+                    None => latest_session.started_at.clone()
+                }
+                Ok(
+                    RecentProjectEntry {
+                        project,
+                        latest_session,
+                        last_active_at,
+                    },
+                )
+            },
+        )
+        self.pool.put(conn)
+        result
+    }
+    pub fn get_active_session_for_project(
+        &self,
+        project_id: i64,
+        tool: &str,
+    ) -> SqlResult<Option<Session>> {
+        let conn = self.conn()?
+        let sql = format(
+            "SELECT {SESSION_COLUMNS}\n                 FROM sessions\n                 WHERE project_id = ?1 AND tool = ?2 AND status IN ('active','waiting')\n                 LIMIT 1",
+        )
+        let result = conn.query_row(&sql, &[iv(project_id), tv(tool)], fn(r) { row_to_session(&r) })
+        self.pool.put(conn)
+        optional_result(result)
+    }
+    pub fn get_active_session_for_pid(&self, pid: u32) -> SqlResult<Option<Session>> {
+        let conn = self.conn()?
+        let sql = format(
+            "SELECT {SESSION_COLUMNS}\n                 FROM sessions WHERE pid = ?1 AND status IN ('active','waiting')\n                 LIMIT 1",
+        )
+        let result = conn.query_row(&sql, &[iv(pid as i64)], fn(r) { row_to_session(&r) })
+        self.pool.put(conn)
+        optional_result(result)
+    }
+    pub fn get_session(&self, session_id: i64) -> SqlResult<Session> {
+        let conn = self.conn()?
+        let sql = format("SELECT {SESSION_COLUMNS} FROM sessions WHERE id = ?1")
+        let result = conn.query_row(&sql, &[iv(session_id)], fn(r) { row_to_session(&r) })
+        self.pool.put(conn)
+        result
+    }
+    pub fn get_sessions_by_ids(&self, ids: &[i64]) -> SqlResult<Map<i64, Session>> {
+        if ids.is_empty() {
+            return Ok(Map::new())
+        }
+        const CHUNK: usize = 500
+        let conn = self.conn()?
+        let mut out: Map<i64, Session> = Map::new()
+        let mut start = 0usize
+        let mut failure: Option<sqlite::Error> = None
+        while start < ids.len() {
+            if failure.is_some() {
+                break
+            }
+            let end = if start + CHUNK > ids.len() {
+                ids.len()
+            } else {
+                start + CHUNK
+            }
+            let chunk = &ids[start..end]
+            let placeholders = vec!["?"; chunk.len()].join(",")
+            let sql = format("SELECT {SESSION_COLUMNS} FROM sessions WHERE id IN ({placeholders})")
+            let params: Vec<sqlite::Value> = chunk.iter().map(fn(id) { iv(*id) }).collect()
+            match query_all(&conn, &sql, &params, fn(r) { row_to_session(&r) }) {
+                Ok(rows) => {
+                    for row in rows {
+                        out.insert(row.id, row)
+                    }
+                }
+                Err(e) => {
+                    failure = Some(e)
+                }
+            }
+            start = end
+        }
+        self.pool.put(conn)
+        match failure {
+            Some(e) => Err(e)
+            None => Ok(out)
+        }
+    }
+    pub fn get_active_sessions(&self) -> SqlResult<Vec<Session>> {
+        let conn = self.conn()?
+        let sql = format(
+            "SELECT {SESSION_COLUMNS_QUALIFIED},\n                        p.name AS project_name, p.path AS project_path\n                 FROM sessions s\n                 JOIN projects p ON p.id = s.project_id\n                 WHERE s.status IN ('active', 'waiting')",
+        )
+        let rows = query_all(
+            &conn,
+            &sql,
+            &[],
+            fn(r) -> SqlResult<(Session, String, String)> {
+                let session = row_to_session(&r)?
+                let project_name = r.get_text_lossy_by_name("project_name").unwrap_or_default()
+                let project_path = r.get_text_lossy_by_name("project_path").unwrap_or_default()
+                Ok((session, project_name.to_lowercase(), parent_dir_of(&project_path)))
+            },
+        )
+        self.pool.put(conn)
+        let mut tuples = rows?
+        // Stable sort by (lowercased project_name, parent_dir); no SQL ORDER BY
+        // — this is the sole ordering step.
+        tuples.sort_by(fn(a, b) { a.1.cmp(&b.1).then_with(fn() { a.2.cmp(&b.2) }) })
+        let mut out: Vec<Session> = Vec::new()
+        for (session, _, _) in tuples {
+            out.push(session)
+        }
+        Ok(out)
+    }
+    pub fn list_open_tab_sessions(&self) -> SqlResult<Vec<Session>> {
+        let conn = self.conn()?
+        let sql = format(
+            "SELECT {SESSION_COLUMNS}\n             FROM sessions\n             WHERE tab_position IS NOT NULL\n             ORDER BY tab_position ASC",
+        )
+        let result = query_all(&conn, &sql, &[], fn(r) { row_to_session(&r) })
+        self.pool.put(conn)
+        result
+    }
+    pub fn bind_session_external_id(&self, session_id: i64, external_id: &str) -> SqlResult<bool> {
+        let bound = self.with_tx(
+            fn(tx) -> SqlResult<bool> {
+                let duplicate = match tx.query_row(
+                    "SELECT id, (tab_position IS NOT NULL OR pid IS NOT NULL OR exit_code IS NOT NULL OR status IN ('active','waiting') OR input_tokens > 0 OR output_tokens > 0 OR cached_tokens > 0 OR cache_write_tokens > 0) FROM sessions WHERE external_id = ?1 AND id != ?2",
+                    &[tv(external_id), iv(session_id)],
+                    fn(r) -> SqlResult<(i64, i64)> { Ok((r.i64(0), r.i64(1))) },
+                ) {
+                    Ok(pair) => Some(pair)
+                    Err(e) => {
+                        if e.code == 101 {
+                            None
+                        } else {
+                            return Err(e)
+                        }
+                    }
+                }
+                if let Some((dup_id, dup_flag)) = duplicate {
+                    let ran_here = dup_flag != 0
+                    let terminals = tx.query_row(
+                        "SELECT COUNT(*) FROM supporting_terminals WHERE session_id = ?1",
+                        &[iv(dup_id)],
+                        fn(r) { Ok::<i64, sqlite::Error>(r.i64(0)) },
+                    )?
+                    if ran_here || terminals > 0 {
+                        return Ok(false)
+                    }
+                    let rollup = rollup_scope_tx(tx, &dup_id.to_string())?
+                    tx.execute("DELETE FROM sessions WHERE id = ?1", &[iv(dup_id)])?
+                    for (project_id, branch, days) in rollup.iter() {
+                        resync_usage_daily_partitions_tx(tx, *project_id, branch, days)?
+                    }
+                }
+                tx.execute(
+                    "DELETE FROM deleted_external_ids WHERE external_id = ?1",
+                    &[tv(external_id)],
+                )?
+                tx.execute(
+                    "UPDATE sessions SET external_id = ?1 WHERE id = ?2",
+                    &[tv(external_id), iv(session_id)],
+                )?
+                Ok(true)
+            },
+        )
+        bound
+    }
+    pub fn list_session_external_ids(&self) -> SqlResult<Map<String, i64>> {
+        let conn = self.conn()?
+        let rows = query_all(
+            &conn,
+            "SELECT external_id, id FROM sessions WHERE external_id IS NOT NULL",
+            &[],
+            fn(r) -> SqlResult<(String, i64)> { Ok((r.text(0)?, r.i64(1))) },
+        )
+        self.pool.put(conn)
+        let pairs = rows?
+        let mut out: Map<String, i64> = Map::new()
+        for (ext, id) in pairs {
+            out.insert(ext, id)
+        }
+        Ok(out)
+    }
+    pub fn dump_all_sessions(&self) -> SqlResult<Vec<Session>> {
+        let conn = self.conn()?
+        let sql = format(
+            "SELECT {SESSION_COLUMNS}\n             FROM sessions\n             ORDER BY id ASC",
+        )
+        let result = query_all(&conn, &sql, &[], fn(r) { row_to_session(&r) })
+        self.pool.put(conn)
+        result
+    }
+    pub fn update_tab_positions(&self, positions: &[(i64, i32)]) -> SqlResult<()> {
+        let outcome = self.with_tx(
+            fn(tx) -> SqlResult<()> {
+                tx.execute(
+                    "UPDATE sessions SET tab_position = NULL WHERE tab_position IS NOT NULL",
+                    &[],
+                )?
+                for (session_id, position) in positions.iter() {
+                    tx.execute(
+                        "UPDATE sessions SET tab_position = ?1 WHERE id = ?2",
+                        &[iv(*position as i64), iv(*session_id)],
+                    )?
+                }
+                Ok(())
+            },
+        )
+        outcome
+    }
+    pub fn update_session_color(&self, session_id: i64, color: Option<&str>) -> SqlResult<()> {
+        let conn = self.conn()?
+        let result = conn.execute(
+            "UPDATE sessions SET bg_color = ?1 WHERE id = ?2",
+            &[nv(color.map(fn(c) { c.to_string() })), iv(session_id)],
+        )
+        self.pool.put(conn)
+        result?
+        Ok(())
+    }
+    pub fn sessions_to_index(&self, limit: u32) -> SqlResult<Vec<IndexTarget>> {
+        let conn = self.conn()?
+        let result = query_all(
+            &conn,
+            "SELECT id, tool, cwd, remote_host, external_id\n               FROM sessions\n              ORDER BY datetime(COALESCE(ended_at, started_at)) DESC\n              LIMIT ?1",
+            &[iv(limit as i64)],
+            fn(r) -> SqlResult<IndexTarget> {
+                Ok(
+                    IndexTarget {
+                        session_id: r.i64(0),
+                        tool: r.text(1)?,
+                        cwd: r.text(2)?,
+                        remote_host: opt_by_index_text(&r, 3),
+                        external_id: opt_by_index_text(&r, 4),
+                    },
+                )
+            },
+        )
+        self.pool.put(conn)
+        result
+    }
+    pub fn mark_transcript_missing(&self, session_id: i64) -> SqlResult<()> {
+        let conn = self.conn()?
+        let result = conn.execute(
+            "UPDATE sessions SET transcript_missing = 1 WHERE id = ?1",
+            &[iv(session_id)],
+        )
+        self.pool.put(conn)
+        result?
+        Ok(())
+    }
+    pub fn mark_transcript_presence(&self, id_prefix: &str, seen: &[String]) -> SqlResult<()> {
+        if seen.is_empty() {
+            return Ok(())
+        }
+        let prefix = id_prefix.to_string()
+        let outcome = self.with_tx(
+            fn(tx) -> SqlResult<()> {
+                tx.exec(
+                    "CREATE TEMP TABLE IF NOT EXISTS scan_seen_ids (external_id TEXT PRIMARY KEY);\n                 DELETE FROM scan_seen_ids;",
+                )?
+                for id in seen.iter() {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO scan_seen_ids(external_id) VALUES (?1)",
+                        &[tv(id)],
+                    )?
+                }
+                tx.execute(
+                    "UPDATE sessions SET transcript_missing = 1\n                  WHERE external_id LIKE ?1 || '%'\n                    AND transcript_missing = 0\n                    AND external_id NOT IN (SELECT external_id FROM scan_seen_ids)",
+                    &[tv(&prefix)],
+                )?
+                tx.execute(
+                    "UPDATE sessions SET transcript_missing = 0\n                  WHERE external_id LIKE ?1 || '%'\n                    AND transcript_missing = 1\n                    AND external_id IN (SELECT external_id FROM scan_seen_ids)",
+                    &[tv(&prefix)],
+                )?
+                tx.exec("DELETE FROM scan_seen_ids;")?
+                Ok(())
+            },
+        )
+        outcome
+    }
+    pub fn all_session_ids(&self) -> SqlResult<Set<i64>> {
+        let conn = self.conn()?
+        let result = query_all(
+            &conn,
+            "SELECT id FROM sessions",
+            &[],
+            fn(r) { Ok::<i64, sqlite::Error>(r.i64(0)) },
+        )
+        self.pool.put(conn)
+        let ids = result?
+        let mut out: Set<i64> = Set::new()
+        for id in ids {
+            out.insert(id)
+        }
+        Ok(out)
+    }
+    pub fn set_session_auto_accept(&self, session_id: i64, enabled: bool) -> SqlResult<()> {
+        let conn = self.conn()?
+        let result = conn.execute(
+            "UPDATE sessions SET auto_accept = ?1 WHERE id = ?2",
+            &[
+                iv(
+                    if enabled {
+                        1
+                    } else {
+                        0
+                    },
+                ),
+                iv(session_id),
+            ],
+        )
+        self.pool.put(conn)
+        result?
+        Ok(())
+    }
+    pub fn set_session_title(&self, session_id: i64, title: &str) -> SqlResult<()> {
+        let conn = self.conn()?
+        let result = conn.execute(
+            "UPDATE sessions SET title = ?1 WHERE id = ?2 AND title_is_user_set = 0",
+            &[tv(title), iv(session_id)],
+        )
+        self.pool.put(conn)
+        result?
+        Ok(())
+    }
+    pub fn rename_session(&self, session_id: i64, title: Option<&str>) -> SqlResult<()> {
+        let conn = self.conn()?
+        let trimmed = match title {
+            Some(t) => {
+                let text = t.trim()
+                if text.is_empty() {
+                    None
+                } else {
+                    Some(text.to_string())
+                }
+            }
+            None => None
+        }
+        let result = match trimmed {
+            Some(text) => conn.execute(
+                "UPDATE sessions SET title = ?1, title_is_user_set = 1 WHERE id = ?2",
+                &[tv(&text), iv(session_id)],
+            )
+            None => conn.execute(
+                "UPDATE sessions SET title = NULL, title_is_user_set = 0 WHERE id = ?1",
+                &[iv(session_id)],
+            )
+        }
+        self.pool.put(conn)
+        result?
+        Ok(())
+    }
+    pub fn set_session_git_start(
+        &self,
+        session_id: i64,
+        branch: Option<&str>,
+        head: Option<&str>,
+    ) -> SqlResult<()> {
+        let conn = self.conn()?
+        let result = conn.execute(
+            "UPDATE sessions\n                SET git_branch = COALESCE(git_branch, ?1),\n                    git_head_start = COALESCE(git_head_start, ?2)\n              WHERE id = ?3 AND (git_branch IS NULL OR git_head_start IS NULL)",
+            &[
+                nv(branch.map(fn(b) { b.to_string() })),
+                nv(head.map(fn(h) { h.to_string() })),
+                iv(session_id),
+            ],
+        )
+        self.pool.put(conn)
+        result?
+        Ok(())
+    }
+}
+
+fn optional_result<T>(result: SqlResult<T>) -> SqlResult<Option<T>> {
+    match result {
+        Ok(v) => Ok(Some(v))
+        Err(e) => {
+            if e.code == 101 {
+                Ok(None)
+            } else {
+                Err(e)
+            }
+        }
+    }
+}
+
+fn opt_by_index(row: &sqlite::Row, index: i64) -> Option<i64> {
+    match row.value(index) {
+        Ok(sqlite::Value::Integer(v)) => Some(v)
+        _ => None
+    }
+}
+
+fn opt_by_index_text(row: &sqlite::Row, index: i64) -> Option<String> {
+    match row.value(index) {
+        Ok(sqlite::Value::Text(s)) => Some(s)
+        _ => None
+    }
+}
+
+fn parent_dir_of(path: &str) -> String {
+    match Path::new(path).parent() {
+        Some(parent) => parent.to_string_lossy()
+        None => String::new()
+    }
+}
+
+/// The `EXPLAIN QUERY PLAN` rows for `sql` over `db`'s pool. NULLs satisfy the
+/// planner's shape checks.
+pub fn explain_plan(db: &Database, sql: &str) -> SqlResult<String> {
+    let conn = db.conn()?
+    let count = {
+        let probe = conn.prepare(&format("EXPLAIN QUERY PLAN {sql}"))?
+        probe.parameter_count()
+    }
+    let mut nulls: Vec<sqlite::Value> = Vec::new()
+    for i in 0i64..count {
+        nulls.push(sqlite::Value::Null)
+    }
+    let result = query_all(&conn, &format("EXPLAIN QUERY PLAN {sql}"), &nulls, fn(r) { r.text(3) })
+    db.pool.put(conn)
+    let lines = result?
+    Ok(lines.join("\n"))
+}
+
+/// Re-exported for query-plan tests.
+pub fn spend_source_pub(scope: &str) -> String {
+    spend_source(scope)
+}

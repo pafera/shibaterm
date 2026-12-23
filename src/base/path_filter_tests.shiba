@@ -1,0 +1,137 @@
+use pkg::base::path_filter::{BENCH_DIR, DEFAULT_IGNORED_COMPONENTS, has_bench_ancestor, has_ignored_ancestor}
+
+#[test]
+fn flags_project_under_bench_tree() {
+    assert(
+        has_bench_ancestor("/Users/alice/projects/shibacode/bench/results/run-1/workspace"),
+        "bench tree",
+    )
+}
+
+#[test]
+fn flags_project_whose_direct_parent_is_bench() {
+    assert(has_bench_ancestor("/Users/alice/bench/myproj"), "direct parent")
+}
+
+#[test]
+fn flags_relative_path_under_bench() {
+    assert(has_bench_ancestor("bench/proj"), "relative bench")
+}
+
+#[test]
+fn ignores_path_with_no_bench_component() {
+    assert(!has_bench_ancestor("/Users/alice/projects/shibaterm"), "no bench")
+}
+
+#[test]
+fn ignores_bench_as_the_leaf_directory() {
+    // "bench" is the project's own directory, not a *parent* — don't flag it.
+    assert(!has_bench_ancestor("/Users/alice/projects/bench"), "leaf bench")
+}
+
+#[test]
+fn ignores_partial_name_matches() {
+    // Exact component match only: "benchmarks" and "bench-old" are not "bench".
+    assert(!has_bench_ancestor("/home/benchmarks/x/proj"), "benchmarks")
+    assert(!has_bench_ancestor("/home/bench-old/x/proj"), "bench-old")
+}
+
+#[test]
+fn the_default_list_is_exactly_the_historical_rule() {
+    // Must stay pinned: the point of the config was to change nothing by default.
+    assert_eq(DEFAULT_IGNORED_COMPONENTS.len(), 1)
+    assert_eq(DEFAULT_IGNORED_COMPONENTS[0], BENCH_DIR)
+    assert_eq(BENCH_DIR, "bench")
+}
+
+#[test]
+fn a_configured_component_is_matched_like_the_default_one() {
+    let custom = vec!["scratch".to_string()]
+    assert(has_ignored_ancestor("/home/me/scratch/thing", &custom), "scratch")
+    assert(!has_ignored_ancestor("/home/me/scratchpad/thing", &custom), "scratchpad")
+    // Config replaces the default rule rather than extending it — how
+    // `bench` gets turned off.
+    assert(!has_ignored_ancestor("/home/me/bench/thing", &custom), "bench replaced")
+}
+
+#[test]
+fn several_components_are_all_matched() {
+    let custom = vec!["bench".to_string(), "tmp".to_string()]
+    assert(has_ignored_ancestor("/a/bench/p", &custom), "bench")
+    assert(has_ignored_ancestor("/a/tmp/p", &custom), "tmp")
+    assert(!has_ignored_ancestor("/a/work/p", &custom), "work")
+}
+
+#[test]
+fn an_empty_list_filters_nothing() {
+    // How the filter is switched off — must hold exactly.
+    let none: Vec<String> = Vec::new()
+    assert(!has_ignored_ancestor("/a/bench/p", &none), "empty list")
+}
+
+#[test]
+fn a_component_naming_a_path_special_matches_nothing() {
+    // `/`, `.` and `..` have no file name, so a configured component spelled like one of them matches no ancestor.
+    // Comparing component text instead would flag every absolute path when a
+    // user put `/` in the list.
+    for special in ["/", "..", "."] {
+        let custom = vec![special.to_string()]
+        assert(
+            !has_ignored_ancestor("/home/me/proj", &custom),
+            &format("{special} must not match a normal ancestor"),
+        )
+        assert(
+            !has_ignored_ancestor("../me/proj", &custom),
+            &format("{special} must not match a parent-dir component"),
+        )
+    }
+}
+
+#[test]
+fn path_filter_vectors_match_the_oracle() {
+    let text = std::fs::read_to_string("tests/vectors/path_filter.json").unwrap()
+    let root: std::json::Value = std::json::from_str(&text).unwrap()
+    let cases = root.get("cases").unwrap().as_array().unwrap()
+    assert(cases.len() > 0, "no path_filter vectors loaded")
+    assert_eq(cases.len() as i64, root.get_i64("count").unwrap())
+    let mut mismatches = 0
+    for case in cases.iter() {
+        let name = case.get_str("name").unwrap()
+        if name == "defaults" {
+            let want_dir = case.get_str("bench_dir").unwrap()
+            let want_list = case.get("output").unwrap().as_array().unwrap()
+            let ok = BENCH_DIR == want_dir && DEFAULT_IGNORED_COMPONENTS.len() == want_list.len() &&
+                DEFAULT_IGNORED_COMPONENTS.iter().zip(want_list.iter()).all(
+                    fn(item) {
+                        let (have, want) = item
+                        *have == want.as_str().unwrap()
+                    },
+                )
+            if !ok {
+                mismatches += 1
+                if mismatches <= 5 {
+                    println("{name}: defaults mismatch")
+                }
+            }
+            continue
+        }
+        let input = case.get_str("input").unwrap()
+        let want = case.get_bool("output").unwrap()
+        let got = match case.get("components") {
+            Some(comps) => {
+                let list: Vec<String> = comps.as_array().unwrap().iter().map(
+                    fn(c) { c.as_str().unwrap().to_string() },
+                ).collect()
+                has_ignored_ancestor(input, &list)
+            }
+            None => has_bench_ancestor(input)
+        }
+        if got != want {
+            mismatches += 1
+            if mismatches <= 5 {
+                println("{name}: got {got} want {want}")
+            }
+        }
+    }
+    assert(mismatches == 0, &format("path_filter vectors: {mismatches} mismatches"))
+}

@@ -1,0 +1,40 @@
+//! Named, parameterised prompt templates — IPC handlers only.
+//!
+//! Storage lives in `pkg::db::prompt_templates`; placeholder
+//! extraction/substitution is a frontend concern.
+use pkg::app::state::AppState
+use pkg::base::error::ShibatermError
+use pkg::db::prompt_templates::{NewPromptTemplate, PromptTemplate}
+use pkg::host::commands::helpers::db_error
+
+/// IPC: every saved template, most recently updated first.
+pub fn list_prompt_templates(state: &AppState) -> Result<Vec<PromptTemplate>, ShibatermError> {
+    Ok(state.storage.db.list_prompt_templates().map_err(db_error)?)
+}
+
+/// IPC: author a new template.
+///
+/// Wire args: `template`.
+pub fn create_prompt_template(state: &AppState, template: NewPromptTemplate) -> Result<
+    PromptTemplate,
+    ShibatermError,
+> {
+    Ok(state.storage.db.create_prompt_template(&template).map_err(db_error)?)
+}
+
+/// IPC: rewrite an existing template's name/body in place.
+///
+/// Wire args: `id`, `template`.
+pub fn update_prompt_template(state: &AppState, id: i64, template: NewPromptTemplate) -> Result<
+    PromptTemplate,
+    ShibatermError,
+> {
+    Ok(state.storage.db.update_prompt_template(id, &template).map_err(db_error)?)
+}
+
+/// IPC: forget a template.
+///
+/// Wire args: `id`.
+pub fn delete_prompt_template(state: &AppState, id: i64) -> Result<bool, ShibatermError> {
+    Ok(state.storage.db.delete_prompt_template(id).map_err(db_error)?)
+}

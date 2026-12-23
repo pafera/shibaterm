@@ -1,0 +1,222 @@
+//! JSON-RPC 2.0 framing and the three MCP methods this server implements.
+//!
+//! Hand-rolled; everything in this file is pure — it takes a line of text
+//! and a `Context` and returns a value — so every branch is reachable from
+//! a test without a pipe, a client, or a database.
+//!
+//! Serde's custom `id` deserializer (absent vs explicit-null) is reproduced
+//! with a presence check on the parsed `Value`, which is the same distinction
+//! the custom deserializer preserved.
+use pkg::base::version::VERSION
+use pkg::config::loader::serde_json_unexpected
+use pkg::mcp::tools
+use pkg::mcp::tools::{ToolError}
+
+/// The MCP revision this server declares.
+pub const PROTOCOL_VERSION: &str = "2024-11-05"
+
+/// One JSON-RPC request. `id` is `None` for a notification; `Some(Null)`
+/// for an explicit `id: null`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Request {
+    #[json(default, skip_if = "request_id_is_none")]
+    pub id: Option<std::json::Value>
+    pub method: String
+    #[json(default)]
+    pub params: std::json::Value
+}
+
+fn request_id_is_none(v: &Option<std::json::Value>) -> bool {
+    v.is_none()
+}
+
+fn none_value(v: &Option<std::json::Value>) -> bool {
+    v.is_none()
+}
+
+/// One JSON-RPC response. Exactly one of `result` / `error` is present.
+#[derive(Debug, Clone, Serialize)]
+pub struct Response {
+    pub jsonrpc: &'static str
+    pub id: std::json::Value
+    #[json(skip_if = "none_value")]
+    pub result: Option<std::json::Value>
+    #[json(skip_if = "none_value")]
+    pub error: Option<std::json::Value>
+}
+
+impl Response {
+    pub fn ok(id: std::json::Value, result: std::json::Value) -> Response {
+        Response {
+            jsonrpc: "2.0",
+            id,
+            result: Some(result),
+            error: None,
+        }
+    }
+    pub fn err(id: std::json::Value, code: i64, message: &str) -> Response {
+        let mut map = std::json::Object::new()
+        map.insert("code".to_string(), code.to_json())
+        map.insert("message".to_string(), std::json::Value::text(message))
+        Response {
+            jsonrpc: "2.0",
+            id,
+            result: None,
+            error: Some(std::json::Value::object(map)),
+        }
+    }
+}
+
+pub const PARSE_ERROR: i64 = -32700
+
+pub const INVALID_REQUEST: i64 = -32600
+
+pub const METHOD_NOT_FOUND: i64 = -32601
+
+pub const INVALID_PARAMS: i64 = -32602
+
+fn batching_unsupported_message() -> String {
+    format(
+        "shibaterm-mcp speaks MCP {PROTOCOL_VERSION} and does not implement JSON-RPC batching — batching was removed from MCP as of the 2025-06-18 revision. Send one request per line.",
+    )
+}
+
+/// Parse one line and produce its response, or `None` for a notification.
+pub fn handle_line(line: &str, ctx: &tools::Context) -> Option<Response> {
+    let value: std::json::Value = match std::json::from_str(line) {
+        Ok(found) => found
+        Err(e) => {
+            return Some(
+                Response::err(
+                    std::json::Value::Null,
+                    PARSE_ERROR,
+                    &format("could not parse request: {e}"),
+                ),
+            )
+        }
+    }
+    if value.is_array() {
+        return Some(
+            Response::err(std::json::Value::Null, PARSE_ERROR, &batching_unsupported_message()),
+        )
+    }
+    let request = match parse_request(&value) {
+        Ok(found) => found
+        Err(message) => {
+            let echoed = match value.get("id") {
+                Some(id) => id.clone()
+                None => std::json::Value::Null
+            }
+            return Some(
+                Response::err(
+                    echoed,
+                    INVALID_REQUEST,
+                    &format("could not parse request: {message}"),
+                ),
+            )
+        }
+    }
+    let Some(found) = &request.id else {
+        return None
+    }
+    let id = found.clone()
+    Some(dispatch(id, &request.method, &request.params, ctx))
+}
+
+fn parse_request(value: &std::json::Value) -> Result<Request, String> {
+    if !value.is_object() {
+        // Serde_json's wording for `from_value::<Request>` on a non-map
+        // (zmij float spelling, not serde_core's): `invalid type:
+        // <unexpected>, expected struct Request`. Arrays never reach
+        // here (the batching message above intercepts them).
+        return Err(
+            format("invalid type: {}, expected struct Request", serde_json_unexpected(value)),
+        )
+    }
+    let mut request = std::json::from_value::<Request>(value).map_err(fn(e) { e.to_string() })?
+    // The derive folds an explicit null id into an absent one (both read as
+    // None); presence in the source object is what distinguishes a request with
+    // id:null from a notification.
+    if request.id.is_none() {
+        if let Some(present) = value.get("id") {
+            if present.is_null() {
+                request.id = Some(std::json::Value::Null)
+            }
+        }
+    }
+    Ok(request)
+}
+
+fn dispatch(
+    id: std::json::Value,
+    method: &str,
+    params: &std::json::Value,
+    ctx: &tools::Context,
+) -> Response {
+    if method == "initialize" {
+        let mut capabilities = std::json::Object::new()
+        capabilities.insert("tools".to_string(), json!({}))
+        let mut server_info = std::json::Object::new()
+        server_info.insert("name".to_string(), std::json::Value::text("shibaterm"))
+        server_info.insert("version".to_string(), std::json::Value::text(VERSION))
+        let mut result = std::json::Object::new()
+        result.insert("protocolVersion".to_string(), std::json::Value::text(PROTOCOL_VERSION))
+        result.insert("capabilities".to_string(), std::json::Value::object(capabilities))
+        result.insert("serverInfo".to_string(), std::json::Value::object(server_info))
+        Response::ok(id, std::json::Value::object(result))
+    } else if method == "ping" {
+        Response::ok(id, json!({}))
+    } else if method == "tools/list" {
+        let mut result = std::json::Object::new()
+        result.insert(
+            "tools".to_string(),
+            std::json::Value::array(tools::descriptors(ctx.read_only())),
+        )
+        Response::ok(id, std::json::Value::object(result))
+    } else if method == "tools/call" {
+        let mut name = ""
+        let mut arguments = json!({})
+        if let Some(found) = params.get_str("name") {
+            name = found
+        }
+        if let Some(found) = params.get("arguments") {
+            arguments = found.clone()
+        }
+        match tools::call(name, &arguments, ctx) {
+            Ok(text) => {
+                let mut content = std::json::Object::new()
+                content.insert("type".to_string(), std::json::Value::text("text"))
+                content.insert("text".to_string(), std::json::Value::text(&text))
+                let mut result = std::json::Object::new()
+                result.insert(
+                    "content".to_string(),
+                    std::json::Value::array(vec![std::json::Value::object(content)]),
+                )
+                result.insert("isError".to_string(), std::json::Value::boolean(false))
+                Response::ok(id, std::json::Value::object(result))
+            }
+            Err(ToolError::Failed(message)) => {
+                let mut content = std::json::Object::new()
+                content.insert("type".to_string(), std::json::Value::text("text"))
+                content.insert("text".to_string(), std::json::Value::text(&message))
+                let mut result = std::json::Object::new()
+                result.insert(
+                    "content".to_string(),
+                    std::json::Value::array(vec![std::json::Value::object(content)]),
+                )
+                result.insert("isError".to_string(), std::json::Value::boolean(true))
+                Response::ok(id, std::json::Value::object(result))
+            }
+            Err(ToolError::Unknown(unknown)) => Response::err(
+                id,
+                METHOD_NOT_FOUND,
+                &format("no tool named {unknown:?}"),
+            )
+            Err(ToolError::BadArguments(message)) => {
+                Response::err(id, INVALID_PARAMS, &message)
+            }
+        }
+    } else {
+        Response::err(id, METHOD_NOT_FOUND, &format("unknown method {method:?}"))
+    }
+}

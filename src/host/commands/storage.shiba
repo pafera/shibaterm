@@ -1,0 +1,298 @@
+//! Storage handlers: what ShibaTerm is using on disk, and the age-based purge
+//! that reclaims it. Before this, deletion was only per-session or per-project,
+//! both manual; the purge and stats turn an unbounded, unmeasured store into a
+//! decision instead of a leap.
+//!
+//! `summarise` takes the transcript store's `usage` figures by value, so the
+//! arithmetic has no filesystem dependency. [`retention_notice_message`] is split
+//! out so it is testable without filling 250 MiB.
+use std::collections::Set
+use std::fs
+use std::time::DateTime
+
+use pkg::app::state::AppState
+use pkg::base::error::ShibatermError
+use pkg::base::fmt::human_bytes
+use pkg::base::lock_ext::RwLockExt
+use pkg::base::paths::database_path
+use pkg::host::commands::helpers::db_error
+use pkg::logging::logs_usage
+
+/// The per-project history cap `list_sessions` applies.
+///
+/// Public and reported in [`StorageStats`]: a silent truncation is
+/// indistinguishable from having no more history, so naming the number where
+/// the user is looking at storage is what makes it honest.
+pub const SESSION_HISTORY_LIMIT: u32 = 1000
+
+/// What the app occupies on disk and how far back its history goes.
+#[derive(Debug, Clone, Serialize)]
+pub struct StorageStats {
+    /// `sessions.db` plus its write-ahead log, which is part of the footprint
+    /// and can exceed the main file after a heavy write session.
+    pub database_bytes: u64
+    pub transcript_bytes: u64
+    pub transcript_count: u64
+    /// Per-launch log files in the OS logs directory. Hold the same raw
+    /// terminal output transcripts do, but unlike every other figure here
+    /// they're swept automatically — the count shows retention is working.
+    pub log_bytes: u64
+    pub log_count: u64
+    pub session_count: i64
+    pub project_count: i64
+    /// Rows in the per-response ledger — the growth of the table that keeps
+    /// one `message.id` one charge. Pruned with the sessions they belong to.
+    pub response_usage_count: i64
+    /// Rows in the five-minute sample ledger — the table a compaction shrinks.
+    pub sample_count: i64
+    /// `COALESCE(ended_at, started_at)` of the oldest session, or `None`.
+    /// Makes a retention choice concrete — "older than 90 days" means
+    /// nothing without knowing the history runs to 400.
+    #[json(with = "pkg::base::types::opt_datetime_json", default)]
+    pub oldest_session_at: Option<DateTime>
+    pub session_history_limit: u32
+}
+
+/// What an age-based purge would remove. Same shape from the preview and the
+/// purge itself, so the confirmation and the report are directly comparable.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct PurgeSummary {
+    pub sessions: u64
+    pub transcripts: u64
+    pub transcript_bytes: u64
+    /// Per-response ledger rows that go with the purged sessions.
+    pub response_usage: u64
+}
+
+/// What a sample compaction folded away: the row count before and after, and
+/// the difference. Same shape from the preview and the run so the two are
+/// directly comparable.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct CompactSummary {
+    pub samples_before: u64
+    pub samples_after: u64
+    pub removed: u64
+}
+
+/// Wire args: none.
+pub fn get_storage_stats(state: &AppState) -> Result<StorageStats, ShibatermError> {
+    let db = &state.storage.db
+    let (session_count, project_count, oldest_session_at) = db.storage_counts().map_err(db_error)?
+    let response_usage_count = db.response_usage_count().map_err(db_error)?
+    let sample_count = db.usage_sample_count().map_err(db_error)?
+    let usage = state.storage.transcripts.usage(None)
+    let logs = logs_usage()
+    Ok(
+        StorageStats {
+            database_bytes: database_bytes(),
+            transcript_bytes: usage.bytes,
+            transcript_count: usage.count,
+            log_bytes: logs.bytes,
+            log_count: logs.count,
+            session_count,
+            project_count,
+            response_usage_count,
+            sample_count,
+            oldest_session_at,
+            session_history_limit: SESSION_HISTORY_LIMIT,
+        },
+    )
+}
+
+/// What a purge at `older_than_days` would remove, without removing it. Uses
+/// the same predicate the purge does — a preview computed differently is a
+/// number the delete wouldn't honour.
+///
+/// Wire args: `olderThanDays`.
+pub fn preview_session_purge(state: &AppState, older_than_days: u32) -> Result<
+    PurgeSummary,
+    ShibatermError,
+> {
+    let cutoff = purge_cutoff(older_than_days, now_secs())?
+    let ids = state.storage.db.purgeable_session_ids(&cutoff).map_err(db_error)?
+    Ok(summarise_usage(state, &ids))
+}
+
+/// Delete every session older than `older_than_days`, and their transcripts.
+///
+/// Not undoable, unlike `delete_session`: an in-memory undo trash is fine for
+/// one session, the wrong shape for the thousands this purges — so the
+/// safety here is the preview and confirmation, not a window afterward.
+///
+/// Transcripts go after the rows, never before: a failure between the two
+/// leaves orphaned files, which the startup sweep (`retain_sessions`) already
+/// collects. The reverse order would leave listed sessions missing output.
+///
+/// Wire args: `olderThanDays`.
+pub fn purge_sessions_older_than(state: &AppState, older_than_days: u32) -> Result<
+    PurgeSummary,
+    ShibatermError,
+> {
+    let cutoff = purge_cutoff(older_than_days, now_secs())?
+    let ids = state.storage.db.purge_sessions_before(&cutoff).map_err(db_error)?
+    // Measured before the delete — afterwards there's nothing left to measure.
+    let summary = summarise_usage(state, &ids)
+    state.storage.transcripts.delete_many(&ids)
+    Ok(summary)
+}
+
+/// Fold usage samples older than `older_than_days` into hourly buckets,
+/// reclaiming rows while keeping the cost history intact.
+///
+/// A cache-style maintenance action, not a deletion: the tokens survive, only
+/// their time resolution coarsens, and a compacted history prices identically
+/// at the same rates. `older_than_days` reuses the purge floor so a
+/// mis-parsed argument cannot compact the recent detail the live rate check
+/// reads.
+///
+/// Wire args: `olderThanDays`.
+pub fn compact_usage_samples(state: &AppState, older_than_days: u32) -> Result<
+    CompactSummary,
+    ShibatermError,
+> {
+    let cutoff = purge_cutoff(older_than_days, now_secs())?
+    let db = &state.storage.db
+    let before = u64::saturating_from(db.usage_sample_count().map_err(db_error)?)
+    let removed = db.compact_usage_samples_before(cutoff.unix_seconds()).map_err(db_error)?
+    let after = u64::saturating_from(db.usage_sample_count().map_err(db_error)?)
+    Ok(
+        CompactSummary {
+            samples_before: before,
+            samples_after: after,
+            removed: u64::saturating_from(removed),
+        },
+    )
+}
+
+pub use pkg::base::limits::TRANSCRIPT_NOTICE_BYTES
+
+/// Tell the user the transcript store is large and nothing is trimming it, or
+/// `None` when there is nothing to say.
+///
+/// `retain_days` is off by default, so this affects exactly the installs
+/// whose owner never thought about storage and never opened Settings. Points
+/// at the panel rather than sweeping automatically — data-destroying
+/// behaviour here is opt-in. Silent once retention is configured.
+///
+/// Pulled on mount, not pushed at startup — same reason as
+/// `get_config_warnings`: a startup emit races the renderer's
+/// `app_notification` listener registering.
+///
+/// Wire args: none.
+pub fn transcript_retention_notice(state: &AppState) -> Result<Option<String>, ShibatermError> {
+    if state.config.current.read_ignore_poison().transcripts.retention_days().is_some() {
+        return Ok(None)
+    }
+    let usage = state.storage.transcripts.usage(None)
+    if usage.bytes < TRANSCRIPT_NOTICE_BYTES {
+        return Ok(None)
+    }
+    Ok(Some(retention_notice_message(usage.count, usage.bytes)))
+}
+
+/// The retention warning's wording, split out so the format is testable without
+/// writing 250 MiB of transcripts.
+pub fn retention_notice_message(count: u64, bytes: u64) -> String {
+    format(
+        "{count} session transcripts are using {} on disk, and nothing is removing them.\nSettings › Storage can delete transcripts past an age you choose, or set `[transcripts] retain_days` in config.toml to have it swept at every launch.",
+        human_bytes(bytes),
+    )
+}
+
+/// Unix seconds now — the `purge_cutoff` clock seam's production value.
+pub fn now_secs() -> i64 {
+    std::time::SystemTime::now().unix_seconds()
+}
+
+/// Smallest retention window the UI may ask for.
+///
+/// A purge is irreversible, and `older_than_days = 0` means "delete every
+/// non-open session" — nobody reaches for that deliberately, but a
+/// mis-parsed argument could. Rejected in the backend regardless of what the
+/// frontend offers.
+pub const MIN_PURGE_AGE_DAYS: u32 = 1
+
+/// The retention cutoff `older_than_days` before `now_secs`.
+///
+/// The range guard mirrors chrono's: a `DateTime<Utc>` spans roughly ±262,000
+/// years, so a retention whose day count exceeds the seconds in that span
+/// (~9.6e10 days) cannot be represented.
+pub fn purge_cutoff(older_than_days: u32, now_secs: i64) -> Result<DateTime, ShibatermError> {
+    if older_than_days < MIN_PURGE_AGE_DAYS {
+        return Err(
+            ShibatermError::Other { message: format(
+                "retention must be at least {MIN_PURGE_AGE_DAYS} day(s)",
+            ) },
+        )
+    }
+    // Chrono's `DateTime<Utc>` range is ±262,000 years (~8.3e12 s since the
+    // epoch), so the subtraction fails exactly when the result would leave it;
+    // mirror that here instead of a day-count constant.
+    let cutoff_secs = now_secs.saturating_sub(older_than_days as i64 * 86_400)
+    if cutoff_secs < -8_334_632_937_600i64 {
+        return Err(
+            ShibatermError::Other { message: format(
+                "retention of {older_than_days} day(s) is out of range",
+            ) },
+        )
+    }
+    Ok(DateTime::from_unix(cutoff_secs, 0))
+}
+
+/// `summarise` over a live state: the command-side half (the transcript
+/// usage figures), then the pure arithmetic.
+fn summarise_usage(state: &AppState, ids: &[i64]) -> PurgeSummary {
+    let mut set: Set<i64> = Set::new()
+    for id in ids.iter() {
+        let _ = set.insert(*id)
+    }
+    let usage = state.storage.transcripts.usage(Some(&set))
+    let response_usage = u64::saturating_from(
+        state.storage.db.response_usage_count_for_sessions(ids).unwrap_or(0),
+    )
+    summarise(ids, usage.count, usage.bytes, response_usage)
+}
+
+/// The pure arithmetic of [`PurgeSummary`]: session count from the id list,
+/// transcript figures and the per-response count measured by the caller.
+///
+/// A count failure is not worth failing the whole preview over; zero is the
+/// honest "could not measure".
+pub fn summarise(
+    ids: &[i64],
+    transcript_count: u64,
+    transcript_bytes: u64,
+    response_usage: u64,
+) -> PurgeSummary {
+    PurgeSummary {
+        sessions: u64::saturating_from(ids.len()),
+        transcripts: transcript_count,
+        transcript_bytes,
+        response_usage,
+    }
+}
+
+/// Size of the database and its write-ahead log.
+///
+/// Missing files count as zero, not an error: an unreadable data directory is
+/// already fatal at startup, so a `NotFound` here means a file removed
+/// underneath us — a slightly low figure beats refusing to show any.
+pub fn database_bytes() -> u64 {
+    let Ok(base) = database_path() else {
+        return 0
+    }
+    let mut total: u64 = 0
+    for suffix in ["", "-wal", "-shm"] {
+        let path = if suffix.is_empty() {
+            base.clone()
+        } else {
+            let mut name = base.display().to_string()
+            name.push_str(suffix)
+            std::path::PathBuf::from(&name)
+        }
+        if let Ok(meta) = fs::metadata(&path) {
+            total = total.saturating_add(meta.len())
+        }
+    }
+    total
+}

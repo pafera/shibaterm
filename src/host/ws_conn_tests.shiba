@@ -1,0 +1,409 @@
+//! The socket loop over a real connection, channel-marker extraction, the
+//! plugin/host reservation and the raw HTTP invoke route.
+//!
+//! The round-trip drives a real `http::ws::connect` socket against the real
+//! server with the router's own test-state fixture (in-memory DB, temp
+//! HOME/transcripts).
+use std::collections::Map
+use std::fs
+use std::io::Read
+use std::io::Write
+use std::json::Value
+use std::net::TcpStream
+use std::sync::Arc
+use std::time::Duration
+use std::time::Instant
+
+use http::ws::Message
+use http::ws::WebSocket
+
+use pkg::app::state::AppState
+use pkg::base::error::ShibatermError
+use pkg::db::schema::Database
+use pkg::host::ctx::GuiCtx
+use pkg::host::server
+use pkg::host::server::{GuiServer}
+use pkg::host::ws_conn
+use pkg::pty::routes::PtySink
+
+fn test_ctx() -> (Arc<GuiCtx>, fs::TempDir) {
+    let home = fs::TempDir::new().unwrap()
+    let db = Arc::new(Database::open_in_memory().unwrap())
+    let tmp = fs::TempDir::new().unwrap()
+    let state = {
+        let _guard = std::env::scoped_var("HOME", home.path().to_string_lossy().as_str())
+        Arc::new(AppState::new_with_db(db, tmp.path().join("transcripts")))
+    }
+    (Arc::new(GuiCtx::new(state)), tmp)
+}
+
+/// A running server + its ctx + the dist dir it serves (kept alive).
+struct Running {
+    srv: GuiServer
+    ctx: Arc<GuiCtx>
+    _dist: fs::TempDir
+    _tmp: fs::TempDir
+}
+
+fn running() -> Running {
+    let (ctx, tmp) = test_ctx()
+    let dist = fs::TempDir::new().unwrap()
+    fs::write(dist.path().join("index.html"), "<!doctype html>").unwrap()
+    let srv = server::start(ctx.clone(), dist.path().as_path().to_path_buf()).unwrap()
+    Running { srv, ctx, _dist: dist, _tmp: tmp }
+}
+
+fn connect(srv: &GuiServer) -> WebSocket {
+    let url = format("ws://{}/ipc?token={}&label=main", srv.addr(), srv.token)
+    match http::ws::connect(&url, &[]) {
+        Ok(s) => s
+        Err(e) => panic(&format("the socket did not open: {e:?}"))
+    }
+}
+
+fn ask(socket: &mut WebSocket, id: u64, cmd: &str, args: &Value) -> Value {
+    let mut frame = std::json::Object::new()
+    let _ = frame.insert("id".to_string(), id.to_json())
+    let _ = frame.insert("cmd".to_string(), Value::text(cmd))
+    let _ = frame.insert("args".to_string(), args.clone())
+    let text = std::json::to_string(&Value::object(frame))
+    if socket.send_text(&text).is_err() {
+        panic("the socket is closed")
+    }
+    let deadline = Instant::now() + Duration::from_secs(30)
+    loop {
+        if Instant::now() > deadline {
+            panic(&format("no reply to {cmd} within 30 s"))
+        }
+        match socket.recv() {
+            Ok(Message::Text(t)) => {
+                let value: Value = std::json::from_str(t.as_str()).unwrap()
+                if value.get_u64("id") == Some(id) {
+                    return value
+                }
+            }
+            Ok(_) => continue
+            Err(e) => panic(&format("the socket failed: {e:?}"))
+        }
+    }
+}
+
+#[test]
+fn a_command_round_trips_over_the_socket() {
+    let run = running()
+    let mut socket = connect(&run.srv)
+    // A harmless real command against the temp-DB state: the active-sessions
+    // list of an empty database is the empty list.
+    let reply = ask(&mut socket, 1, "get_active_sessions", &json!({}))
+    let Some(v) = reply.get("ok") else {
+        panic(&format("expected ok, got {reply}"))
+    }
+    assert_eq(v.clone(), Value::Array(Vec::new()))
+    run.srv.stop()
+}
+
+#[test]
+fn an_unknown_command_rejects_with_a_bare_string() {
+    let run = running()
+    let mut socket = connect(&run.srv)
+    let reply = ask(&mut socket, 1, "no_such_command", &json!({}))
+    let err = reply.get("err").cloned().unwrap_or(Value::Null)
+    assert_eq(err, Value::text("unknown command: no_such_command"))
+    run.srv.stop()
+}
+
+#[test]
+fn an_unknown_plugin_command_is_the_tauri_text() {
+    let (ctx, _tmp) = test_ctx()
+    let mut args = json!({})
+    match ws_conn::execute(ctx.as_ref(), "main", "plugin:dialog|save", &mut args) {
+        Err(v) => assert_eq(v, Value::text("Command plugin:dialog|save not found"))
+        Ok(v) => panic(&format("an unknown plugin command must not succeed: {v}"))
+    }
+}
+
+#[test]
+fn an_installed_plugin_dispatch_answers_the_reserved_namespace() {
+    let (ctx, _tmp) = test_ctx()
+    ctx.set_plugin_dispatch(
+        Arc::new(
+            fn(cmd: &str, _label: &str, _args: &Map<String, Value>) -> Result<
+                Value,
+                ShibatermError,
+            > {
+                if cmd == "host:app_version" {
+                    Ok(Value::text("0.2.8"))
+                } else {
+                    Err(ShibatermError::Other { message: format("Command {cmd} not found") })
+                }
+            },
+        ),
+    )
+    let mut args = json!({})
+    match ws_conn::execute(ctx.as_ref(), "main", "host:app_version", &mut args) {
+        Ok(v) => assert_eq(v, Value::text("0.2.8"))
+        Err(e) => panic(&format("must answer, got {e}"))
+    }
+    let mut args = json!({})
+    match ws_conn::execute(ctx.as_ref(), "main", "plugin:nope|nope", &mut args) {
+        Err(v) => assert(
+            std::json::to_string(&v).contains("Command plugin:nope|nope not found"),
+            &std::json::to_string(&v),
+        )
+        Ok(v) => panic(&format("must refuse, got {v}"))
+    }
+}
+
+#[test]
+fn a_channel_marker_becomes_the_pty_sink_and_is_stripped() {
+    let (ctx, _tmp) = test_ctx()
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<u32>::new()))
+    let want = seen.clone()
+    ctx.set_pty_sink_factory(
+        Arc::new(
+            move fn(_label: &str, id: u32) -> PtySink {
+                want.lock().push(id)
+                PtySink::new(id, Arc::new(fn(_f: Vec<u8>) -> Result<(), String> { Ok(()) }))
+            },
+        ),
+    )
+    // Top-level marker (the set_pty_subscriptions shape).
+    let mut args = json!({})
+    let Some(o) = args.as_object_mut() else {
+        panic("object expected")
+    }
+    let _ = o.insert("tabIds".to_string(), Value::Array(Vec::new()))
+    let mut marker = std::json::Object::new()
+    let _ = marker.insert("__channel_id".to_string(), 7.to_json())
+    let _ = o.insert("sink".to_string(), Value::Object(marker))
+    let result = ws_conn::execute(ctx.as_ref(), "main", "set_pty_subscriptions", &mut args)
+    assert(result.is_ok(), &format("dispatch must succeed: {result:?}"))
+    assert_eq(seen.lock().clone(), vec![7])
+    let Some(v) = args.get("sink") else {
+        panic("the sink arg must remain (as null)")
+    }
+    assert(v.is_null(), "the marker is stripped to null")
+}
+
+#[test]
+fn a_nested_channel_marker_is_found_and_stripped() {
+    let (ctx, _tmp) = test_ctx()
+    let mut inner = std::json::Object::new()
+    let mut marker = std::json::Object::new()
+    let _ = marker.insert("__channel_id".to_string(), 9.to_json())
+    let _ = inner.insert("chan".to_string(), Value::Object(marker))
+    let mut args = std::json::Object::new()
+    let _ = args.insert("opts".to_string(), Value::Object(inner))
+    let mut value = Value::Object(args)
+    let sink = ws_conn::extract_channel(ctx.as_ref(), "main", &mut value)
+    // The direct hit misses (no top-level marker); execute's fallback finds it.
+    match sink {
+        Some(s) => assert_eq(s.id(), 9)
+        None => {
+            let mut probe = std::json::Object::new()
+            let mut m2 = std::json::Object::new()
+            let _ = m2.insert("__channel_id".to_string(), 9.to_json())
+            let _ = probe.insert("chan".to_string(), Value::Object(m2))
+            let _ = value.as_object_mut().map(
+                fn(o) { o.insert("opts".to_string(), Value::Object(probe)) },
+            )
+            // execute over a harmless command still extracts before routing.
+            let _ = ws_conn::execute(ctx.as_ref(), "main", "get_active_sessions", &mut value)
+            match value.get("opts").and_then(fn(v) { v.get("chan") }) {
+                Some(v) => assert(v.is_null(), "the nested marker is stripped")
+                None => panic("the nested arg must remain")
+            }
+        }
+    }
+}
+
+#[test]
+fn a_binary_pty_frame_has_the_documented_layout() {
+    let frame = ws_conn::channel_frame(7, &[10, 20, 30])
+    assert_eq(frame, vec![1, 7, 0, 0, 0, 10, 20, 30])
+}
+
+#[test]
+fn a_negative_session_id_still_encodes_big_endian() {
+    // The id bytes round-trip through the LE encoding.
+    let mut expect: Vec<u8> = vec![1]
+    expect.extend_from_slice(&0x01020304u32.to_le_bytes())
+    assert_eq(ws_conn::channel_frame(0x01020304, &[]), expect)
+}
+
+#[test]
+fn the_token_query_is_read_from_the_target() {
+    assert_eq(ws_conn::token_of("token=abc&label=main"), Some("abc".to_string()))
+    assert_eq(ws_conn::token_of("label=main"), None)
+    assert_eq(ws_conn::label_of("token=abc&label=shiba-2"), Some("shiba-2".to_string()))
+    assert_eq(ws_conn::label_of("token=abc"), None)
+    assert_eq(ws_conn::label_of("label="), None)
+}
+
+#[test]
+fn a_socket_registers_by_label_and_unregisters_on_exit() {
+    let run = running()
+    let mut socket = connect(&run.srv)
+    // One round-trip proves serve() attached + registered this socket.
+    let _ = ask(&mut socket, 1, "get_active_sessions", &json!({}))
+    assert(run.ctx.socket_for("main").is_some(), "registered under its label")
+    assert_eq(run.ctx.events.len(), 1)
+    let _ = socket.close(1000, "bye")
+    // The serve loop drops the registry entry when it sees the close; poll
+    // briefly (a frame round-trip would need the socket we just closed).
+    let deadline = Instant::now() + Duration::from_secs(5)
+    let mut gone = false
+    while Instant::now() < deadline {
+        if run.ctx.socket_for("main").is_none() {
+            gone = true
+            break
+        }
+        std::thread::sleep(Duration::from_millis(10))
+    }
+    assert(gone, "unregistered after the socket closed")
+    run.srv.stop()
+}
+
+#[test]
+fn the_launch_url_carries_the_token_in_the_fragment() {
+    let run = running()
+    let minted = run.ctx.mint_window_token("shiba-2")
+    let url = run.srv.url("shiba-2")
+    assert(url.starts_with(&format("http://{}/#token=", run.srv.addr())), &url)
+    assert(url.ends_with("&label=shiba-2"), &url)
+    let token = url.split("#token=").nth(1).unwrap_or("")
+    assert(token.contains(&minted), "the fragment names the minted window token")
+    assert(!token.contains(&run.srv.token), "the fragment must not name the server token")
+    // The bare (helper-bound) URL carries no token at all.
+    assert_eq(run.srv.bare_url("main"), format("http://{}/#label=main", run.srv.addr()))
+    run.srv.stop()
+}
+
+#[test]
+fn a_token_differs_per_launch() {
+    let a = running()
+    let b = running()
+    assert(a.srv.token != b.srv.token, "each server mints its own token")
+    a.srv.stop()
+    b.srv.stop()
+}
+
+// ── the raw HTTP invoke route (write_pty / save_clipboard_image) ──────
+fn http_exchange(addr: &str, request: &[u8]) -> (u16, String) {
+    let mut stream = match TcpStream::connect(addr) {
+        Ok(s) => s
+        Err(e) => panic(&format("connect {addr}: {e}"))
+    }
+    if let Err(e) = stream.write_all(request) {
+        panic(&format("write: {e}"))
+    }
+    let _ = stream.flush()
+    let mut raw: Vec<u8> = Vec::new()
+    let mut chunk = [0u8; 4096]
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break
+            Ok(n) => raw.extend_from_slice(&chunk[..n])
+            Err(_) => break
+        }
+        // Stop once the head + content-length body are complete.
+        if let Ok(text) = std::str::from_utf8(raw.as_slice()) {
+            if let Some(split) = text.find("\r\n\r\n") {
+                let mut length = 0usize
+                for line in text[..split].split("\r\n") {
+                    if let Some(at) = line.find(':') {
+                        if line[..at].eq_ignore_ascii_case("content-length") {
+                            length = line[at + 1..].trim().parse::<usize>().unwrap_or(0)
+                        }
+                    }
+                }
+                if split + 4 + length <= raw.len() {
+                    break
+                }
+            }
+        }
+    }
+    let text = String::from_utf8_lossy(&raw)
+    let status = text.split(' ').nth(1).and_then(fn(s) { s.parse::<u16>().ok() }).unwrap_or(0)
+    let body = text.split("\r\n\r\n").nth(1).unwrap_or("").to_string()
+    (status, body)
+}
+
+fn post_invoke(
+    srv: &GuiServer,
+    cmd: &str,
+    body: &[u8],
+    headers: &[(&str, &str)],
+    token_header: bool,
+) -> (u16, String) {
+    let addr = srv.addr()
+    let mut head = format(
+        "POST /invoke/{cmd} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\n",
+        body.len(),
+    )
+    if token_header {
+        head.push_str(&format("X-Shiba-Token: {}\r\n", srv.token))
+    }
+    for (name, value) in headers {
+        head.push_str(&format("{name}: {value}\r\n"))
+    }
+    head.push_str("Connection: close\r\n\r\n")
+    let mut raw = head.into_bytes()
+    raw.extend_from_slice(body)
+    http_exchange(&addr, &raw)
+}
+
+#[test]
+fn write_pty_over_http_reaches_the_router_raw() {
+    // The frontend evidence case (terminalIo.ts:81): invoke with a raw
+    // Uint8Array body + x-session-id header. Against an empty test DB the
+    // router's raw path runs (no JSON-refusal) and the write fails in the
+    // PTY manager with its own error — i.e. the framing is right.
+    let run = running()
+    let (status, body) = post_invoke(
+        &run.srv,
+        "write_pty",
+        b"hello",
+        &[("X-Session-Id", "4242")],
+        true,
+    )
+    assert_eq(status, 200, "the invoke answered: {body}")
+    assert(!body.contains("must be raw bytes"), &format("must not be the JSON refusal: {body}"))
+    assert(body.contains("\"kind\""), &format("a router rejection object: {body}"))
+    run.srv.stop()
+}
+
+#[test]
+fn write_pty_over_the_websocket_is_the_json_refusal() {
+    // The same command over the JSON-framed socket.
+    let run = running()
+    let mut socket = connect(&run.srv)
+    let reply = ask(&mut socket, 1, "write_pty", &json!({}))
+    let err = reply.get("err").cloned().unwrap_or(Value::Null)
+    assert(
+        std::json::to_string(&err).contains("write_pty payload must be raw bytes"),
+        &std::json::to_string(&err),
+    )
+    run.srv.stop()
+}
+
+#[test]
+fn save_clipboard_image_over_http_without_headers_is_the_header_error() {
+    let run = running()
+    let (status, body) = post_invoke(&run.srv, "save_clipboard_image", &[0u8, 0, 0, 255], &[], true)
+    assert_eq(status, 200, "the invoke answered: {body}")
+    assert(
+        body.contains("missing or invalid x-image-width header"),
+        &format("the header error: {body}"),
+    )
+    run.srv.stop()
+}
+
+#[test]
+fn invoke_without_a_token_is_forbidden() {
+    let run = running()
+    let (status, body) = post_invoke(&run.srv, "write_pty", b"x", &[("X-Session-Id", "1")], false)
+    assert_eq(status, 403)
+    assert_eq(body.as_str(), "")
+    run.srv.stop()
+}

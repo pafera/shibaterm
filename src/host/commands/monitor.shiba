@@ -1,0 +1,36 @@
+//! Monitor-loop IPC handlers: read state the loop knows and nothing else
+//! does. `list_session_activity` hydrates a newly opened window with state
+//! the loop only emits on change; `wake_monitor` serves the heartbeat banner.
+use std::collections::Map
+
+use pkg::app::state::AppState
+use pkg::base::lock_ext::MutexExt
+use pkg::monitor::state_watcher::Activity
+
+/// What every live session's tool is doing right now.
+///
+/// The monitor emits `session_activity_changed` only on change, so a window
+/// that just opened needs this initial read — otherwise a session mid-way
+/// through a long command shows a blank row until it finishes.
+pub fn list_session_activity(state: &AppState) -> Map<i64, Activity> {
+    state.monitor.session_activity.lock_ignore_poison().clone()
+}
+
+/// Sessions currently marked stuck, each with when its transcript last moved
+/// (ms since the epoch). The hydration read for `session_stuck_changed`,
+/// which fires only on change.
+pub fn list_stuck_sessions(state: &AppState) -> Map<i64, i64> {
+    state.monitor.stuck_sessions.lock_ignore_poison().clone()
+}
+
+/// Cut the monitor's sleep short and report whether beats resume.
+///
+/// An idle-sleeping loop wakes and beats within one tick; a wedged or dead
+/// loop ignores this and the banner stays up — this is how the user tells the
+/// two apart without a destructive restart.
+///
+/// Safe to call anytime: `Notify::notify_one` stores a permit when there is
+/// no waiter, so a call mid-tick is consumed by the next wait.
+pub fn wake_monitor(state: &AppState) {
+    state.monitor.wake.notify_one()
+}

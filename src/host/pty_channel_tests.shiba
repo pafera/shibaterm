@@ -1,0 +1,335 @@
+//! The `HostChunkSink` routing contract and the WS channel sink end to end
+//! through `ws_conn::execute`'s marker extraction.
+use std::encoding::base64::Engine
+use std::fs
+use std::json::Value
+use std::sync::{Arc, Mutex}
+
+use pkg::app::state::AppState
+use pkg::db::schema::Database
+use pkg::host::ctx::GuiCtx
+use pkg::host::emit::{Emitter, WsSink}
+use pkg::host::pty_channel::{chunk_sink, install, make_pty_sink, HostChunkSink}
+use pkg::host::ws_conn
+use pkg::pty::reader::ChunkSink
+use pkg::pty::routes::{frame, PtySink, TabRoutes}
+
+/// A socket recording every frame, optionally failing its writes.
+struct RecSink {
+    texts: Mutex<Vec<String>>
+    bins: Mutex<Vec<Vec<u8>>>
+    fail_text: bool
+    fail_binary: bool
+}
+
+impl RecSink {
+    fn new() -> RecSink {
+        RecSink {
+            texts: Mutex::new(Vec::new()),
+            bins: Mutex::new(Vec::new()),
+            fail_text: false,
+            fail_binary: false,
+        }
+    }
+    fn text_frames(&self) -> Vec<String> {
+        self.texts.lock().clone()
+    }
+    fn binary_frames(&self) -> Vec<Vec<u8>> {
+        self.bins.lock().clone()
+    }
+}
+
+impl WsSink for RecSink {
+    fn send_text(&self, text: &str) -> bool {
+        if self.fail_text {
+            return false
+        }
+        self.texts.lock().push(text.to_string())
+        true
+    }
+    fn send_binary(&self, bytes: &[u8]) -> bool {
+        if self.fail_binary {
+            return false
+        }
+        self.bins.lock().push(bytes.to_vec())
+        true
+    }
+}
+
+/// A channel sink recording the frames it was sent (or failing each).
+fn recording_sink(id: u32, fail: bool) -> (PtySink, Arc<Mutex<Vec<Vec<u8>>>>) {
+    let got = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()))
+    let want = got.clone()
+    let sink = PtySink::new(
+        id,
+        Arc::new(
+            move fn(payload: Vec<u8>) -> Result<(), String> {
+                want.lock().push(payload)
+                if fail {
+                    Err("boom".to_string())
+                } else {
+                    Ok(())
+                }
+            },
+        ),
+    )
+    (sink, got)
+}
+
+/// The sink half over a fresh routes + emitter, plus the emitter's recorder.
+fn fixture() -> (HostChunkSink, Arc<TabRoutes>, Arc<RecSink>) {
+    let emitter = Emitter::new()
+    let rec = Arc::new(RecSink::new())
+    emitter.attach(rec.clone())
+    let routes = Arc::new(TabRoutes::default())
+    (HostChunkSink::new(routes.clone(), emitter), routes, rec)
+}
+
+/// Parse a recorded event frame (`{"event":…,"payload":…}`).
+fn event_of(frame: &str) -> (String, Value) {
+    let value: Value = std::json::from_str(frame).unwrap()
+    let name = value.get_str("event").unwrap_or("").to_string()
+    let payload = value.get("payload").cloned().unwrap_or(Value::Null)
+    (name, payload)
+}
+
+#[test]
+fn a_claimed_sid_sends_the_frame_to_the_claiming_sink() {
+    let (sink, routes, rec) = fixture()
+    let (chan, got) = recording_sink(3, false)
+    routes.claim_with_sink("main", &[5], chan)
+    let mut scratch = String::new()
+    sink.send(5, b"hello", &mut scratch)
+    assert_eq(got.lock().clone(), vec![frame(5, b"hello")], "routes::frame bytes")
+    assert_eq(
+        got.lock()[0],
+        vec![5, 0, 0, 0, 0, 0, 0, 0, b'h', b'e', b'l', b'l', b'o'],
+        "8-byte LE session id + chunk, verbatim",
+    )
+    assert(rec.text_frames().is_empty(), "no event fallback for a claimed tab")
+}
+
+#[test]
+fn an_unclaimed_sid_broadcasts_pty_output_base64() {
+    let (sink, _routes, rec) = fixture()
+    let mut scratch = String::new()
+    sink.send(9, b"hi", &mut scratch)
+    assert_eq(scratch.as_str(), "aGk=", "standard alphabet, padded")
+    let frames = rec.text_frames()
+    assert_eq(frames.len(), 1)
+    let (name, payload) = event_of(&frames[0])
+    assert_eq(name.as_str(), "pty_output")
+    assert_eq(payload.get_i64("session_id"), Some(9))
+    let data = payload.get_str("data").unwrap_or("")
+    assert_eq(
+        Engine::Standard.decode(data).unwrap(),
+        b"hi".to_vec(),
+        "payload decodes to the chunk",
+    )
+}
+
+#[test]
+fn a_claimed_window_without_a_sink_gets_the_event_fallback() {
+    // Without a registered socket the chunk drops; with one, only that
+    // window receives it.
+    let (sink, routes, rec) = fixture()
+    routes.claim("main", &[4])
+    let mut scratch = String::new()
+    sink.send(4, b"boot", &mut scratch)
+    assert_eq(
+        rec.text_frames().len(),
+        0,
+        "no socket registry: the sink-less claim drops instead of broadcasting",
+    )
+    // With the registry wired, the claiming window alone gets the event.
+    let emitter = Emitter::new()
+    let rec2 = Arc::new(RecSink::new())
+    emitter.attach(rec2.clone())
+    let routes2 = Arc::new(TabRoutes::default())
+    routes2.claim("main", &[4])
+    let registry: Arc<std::sync::Mutex<std::collections::Map<
+        String,
+        Arc<dyn WsSink + Send + Sync>,
+    >>> = Arc::new(std::sync::Mutex::new(std::collections::Map::new()))
+    {
+        let typed: Arc<dyn WsSink + Send + Sync> = rec2.clone()
+        let _ = registry.lock().insert("main".to_string(), typed)
+    }
+    let targeted = HostChunkSink::with_sockets(routes2, emitter, registry)
+    let mut scratch2 = String::new()
+    targeted.send(4, b"boot", &mut scratch2)
+    let frames = rec2.text_frames()
+    assert_eq(frames.len(), 1, "the sink-less claim is targeted to its window")
+    let (name, payload) = event_of(&frames[0])
+    assert_eq(name.as_str(), "pty_output")
+    assert_eq(payload.get_i64("session_id"), Some(4))
+}
+
+#[test]
+fn a_failing_channel_sink_does_not_starve_the_other_windows() {
+    let (sink, routes, _rec) = fixture()
+    let (bad, bad_got) = recording_sink(1, true)
+    let (good, good_got) = recording_sink(2, false)
+    routes.claim_with_sink("main", &[6], bad)
+    routes.claim_with_sink("shiba-1", &[6], good)
+    let mut scratch = String::new()
+    sink.send(6, b"data", &mut scratch)
+    // The `[pty] channel send failed …` log line goes to stderr by design;
+    // observable here: the failing sink was attempted once and the healthy
+    // window still received the identical frame.
+    assert_eq(bad_got.lock().len(), 1, "the failing sink was attempted")
+    assert_eq(good_got.lock().clone(), vec![frame(6, b"data")])
+    assert_eq(bad_got.lock()[0], good_got.lock()[0], "one frame, cloned for all but the last")
+}
+
+#[test]
+fn ended_broadcasts_the_session_status_changed_ended_payload() {
+    let (sink, _routes, rec) = fixture()
+    sink.ended(11)
+    let frames = rec.text_frames()
+    assert_eq(frames.len(), 1)
+    let (name, payload) = event_of(&frames[0])
+    assert_eq(name.as_str(), "session_status_changed")
+    assert_eq(payload.get_i64("session_id"), Some(11))
+    assert_eq(payload.get_str("status"), Some("ended"))
+    let pending = payload.get("pending_approval").cloned().unwrap_or(Value::text("absent"))
+    assert(pending.is_null(), &format("pending_approval is null: {pending}"))
+}
+
+// ── make_pty_sink / install over a real GuiCtx ────────────────────────
+fn test_ctx() -> (Arc<GuiCtx>, fs::TempDir) {
+    let home = fs::TempDir::new().unwrap()
+    let db = Arc::new(Database::open_in_memory().unwrap())
+    let tmp = fs::TempDir::new().unwrap()
+    let state = {
+        let _guard = std::env::scoped_var("HOME", home.path().to_string_lossy().as_str())
+        Arc::new(AppState::new_with_db(db, tmp.path().join("transcripts")))
+    }
+    (Arc::new(GuiCtx::new(state)), tmp)
+}
+
+#[test]
+fn make_pty_sink_writes_the_tagged_binary_frame_to_the_registered_socket() {
+    let (ctx, _tmp) = test_ctx()
+    let rec = Arc::new(RecSink::new())
+    let as_sink: Arc<dyn WsSink + Send + Sync> = rec.clone()
+    ctx.register_socket("main", as_sink)
+    let sink = make_pty_sink(&ctx, "main", 7)
+    assert_eq(sink.id(), 7)
+    assert(sink.send(frame(5, b"abc")).is_ok(), "the send must succeed")
+    let mut expect = vec![1u8, 7, 0, 0, 0]
+    expect.extend_from_slice(frame(5, b"abc").as_slice())
+    assert_eq(rec.binary_frames(), vec![expect], "[0x01][channel id u32 LE][frame]")
+    assert(rec.text_frames().is_empty(), "channel bytes never ride text frames")
+}
+
+#[test]
+fn make_pty_sink_errs_without_a_socket_and_after_unregister() {
+    let (ctx, _tmp) = test_ctx()
+    let sink = make_pty_sink(&ctx, "main", 7)
+    let Err(e) = sink.send(frame(5, b"abc")) else {
+        panic("no socket registered: the send must refuse")
+    }
+    assert_eq(e.as_str(), "window socket closed")
+    let rec = Arc::new(RecSink::new())
+    let as_sink: Arc<dyn WsSink + Send + Sync> = rec.clone()
+    ctx.register_socket("main", as_sink)
+    assert(sink.send(frame(5, b"abc")).is_ok(), "registered: the send lands")
+    ctx.unregister_socket("main")
+    let Err(e) = sink.send(frame(5, b"abc")) else {
+        panic("after unregister: the send must refuse (lookup is at send time)")
+    }
+    assert_eq(e.as_str(), "window socket closed")
+    assert_eq(rec.binary_frames().len(), 1, "only the live window was written")
+}
+
+#[test]
+fn make_pty_sink_errs_when_the_socket_write_fails() {
+    let (ctx, _tmp) = test_ctx()
+    let rec = Arc::new(
+        RecSink {
+            texts: Mutex::new(Vec::new()),
+            bins: Mutex::new(Vec::new()),
+            fail_text: false,
+            fail_binary: true,
+        },
+    )
+    let as_sink: Arc<dyn WsSink + Send + Sync> = rec.clone()
+    ctx.register_socket("main", as_sink)
+    let sink = make_pty_sink(&ctx, "main", 7)
+    let Err(e) = sink.send(frame(5, b"abc")) else {
+        panic("a failed socket write must refuse")
+    }
+    assert_eq(e.as_str(), "window socket closed")
+}
+
+#[test]
+fn install_wires_the_ctx_factory_to_the_window_socket() {
+    let (ctx, _tmp) = test_ctx()
+    install(&ctx)
+    let rec = Arc::new(RecSink::new())
+    let as_sink: Arc<dyn WsSink + Send + Sync> = rec.clone()
+    ctx.register_socket("shiba-2", as_sink)
+    let sink = ctx.make_pty_sink("shiba-2", 3)
+    assert(sink.send(frame(8, b"z")).is_ok(), "the factory sink must send")
+    let mut expect = vec![1u8, 3, 0, 0, 0]
+    expect.extend_from_slice(frame(8, b"z").as_slice())
+    assert_eq(rec.binary_frames(), vec![expect])
+}
+
+#[test]
+fn chunk_sink_stored_at_construction_rides_the_seams() {
+    // `seams_for` then carries it to the router's spawn handlers unchanged.
+    let (ctx, _tmp) = test_ctx()
+    let mut owned = GuiCtx::new(ctx.state.clone())
+    assert(owned.seams_for("main", None).sink.is_none(), "no sink until the host installs one")
+    owned.sink = Some(chunk_sink(&owned))
+    let seams = owned.seams_for("main", None)
+    assert(seams.sink.is_some(), "the installed chunk sink rides every invoke's seams")
+    // And it is live over the owned ctx's own routes/emitter.
+    let rec = Arc::new(RecSink::new())
+    owned.events.attach(rec.clone())
+    let mut scratch = String::new()
+    seams.sink.as_ref().unwrap().send(2, b"hi", &mut scratch)
+    assert_eq(rec.text_frames().len(), 1, "unclaimed: the broadcast fallback")
+}
+
+#[test]
+fn a_set_pty_subscriptions_dispatch_claims_the_tab_and_lands_on_the_wire() {
+    let (ctx, _tmp) = test_ctx()
+    install(&ctx)
+    let rec = Arc::new(RecSink::new())
+    let as_sink: Arc<dyn WsSink + Send + Sync> = rec.clone()
+    ctx.register_socket("main", as_sink)
+    ctx.events.attach(rec.clone())
+    let mut args = std::json::Object::new()
+    let _ = args.insert("tabIds".to_string(), Value::Array(vec![42.to_json()]))
+    let mut marker = std::json::Object::new()
+    let _ = marker.insert("__channel_id".to_string(), 5.to_json())
+    let _ = args.insert("sink".to_string(), Value::Object(marker))
+    let mut value = Value::Object(args)
+    let result = ws_conn::execute(ctx.as_ref(), "main", "set_pty_subscriptions", &mut value)
+    assert(result.is_ok(), &format("dispatch must succeed: {result:?}"))
+    let stripped = value.get("sink").cloned().unwrap_or(Value::text("absent"))
+    assert(stripped.is_null(), "the marker is stripped to null before the router")
+    let targets = ctx.routes.targets(42)
+    assert(targets.is_some(), "the tab is claimed for this window")
+    let targets = targets.unwrap()
+    assert_eq(targets.len(), 1)
+    assert_eq(targets[0].label.as_str(), "main")
+    assert(targets[0].sink.is_some(), "the claim carries the channel sink")
+    // A coalesced chunk now routes: channel frame on the wire socket.
+    let sink = HostChunkSink::new(ctx.routes.clone(), ctx.events.clone())
+    let mut scratch = String::new()
+    sink.send(42, b"ping", &mut scratch)
+    let mut expect = vec![1u8, 5, 0, 0, 0]
+    expect.extend_from_slice(frame(42, b"ping").as_slice())
+    assert_eq(rec.binary_frames(), vec![expect], "wire bytes parse to sid 42 + b\"ping\"")
+    assert(rec.text_frames().is_empty(), "a claimed tab never broadcasts")
+    // An unclaimed sid on the same ctx still broadcasts.
+    sink.send(43, b"ping", &mut scratch)
+    assert_eq(rec.text_frames().len(), 1, "unclaimed fallback after the claim")
+    let (name, payload) = event_of(&rec.text_frames()[0])
+    assert_eq(name.as_str(), "pty_output")
+    assert_eq(payload.get_i64("session_id"), Some(43))
+}

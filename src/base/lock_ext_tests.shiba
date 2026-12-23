@@ -1,0 +1,57 @@
+//! Tests for `lock_ext.shiba`.
+use std::sync::{Arc, Mutex, RwLock}
+
+use pkg::base::lock_ext::{MutexExt, RwLockExt}
+
+#[test]
+fn test_mutex_lock_ignore_poison_recovers_after_panic() {
+    let mutex = Arc::new(Mutex::new(42i32))
+    let m_for_panic = mutex.clone()
+    // Panics while holding the lock; should poison it without corrupting the value.
+    let handle = std::thread::spawn(
+        move fn() {
+            let mut guard = m_for_panic.lock()
+            *guard = 7
+            panic("intentional panic to poison the mutex")
+        },
+    )
+    assert(handle.join().is_err(), "child thread should have panicked")
+    assert(mutex.is_poisoned(), "mutex should be marked poisoned after the panic")
+    assert_eq(*mutex.lock_ignore_poison(), 7, "recovers the value written before the panic")
+}
+
+#[test]
+fn test_rwlock_write_ignore_poison_recovers_after_panic() {
+    let rw = RwLock::new(String::from("clean"))
+    let rw_ref = &rw
+    std::thread::scope(
+        fn(scope) {
+            let handle = scope.spawn(
+                move fn() {
+                    let mut guard = rw_ref.write()
+                    *guard = "dirty"
+                    panic("intentional panic to poison the rwlock")
+                },
+            )
+            assert(handle.join().is_err(), "scoped thread should have panicked")
+        },
+    )
+    assert(rw.is_poisoned(), "rwlock should be marked poisoned after the panic")
+    assert_eq(rw.write_ignore_poison().as_str(), "dirty")
+    assert_eq(rw.read_ignore_poison().as_str(), "dirty")
+    let rw2 = RwLock::new(String::from("clean"))
+    {
+        let mut guard = rw2.write_ignore_poison()
+        assert_eq(guard.as_str(), "clean")
+        *guard = "recovered"
+    }
+    assert_eq(rw2.read_ignore_poison().as_str(), "recovered")
+}
+
+#[test]
+fn test_mutex_lock_ignore_poison_clean_case() {
+    // When no panic has occurred, the helper behaves exactly like .lock().unwrap().
+    let mutex = Mutex::new(vec![1, 2, 3])
+    let guard = mutex.lock_ignore_poison()
+    assert_eq(*guard, vec![1, 2, 3])
+}

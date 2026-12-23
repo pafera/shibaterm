@@ -1,0 +1,43 @@
+#[test]
+fn max_terminal_dim_is_pinned() {
+    // `pub const MAX_TERMINAL_DIM: u16 = 1000`.
+    assert(
+        pkg::base::limits::MAX_TERMINAL_DIM == 1000,
+        "assertion failed: pkg::base::limits::MAX_TERMINAL_DIM == 1000",
+    )
+}
+
+#[test]
+fn max_day_buckets_is_pinned() {
+    assert_eq(pkg::base::limits::MAX_DAY_BUCKETS, 400)
+}
+
+#[test]
+fn the_other_limits_are_pinned() {
+    assert_eq(pkg::base::limits::MAX_POLL_BYTES, 4 * 1024 * 1024)
+    assert_eq(pkg::base::limits::TRANSCRIPT_MAX_BYTES, 1024 * 1024)
+    assert_eq(pkg::base::limits::MAX_BODY_CHARS, 600)
+    assert_eq(pkg::base::limits::MIN_INDEXED_CHARS, 3)
+}
+
+#[test]
+fn limits_vectors_match_the_oracle() {
+    let text = std::fs::read_to_string("tests/vectors/limits.json").unwrap()
+    let root: std::json::Value = std::json::from_str(&text).unwrap()
+    let cases = root.get("cases").unwrap().as_array().unwrap()
+    assert(cases.len() > 0, "no limits vectors loaded")
+    assert_eq(cases.len() as i64, root.get_i64("count").unwrap())
+    let mut mismatches = 0
+    for case in cases.iter() {
+        let name = case.get_str("name").unwrap()
+        let want = case.get_i64("output").unwrap()
+        let got = pkg::base::limits::MAX_TERMINAL_DIM as i64
+        if name != "max_terminal_dim" || got != want {
+            mismatches += 1
+            if mismatches <= 5 {
+                println("{name}: got {got} want {want}")
+            }
+        }
+    }
+    assert(mismatches == 0, &format("limits vectors: {mismatches} mismatches"))
+}

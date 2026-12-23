@@ -1,0 +1,316 @@
+//! Tests for `restore.shiba`.
+use pkg::base::types::TokenTotals
+use pkg::db::restore::RestoreSet
+use pkg::db::schema::Database
+use pkg::db::schema::query_all
+
+fn open() -> Database {
+    Database::open_in_memory().unwrap()
+}
+
+/// A project with one session and one supporting terminal, plus a favourite.
+fn seed(db: &Database) -> (i64, i64, i64) {
+    let project_id = db.upsert_project("proj", "/code/proj", None, false).unwrap()
+    db.add_favorite(project_id).unwrap()
+    let session_id = db.create_session(project_id, "claude-code", None, None, "/code/proj").unwrap()
+    let terminal_id = db.insert_supporting_terminal(session_id, "pty-shell-1", "zsh").unwrap()
+    (project_id, session_id, terminal_id)
+}
+
+fn is_blocklisted(db: &Database, external_id: &str) -> bool {
+    let conn = db.conn().unwrap()
+    let n = conn.query_row(
+        "SELECT COUNT(*) FROM deleted_external_ids WHERE external_id = ?1",
+        &[sqlite::Value::Text(external_id.to_string())],
+        fn(r) { Ok(r.i64(0)) },
+    ).unwrap()
+    db.pool.put(conn)
+    n > 0
+}
+
+#[test]
+fn restores_a_deleted_project_with_its_primary_keys_intact() {
+    let db = open()
+    let (project_id, session_id, terminal_id) = seed(&db)
+    let projects = db.list_projects().unwrap()
+    let sessions = db.list_sessions_for_project(project_id, true, 100).unwrap()
+    let terminals = db.list_supporting_terminals_for_project(project_id).unwrap()
+    let favorites = db.list_favorites().unwrap()
+    db.delete_project(project_id).unwrap()
+    assert(db.list_projects().unwrap().is_empty())
+    let set = RestoreSet {
+        projects,
+        favorites,
+        sessions,
+        terminals,
+        ledgers: Default::default(),
+    }
+    db.restore_deleted(&set).unwrap()
+    let restored_projects = db.list_projects().unwrap()
+    assert_eq(restored_projects.len(), 1)
+    assert_eq(restored_projects[0].id, project_id)
+    let restored_sessions = db.list_sessions_for_project(project_id, true, 100).unwrap()
+    assert_eq(restored_sessions.len(), 1)
+    assert_eq(restored_sessions[0].id, session_id)
+    let restored_terminals = db.list_supporting_terminals_for_project(project_id).unwrap()
+    assert_eq(restored_terminals.len(), 1)
+    assert_eq(restored_terminals[0].id, terminal_id)
+    assert_eq(db.list_favorites().unwrap(), vec![project_id])
+}
+
+/// Compares the whole row, so the next column added to `sessions` is
+/// covered by this test the day it lands.
+#[test]
+fn every_session_column_and_ledger_row_survives_a_delete_and_undo() {
+    let db = open()
+    let project_id = db.upsert_project("proj", "/code/proj", None, false).unwrap()
+    let parent = db.create_session(project_id, "claude-code", None, None, "/code/proj").unwrap()
+    let session_id = db.create_session(
+        project_id,
+        "claude-code",
+        Some(3),
+        Some(999),
+        "/code/proj",
+    ).unwrap()
+    db.add_session_usage(
+        session_id,
+        TokenTotals {
+            input: 11,
+            output: 22,
+            cached: 33,
+            cache_write: 44,
+            cache_write_1h: 0,
+        },
+        Some("claude-opus-4-6"),
+        0,
+    ).unwrap()
+    db.set_session_git_start(session_id, Some("feature/x"), Some("abc123")).unwrap()
+    db.set_session_parent(session_id, parent).unwrap()
+    db.set_session_remote_host(session_id, "builder").unwrap()
+    db.set_session_fan_out_group(session_id, "grp-1").unwrap()
+    db.set_session_tags(session_id, &["auth".to_string(), "refactor".to_string()]).unwrap()
+    db.set_session_auto_accept(session_id, true).unwrap()
+    db.rename_session(session_id, Some("the title")).unwrap()
+    db.record_session_event(session_id, "waiting", Some("a detail")).unwrap()
+    let conn = db.conn().unwrap()
+    conn.execute(
+        "UPDATE sessions SET external_id = 'ext-1', tab_position = 2 WHERE id = ?1",
+        &[sqlite::Value::Integer(session_id)],
+    ).unwrap()
+    db.pool.put(conn)
+    let before = db.get_session(session_id).unwrap()
+    let ledgers_before = db.capture_session_ledgers(&[session_id]).unwrap()
+    assert(!ledgers_before.model_usage.is_empty())
+    assert(!ledgers_before.events.is_empty())
+    db.delete_session(session_id).unwrap()
+    let set = RestoreSet {
+        projects: Vec::new(),
+        favorites: Vec::new(),
+        sessions: vec![before.clone()],
+        terminals: Vec::new(),
+        ledgers: ledgers_before.clone(),
+    }
+    db.restore_deleted(&set).unwrap()
+    // Compared through the serialized form, so a column added to `Session`
+    // is covered without editing this assertion.
+    let after_json = std::json::to_string(
+        &std::json::to_value(&db.get_session(session_id).unwrap()),
+    )
+    let before_json = std::json::to_string(&std::json::to_value(&before))
+    assert_eq(after_json, before_json)
+    assert_eq(
+        db.capture_session_ledgers(&[session_id]).unwrap().model_usage,
+        ledgers_before.model_usage,
+    )
+    assert_eq(db.capture_session_ledgers(&[session_id]).unwrap().events, ledgers_before.events)
+}
+
+#[test]
+fn undo_restores_the_per_response_dedupe_ledger() {
+    let db = open()
+    let project_id = db.upsert_project("proj", "/code/proj", None, false).unwrap()
+    let session_id = db.create_session(project_id, "claude-code", None, None, "/code/proj").unwrap()
+    let conn = db.conn().unwrap()
+    conn.execute(
+        "INSERT INTO response_usage
+                     (message_id, session_id, ts, model,
+                      input, output, cached, cache_write, cache_write_1h)
+                 VALUES ('m1', ?1, NULL, 'claude-opus-4-6', 10, 20, 0, 0, 0)",
+        &[sqlite::Value::Integer(session_id)],
+    ).unwrap()
+    db.pool.put(conn)
+    let sessions = db.list_sessions_for_project(project_id, true, 100).unwrap()
+    let ledgers = db.capture_session_ledgers(&[session_id]).unwrap()
+    assert_eq(ledgers.responses.len(), 1)
+    db.delete_session(session_id).unwrap()
+    assert(db.capture_session_ledgers(&[session_id]).unwrap().responses.is_empty())
+    let set = RestoreSet {
+        projects: Vec::new(),
+        favorites: Vec::new(),
+        sessions,
+        terminals: Vec::new(),
+        ledgers: ledgers.clone(),
+    }
+    db.restore_deleted(&set).unwrap()
+    assert_eq(db.capture_session_ledgers(&[session_id]).unwrap().responses, ledgers.responses)
+}
+
+#[test]
+fn restoring_a_session_lifts_its_external_id_tombstone() {
+    let db = open()
+    let project_id = db.upsert_project("proj", "/code/proj", None, true).unwrap()
+    let session_id = db.create_session(project_id, "claude-code", None, None, "/code/proj").unwrap()
+    let conn = db.conn().unwrap()
+    conn.execute(
+        "UPDATE sessions SET external_id = 'ext-abc' WHERE id = ?1",
+        &[sqlite::Value::Integer(session_id)],
+    ).unwrap()
+    db.pool.put(conn)
+    let sessions = db.list_sessions_for_project(project_id, true, 100).unwrap()
+    db.delete_session(session_id).unwrap()
+    assert(is_blocklisted(&db, "ext-abc"))
+    let set = RestoreSet {
+        projects: Vec::new(),
+        favorites: Vec::new(),
+        sessions,
+        terminals: Vec::new(),
+        ledgers: Default::default(),
+    }
+    db.restore_deleted(&set).unwrap()
+    assert(!is_blocklisted(&db, "ext-abc"))
+    assert_eq(db.list_sessions_for_project(project_id, true, 100).unwrap().len(), 1)
+}
+
+#[test]
+fn restore_preserves_the_session_auto_accept_record() {
+    let db = open()
+    let (project_id, session_id, _) = seed(&db)
+    db.set_session_auto_accept(session_id, true).unwrap()
+    let sessions = db.list_sessions_for_project(project_id, true, 100).unwrap()
+    assert(sessions[0].auto_accept)
+    db.delete_session(session_id).unwrap()
+    let set = RestoreSet {
+        projects: Vec::new(),
+        favorites: Vec::new(),
+        sessions,
+        terminals: Vec::new(),
+        ledgers: Default::default(),
+    }
+    db.restore_deleted(&set).unwrap()
+    let restored = db.list_sessions_for_project(project_id, true, 100).unwrap()
+    assert(restored[0].auto_accept)
+}
+
+#[test]
+fn restore_is_idempotent_against_rows_that_came_back_on_their_own() {
+    let db = open()
+    let (project_id, _, _) = seed(&db)
+    let projects = db.list_projects().unwrap()
+    let sessions = db.list_sessions_for_project(project_id, true, 100).unwrap()
+    let set = RestoreSet {
+        projects,
+        favorites: Vec::new(),
+        sessions,
+        terminals: Vec::new(),
+        ledgers: Default::default(),
+    }
+    // Nothing was deleted — every row is already present.
+    db.restore_deleted(&set).unwrap()
+    assert_eq(db.list_projects().unwrap().len(), 1)
+    assert_eq(db.list_sessions_for_project(project_id, true, 100).unwrap().len(), 1)
+}
+
+/// Walks `PRAGMA table_info` so a skipped column fails here, not in undo.
+#[test]
+fn every_usage_sample_column_is_captured_and_restored() {
+    let db = open()
+    let (project_id, session_id, _) = seed(&db)
+    db.add_session_usage(
+        session_id,
+        TokenTotals {
+            input: 11,
+            output: 22,
+            cached: 33,
+            cache_write: 44,
+            cache_write_1h: 55,
+        },
+        Some("claude-opus-4-6"),
+        0,
+    ).unwrap()
+    let conn = db.conn().unwrap()
+    let mut columns = query_all(
+        &conn,
+        "PRAGMA table_info(session_usage_samples)",
+        &[],
+        fn(r) { Ok(r.text_lossy(1)) },
+    ).unwrap()
+    db.pool.put(conn)
+    columns.sort()
+    let mut expected = vec![
+        "bucket_start".to_string(),
+        "cache_write".to_string(),
+        "cache_write_1h".to_string(),
+        "cached".to_string(),
+        "input".to_string(),
+        "model".to_string(),
+        "output".to_string(),
+        "session_id".to_string(),
+        "tokens".to_string(),
+    ]
+    expected.sort()
+    assert_eq(columns, expected)
+    let sessions = db.list_sessions_for_project(project_id, true, 100).unwrap()
+    let before = db.capture_session_ledgers(&[session_id]).unwrap()
+    assert_eq(before.usage_samples[0].input, 11)
+    assert_eq(before.usage_samples[0].output, 22)
+    assert_eq(before.usage_samples[0].cached, 33)
+    assert_eq(before.usage_samples[0].cache_write, 44)
+    assert_eq(before.usage_samples[0].cache_write_1h, 55)
+    db.delete_session(session_id).unwrap()
+    let set = RestoreSet {
+        projects: Vec::new(),
+        favorites: Vec::new(),
+        sessions,
+        terminals: Vec::new(),
+        ledgers: before.clone(),
+    }
+    db.restore_deleted(&set).unwrap()
+    let after = db.capture_session_ledgers(&[session_id]).unwrap()
+    assert_eq(after.usage_samples, before.usage_samples)
+}
+
+#[test]
+fn per_model_sample_rows_survive_delete_and_undo() {
+    let db = open()
+    let (project_id, session_id, _) = seed(&db)
+    let full = TokenTotals {
+        input: 100,
+        output: 0,
+        cached: 0,
+        cache_write: 0,
+        cache_write_1h: 0,
+    }
+    db.add_session_usage(session_id, full, Some("claude-opus-4-6"), 0).unwrap()
+    let half = TokenTotals {
+        input: 50,
+        output: 0,
+        cached: 0,
+        cache_write: 0,
+        cache_write_1h: 0,
+    }
+    db.add_session_usage(session_id, half, Some("claude-haiku-4-5"), 0).unwrap()
+    let sessions = db.list_sessions_for_project(project_id, true, 100).unwrap()
+    let before = db.capture_session_ledgers(&[session_id]).unwrap()
+    assert_eq(before.usage_samples.len(), 2)
+    db.delete_session(session_id).unwrap()
+    let set = RestoreSet {
+        projects: Vec::new(),
+        favorites: Vec::new(),
+        sessions,
+        terminals: Vec::new(),
+        ledgers: before.clone(),
+    }
+    db.restore_deleted(&set).unwrap()
+    let after = db.capture_session_ledgers(&[session_id]).unwrap()
+    assert_eq(after.usage_samples, before.usage_samples)
+}

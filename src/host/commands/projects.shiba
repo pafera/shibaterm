@@ -1,0 +1,332 @@
+//! Project-level handlers: list, list-recent, color/theme/auto-accept updates,
+//! and delete (which also tears down all of the project's PTYs and cleans up
+//! Claude's encoded directory on disk).
+//!
+//! The frontend learns of a delete from the returned undo token.
+use std::fs
+use std::path::Path
+
+use pkg::app::state::AppState
+use pkg::base::error::ShibatermError
+use pkg::base::paths::resolved_home
+use pkg::base::trash::ToolDir
+use pkg::base::types::{NotificationMode, Project, RecentProjectEntry}
+use pkg::discovery::claude_code::cwd_from_transcript
+use pkg::host::commands::helpers::{db_error, is_valid_hex_color, teardown_project_ptys}
+
+/// Wire args: none.
+pub fn list_projects(state: &AppState) -> Result<Vec<Project>, ShibatermError> {
+    state.storage.db.list_projects().map_err(db_error)
+}
+
+/// Wire args: `limit`.
+pub fn list_recent_projects(state: &AppState, limit: u32) -> Result<
+    Vec<RecentProjectEntry>,
+    ShibatermError,
+> {
+    state.storage.db.list_recent_projects(limit).map_err(db_error)
+}
+
+/// IPC: move a project into a workspace, or out of every one.
+///
+/// Wire args: `projectId`, `workspace`.
+pub fn set_project_workspace(
+    state: &AppState,
+    project_id: i64,
+    workspace: Option<String>,
+) -> Result<(), ShibatermError> {
+    // One indexed UPDATE of one row.
+    let ws: Option<&str> = match &workspace {
+        Some(s) => Some(s.as_str())
+        None => None
+    }
+    state.storage.db.set_project_workspace(project_id, ws).map_err(db_error)
+}
+
+/// IPC: hide a project from the main list, or bring it back. Deliberately
+/// not a delete: "I am finished with this repository" should not have to
+/// mean losing sessions, transcripts and spend too.
+///
+/// Wire args: `projectId`, `archived`.
+pub fn set_project_archived(state: &AppState, project_id: i64, archived: bool) -> Result<
+    (),
+    ShibatermError,
+> {
+    state.storage.db.set_project_archived(project_id, archived).map_err(db_error)
+}
+
+/// Wire args: `projectId`, `color`.
+pub fn update_project_color(state: &AppState, project_id: i64, color: Option<String>) -> Result<
+    (),
+    ShibatermError,
+> {
+    if let Some(c) = &color {
+        if !is_valid_hex_color(c) {
+            return Err(
+                ShibatermError::Other { message: format(
+                    "invalid color '{c}' — must be #RGB or #RRGGBB hex",
+                ) },
+            )
+        }
+    }
+    let col: Option<&str> = match &color {
+        Some(s) => Some(s.as_str())
+        None => None
+    }
+    state.storage.db.update_project_color(project_id, col).map_err(db_error)
+}
+
+/// Wire args: `projectId`, `theme`.
+pub fn update_project_terminal_theme(
+    state: &AppState,
+    project_id: i64,
+    theme: Option<String>,
+) -> Result<(), ShibatermError> {
+    let th: Option<&str> = match &theme {
+        Some(s) => Some(s.as_str())
+        None => None
+    }
+    state.storage.db.set_project_terminal_theme(project_id, th).map_err(db_error)
+}
+
+/// Wire args: `projectId`, `enabled`.
+pub fn set_project_auto_accept(state: &AppState, project_id: i64, enabled: bool) -> Result<
+    (),
+    ShibatermError,
+> {
+    state.storage.db.set_project_auto_accept(project_id, enabled).map_err(db_error)
+}
+
+/// Override transcript recording for one project. `None` clears the override,
+/// so the project follows `[transcripts] enabled` again.
+///
+/// Takes effect on the next session launched: pinned per session at spawn,
+/// so a running session keeps its behaviour instead of acquiring a
+/// transcript with a hole in the middle. See `TranscriptStore::session_recording`.
+///
+/// Wire args: `projectId`, `enabled`.
+pub fn set_project_transcripts_enabled(
+    state: &AppState,
+    project_id: i64,
+    enabled: Option<bool>,
+) -> Result<(), ShibatermError> {
+    state.storage.db.set_project_transcripts_enabled(project_id, enabled).map_err(db_error)
+}
+
+/// Set (or clear) a project's notification scope. `None` clears the override
+/// so the project follows `[notifications]` again.
+///
+/// Unlike the transcripts setting, takes effect immediately (decided on the
+/// monitor tick, not pinned at spawn) — muting a project must silence
+/// sessions already running in it.
+///
+/// An unrecognised `mode` is refused, not treated as "inherit" — a typo would
+/// otherwise present as notifications still arriving from a "muted" project.
+///
+/// Wire args: `projectId`, `mode`.
+pub fn set_project_notifications(state: &AppState, project_id: i64, mode: Option<String>) -> Result<
+    (),
+    ShibatermError,
+> {
+    let parsed: Option<NotificationMode> = match &mode {
+        None => None
+        Some(s) => match NotificationMode::parse(s) {
+            Some(m) => Some(m)
+            None => {
+                return Err(
+                    ShibatermError::Other { message: format("unknown notification mode {s:?}") },
+                )
+            }
+        }
+    }
+    state.storage.db.set_project_notifications(project_id, parsed).map_err(db_error)
+}
+
+/// Delete a project and everything under it, reversibly.
+///
+/// Returns an undo token the frontend renders as a 10-second undo banner. The
+/// highest-impact primitive on the IPC surface — project, every session,
+/// every transcript, and the tool's own on-disk session directory — so both
+/// unrecoverable pieces (transcripts, tool directory) are deferred until the
+/// window closes. See the `trash` module.
+///
+/// Synchronous here.
+///
+/// Wire args: `projectId`.
+pub fn delete_project(state: &AppState, project_id: i64) -> Result<u64, ShibatermError> {
+    let project = state.storage.db.get_project_by_id(project_id).map_err(db_error)?.ok_or_else(
+        fn() { ShibatermError::NotFound { resource: "project".to_string() } },
+    )?
+    // Read once, use twice: the list teardown walks and the snapshot undo
+    // restores. Taken while rows still exist — the cascade below drops them.
+    //
+    // One join query for terminals, not a SELECT per session: a project with
+    // hundreds of sessions made that an O(N) lock-grab storm.
+    let sessions = state.storage.db.list_sessions_for_project(project_id, true, 100_000).map_err(
+        db_error,
+    )?
+    let terminals = state.storage.db.list_supporting_terminals_for_project(project_id).map_err(
+        db_error,
+    )?
+    // Tear down PTYs/capture buffers BEFORE the DB cascade drops the rows,
+    // or the child process keeps running with entries keyed on ids about to
+    // disappear — same ordering as delete_session.
+    teardown_project_ptys(
+        &state.terminals.pty,
+        &state.terminals.capture,
+        &state.monitor.active_session_count,
+        &sessions,
+        &terminals,
+    )
+    let mut session_ids: Vec<i64> = Vec::new()
+    for s in sessions.iter() {
+        session_ids.push(s.id)
+    }
+    let mut favorites: Vec<i64> = Vec::new()
+    for id in state.storage.db.list_favorites().map_err(db_error)? {
+        if id == project_id {
+            favorites.push(id)
+        }
+    }
+    // Claude Code's encoded directory name: '/' -> '-', e.g.
+    // "/Users/sam/projects/foo" -> "-Users-sam-projects-foo". Best-effort:
+    // paths with hyphens are ambiguous after decode; a missing directory
+    // skips FS cleanup silently and DB deletion proceeds.
+    //
+    // `""`, `"."` and `".."` are refused outright: `start_new_session` and
+    // friends require an absolute path going forward, but a project row
+    // written before that check existed can still carry one of these
+    // verbatim, and each would otherwise encode to (or resolve to) the
+    // `~/.claude/projects` root itself.
+    //
+    // Security: a tampered `project.path` could encode to a value that
+    // escapes `~/.claude/projects/` via a symlink after canonicalization —
+    // verified below, and skipped silently (not an error) if it escapes.
+    //
+    // Removal itself is deferred to the undo window's expiry, carried in the
+    // trash entry; validation stays here where the project path is known, so
+    // the deferred step never re-derives a path it would have to re-check.
+    let mut tool_dir: Option<ToolDir> = None
+    if project.path != "" && project.path != "." && project.path != ".." {
+        // Canonicalised so an embedded "." or ".." component, or a trailing
+        // slash, encodes to the same directory Claude Code itself would have
+        // written — Claude Code encodes the resolved cwd, not raw user text.
+        let canonical_path = match fs::canonicalize(Path::new(&project.path)) {
+            Ok(p) => p.display().to_string()
+            Err(_) => project.path.clone()
+        }
+        let encoded = canonical_path.replace('/', "-")
+        if encoded != "" && encoded != "." && encoded != ".." {
+            if let Some(home) = resolved_home() {
+                let claude_projects_root = home.join(".claude").join("projects")
+                let claude_dir = claude_projects_root.join(&encoded)
+                // Containment alone doesn't prove this directory is *this*
+                // project's: the encoding collides for e.g. "foo-bar" and
+                // "foo/bar", so ownership is re-checked against a transcript's
+                // own recorded `cwd` before anything is staged for removal.
+                if claude_dir.exists() && claude_dir_belongs_to(&claude_dir, &project.path) {
+                    // `None` if canonicalization escaped the root (likely a
+                    // symlink) — skip rather than risk deleting elsewhere. The root
+                    // travels with the path so the deferred removal re-checks too.
+                    // The project path travels too: the deferred commit deletes
+                    // only the `.jsonl` files whose own `cwd` matches it, since
+                    // the encoded directory name can be shared with another
+                    // project (`/a/foo-bar` and `/a/foo/bar` both encode to
+                    // `-a-foo-bar`).
+                    tool_dir = ToolDir::contained(&claude_dir, &claude_projects_root, &project.path)
+                }
+            }
+        }
+    }
+    // Read before the delete: the cascade takes these with it.
+    let captured = state.storage.db.capture_session_ledgers(&session_ids).unwrap_or_default()
+    let mut ledgers = pkg::base::trash::SessionLedgers::default()
+    for r in captured.model_usage.iter() {
+        ledgers.model_usage.push(
+            (
+                r.session_id,
+                r.model.clone(),
+                r.input,
+                r.output,
+                r.cached,
+                r.cache_write,
+                r.cache_write_1h,
+            ),
+        )
+    }
+    ledgers.extras = captured.extras.clone()
+    for r in captured.events.iter() {
+        ledgers.events.push((r.id, r.session_id, r.kind.clone(), r.detail.clone(), r.at.clone()))
+    }
+    for r in captured.usage_samples.iter() {
+        ledgers.usage_samples.push(
+            (
+                r.session_id,
+                r.bucket_start,
+                r.model.clone(),
+                r.tokens,
+                r.input,
+                r.output,
+                r.cached,
+                r.cache_write,
+                r.cache_write_1h,
+            ),
+        )
+    }
+    for r in captured.responses.iter() {
+        ledgers.responses.push(
+            pkg::base::trash::ResponseRow {
+                message_id: r.message_id.clone(),
+                session_id: r.session_id,
+                ts: r.ts,
+                model: r.model.clone(),
+                input: r.input,
+                output: r.output,
+                cached: r.cached,
+                cache_write: r.cache_write,
+                cache_write_1h: r.cache_write_1h,
+            },
+        )
+    }
+    state.storage.db.delete_project(project_id).map_err(db_error)?
+    // Transcripts and tool directory are unrecoverable, so neither is
+    // removed here — both wait out the undo window.
+    let label = format("project \"{}\"", project.name)
+    Ok(
+        state.storage.trash.put(
+            label,
+            vec![project],
+            favorites,
+            sessions,
+            terminals,
+            ledgers,
+            session_ids,
+            tool_dir,
+        ),
+    )
+}
+
+/// Whether an encoded Claude Code directory really recorded sessions for
+/// `project_path`, checked against one of its own transcripts rather than
+/// trusting the (lossy, collision-prone) encoded name.
+///
+/// `false` for a directory with no readable `.jsonl`, or none carrying a
+/// `cwd` — an unverifiable match is treated the same as no match.
+pub fn claude_dir_belongs_to(claude_dir: Path, project_path: &str) -> bool {
+    let Ok(entries) = fs::read_dir(claude_dir) else {
+        return false
+    }
+    for entry in entries {
+        let Ok(entry) = entry else {
+            continue
+        }
+        let path = entry.path()
+        if path.extension() != Some("jsonl") {
+            continue
+        }
+        if let Some(cwd) = cwd_from_transcript(&path) {
+            return cwd == project_path
+        }
+    }
+    false
+}

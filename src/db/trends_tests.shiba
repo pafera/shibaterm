@@ -1,0 +1,842 @@
+//! Tests for `trends.shiba`.
+use std::time::SystemTime
+
+use pkg::base::types::TokenTotals
+use pkg::db::schema::Database
+use pkg::db::schema::query_all
+use pkg::db::test_support::{create_session_fixture_for_tests, seed_finished_session, setup, upsert_project_for_tests}
+use pkg::db::trends::{LocalOffsets, DAY_BUCKET_LIMIT, percentile, rfc3339, utc_day_interior, week_start_of}
+
+fn window(days_back: i64) -> (String, String) {
+    let now = SystemTime::now().unix_seconds()
+    (rfc3339(now - days_back * 86_400), rfc3339(now + 86_400))
+}
+
+fn window_secs(days_back: i64) -> (i64, i64) {
+    let now = SystemTime::now().unix_seconds()
+    (now - days_back * 86_400, now + 86_400)
+}
+
+fn conn_exec(db: &Database, sql: &str, params: &[sqlite::Value]) {
+    let conn = db.conn().unwrap()
+    let result = conn.execute(sql, params)
+    db.pool.put(conn)
+    let _ = result.unwrap()
+}
+
+fn exec_batch(db: &Database, sql: &str) {
+    let conn = db.conn().unwrap()
+    let result = conn.exec(sql)
+    db.pool.put(conn)
+    result.unwrap()
+}
+
+fn create_session(db: &Database, proj: i64) -> i64 {
+    create_session_fixture_for_tests(db, proj, "claude-code", None, None, "/code/testproj").unwrap()
+}
+
+fn seconds_for(rows: &[pkg::base::types::StateDuration], state: &str) -> i64 {
+    for d in rows.iter() {
+        if d.state == state {
+            return d.seconds
+        }
+    }
+    0
+}
+
+#[test]
+fn a_fixed_offset_is_signed_and_clamped() {
+    let m = fn(o: i64) -> String { LocalOffsets::from_minutes(o).modifier_sql("x") }
+    assert_eq(m(-420), "'-420 minutes'")
+    assert_eq(m(330), "'330 minutes'")
+    assert_eq(m(99_999), "'1440 minutes'")
+    assert_eq(m(-99_999), "'-1440 minutes'")
+}
+
+/// US Pacific around the 2026-03-08 spring-forward (10:00 UTC), as an
+/// offset probe: −8h before the transition, −7h from it.
+const SPRING_FORWARD: i64 = 1_772_964_000
+
+fn pacific2026_offset(secs: i64) -> i64 {
+    if secs < SPRING_FORWARD {
+        -480
+    } else {
+        -420
+    }
+}
+
+#[test]
+fn a_zone_schedule_finds_the_transition_to_the_second() {
+    let since = pkg::db::trends::parse_secs("2026-02-01T00:00:00Z")
+    let until = pkg::db::trends::parse_secs("2026-04-01T00:00:00Z")
+    let o = LocalOffsets::of_zone(pacific2026_offset, since, until)
+    assert_eq(o.steps, vec![(i64::MIN, -480), (SPRING_FORWARD, -420)])
+    assert_eq(o.at(pkg::db::trends::parse_secs("2026-03-08T09:59:59Z")), -480)
+    assert_eq(o.at(pkg::db::trends::parse_secs("2026-03-08T10:00:00Z")), -420)
+}
+
+#[test]
+fn rows_on_either_side_of_a_dst_change_bucket_at_their_own_offset() {
+    let (db, proj) = setup().unwrap()
+    for (start, end) in [
+        ("2026-03-01 07:30:00", "2026-03-01 07:31:00"),
+        ("2026-03-20 06:30:00", "2026-03-20 06:31:00"),
+    ] {
+        let id = create_session(&db, proj)
+        conn_exec(
+            &db,
+            "UPDATE sessions SET started_at = ?2, ended_at = ?3, status = 'ended' WHERE id = ?1",
+            &[
+                sqlite::Value::Integer(id),
+                sqlite::Value::Text(start.to_string()),
+                sqlite::Value::Text(end.to_string()),
+            ],
+        )
+    }
+    let since = "2026-02-25T00:00:00Z"
+    let until = "2026-03-25T00:00:00Z"
+    let offsets = LocalOffsets::of_zone(
+        pacific2026_offset,
+        pkg::db::trends::parse_secs(since),
+        pkg::db::trends::parse_secs(until),
+    )
+    let days = db.daily_activity(since, until, offsets.clone()).unwrap()
+    let mut busy: Vec<String> = Vec::new()
+    for d in days.iter() {
+        if d.sessions > 0 {
+            busy.push(d.day.clone())
+        }
+    }
+    assert_eq(busy, vec!["2026-02-28".to_string(), "2026-03-19".to_string()])
+    let weeks = db.project_week_usage(since, until, offsets).unwrap()
+    let mut starts: Vec<String> = Vec::new()
+    for w in weeks.iter() {
+        starts.push(w.week_start.clone())
+    }
+    starts.sort()
+    assert_eq(starts, vec!["2026-02-23".to_string(), "2026-03-16".to_string()])
+}
+
+#[test]
+fn a_crashed_session_is_counted_on_the_day_it_ran() {
+    let (db, proj) = setup().unwrap()
+    seed_finished_session(&db, proj, "claude-code", 1, 10).unwrap()
+    let id = create_session(&db, proj)
+    conn_exec(
+        &db,
+        "UPDATE sessions SET started_at = datetime('now', '-1 days'), ended_at = datetime('now', '-1 days'), status = 'crashed' WHERE id = ?1",
+        &[sqlite::Value::Integer(id)],
+    )
+    let (since, until) = window(3)
+    let days = db.daily_activity(&since, &until, LocalOffsets::from_minutes(0)).unwrap()
+    let mut crashed_total = 0
+    let mut sessions_total = 0
+    let mut crashed_day_sessions = -1
+    for d in days.iter() {
+        crashed_total += d.crashed
+        sessions_total += d.sessions
+        if d.crashed > 0 {
+            crashed_day_sessions = d.sessions
+        }
+    }
+    assert_eq(crashed_total, 1)
+    assert_eq(sessions_total, 2)
+    assert_eq(crashed_day_sessions, 2)
+}
+
+#[test]
+fn state_durations_charge_each_gap_to_the_state_it_started_in() {
+    let (db, proj) = setup().unwrap()
+    let id = create_session(&db, proj)
+    for (kind, offset) in [("active", 0), ("waiting", 60), ("active", 90), ("ended", 150)] {
+        conn_exec(
+            &db,
+            "INSERT INTO session_events (session_id, kind, detail, at) VALUES (?1, ?2, NULL, datetime('now', ?3))",
+            &[
+                sqlite::Value::Integer(id),
+                sqlite::Value::Text(kind.to_string()),
+                sqlite::Value::Text(format("+{offset} seconds")),
+            ],
+        )
+    }
+    let (since, until) = window(1)
+    let by_state = db.state_durations(&since, &until).unwrap()
+    assert_eq(seconds_for(&by_state, "active"), 120)
+    assert_eq(seconds_for(&by_state, "waiting"), 30)
+    assert_eq(seconds_for(&by_state, "ended"), 0)
+}
+
+#[test]
+fn state_durations_clamps_per_gap() {
+    let (db, proj) = setup().unwrap()
+    let id = create_session(&db, proj)
+    for (kind, at) in [("active", 0_i64), ("waiting", 100), ("active", 50), ("ended", 250)] {
+        conn_exec(
+            &db,
+            "INSERT INTO session_events (session_id, kind, detail, at) VALUES (?1, ?2, NULL, datetime('now', ?3))",
+            &[
+                sqlite::Value::Integer(id),
+                sqlite::Value::Text(kind.to_string()),
+                sqlite::Value::Text(format("+{at} seconds")),
+            ],
+        )
+    }
+    let (since, until) = window(1)
+    let by_state = db.state_durations(&since, &until).unwrap()
+    assert_eq(seconds_for(&by_state, "active"), 300, "only the negative gap zeroes")
+    assert_eq(seconds_for(&by_state, "waiting"), 0)
+}
+
+#[test]
+fn state_durations_are_longest_first() {
+    let (db, proj) = setup().unwrap()
+    let id = create_session(&db, proj)
+    for (kind, offset) in [("waiting", 0), ("active", 10), ("ended", 400)] {
+        conn_exec(
+            &db,
+            "INSERT INTO session_events (session_id, kind, detail, at) VALUES (?1, ?2, NULL, datetime('now', ?3))",
+            &[
+                sqlite::Value::Integer(id),
+                sqlite::Value::Text(kind.to_string()),
+                sqlite::Value::Text(format("+{offset} seconds")),
+            ],
+        )
+    }
+    let (since, until) = window(1)
+    let by_state = db.state_durations(&since, &until).unwrap()
+    assert_eq(by_state.first().map(fn(d) { d.state.as_str() }), Some("active"))
+}
+
+#[test]
+fn project_state_durations_excludes_other_projects() {
+    let (db, mine) = setup().unwrap()
+    let theirs = upsert_project_for_tests(&db, "theirs", "/code/theirs", None, true).unwrap()
+    for (project, offset) in [(mine, 0), (theirs, 1000)] {
+        let id = create_session(&db, project)
+        for (kind, at) in [("active", offset), ("waiting", offset + 60)] {
+            conn_exec(
+                &db,
+                "INSERT INTO session_events (session_id, kind, detail, at) VALUES (?1, ?2, NULL, datetime('now', ?3))",
+                &[
+                    sqlite::Value::Integer(id),
+                    sqlite::Value::Text(kind.to_string()),
+                    sqlite::Value::Text(format("+{at} seconds")),
+                ],
+            )
+        }
+    }
+    let by_state = db.project_state_durations(mine).unwrap()
+    assert_eq(by_state.len(), 1, "only the paired 'active' gap")
+    assert_eq(by_state[0].state, "active")
+    assert_eq(by_state[0].seconds, 60)
+}
+
+#[test]
+fn project_state_durations_is_not_windowed() {
+    let (db, proj) = setup().unwrap()
+    let id = create_session(&db, proj)
+    for (kind, at) in [("active", -1_000_000_i64), ("waiting", -999_970)] {
+        conn_exec(
+            &db,
+            "INSERT INTO session_events (session_id, kind, detail, at) VALUES (?1, ?2, NULL, datetime('now', ?3))",
+            &[
+                sqlite::Value::Integer(id),
+                sqlite::Value::Text(kind.to_string()),
+                sqlite::Value::Text(format("{at} seconds")),
+            ],
+        )
+    }
+    let by_state = db.project_state_durations(proj).unwrap()
+    assert_eq(seconds_for(&by_state, "active"), 30, "an event ~11 days old still counts")
+}
+
+#[test]
+fn session_ids_in_window_are_bounded_and_newest_first() {
+    let (db, proj) = setup().unwrap()
+    for days in 0..4 {
+        seed_finished_session(&db, proj, "claude-code", days, 5).unwrap()
+    }
+    let (since, until) = window(10)
+    let ids = db.session_ids_in_window(&since, &until, 2).unwrap()
+    assert_eq(ids.len(), 2, "the cap is what keeps the IN(…) bounded")
+}
+
+#[test]
+fn daily_activity_is_contiguous_including_empty_days() {
+    let (db, proj) = setup().unwrap()
+    seed_finished_session(&db, proj, "claude-code", 5, 10).unwrap()
+    seed_finished_session(&db, proj, "claude-code", 0, 10).unwrap()
+    let (since, until) = window(6)
+    let days = db.daily_activity(&since, &until, LocalOffsets::from_minutes(0)).unwrap()
+    assert(days.len() >= 7, &format("one bar per day in the range"))
+    let mut labels: Vec<String> = Vec::new()
+    for d in days.iter() {
+        labels.push(d.day.clone())
+    }
+    let mut sorted = labels.clone()
+    sorted.sort()
+    assert_eq(labels, sorted, "oldest first")
+    let mut has_quiet = false
+    let mut total = 0
+    for d in days.iter() {
+        if d.sessions == 0 {
+            has_quiet = true
+        }
+        total += d.sessions
+    }
+    assert(has_quiet, &format("a quiet day is present rather than skipped"))
+    assert_eq(total, 2)
+}
+
+#[test]
+fn by_day_bars_sum_to_the_session_total() {
+    let (db, proj) = setup().unwrap()
+    let id = create_session(&db, proj)
+    conn_exec(
+        &db,
+        "UPDATE sessions SET started_at = datetime('now', '-40 days'), ended_at = datetime('now', '-1 days'), status = 'ended' WHERE id = ?1",
+        &[sqlite::Value::Integer(id)],
+    )
+    let (since, until) = window(7)
+    let days = db.daily_activity(&since, &until, LocalOffsets::from_minutes(0)).unwrap()
+    let mut total = 0
+    for d in days.iter() {
+        total += d.sessions
+    }
+    assert_eq(total, 1, "a long session that ended inside the window is charted in it")
+}
+
+#[test]
+fn the_local_offset_moves_a_session_across_the_day_boundary() {
+    let (db, proj) = setup().unwrap()
+    let id = create_session(&db, proj)
+    conn_exec(
+        &db,
+        "UPDATE sessions SET started_at = '2026-06-15 02:00:00', ended_at = '2026-06-15 02:30:00', status = 'ended' WHERE id = ?1",
+        &[sqlite::Value::Integer(id)],
+    )
+    let since = "2026-06-10T00:00:00Z"
+    let until = "2026-06-20T00:00:00Z"
+    let utc = db.daily_activity(since, until, LocalOffsets::from_minutes(0)).unwrap()
+    let mut busy_utc = ""
+    for d in utc.iter() {
+        if d.sessions > 0 {
+            busy_utc = d.day.as_str()
+        }
+    }
+    assert_eq(busy_utc, "2026-06-15")
+    let west = db.daily_activity(since, until, LocalOffsets::from_minutes(-420)).unwrap()
+    let mut busy_west = ""
+    for d in west.iter() {
+        if d.sessions > 0 {
+            busy_west = d.day.as_str()
+        }
+    }
+    assert_eq(busy_west, "2026-06-14", "19:00 the previous evening")
+}
+
+#[test]
+fn daily_activity_caps_the_series_at_the_recent_end() {
+    assert_eq(
+        DAY_BUCKET_LIMIT,
+        pkg::base::limits::MAX_DAY_BUCKETS,
+        "the trends cap must alias the limits ratchet, not restate it",
+    )
+    let (db, _proj) = setup().unwrap()
+    let until_secs = SystemTime::now().unix_seconds()
+    let since_secs = until_secs - (DAY_BUCKET_LIMIT + 100) * 86_400
+    let days = db.daily_activity(
+        &rfc3339(since_secs),
+        &rfc3339(until_secs),
+        LocalOffsets::from_minutes(0),
+    ).unwrap()
+    assert_eq(days.len() as i64, DAY_BUCKET_LIMIT)
+    assert_eq(
+        days.last().map(fn(d) { d.day.as_str() }),
+        Some(pkg::db::trends::date_label(pkg::db::trends::floor_div(until_secs, 86_400)).as_str()),
+        "the cap drops the oldest days, not the newest",
+    )
+}
+
+#[test]
+fn project_week_usage_groups_by_project_and_monday() {
+    let (db, proj_a) = setup().unwrap()
+    let proj_b = upsert_project_for_tests(&db, "other", "/code/other", None, true).unwrap()
+    seed_finished_session(&db, proj_a, "claude-code", 1, 10).unwrap()
+    seed_finished_session(&db, proj_a, "claude-code", 2, 10).unwrap()
+    seed_finished_session(&db, proj_b, "codex", 1, 10).unwrap()
+    let (since, until) = window(30)
+    let cells = db.project_week_usage(&since, &until, LocalOffsets::from_minutes(0)).unwrap()
+    assert(!cells.is_empty(), "assertion failed: !cells.is_empty()")
+    for cell in cells.iter() {
+        let d = pkg::db::trends::parse_secs(&format("{}T00:00:00Z", cell.week_start))
+        let days = pkg::db::trends::floor_div(d, 86_400)
+        assert_eq(
+            pkg::db::trends::weekday_from_monday(days),
+            0,
+            "{} is not a Monday",
+            cell.week_start,
+        )
+    }
+    let mut total = 0
+    let mut has_b = false
+    for c in cells.iter() {
+        total += c.sessions
+        if c.project_id == proj_b {
+            has_b = true
+        }
+    }
+    assert_eq(total, 3)
+    assert(has_b, "assertion failed: has_b")
+}
+
+#[test]
+fn project_week_usage_carries_the_model_split_for_pricing() {
+    let (db, proj) = setup().unwrap()
+    let id = create_session(&db, proj)
+    db.add_session_usage(
+        id,
+        TokenTotals { input: 100, output: 20, cached: 5, cache_write_1h: 0, cache_write: 0 },
+        Some("claude-opus-4-6"),
+        0,
+    ).unwrap()
+    let (since, until) = window(7)
+    let cells = db.project_week_usage(&since, &until, LocalOffsets::from_minutes(0)).unwrap()
+    let mut found = false
+    for cell in cells.iter() {
+        if cell.project_id == proj {
+            found = true
+            assert_eq(cell.usage.input, 100)
+            assert_eq(cell.by_model.len(), 1)
+            assert_eq(cell.by_model[0].model, Some("claude-opus-4-6".to_string()))
+        }
+    }
+    assert(found, "assertion failed: found")
+}
+
+#[test]
+fn window_usage_by_model_skips_zero_token_sessions() {
+    let (db, proj) = setup().unwrap()
+    let spender = create_session(&db, proj)
+    create_session_fixture_for_tests(&db, proj, "shell", None, None, "/code/testproj").unwrap()
+    db.add_session_usage(
+        spender,
+        TokenTotals { input: 10, output: 10, cached: 0, cache_write_1h: 0, cache_write: 0 },
+        Some("m"),
+        0,
+    ).unwrap()
+    let (since, until) = window(7)
+    let buckets = db.window_usage_by_model(&since, &until).unwrap()
+    assert_eq(buckets.len(), 1, "the idle shell is excluded")
+    assert_eq(buckets[0].model, Some("m".to_string()))
+}
+
+#[test]
+fn a_session_spanning_five_days_is_counted_once() {
+    let (db, proj) = setup().unwrap()
+    let id = create_session(&db, proj)
+    for days in 1..=5 {
+        conn_exec(
+            &db,
+            "INSERT INTO session_usage_samples (session_id, bucket_start, model, tokens, input, output, cached, cache_write, cache_write_1h) VALUES (?1, CAST(strftime('%s','now') AS INTEGER) - ?2 * 86400, 'claude-opus-4-6', 100, 100, 0, 0, 0, 0)",
+            &[sqlite::Value::Integer(id), sqlite::Value::Integer(days)],
+        )
+    }
+    db.rebuild_usage_daily().unwrap()
+    let (since, until) = window(7)
+    let buckets = db.window_usage_by_model(&since, &until).unwrap()
+    assert_eq(buckets.len(), 1)
+    assert_eq(buckets[0].sessions, 1, "one session over five days")
+    assert_eq(buckets[0].usage.input, 500, "tokens still sum per day")
+}
+
+#[test]
+fn branch_spend_since_aggregates_sessions_and_excludes_non_git() {
+    let (db, proj) = setup().unwrap()
+    let a1 = create_session(&db, proj)
+    let a2 = create_session(&db, proj)
+    let b1 = create_session(&db, proj)
+    let no_branch = create_session(&db, proj)
+    let set_branch = fn(sid: i64, branch: Option<&str>) {
+        let value = match branch {
+            Some(b) => sqlite::Value::Text(b.to_string())
+            None => sqlite::Value::Null
+        }
+        conn_exec(
+            &db,
+            "UPDATE sessions SET git_branch = ?1 WHERE id = ?2",
+            &[value, sqlite::Value::Integer(sid)],
+        )
+    }
+    set_branch(a1, Some("feature-a"))
+    set_branch(a2, Some("feature-a"))
+    set_branch(b1, Some("feature-b"))
+    set_branch(no_branch, None)
+    let usage = TokenTotals { input: 100, output: 20, cached: 0, cache_write_1h: 0, cache_write: 0 }
+    for id in [a1, a2, b1, no_branch] {
+        db.add_session_usage(id, usage, Some("claude-opus-4-6"), 0).unwrap()
+    }
+    let since = SystemTime::now().unix_seconds() - 86_400
+    let branches = db.branch_spend_since(since).unwrap()
+    assert_eq(branches.len(), 2, "no-branch session must be excluded")
+    let mut a_sessions = -1
+    let mut a_input = -1
+    let mut a_models = -1
+    let mut b_sessions = -1
+    let mut b_input = -1
+    for b in branches.iter() {
+        if b.branch == "feature-a" {
+            a_sessions = b.sessions
+            a_input = b.usage.input
+            a_models = b.by_model.len() as i64
+            assert_eq(b.by_model[0].model, Some("claude-opus-4-6".to_string()))
+        }
+        if b.branch == "feature-b" {
+            b_sessions = b.sessions
+            b_input = b.usage.input
+        }
+    }
+    assert_eq(a_sessions, 2, "same-branch sessions aggregate into one row")
+    assert_eq(a_input, 200)
+    assert_eq(a_models, 1)
+    assert_eq(b_sessions, 1)
+    assert_eq(b_input, 100)
+}
+
+#[test]
+fn first_response_measures_active_to_the_next_waiting() {
+    let (db, proj) = setup().unwrap()
+    let id = create_session(&db, proj)
+    exec_batch(
+        &db,
+        &format(
+            "INSERT INTO session_events (session_id, kind, at) VALUES ({id}, 'active', datetime('now', '-10 minutes')), ({id}, 'waiting', datetime('now', '-8 minutes')), ({id}, 'active', datetime('now', '-5 minutes')), ({id}, 'waiting', datetime('now', '-1 minutes'))",
+        ),
+    )
+    let (since, until) = window(7)
+    let s = db.first_response_samples(&since, &until).unwrap()
+    assert_eq(s.secs.len(), 1, "one sample per session")
+    assert((s.secs[0] - 120.0).abs() < 2.0, &format("first turn was two minutes"))
+    assert_eq(s.unmeasured_sessions, 0)
+}
+
+#[test]
+fn sessions_that_recorded_no_turn_boundary_are_counted_not_dropped() {
+    let (db, proj) = setup().unwrap()
+    create_session_fixture_for_tests(&db, proj, "copilot", None, None, "/code/testproj").unwrap()
+    create_session_fixture_for_tests(&db, proj, "copilot", None, None, "/code/testproj").unwrap()
+    let (since, until) = window(7)
+    let s = db.first_response_samples(&since, &until).unwrap()
+    assert(s.secs.is_empty(), "assertion failed: s.secs.is_empty()")
+    assert_eq(s.unmeasured_sessions, 2)
+}
+
+#[test]
+fn first_response_uses_window_index() {
+    let (db, proj) = setup().unwrap()
+    let id = create_session(&db, proj)
+    conn_exec(
+        &db,
+        "INSERT INTO session_events (session_id, kind, at) VALUES (?1, 'active', datetime('now', '-5 minutes')), (?1, 'waiting', datetime('now', '-1 minutes'))",
+        &[sqlite::Value::Integer(id)],
+    )
+    let (since, until) = window(7)
+    let conn = db.conn().unwrap()
+    let sql = "WITH scoped AS (SELECT s.id FROM sessions s WHERE datetime(COALESCE(s.ended_at, s.started_at)) >= datetime(?1) AND datetime(COALESCE(s.ended_at, s.started_at)) <= datetime(?2)) SELECT MAX(0, (julianday(MIN(w.at)) - julianday(a.at)) * 86400.0) FROM scoped s JOIN (SELECT session_id, MIN(at) AS at FROM session_events WHERE kind = 'active' AND session_id IN (SELECT id FROM scoped) GROUP BY session_id) a ON a.session_id = s.id JOIN session_events w ON w.session_id = s.id AND w.kind = 'waiting' AND w.session_id IN (SELECT id FROM scoped) AND w.at > a.at GROUP BY s.id"
+    let plan = query_all(
+        &conn,
+        &format("EXPLAIN QUERY PLAN {sql}"),
+        &[sqlite::Value::Text(since.clone()), sqlite::Value::Text(until.clone())],
+        fn(r) { Ok(r.text_lossy(3)) },
+    ).unwrap()
+    db.pool.put(conn)
+    let mut joined = String::new()
+    for line in plan.iter() {
+        joined.push_str(line)
+        joined.push('\n')
+    }
+    for line in plan.iter() {
+        let l = line.trim_start()
+        assert(
+            !l.starts_with("SCAN session_events"),
+            &format(
+                "session_events must be SEARCHed by session_id, not SCANNED: {line}\nfull plan:\n{joined}",
+            ),
+        )
+    }
+}
+
+#[test]
+fn a_session_still_on_its_first_turn_has_no_sample() {
+    let (db, proj) = setup().unwrap()
+    let id = create_session(&db, proj)
+    conn_exec(
+        &db,
+        "INSERT INTO session_events (session_id, kind, at) VALUES (?1, 'active', datetime('now', '-3 minutes'))",
+        &[sqlite::Value::Integer(id)],
+    )
+    let (since, until) = window(7)
+    let s = db.first_response_samples(&since, &until).unwrap()
+    assert(s.secs.is_empty(), "assertion failed: s.secs.is_empty()")
+    assert_eq(s.unmeasured_sessions, 1)
+}
+
+#[test]
+fn percentile_is_nearest_rank_and_none_for_nothing() {
+    let mut empty: Vec<f64> = Vec::new()
+    assert_eq(percentile(&mut empty, 0.5), None)
+    assert_eq(percentile(&mut [4.0], 0.5), Some(4))
+    assert_eq(percentile(&mut [10.0, 20.0, 30.0, 40.0], 0.5), Some(20))
+    assert_eq(percentile(&mut [10.0, 20.0, 30.0, 40.0], 0.9), Some(40))
+    assert_eq(percentile(&mut [30.0, 10.0, 20.0], 0.5), Some(20))
+}
+
+#[test]
+fn week_start_of_lands_on_monday_for_every_weekday() {
+    for day in 15..=21 {
+        let days = std::time::days_from_civil(2026, 6, day)
+        assert_eq(pkg::db::trends::weekday_from_monday(week_start_of(days)), 0)
+    }
+    let monday = std::time::days_from_civil(2026, 6, 15)
+    assert_eq(week_start_of(monday), monday)
+}
+
+#[test]
+fn a_reversed_range_collapses_to_one_day() {
+    let (db, _proj) = setup().unwrap()
+    let now = SystemTime::now().unix_seconds()
+    let days = db.daily_activity(
+        &rfc3339(now),
+        &rfc3339(now - 5 * 86_400),
+        LocalOffsets::from_minutes(0),
+    ).unwrap()
+    assert_eq(days.len(), 1)
+    assert_eq(days[0].sessions, 0)
+}
+
+#[test]
+fn trends_rollups_reads_the_window_once_where_four_reads_read_it_five_times() {
+    let (db, proj) = setup().unwrap()
+    exec_batch(
+        &db,
+        &format(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 2000)
+         INSERT INTO sessions (project_id, tool, cwd, started_at, ended_at, status, git_branch)
+         SELECT {proj}, 'claude-code', '/code/testproj', datetime('now', '-' || (i % 30) || ' days'), datetime('now', '-' || (i % 30) || ' days'), 'ended', 'feature-' || (i % 5) FROM n;
+         WITH RECURSIVE k(j) AS (SELECT 1 UNION ALL SELECT j+1 FROM k WHERE j < 10)
+         INSERT INTO session_usage_samples (session_id, bucket_start, model, tokens, input, output, cached, cache_write, cache_write_1h)
+         SELECT s.id, CAST(strftime('%s','now') AS INTEGER) - ((s.id + j) % 30) * 86400, 'claude-opus-4-6', 100, 100, 0, 0, 0, 0 FROM sessions s, k;",
+        ),
+    )
+    let (since, until) = window(30)
+    let combined = db.trends_rollups(&since, &until, LocalOffsets::from_minutes(0)).unwrap()
+    let by_day = db.daily_activity(&since, &until, LocalOffsets::from_minutes(0)).unwrap()
+    let cells = db.project_week_usage(&since, &until, LocalOffsets::from_minutes(0)).unwrap()
+    let models = db.window_usage_by_model(&since, &until).unwrap()
+    let branches = db.branch_spend_since(window_secs(30).0).unwrap()
+    assert_eq(combined.by_day, by_day)
+    assert_eq(combined.cells, cells)
+    assert_eq(combined.models, models)
+    assert_eq(combined.branches, branches)
+}
+
+fn seed_outcome(
+    db: &Database,
+    project_id: i64,
+    status: &str,
+    exit_code: Option<i64>,
+    auto_accept: bool,
+) {
+    let id = create_session_fixture_for_tests(
+        db,
+        project_id,
+        "claude-code",
+        None,
+        None,
+        "/code/testproj",
+    ).unwrap()
+    let code = match exit_code {
+        Some(v) => sqlite::Value::Integer(v)
+        None => sqlite::Value::Null
+    }
+    conn_exec(
+        db,
+        "UPDATE sessions SET status = ?1, exit_code = ?2, auto_accept = ?3 WHERE id = ?4",
+        &[
+            sqlite::Value::Text(status.to_string()),
+            code,
+            sqlite::Value::Integer(
+                if auto_accept {
+                    1
+                } else {
+                    0
+                },
+            ),
+            sqlite::Value::Integer(id),
+        ],
+    )
+}
+
+#[test]
+fn failure_breakdown_excludes_unmeasured_from_both_sides() {
+    let (db, proj) = setup().unwrap()
+    seed_outcome(&db, proj, "ended", Some(0), false)
+    seed_outcome(&db, proj, "ended", Some(1), false)
+    seed_outcome(&db, proj, "crashed", None, false)
+    seed_outcome(&db, proj, "ended", None, false)
+    let (since, until) = window(1)
+    let breakdown = db.failure_breakdown(&since, &until).unwrap()
+    assert_eq(breakdown.overall.ok, 1)
+    assert_eq(breakdown.overall.failed, 2)
+    assert_eq(breakdown.overall.unmeasured, 1)
+}
+
+#[test]
+fn failure_breakdown_scopes_the_second_count_to_auto_accept() {
+    let (db, proj) = setup().unwrap()
+    seed_outcome(&db, proj, "ended", Some(0), true)
+    seed_outcome(&db, proj, "ended", Some(1), true)
+    seed_outcome(&db, proj, "ended", Some(1), false)
+    let (since, until) = window(1)
+    let breakdown = db.failure_breakdown(&since, &until).unwrap()
+    assert_eq(breakdown.overall.ok, 1)
+    assert_eq(breakdown.overall.failed, 2)
+    assert_eq(breakdown.auto_accept.ok, 1)
+    assert_eq(breakdown.auto_accept.failed, 1)
+}
+
+fn seed_long_running_session_spending_today(db: &Database, proj: i64) -> i64 {
+    let id = create_session(db, proj)
+    conn_exec(
+        db,
+        "UPDATE sessions SET started_at = datetime('now', '-20 days') WHERE id = ?1",
+        &[sqlite::Value::Integer(id)],
+    )
+    db.add_session_usage(
+        id,
+        TokenTotals { input: 1_000_000, output: 1, cached: 0, cache_write_1h: 0, cache_write: 0 },
+        Some("claude-opus-4-6"),
+        0,
+    ).unwrap()
+    id
+}
+
+#[test]
+fn daily_activity_finds_a_long_running_sessions_spend_by_bucket_not_start() {
+    let (db, proj) = setup().unwrap()
+    seed_long_running_session_spending_today(&db, proj)
+    let (since, until) = window(7)
+    let days = db.daily_activity(&since, &until, LocalOffsets::from_minutes(0)).unwrap()
+    let mut total_input = 0
+    for d in days.iter() {
+        total_input += d.usage.input
+    }
+    assert_eq(total_input, 1_000_000, "today's spend must be in the 7-day window")
+}
+
+#[test]
+fn window_usage_by_model_finds_a_long_running_sessions_spend() {
+    let (db, proj) = setup().unwrap()
+    seed_long_running_session_spending_today(&db, proj)
+    let (since, until) = window(7)
+    let usage = db.window_usage_by_model(&since, &until).unwrap()
+    let mut total_input = 0
+    for m in usage.iter() {
+        total_input += m.usage.input
+    }
+    assert_eq(total_input, 1_000_000)
+}
+
+#[test]
+fn the_daily_rollup_reproduces_the_samples_token_for_token_over_a_long_window() {
+    let (db, proj) = setup().unwrap()
+    for (days, model, input) in [
+        (12, "claude-opus-4-6", 1000),
+        (6, "claude-haiku-4-5", 200),
+        (3, "claude-opus-4-6", 300),
+    ] {
+        let sid = create_session(&db, proj)
+        db.add_session_usage(
+            sid,
+            TokenTotals { input, output: 1, cached: 0, cache_write_1h: 0, cache_write: 0 },
+            Some(model),
+            0,
+        ).unwrap()
+        conn_exec(
+            &db,
+            "UPDATE session_usage_samples SET bucket_start = strftime('%s', 'now', ?1) WHERE session_id = ?2",
+            &[sqlite::Value::Text(format("-{days} days")), sqlite::Value::Integer(sid)],
+        )
+    }
+    db.rebuild_usage_daily().unwrap()
+    let until_secs = SystemTime::now().unix_seconds() + 86_400
+    let since_secs = until_secs - 20 * 86_400
+    let served = db.window_usage_by_model_secs(since_secs, until_secs).unwrap()
+    let samples = db.samples_models(since_secs, until_secs, None).unwrap()
+    let tokens = fn(models: &[pkg::base::types::ModelUsage]) -> Vec<(Option<String>, i64)> {
+        let mut v: Vec<(Option<String>, i64)> = Vec::new()
+        for m in models.iter() {
+            v.push((m.model.clone(), m.usage.total()))
+        }
+        v.sort_by(
+            fn(a, b) {
+                let ka = a.0.clone().unwrap_or_default()
+                let kb = b.0.clone().unwrap_or_default()
+                if ka < kb {
+                    std::cmp::Ordering::Less
+                } else if ka > kb {
+                    std::cmp::Ordering::Greater
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            },
+        )
+        v
+    }
+    assert_eq(
+        tokens(&served),
+        tokens(&samples),
+        "a rollup-served window must reproduce the samples' tokens",
+    )
+    assert(
+        !db.usage_daily().unwrap().is_empty(),
+        &format("the window's complete days must actually be served by the rollup"),
+    )
+}
+
+#[test]
+fn a_window_with_no_complete_utc_day_falls_back_to_the_samples() {
+    let (db, proj) = setup().unwrap()
+    seed_long_running_session_spending_today(&db, proj)
+    let until_secs = SystemTime::now().unix_seconds() + 3600
+    let since_secs = until_secs - 12 * 3600
+    assert_eq(utc_day_interior(since_secs, until_secs, SystemTime::now().unix_seconds()), None)
+    let usage = db.window_usage_by_model_secs(since_secs, until_secs).unwrap()
+    let mut total = 0
+    for m in usage.iter() {
+        total += m.usage.input
+    }
+    assert_eq(total, 1_000_000, "the samples still answer a window the rollup cannot")
+}
+
+#[test]
+fn project_week_usage_finds_a_long_running_sessions_spend() {
+    let (db, proj) = setup().unwrap()
+    seed_long_running_session_spending_today(&db, proj)
+    let (since, until) = window(7)
+    let cells = db.project_week_usage(&since, &until, LocalOffsets::from_minutes(0)).unwrap()
+    let mut total_input = 0
+    for c in cells.iter() {
+        total_input += c.usage.input
+    }
+    assert_eq(total_input, 1_000_000)
+    let mut found_model = false
+    for c in cells.iter() {
+        if c.usage.input > 0 {
+            assert_eq(c.project_id, proj)
+            assert_eq(c.by_model[0].model, Some("claude-opus-4-6".to_string()))
+            found_model = true
+        }
+    }
+    assert(found_model, "assertion failed: found_model")
+}

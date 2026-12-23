@@ -1,0 +1,80 @@
+//! Diagnostics IPC handlers: read-only figures the Diagnostics panel shows.
+//!
+//! The renderer counters the panel also displays (WebGL contexts, JS heap) are
+//! sampled in the frontend; this module is for the ones only the backend can
+//! measure.
+//!
+//! Shiba has no async runtime, so both run inline; the join-error strings
+//! (`state source diagnosis failed to join: …`, `scan stats failed to join: …`)
+//! have no counterpart to reproduce.
+use pkg::app::state::AppState
+use pkg::base::error::ShibatermError
+use pkg::base::lock_ext::MutexExt
+
+/// What the last completed discovery scan cost, mirrored from
+/// `pkg::discovery::mod::ScanStats` so the wire shape has a named struct on
+/// this side (the router reconciles it against the discovery shape).
+///
+/// Discovery walks every tool's session tree on startup and re-parses
+/// whatever changed — the app's slowest startup step. The per-file import
+/// cursor skips a file whose byte length is unchanged, so `skipped` is the
+/// work that saved; surfacing it here makes a lost cursor (a regression
+/// that would only show as a slower launch) visible where a developer is
+/// already looking.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct DiscoveryScanStats {
+    pub duration_ms: u64
+    pub imported: usize
+    pub failed: usize
+    pub filtered: usize
+    pub skipped: usize
+    pub tracked_files: usize
+    pub banked_tokens: i64
+}
+
+/// Why the monitor is or is not tracking `session_id`, in one sentence.
+///
+/// A tab whose source found nothing looks exactly like one whose probe is
+/// paused for a sibling — and both look like a source that is working and
+/// has nothing to say. This is the answer the UI could not give before.
+///
+/// `None` when no watcher exists yet (a shell tab, or a session the tick
+/// has not reached); the panel shows nothing rather than guessing.
+///
+/// Wire args: `sessionId`.
+pub fn get_state_source_diagnosis(state: &AppState, session_id: i64) -> Result<
+    Option<String>,
+    ShibatermError,
+> {
+    let watchers = state.monitor.state_watchers.lock_ignore_poison()
+    match watchers.get(&session_id) {
+        Some(w) => {
+            let watcher = w.lock_ignore_poison()
+            Ok(Some(watcher.diagnosis().to_string()))
+        }
+        None => Ok(None)
+    }
+}
+
+/// What the last completed discovery scan cost, or `None` before one has
+/// run.
+pub fn get_discovery_scan_stats(state: &AppState) -> Result<
+    Option<DiscoveryScanStats>,
+    ShibatermError,
+> {
+    Ok(
+        state.storage.db.last_scan_stats().map(
+            fn(s) {
+                DiscoveryScanStats {
+                    duration_ms: s.duration_ms,
+                    imported: s.imported,
+                    failed: s.failed,
+                    filtered: s.filtered,
+                    skipped: s.skipped,
+                    tracked_files: s.tracked_files,
+                    banked_tokens: s.banked_tokens,
+                }
+            },
+        ),
+    )
+}

@@ -1,0 +1,621 @@
+//! Secret redaction for text that is about to leave the machine.
+//!
+//! Runs at export/log-tee, not at record time, so the stored transcript stays
+//! intact. Patterns are shape-based and will miss an unprefixed secret — see
+//! [`RedactionReport`] for the advisory flag on what this can't confidently catch.
+use std::collections::Map
+use std::sync::{Arc, OnceLock, RwLock}
+
+use regex::{Regex, RegexBuilder}
+
+use pkg::base::limits::{MAX_PRIVATE_KEY_LINES, REDACT_PATTERN_COUNT_LIMIT, REDACT_PATTERN_SIZE_LIMIT}
+use pkg::base::lock_ext::RwLockExt
+
+/// What a matched secret is replaced with. Deliberately conspicuous, so a
+/// reader can tell a value was removed rather than that none was ever printed.
+pub const REDACTED: &str = "[redacted]"
+
+const KEYWORDS: &[&str] = &["key", "secret", "token", "pass", "pwd", "credential"]
+
+struct Rule {
+    /// Cannot match a line containing none of `KEYWORDS`.
+    keyword: bool
+    pattern: Regex
+    replacement: &'static str
+}
+
+static RULES: OnceLock<Vec<Rule>> = OnceLock::new()
+
+/// The user's `[redaction]` patterns; replaced on every config load.
+static USER_RULES: OnceLock<RwLock<Arc<Vec<Regex>>>> = OnceLock::new()
+
+fn user_rules() -> &'static RwLock<Arc<Vec<Regex>>> {
+    USER_RULES.get_or_init(fn() { RwLock::new(Arc::new(Vec::new())) })
+}
+
+/// The usable patterns, and one complaint per unusable one. Complaints name
+/// the position, never the pattern, which may quote a secret.
+pub fn compile_user_patterns(patterns: &[String]) -> (Vec<Regex>, Vec<String>) {
+    let mut rules = Vec::new()
+    let mut problems = Vec::new()
+    for (i, pattern) in patterns.iter().enumerate() {
+        let n = i + 1
+        if i >= REDACT_PATTERN_COUNT_LIMIT {
+            problems.push(format("redaction pattern #{n} and later: over the limit, not applied"))
+            break
+        }
+        match RegexBuilder::new(pattern).size_limit(REDACT_PATTERN_SIZE_LIMIT).build() {
+            Ok(regex) if !regex.is_match("") => rules.push(regex)
+            Ok(_) => problems.push(format("redaction pattern #{n} matches empty text, not applied"))
+            Err(_) => problems.push(
+                format("redaction pattern #{n} is invalid or too large, not applied"),
+            )
+        }
+    }
+    (rules, problems)
+}
+
+/// Apply `patterns` after the built-in rules, process-wide.
+pub fn set_user_patterns(patterns: &[String]) {
+    let (rules, _) = compile_user_patterns(patterns)
+    *user_rules().write_ignore_poison() = Arc::new(rules)
+}
+
+fn rule(pattern: &str, replacement: &'static str) -> Rule {
+    Rule {
+        keyword: pattern.contains("passw") || pattern.contains("PASSWORD"),
+        pattern: Regex::new(pattern).expect("redaction pattern must compile"),
+        replacement,
+    }
+}
+
+/// `(pattern, replacement)` pairs, compiled once.
+///
+/// Specific issuer prefixes run before the generic assignment rules, so a
+/// `sk-…` value is already gone by the time a generic rule sees the line.
+/// The generic rules are split by *context* (JSON-quoted, CLI flag, line
+/// start) rather than one loose pattern: the word `tokens` in
+/// `tokens: TokenTotals {` used to trip the assignment rule, which corrupted
+/// this repository's own source and every transcript that discussed token
+/// counts.
+fn rules() -> &'static Vec<Rule> {
+    RULES.get_or_init(
+        fn() {
+            vec![
+                // OpenAI / Anthropic. `sk-ant-api03-…` is covered by the same rule.
+                rule("\\bsk-[A-Za-z0-9_\\-]{16,}", REDACTED),
+                // Stripe live/test secret keys.
+                rule("\\bsk_(?:live|test)_[A-Za-z0-9]{16,}", REDACTED),
+                // GitLab personal access tokens.
+                rule("\\bglpat-[A-Za-z0-9_\\-]{16,}", REDACTED),
+                // Hugging Face API tokens.
+                rule("\\bhf_[A-Za-z0-9]{16,}", REDACTED),
+                // GitHub personal access / OAuth / server / refresh tokens, plus github_pat_.
+                rule("\\bgh[pousr]_[A-Za-z0-9]{16,}", REDACTED),
+                rule("\\bgithub_pat_[A-Za-z0-9_]{20,}", REDACTED),
+                // AWS access key id; the secret key has no prefix and is caught only
+                // by the generic assignment rules below.
+                rule("\\bAKIA[0-9A-Z]{16}\\b", REDACTED),
+                // Slack bot/user/app/refresh/legacy tokens.
+                rule("\\bxox[baprs]-[A-Za-z0-9\\-]{10,}", REDACTED),
+                // Slack app-level tokens (different letter than the xox family).
+                rule("\\bxapp-[A-Za-z0-9\\-]{10,}", REDACTED),
+                // Slack incoming webhook URLs — the path is the credential.
+                rule(
+                    "https://hooks\\.slack\\.com/services/T[A-Za-z0-9]+/B[A-Za-z0-9]+/[A-Za-z0-9]+",
+                    REDACTED,
+                ),
+                // Google API keys.
+                rule("\\bAIza[0-9A-Za-z_\\-]{35}", REDACTED),
+                // Google OAuth access tokens.
+                rule("\\bya29\\.[A-Za-z0-9_\\-]{16,}", REDACTED),
+                // SendGrid API keys: `SG.<segment>.<segment>`.
+                rule("\\bSG\\.[A-Za-z0-9_\\-]{16,}\\.[A-Za-z0-9_\\-]{16,}", REDACTED),
+                // npm access/publish tokens.
+                rule("\\bnpm_[A-Za-z0-9]{36,}", REDACTED),
+                // PyPI upload tokens.
+                rule("\\bpypi-[A-Za-z0-9_\\-]{16,}", REDACTED),
+                // Shopify access/shared-secret/partner/custom-app tokens.
+                rule("\\bshp(?:at|ss|pa|ca)_[A-Za-z0-9]{16,}", REDACTED),
+                // Twilio Account SID / API Key SID.
+                rule("\\b(?:AC|SK)[0-9a-fA-F]{32}\\b", REDACTED),
+                // Mailgun API keys.
+                rule("\\bkey-[0-9a-f]{32}\\b", REDACTED),
+                // Square OAuth access/CSP tokens.
+                rule("\\bsq0(?:atp|csp)-[A-Za-z0-9_\\-]{20,}", REDACTED),
+                // Notion integration tokens.
+                rule("\\bsecret_[A-Za-z0-9]{32,}", REDACTED),
+                // Airtable personal access tokens: `pat<14 chars>.<64 hex>`.
+                rule("\\bpat[A-Za-z0-9]{14}\\.[A-Za-z0-9]{32,}", REDACTED),
+                // DigitalOcean personal access / OAuth tokens.
+                rule("\\bdop_v1_[a-f0-9]{64}", REDACTED),
+                // Docker Hub personal access tokens.
+                rule("\\bdckr_pat_[A-Za-z0-9_\\-]{16,}", REDACTED),
+                // A JWT: three base64url segments, first decoding to `{"…`. Matching
+                // `eyJ` (not any 3 segments) keeps this off ordinary dotted identifiers.
+                rule(
+                    "\\beyJ[A-Za-z0-9_\\-]{8,}\\.[A-Za-z0-9_\\-]{8,}\\.[A-Za-z0-9_\\-]{8,}",
+                    REDACTED,
+                ),
+                // AWS temporary (STS) credentials — the `ASIA…` counterpart of the
+                // long-lived `AKIA…` id above.
+                rule("\\bASIA[0-9A-Z]{16}\\b", REDACTED),
+                // Stripe restricted keys and webhook signing secrets.
+                rule("\\brk_(?:live|test)_[A-Za-z0-9]{16,}", REDACTED),
+                rule("\\bwhsec_[A-Za-z0-9]{16,}", REDACTED),
+                // Google OAuth client secret.
+                rule("\\bGOCSPX-[A-Za-z0-9_\\-]{16,}", REDACTED),
+                // Groq, xAI and Replicate API keys.
+                rule("\\bgsk_[A-Za-z0-9]{16,}", REDACTED),
+                rule("\\bxai-[A-Za-z0-9]{16,}", REDACTED),
+                rule("\\br8_[A-Za-z0-9]{16,}", REDACTED),
+                // Telegram bot tokens: `<8-10 digit bot id>:<token>`.
+                rule("\\b\\d{8,10}:[A-Za-z0-9_\\-]{30,}\\b", REDACTED),
+                // Further issuer prefixes.
+                rule("\\bdapi[0-9a-f]{32}", REDACTED),
+                rule("\\bhvs\\.[A-Za-z0-9_\\-]{24,}", REDACTED),
+                rule("\\bPMAK-[0-9a-f]{24}-[0-9a-f]{34}", REDACTED),
+                rule("\\bdp\\.(?:pt|st|sa)\\.[A-Za-z0-9._\\-]{32,}", REDACTED),
+                rule("\\bsb_secret_[A-Za-z0-9_\\-]{20,}", REDACTED),
+                rule("\\bre_(?:[A-Za-z0-9]{8}_[A-Za-z0-9]{24}|[A-Za-z0-9]{32})\\b", REDACTED),
+                rule("\\bvercel_blob_rw_[A-Za-z0-9_]{30,}", REDACTED),
+                rule("\\bfigd_[A-Za-z0-9_\\-]{30,}", REDACTED),
+                rule("\\bpplx-[A-Za-z0-9]{40,}", REDACTED),
+                rule("\\bAGE-SECRET-KEY-1[0-9A-Z]{58}", REDACTED),
+                rule("\\bpul-[0-9a-f]{40}", REDACTED),
+                rule("\\bsntry[su]_[A-Za-z0-9_+/=\\-]{40,}", REDACTED),
+                rule(
+                    "(https://(?:discord(?:app)?\\.com/api/webhooks|hooks\\.zapier\\.com/hooks/catch)/\\d+/)[A-Za-z0-9_\\-]{8,}",
+                    "$1[redacted]",
+                ),
+                // Cookie headers carry several pairs, so the whole value goes.
+                rule(
+                    "(?i)(\\bcookie:\\s*)([^\"'\\r\\n]*?=[A-Za-z0-9%+/_.|\\-]{16,}[^\"'\\r\\n]*)",
+                    "$1[redacted]",
+                ),
+                // Token-only userinfo: `https://TOKEN@host`.
+                rule("(https?://)[A-Za-z0-9_\\-]{32,}@", "$1[redacted]@"),
+                rule(
+                    "(?i)(aws_secret_access_key[\"']?\\s*[=:]\\s*[\"']?)([A-Za-z0-9/+=]{40})",
+                    "$1[redacted]",
+                ),
+                // HTTP `Authorization: Bearer …` / `Basic …` — scheme case-insensitive,
+                // token must be at least 16 chars so the word "bearer" in prose is safe.
+                rule("(?i)\\b(Bearer|Basic)\\s+([A-Za-z0-9+/=_\\-.]{16,})", "$1 [redacted]"),
+                // URL-inline credentials: `scheme://user:pass@host`. Password only,
+                // user is often the account label a reader needs to keep; user may
+                // be empty (`redis://:pass@host`).
+                rule("(://[^\\s/@:\"']*):[^\\s/\"']+@", "$1:[redacted]@"),
+                // JSON-quoted key: `"secret_key": "value"`. Value stays quoted so
+                // the JSON still parses; 8-char floor keeps `"total_tokens": 4096`
+                // out (the digit value isn't quoted anyway). Prefix is `*` (not
+                // `?`) so multi-segment names (`aws_session_token`) still lead
+                // into the keyword. A one-line PEM (e.g. a GCP service-account
+                // JSON's escaped-`\n` `private_key`) is just a long quoted value,
+                // so it needs no PEM-specific handling here.
+                rule(
+                    "(?i)\"((?:[A-Za-z0-9]+[_\\-])*(?:api[_\\-]?key|private[_\\-]?key|secret|token|passwd|password|pass|pwd|credential)(?:[_\\-][A-Za-z0-9_\\-]*)?)\"(\\s*:\\s*)\"([^\"]{8,})\"",
+                    "\"$1\"$2\"[redacted]\"",
+                ),
+                // camelCase JSON key: `"accessToken": "…"`. Case-sensitive, so the
+                // boundary between a lowercase prefix and the capitalized keyword is
+                // what marks the name — `"monkey"` and `"bypass"` have no such
+                // boundary and stay untouched, which the `(?i)` rule above can't do.
+                rule(
+                    "\"([A-Za-z0-9]*[a-z](?:Key|Token|Secret|Password|Passwd|Credential))\"(\\s*:\\s*)\"([^\"]{8,})\"",
+                    "\"$1\"$2\"[redacted]\"",
+                ),
+                // Source-code assignment to a quoted literal: `const apiKey = "…"`,
+                // `os.environ["SERVICE_PASSWORD"] = "…"`. Not anchored, so it reaches
+                // the keyword after `const`/`let`/`os.environ[`; the quoted value is
+                // load-bearing, since an unquoted `let token = self.next_token…` is
+                // ordinary source. A bare `secret`/`token` name is deliberately
+                // excluded — only a compound name or `password`/`passwd`/`credential`
+                // counts, so a `let secret = "…"` binding is not rewritten.
+                rule(
+                    "(?i)((?:[A-Za-z0-9]+[_\\-])*(?:api[_\\-]?key|private[_\\-]?key|secret[_\\-]?key|access[_\\-]?key|access[_\\-]?token|refresh[_\\-]?token|auth[_\\-]?token|id[_\\-]?token|api[_\\-]?token|session[_\\-]?token|client[_\\-]?secret|password|passwd|credential))([\"']?\\s*\\]?\\s*[=:]\\s*[\"'])([^\"']{8,})([\"'])",
+                    "$1$2[redacted]$4",
+                ),
+                // CLI-flag `=` form: `--token=value` / `--token='value'`. `--` is
+                // the load-bearing context — without it `token=…` inside prose
+                // would over-match.
+                rule(
+                    "(?i)(--(?:[A-Za-z0-9]+[_\\-])*(?:api[_\\-]?key|private[_\\-]?key|secret|token|passwd|password|pass|pwd|credential)(?:[_\\-][A-Za-z0-9_\\-]*)?=)(['\"]?)([^\\s\"']{8,})",
+                    "$1$2[redacted]",
+                ),
+                // CLI-flag `--flag value` form (space instead of `=`), quoted or not.
+                rule(
+                    "(?i)(--(?:[A-Za-z0-9]+[_\\-])*(?:api[_\\-]?key|private[_\\-]?key|secret|token|passwd|password|pass|pwd|credential)(?:[_\\-][A-Za-z0-9_\\-]*)?)(\\s+)(['\"]?)([^\\s\"']{8,})",
+                    "$1$2$3[redacted]",
+                ),
+                // `mysql -pVALUE`: the client's password flag is lowercase `-p`
+                // attached with no space or `=` (a *spaced* `-p VALUE` is a
+                // separate positional argument, not a password, so it's left alone).
+                rule("(?i)(\\bmysql\\b[^\\n]*\\s-p)([^\\s'\"]{3,})", "$1[redacted]"),
+                // Query-string credential: `?access_token=…` / `&api_key=…` etc.,
+                // anywhere in a URL rather than only at its start.
+                rule(
+                    "(?i)([?&](?:access_token|token|api[_\\-]?key|key|sig|secret)=)([^\\s&\"'#]{3,})",
+                    "$1[redacted]",
+                ),
+                // A private key whose body shares the BEGIN line — one-line PEM,
+                // a `.env` value, or a JSON string with literal `\n` escapes. Both
+                // forms must be dropped before the block state machine (which only
+                // drops *following* lines) gets a chance to see them.
+                rule(
+                    "(-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----).*?(-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----)",
+                    "$1 [redacted] $2",
+                ),
+                rule(
+                    "(-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----)(?:\\\\n|\\s)*[A-Za-z0-9+/=][^-]*$",
+                    "$1 [redacted]",
+                ),
+                // Secret request header, quoted inside a `curl -H "…"` argument or
+                // bare on its own line: `x-api-key: …`, `Authorization: token …`,
+                // `Authorization: <raw token>`. The optional scheme word is what
+                // the old rule missed: `Authorization: token <hex>` left the token
+                // intact because the scheme came first. The value floor keeps the
+                // word `Bearer`/`Basic` (already handled) and short non-secrets out.
+                rule(
+                    "(?i)\\b((?:authorization|proxy-authorization|x-api-key|x-auth-token|api-key)\\s*:\\s*[\"']?(?:(?:token|bot|bearer|basic|digest|apikey)\\s+)?)([A-Za-z0-9+/=_\\-.]{16,})",
+                    "$1[redacted]",
+                ),
+                // Connection-string keys: Azure `AccountKey=…` and SAS values.
+                rule(
+                    "(?i)\\b((?:AccountKey|SharedAccessKey|SharedAccessSignature)=)([^;\\s\"']{16,})",
+                    "$1[redacted]",
+                ),
+                // `.npmrc` `_authToken=<uuid>`.
+                rule("(?i)(_authToken\\s*=\\s*)(\\S{8,})", "$1[redacted]"),
+                // GitLab runner/deploy/feature/… tokens.
+                rule(
+                    "\\bgl(?:rt|dt|ptt|ft|imt|oas|cbt|soat|ffct|agent)-[A-Za-z0-9_\\-]{16,}",
+                    REDACTED,
+                ),
+                // Atlassian API tokens.
+                rule("\\bATATT3[A-Za-z0-9_\\-=]{20,}", REDACTED),
+                // Linear API/OAuth tokens.
+                rule("\\blin_(?:api|oauth)_[A-Za-z0-9]{32,}", REDACTED),
+                // A bare Discord bot token: three dot-separated base64 segments.
+                rule(
+                    "\\b[MNO][A-Za-z0-9_\\-]{23,27}\\.[A-Za-z0-9_\\-]{6}\\.[A-Za-z0-9_\\-]{27,}",
+                    REDACTED,
+                ),
+                // `curl -u user:pass` basic-auth credentials.
+                rule("(?i)(\\bcurl\\b[^\\n]*?\\s-u\\s+)(\\S+:\\S+)", "$1[redacted]"),
+                // `STRIPE_KEY=` / `OPENAI_KEY=` are. Tolerates a shell prompt
+                // (`$ `), `set -x` trace (`+ `) or `curl -v` request marker (`>
+                // `) before `export`/`ENV`, so piped terminal output still
+                // matches.
+                rule(
+                    "(?m)^(\\s*(?:\\d+→\\s*|[+\\-]\\s*|[^\\s:=]+:\\d+:\\s*|[$+>]+\\s+)?(?:export\\s+|ENV\\s+)?)((?:[A-Z0-9]+_)+KEY)\\b(\\s*=\\s*['\"]?)([^\\s\"']{8,})",
+                    "$1$2$3[redacted]",
+                ),
+                // Env-style `*PASSWORD` (`PGPASSWORD=`, `DB_PASSWORD=`), which the
+                // named-keyword rule below can't reach for the concatenated form
+                // since it requires a `_`/`-` between prefix and keyword. The 4-char
+                // floor is deliberate: a password can be short (`hunter2`), unlike
+                // the 8-char floor the other keywords use.
+                rule(
+                    "(?m)^(\\s*(?:\\d+→\\s*|[+\\-]\\s*|[^\\s:=]+:\\d+:\\s*|[$+>]+\\s+)?(?:export\\s+)?)((?:[A-Z0-9]+_)*[A-Z0-9]*PASSWORD)\\b(\\s*=\\s*['\"]?)([^\\s\"']{4,})",
+                    "$1$2$3[redacted]",
+                ),
+                // Env/YAML line-start form for named keywords: `\s*[export ]?KEY[=:]
+                // value`. Anchored to line start (optional shell prompt / trace
+                // marker, then optional `export`/`ENV`) so `let token = self.next_token…`
+                // in Rust source is not corrupted, but `$ export FOO=`, Dockerfile
+                // `ENV FOO=`, `set -x`'s `+ export FOO=` and `curl -v`'s `> ` request
+                // lines all match. Prefix is `*` so multi-segment names
+                // (`AWS_SESSION_TOKEN`) still match.
+                rule(
+                    "(?im)^(\\s*(?:\\d+→\\s*|[+\\-]\\s*|[^\\s:=]+:\\d+:\\s*|[$+>]+\\s+)?(?:export\\s+|ENV\\s+)?)((?:[A-Za-z0-9]+[_\\-])*(?:api[_\\-]?key|private[_\\-]?key|secret|token|passwd|password|pass|pwd|credential)(?:[_\\-][A-Za-z0-9_\\-]*)?)\\b(\\s*[=:]\\s*['\"]?)([^\\s\"'/]{8,}[^\\s\"']*)",
+                    "$1$2$3[redacted]",
+                ),
+                // Env assignment mid-line: `docker run -e AWS_SECRET_ACCESS_KEY=…`,
+                // `AWS_ACCESS_KEY_ID=… AWS_SECRET_ACCESS_KEY=… aws s3 ls`,
+                // `env API_TOKEN=… cmd`. The line-anchored rules above never see
+                // these, and an AWS secret key has no issuer prefix — only the
+                // variable name identifies it. Upper-case names only, and a value
+                // that is not a reference (`$VAR`, `${VAR:-x}`) or a path
+                // (`/run/secrets/…`), which keeps ordinary configuration readable.
+                rule(
+                    "(^|[\\s;&|(])([A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|API_?KEY|PRIVATE_?KEY|ACCESS_?KEY|CREDENTIALS?)[A-Z0-9_]*)(=)(['\"]?)([^\\s\"'$/][^\\s\"']{7,})",
+                    "$1$2$3$4[redacted]",
+                ),
+            ]
+        },
+    )
+}
+
+/// Strip the decoration a pager or the Read tool adds to each line — a `cat -n`
+/// / Read `   12→` or `   12\t` line number, or a `> ` quote prefix — so a PEM
+/// marker or body behind one is still recognized.
+fn strip_pem_decoration(line: &str) -> &str {
+    let trimmed = line.trim()
+    let after_num = trimmed.trim_start_matches(fn(c: char) { c.is_ascii_digit() })
+    if after_num.len() != trimmed.len() {
+        if let Some(rest) = after_num.strip_prefix('→') {
+            return rest
+        }
+        if let Some(rest) = after_num.strip_prefix('\t') {
+            return rest
+        }
+    }
+    // `grep -n` output: `12:body` or `file:12:body`.
+    if let Some(body) = after_num.strip_prefix(':') {
+        if after_num.len() != trimmed.len() {
+            return body
+        }
+    }
+    if let Some((_, rest)) = trimmed.split_once(':') {
+        if let Some((n, body)) = rest.split_once(':') {
+            if !n.is_empty() && n.chars().all(fn(c) { c.is_ascii_digit() }) {
+                return body
+            }
+        }
+    }
+    trimmed.strip_prefix("> ").unwrap_or_else(fn() { trimmed })
+}
+
+/// `(opens, closes)` for `line`: whether it carries a BEGIN/END PRIVATE KEY marker.
+fn is_private_key_boundary(line: &str) -> (bool, bool) {
+    let line = strip_pem_decoration(line)
+    (
+        line.contains("-----BEGIN") && line.contains("PRIVATE KEY"),
+        line.contains("-----END") && line.contains("PRIVATE KEY"),
+    )
+}
+
+/// True if `line` could be the interior of a PEM block (RFC-1421 header, blank
+/// separator, or base64 body).
+fn is_private_key_body(line: &str) -> bool {
+    let trimmed = strip_pem_decoration(line)
+    trimmed.starts_with("Proc-Type:") || trimmed.starts_with("DEK-Info:") ||
+        trimmed.chars().all(fn(c) { c.is_ascii_alphanumeric() || c == '+' || c == '/' || c == '=' })
+}
+
+/// Line-by-line redaction that can be driven one chunk at a time.
+///
+/// Tracks whether it is inside a PEM block, since a private key's body is
+/// undifferentiated base64 identifiable only by its BEGIN line. Carrying that
+/// state across calls is what keeps a key split across log-tee chunks suppressed.
+/// Whole-document callers want [`redact_secrets`].
+#[derive(Debug, Default)]
+pub struct Redactor {
+    /// Lines consumed since the BEGIN line, or `None` when outside a block.
+    key_block_lines: Option<usize>
+}
+
+impl Redactor {
+    /// A fresh redactor outside any PEM block.
+    pub fn new() -> Redactor {
+        Redactor { key_block_lines: None }
+    }
+    /// Replace credential-shaped runs in `chunk` with [`REDACTED`], carrying an
+    /// open PEM block into the next call.
+    pub fn redact_chunk(&mut self, chunk: &str) -> String {
+        let mut out = String::with_capacity(chunk.len())
+        // `split_inclusive` keeps each line's terminator, so CRLF and a missing
+        // trailing newline both survive untouched.
+        for line in split_inclusive_newline(chunk) {
+            let (redacted, _) = self.redact_line_state(line)
+            out.push_str(&redacted)
+        }
+        out
+    }
+    /// Redact one line, advancing the PEM-block state. Returns the line's
+    /// redacted text and whether it *suppressed* anything — a rule match, or a
+    /// line of a PEM body. [`locate_secrets`] uses the flag to point a user at
+    /// a line without ever handing them the value.
+    fn redact_line_state(&mut self, line: &str) -> (String, bool) {
+        let (begins, ends) = is_private_key_boundary(line)
+        if let Some(seen) = self.key_block_lines {
+            if ends {
+                self.key_block_lines = None
+                return (line.to_string(), true)
+            }
+            // A block also ends at the first non-body line or at the cap —
+            // an unterminated BEGIN is expected (ring-truncated transcript,
+            // arbitrary log window) and must not swallow everything after it.
+            let body = is_private_key_body(line)
+            if body && seen < MAX_PRIVATE_KEY_LINES {
+                self.key_block_lines = Some(seen + 1)
+                return (String::new(), true)
+            }
+            self.key_block_lines = None
+            if body {
+                // Still key-shaped at the cap; only what follows is rescued.
+                return (String::new(), true)
+            }
+            // Otherwise this line is ordinary text; fall through to it.
+        }
+        if begins {
+            // A BEGIN line carries no secret of its own; the body it opens
+            // does, so an opened block is reported as suppressed at its head.
+            self.key_block_lines = if ends {
+                None
+            } else {
+                Some(0)
+            }
+            return (redact_line(line), !ends)
+        }
+        let redacted = redact_line(line)
+        let suppressed = redacted != line
+        (redacted, suppressed)
+    }
+}
+
+/// Split `text` into lines that keep their trailing `\n`: a final unterminated
+/// line is kept, and empty text yields no lines.
+fn split_inclusive_newline(text: &str) -> Vec<&str> {
+    let mut out = Vec::new()
+    let mut start = 0
+    for (i, c) in text.char_indices() {
+        if c == '\n' {
+            out.push(text.slice_range(start, i + 1))
+            start = i + 1
+        }
+    }
+    if start < text.len() {
+        out.push(text.slice_range(start, text.len()))
+    }
+    out
+}
+
+/// What a located credential-shaped run is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[json(rename_all = "snake_case")]
+pub enum SecretKind {
+    /// A rule matched here, so the value leaves as [`REDACTED`] on export.
+    Redacted
+    /// Credential-shaped but unmatched — still present, flagged only.
+    Suspected
+}
+
+/// Where a credential-shaped run sits, by 1-based line number.
+///
+/// The value is deliberately absent: showing it would leak the very thing a
+/// "secrets seen" panel exists to help a user find and purge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct SecretLocation {
+    pub line: usize
+    pub kind: SecretKind
+}
+
+/// The 1-based line numbers carrying a redaction or a suspicion, for a panel
+/// that points at what to purge without ever showing the value.
+///
+/// A line a rule matches is [`SecretKind::Redacted`] and never also
+/// [`SecretKind::Suspected`], so the two never disagree. A line already
+/// carrying a [`REDACTED`] marker — which is every secret-shaped line in a
+/// stored transcript, since the write path redacts — is `Redacted` too, so the
+/// panel sees where a secret *was*, not only where one still is.
+pub fn locate_secrets(text: &str) -> Vec<SecretLocation> {
+    let mut out = Vec::new()
+    let mut redactor = Redactor::new()
+    for (idx, line) in split_inclusive_newline(text).iter().enumerate() {
+        let (redacted, suppressed) = redactor.redact_line_state(line)
+        let kind = if suppressed || redacted.contains(REDACTED) {
+            SecretKind::Redacted
+        } else if count_suspicious(line) > 0 {
+            SecretKind::Suspected
+        } else {
+            continue
+        }
+        out.push(SecretLocation { line: idx + 1, kind })
+    }
+    out
+}
+
+/// Replace credential-shaped runs in `text` with [`REDACTED`], for a caller
+/// holding the whole document.
+pub fn redact_secrets(text: &str) -> String {
+    Redactor::new().redact_chunk(text)
+}
+
+/// What a redaction pass did, and what it is not confident about.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RedactionReport {
+    /// Values replaced with [`REDACTED`].
+    pub redacted: usize
+    /// Values that look like credentials by shape but matched no rule, so they
+    /// are still present in the output. A count, never the values themselves —
+    /// showing the exact strings would leak what redaction missed.
+    pub suspected: usize
+}
+
+/// Shortest run treated as suspicious: long enough to exclude identifiers, hex
+/// colours and short hashes; short enough to catch a 32-char API key.
+const SUSPICIOUS_MIN_LEN: usize = 32
+
+/// Shannon entropy per character, in bits.
+fn entropy_bits_per_char(s: &str) -> f64 {
+    let mut counts: Map<char, usize> = Map::new()
+    for c in s.chars() {
+        match counts.get_mut(&c) {
+            Some(n) => *n += 1
+            None => {
+                counts.insert(c, 1)
+            }
+        }
+    }
+    let len = s.chars().count() as f64
+    if len == 0.0 {
+        return 0.0
+    }
+    let mut total = 0.0
+    for n in counts.values() {
+        let p = *n as f64 / len
+        total += p * p.log2()
+    }
+    -total
+}
+
+/// Entropy above which a long token is treated as credential-shaped. English
+/// prose sits near 3 bits/char, a base64 secret near 5-6; 3.9 separates them.
+const SUSPICIOUS_MIN_ENTROPY: f64 = 3.9
+
+/// Count credential-shaped runs `redact_secrets` would leave in place.
+///
+/// Advisory only, never a replacement: entropy alone would also flag base64
+/// image data, minified JS, and checksums, none of which are secrets.
+fn count_suspicious(text: &str) -> usize {
+    let mut count = 0
+    for token in text.split(
+        fn(c: char) {
+            !(c.is_ascii_alphanumeric() || c == '+' || c == '/' || c == '=' || c == '_' || c == '-')
+        },
+    ) {
+        if token.len() >= SUSPICIOUS_MIN_LEN && token.chars().any(fn(c) { c.is_ascii_digit() }) &&
+            token.chars().any(fn(c) { c.is_ascii_alphabetic() }) &&
+            entropy_bits_per_char(token) >= SUSPICIOUS_MIN_ENTROPY {
+            count += 1
+        }
+    }
+    count
+}
+
+/// Redact `text` and report what happened, for a caller about to hand the
+/// result to someone else.
+pub fn redact_with_report(text: &str) -> (String, RedactionReport) {
+    let cleaned = redact_secrets(text)
+    // Counted on the *output*, so an already-redacted value can't also be
+    // reported as suspected.
+    let report = RedactionReport {
+        redacted: cleaned.matches(REDACTED).count(),
+        suspected: count_suspicious(&cleaned),
+    }
+    (cleaned, report)
+}
+
+/// Test-only: the rule-table length.
+pub fn rules_len_for_test() -> usize {
+    rules().len()
+}
+
+pub fn entropy_bits_per_char_for_test(s: &str) -> f64 {
+    entropy_bits_per_char(s)
+}
+
+/// The pattern pass for one line, with no PEM-block state. [`Redactor`] layers
+/// block tracking on top for a stream or whole document.
+pub fn redact_line(line: &str) -> String {
+    let mut current = line.to_string()
+    let lower = line.to_ascii_lowercase()
+    let keyword = KEYWORDS.iter().any(fn(k) { lower.contains(k) })
+    for rule in rules().iter() {
+        if (keyword || !rule.keyword) && rule.pattern.is_match(&current) {
+            current = rule.pattern.replace_all(&current, rule.replacement)
+        }
+    }
+    let user = user_rules().read_ignore_poison().clone()
+    for pattern in user.iter() {
+        // The terminator stays, whatever the pattern matches.
+        let text = current.trim_end_matches(fn(c: char) { c == '\n' || c == '\r' })
+        if pattern.is_match(text) {
+            let end = current.slice_range(text.len(), current.len())
+            current = format("{}{end}", pattern.replace_all(text, REDACTED))
+        }
+    }
+    current
+}

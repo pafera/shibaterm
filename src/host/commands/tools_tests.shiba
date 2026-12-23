@@ -1,0 +1,106 @@
+//! Tests for `tools.shiba`.
+use pkg::base::types::Tool
+use pkg::host::commands::tools::{capabilities_for, list_tool_capabilities_blocking}
+use pkg::registry::tool_registry::ToolSpec
+
+fn capability(id: &str) -> pkg::base::types::ToolCapabilities {
+    let caps = list_tool_capabilities_blocking()
+    for c in caps.iter() {
+        if c.id == id {
+            return c.clone()
+        }
+    }
+    panic(&format("{id} missing from the capability list"))
+}
+
+#[test]
+fn the_matrix_matches_what_the_code_actually_implements() {
+    // Claude Code has every capability; pinning it makes a regression visible.
+    let claude = capability("claude-code")
+    assert(
+        claude.can_resume && claude.can_fork && claude.has_auto_accept,
+        "assertion failed: claude.can_resume && claude.can_fork && claude.has_auto_accept",
+    )
+    assert(
+        claude.authoritative_state && claude.tracks_usage && claude.auto_titles,
+        "assertion failed: claude.authoritative_state && claude.tracks_usage && claude.auto_titles",
+    )
+    assert(claude.discoverable, "assertion failed: claude.discoverable")
+    // Real absences, not defects, that this surface publishes.
+    assert(!capability("copilot").auto_titles, &format("no verified prompt fixture"))
+    assert(!capability("opencode").auto_titles, &format("conversations live in SQLite"))
+    // pi's PiSource ships state + usage; Copilot's session.jsonl parser
+    // and shibacode's ShibacodeSource ship both too. All three now
+    // authoritative on both axes.
+    assert(
+        capability("copilot").tracks_usage,
+        "assertion failed: capability(\\\"copilot\\\").tracks_usage",
+    )
+    assert(
+        capability("pi").authoritative_state && capability("pi").tracks_usage,
+        "assertion failed: capability(\\\"pi\\\").authoritative_state && capability(\\\"pi\\\").tracks_usage",
+    )
+    assert(
+        capability("shibacode").authoritative_state && capability("shibacode").tracks_usage,
+        "assertion failed: capability(\\\"shibacode\\\").authoritative_state && capability(\\\"shibacode\\\").tracks_usage",
+    )
+    // pi and shibacode's other coverage: discoverable and derive titles.
+    assert(
+        capability("pi").auto_titles && capability("pi").discoverable,
+        "assertion failed: capability(\\\"pi\\\").auto_titles && capability(\\\"pi\\\").discoverable",
+    )
+    assert(
+        capability("shibacode").auto_titles && capability("shibacode").discoverable,
+        "assertion failed: capability(\\\"shibacode\\\").auto_titles && capability(\\\"shibacode\\\").discoverable",
+    )
+    let shell = capability("shell")
+    assert(shell.available, &format("the shell is always launchable"))
+    assert(
+        !shell.can_resume && !shell.tracks_usage,
+        "assertion failed: !shell.can_resume && !shell.tracks_usage",
+    )
+    assert_eq(shell.id, Tool::Shell.as_str())
+}
+
+#[test]
+fn a_declared_tool_is_described_without_any_second_list_to_update() {
+    let spec = ToolSpec {
+        id: "gemini".into(),
+        display_name: "Gemini CLI".into(),
+        exe: "gemini".into(),
+        resume_args: vec!["--resume".into()],
+        resume_id_inline: false,
+        auto_accept_flag: Some("--yolo".into()),
+        new_session_args: vec!["--session-id".into()],
+        fork_args: Vec::new(),
+        name_args: Vec::new(),
+        extra_args: Vec::new(),
+        source: String::new(),
+    }
+    let caps = capabilities_for(&spec, &[])
+    assert_eq(caps.display_name, "Gemini CLI")
+    assert(!caps.builtin, "assertion failed: !caps.builtin")
+    assert(caps.can_resume, &format("declared resume_args are honoured"))
+    assert(caps.has_auto_accept, "assertion failed: caps.has_auto_accept")
+    assert(!caps.can_fork, &format("fork_args empty, so it cannot name a branch"))
+    // No parser in this binary knows its format — the point of the surface.
+    assert(!caps.authoritative_state, "assertion failed: !caps.authoritative_state")
+    assert(!caps.tracks_usage, "assertion failed: !caps.tracks_usage")
+    assert(!caps.auto_titles, "assertion failed: !caps.auto_titles")
+    assert(!caps.discoverable, "assertion failed: !caps.discoverable")
+}
+
+#[test]
+fn an_installed_binary_that_no_tool_declares_is_not_offered() {
+    // `sh` is on every PATH but nothing declares it, and a row in the
+    // picker is a promise the Start button can keep — see
+    // `an_undeclared_tool_cannot_be_resumed` for the half of this rule
+    // that lives with the resume logic.
+    let mut offered = false
+    for c in list_tool_capabilities_blocking().iter() {
+        if c.id == "sh" {
+            offered = true
+        }
+    }
+    assert(!offered, &format("an undeclared binary must not appear in the picker"))
+}

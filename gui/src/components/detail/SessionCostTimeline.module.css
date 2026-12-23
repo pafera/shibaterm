@@ -1,0 +1,71 @@
+/* Bar heights are inline (computed per render from the data); everything
+   knowable at author time is here. Mirrors Trends.module.css's day-bar chart
+   so the two spend visualisations read as one system. */
+
+.section {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.heading {
+  font-size: var(--fs-9);
+  color: var(--ui-text-dim);
+  margin: 0;
+}
+
+.caption {
+  font-size: var(--fs-9);
+  color: var(--ui-text-dim);
+}
+
+.bars {
+  display: flex;
+  align-items: flex-end;
+  gap: 2px;
+}
+
+.bar {
+  flex: 1;
+  min-width: 1px;
+  border-radius: 2px 2px 0 0;
+  background: var(--ui-accent-primary);
+}
+
+/* A bucket with nothing spent still draws a 1px rule, so the axis reads as a
+   timeline rather than as missing data. */
+.bar[data-empty='true'] {
+  background: var(--chrome-border);
+}
+
+/* A bucket that includes a model with no price row is tinted rather than
+   hidden — the dollar figure it drew is a floor, not the whole truth. */
+.bar[data-unpriced] {
+  opacity: 0.6;
+}
+
+.axis {
+  position: relative;
+  height: 1.2em;
+  margin-top: 4px;
+}
+
+.tick {
+  position: absolute;
+  top: 0;
+  color: var(--ui-text-dim);
+  font-size: var(--fs-9);
+  white-space: nowrap;
+}
+
+.tick[data-anchor='start'] {
+  transform: translateX(0);
+}
+
+.tick[data-anchor='middle'] {
+  transform: translateX(-50%);
+}
+
+.tick[data-anchor='end'] {
+  transform: translateX(-100%);
+}

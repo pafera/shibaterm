@@ -1,0 +1,355 @@
+use pkg::wv::protocol::Cmd
+use pkg::wv::protocol::Event
+use pkg::wv::protocol::decode
+use pkg::wv::protocol::decode_cmd
+use pkg::wv::protocol::encode_blocked
+use pkg::wv::protocol::encode_close_requested
+use pkg::wv::protocol::encode_closed
+use pkg::wv::protocol::encode_drag
+use pkg::wv::protocol::encode_drop
+use pkg::wv::protocol::encode_focus
+use pkg::wv::protocol::encode_menu
+use pkg::wv::protocol::encode_quit
+use pkg::wv::protocol::encode_ready
+use pkg::wv::protocol::encode_reply_err
+use pkg::wv::protocol::encode_reply_ok
+
+#[test]
+fn every_event_round_trips() {
+    assert_eq(decode(&encode_ready()), Some(Event::Ready))
+    assert_eq(decode(&encode_closed("main")), Some(Event::Closed { window: "main".to_string() }))
+    assert_eq(
+        decode(&encode_close_requested("shiba-2")),
+        Some(Event::CloseRequested { window: "shiba-2".to_string() }),
+    )
+    assert_eq(
+        decode(&encode_drag("main", "enter", 3, -4)),
+        Some(
+            Event::Drag {
+                window: "main".to_string(),
+                kind: "enter".to_string(),
+                x: 3,
+                y: -4,
+            },
+        ),
+    )
+    let mut paths: Vec<String> = Vec::new()
+    paths.push("/tmp/a.png".to_string())
+    paths.push("/tmp/b.png".to_string())
+    assert_eq(
+        decode(&encode_drop("shiba-1", &paths, 10, 20)),
+        Some(
+            Event::Drop {
+                window: "shiba-1".to_string(),
+                paths,
+                x: 10,
+                y: 20,
+            },
+        ),
+    )
+    assert_eq(
+        decode(&encode_blocked("main", "https://attacker.example/")),
+        Some(
+            Event::Blocked {
+                window: "main".to_string(),
+                url: "https://attacker.example/".to_string(),
+            },
+        ),
+    )
+}
+
+#[test]
+fn a_path_with_quotes_and_backslashes_survives() {
+    // Hand-rolled escaping gets this wrong; the JSON Object API cannot.
+    let mut paths: Vec<String> = Vec::new()
+    paths.push("/tmp/a \"quoted\" name.png".to_string())
+    paths.push("C:\\Users\\me\\b.png".to_string())
+    let line = encode_drop("main", &paths, 0, 0)
+    match decode(&line) {
+        Some(Event::Drop { paths: back, .. }) => assert_eq(back, paths)
+        other => panic(&format("decoded to {other:?}"))
+    }
+}
+
+#[test]
+fn the_host_s_two_commands_round_trip() {
+    assert_eq(decode_cmd(&encode_focus("main")), Some(Cmd::Focus { window: "main".to_string() }))
+    assert_eq(
+        decode_cmd(&encode_focus("shiba-4")),
+        Some(Cmd::Focus { window: "shiba-4".to_string() }),
+    )
+    assert_eq(decode_cmd(&encode_quit()), Some(Cmd::Quit))
+    // A label-less `focus` (the precedent's shape) still means the main window.
+    assert_eq(decode_cmd("{\"cmd\":\"focus\"}"), Some(Cmd::Focus { window: "main".to_string() }))
+}
+
+#[test]
+fn an_unknown_or_blank_line_is_ignored() {
+    for line in ["", "   ", "{}", "{\"event\":\"future\"}", "not json"] {
+        match (&decode(line), &None) {
+            (left, right) => {
+                assert(
+                    *left == *right,
+                    &format(
+                        "assertion `left == right` failed: {}\n  left: {left:?}\n right: {right:?}",
+                        format("{line}"),
+                    ),
+                )
+            }
+        }
+        match (&decode_cmd(line), &None) {
+            (left, right) => {
+                assert(
+                    *left == *right,
+                    &format(
+                        "assertion `left == right` failed: {}\n  left: {left:?}\n right: {right:?}",
+                        format("{line}"),
+                    ),
+                )
+            }
+        }
+    }
+}
+
+/// A reply carries `ok` or `err`, never both and never neither: the host picks one branch on that
+/// field, so a line with both would leave the two sides disagreeing about which.
+#[test]
+fn reply_lines_carry_ok_or_err_never_both() {
+    use pkg::wv::protocol::encode_reply_err
+    use pkg::wv::protocol::encode_reply_ok
+    let ok = encode_reply_ok(7, std::json::Value::text("fine"))
+    let bad = encode_reply_err(7, "it broke")
+    for line in [ok.as_str(), bad.as_str()] {
+        let v = std::json::parse(line).expect("a JSON object")
+        assert_eq(v.get_str("event"), Some("reply"), line)
+        assert_eq(v.get_u64("id"), Some(7), line)
+        assert(v.get("ok").is_some() != v.get("err").is_some(), line)
+    }
+    // The host's decoder reads `event`/`id`/`ok`|`err`; this package cannot import it (the helper is
+    // the other side of the pipe), so the shape is asserted here and the host has its own test.
+    let v = std::json::parse(&bad).unwrap()
+    assert_eq(v.get_str("err"), Some("it broke"))
+}
+
+/// A URL can carry a quote, a backslash or a newline -- a `data:` URL from a page's own script, a
+/// selector in a search query. The reply has to survive that intact, which is why the encoder goes
+/// through `json::Value` rather than string concatenation.
+#[test]
+fn a_url_with_quotes_survives_the_reply_line() {
+    use pkg::wv::protocol::encode_reply_ok
+    let nasty = "http://x/?q=\"a\\b\"&n=\n\tz"
+    let mut ok = std::json::Object::new()
+    let _ = ok.insert("url".to_string(), std::json::Value::text(nasty))
+    let line = encode_reply_ok(3, std::json::Value::object(ok))
+    // One line, whatever the URL held.
+    assert(!line.contains('\n'), line.as_str())
+    let v = std::json::parse(&line).expect("still one JSON object")
+    // The payload is nested under `ok`, which is where the host reads it.
+    let ok = v.get("ok").expect("an ok payload")
+    assert_eq(ok.get_str("url"), Some(nasty))
+}
+
+// ---- the window and dialog commands -----------------------------------------------------
+/// Every window/dialog command the host writes, decoded back. A command the
+/// helper cannot read is a window that never opens, so this is the one place
+/// the two sides have to agree exactly.
+#[test]
+fn every_window_command_round_trips_through_its_line() {
+    let cases: Vec<(String, Cmd)> = vec![
+        (
+            "{\"cmd\":\"focus\",\"window\":\"shiba-2\"}".to_string(),
+            Cmd::Focus { window: "shiba-2".to_string() },
+        ),
+        ("{\"cmd\":\"quit\"}".to_string(), Cmd::Quit),
+        (
+            "{\"cmd\":\"window.open\",\"id\":11,\"label\":\"shiba-2\",\"url\":\"http://127.0.0.1:9/index.html?session=7#token=abc&label=shiba-2\"}".to_string(),
+            Cmd::WindowOpen {
+                id: 11,
+                label: "shiba-2".to_string(),
+                url: "http://127.0.0.1:9/index.html?session=7#token=abc&label=shiba-2".to_string(),
+            },
+        ),
+        (
+            "{\"cmd\":\"window.close\",\"window\":\"shiba-2\"}".to_string(),
+            Cmd::WindowClose { window: "shiba-2".to_string() },
+        ),
+        (
+            "{\"cmd\":\"window.reload\",\"window\":\"main\"}".to_string(),
+            Cmd::WindowReload { window: "main".to_string() },
+        ),
+        (
+            "{\"cmd\":\"window.set_title\",\"window\":\"main\",\"title\":\"ShibaTerm\"}".to_string(),
+            Cmd::WindowSetTitle { window: "main".to_string(), title: "ShibaTerm".to_string() },
+        ),
+        (
+            "{\"cmd\":\"dialog.open\",\"id\":12,\"options\":{\"title\":\"Open\",\"multiple\":true,\"directory\":false}}".to_string(),
+            Cmd::DialogOpen {
+                id: 12,
+                options: std::json::parse(
+                    "{\"title\":\"Open\",\"multiple\":true,\"directory\":false}",
+                ).expect("the options object"),
+            },
+        ),
+        (
+            "{\"cmd\":\"dialog.save\",\"id\":13,\"options\":{}}".to_string(),
+            Cmd::DialogSave {
+                id: 13,
+                options: std::json::parse("{}").expect("the options object"),
+            },
+        ),
+        (
+            "{\"cmd\":\"dialog.alert\",\"id\":14,\"title\":\"Quit?\",\"message\":\"Really?\",\"kind\":\"warning\",\"buttons\":[\"Quit\",\"Cancel\"]}".to_string(),
+            Cmd::DialogAlert {
+                id: 14,
+                title: "Quit?".to_string(),
+                message: "Really?".to_string(),
+                kind: "warning".to_string(),
+                buttons: vec!["Quit".to_string(), "Cancel".to_string()],
+                default_index: -1,
+                decline: "".to_string(),
+            },
+        ),
+        (
+            "{\"cmd\":\"clipboard.read_image\",\"id\":15}".to_string(),
+            Cmd::ClipboardReadImage { id: 15 },
+        ),
+    ]
+    for (line, want) in cases.iter() {
+        assert_eq(decode_cmd(line), Some(want.clone()), line.as_str())
+    }
+    // Ten cases, ten distinct commands: a copy-paste slip that repeats one leaves another unproven.
+    let mut names: Vec<String> = Vec::new()
+    for (line, _) in cases.iter() {
+        let v = std::json::parse(line).expect("a JSON object")
+        names.push(String::from(v.get_str("cmd").expect("a cmd")))
+    }
+    assert_eq(
+        names,
+        vec![
+            "focus".to_string(),
+            "quit".to_string(),
+            "window.open".to_string(),
+            "window.close".to_string(),
+            "window.reload".to_string(),
+            "window.set_title".to_string(),
+            "dialog.open".to_string(),
+            "dialog.save".to_string(),
+            "dialog.alert".to_string(),
+            "clipboard.read_image".to_string(),
+        ],
+    )
+}
+
+/// `cmd_id` is what the bin answers by: a request is answered under its own id, a fire-and-forget
+/// command has none to answer under and must not invent one.
+#[test]
+fn cmd_ids_are_the_request_s_or_none() {
+    use pkg::wv::protocol::cmd_id
+    assert_eq(
+        cmd_id(&Cmd::WindowOpen { id: 5, label: "shiba-1".to_string(), url: "u".to_string() }),
+        Some(5),
+    )
+    assert_eq(cmd_id(&Cmd::DialogOpen { id: 6, options: std::json::Value::Null }), Some(6))
+    assert_eq(cmd_id(&Cmd::DialogSave { id: 7, options: std::json::Value::Null }), Some(7))
+    assert_eq(
+        cmd_id(
+            &Cmd::DialogAlert {
+                id: 8,
+                title: String::new(),
+                message: "m".to_string(),
+                kind: "info".to_string(),
+                buttons: Vec::new(),
+                default_index: -1,
+                decline: String::new(),
+            },
+        ),
+        Some(8),
+    )
+    assert_eq(cmd_id(&Cmd::ClipboardReadImage { id: 9 }), Some(9))
+    assert_eq(cmd_id(&Cmd::Focus { window: "main".to_string() }), None)
+    assert_eq(cmd_id(&Cmd::Quit), None)
+    assert_eq(cmd_id(&Cmd::WindowClose { window: "main".to_string() }), None)
+    assert_eq(cmd_id(&Cmd::WindowReload { window: "main".to_string() }), None)
+    assert_eq(
+        cmd_id(&Cmd::WindowSetTitle { window: "main".to_string(), title: "t".to_string() }),
+        None,
+    )
+    assert_eq(cmd_id(&Cmd::Unknown { name: "x".to_string(), id: Some(9) }), Some(9))
+    assert_eq(cmd_id(&Cmd::Unknown { name: "x".to_string(), id: None }), None)
+}
+
+/// An unknown command is answered `unknown cmd: <name>` when it carried an `id`, and is a
+/// fire-and-forget `Unknown` (which the bin drops) when it did not. A *known* command missing a
+/// field it needs is the same `Unknown` under its own name, so a request still gets the refusal
+/// the host is waiting on instead of silence.
+#[test]
+fn an_unknown_command_answers_unknown_cmd() {
+    assert_eq(
+        decode_cmd("{\"cmd\":\"window.frobnicate\",\"id\":21,\"window\":\"main\"}"),
+        Some(Cmd::Unknown { name: "window.frobnicate".to_string(), id: Some(21) }),
+    )
+    assert_eq(
+        decode_cmd("{\"cmd\":\"window.frobnicate\"}"),
+        Some(Cmd::Unknown { name: "window.frobnicate".to_string(), id: None }),
+    )
+    // The exact refusal bytes: `unknown cmd: <name>`, no decoration.
+    let line = encode_reply_err(21, "unknown cmd: window.frobnicate")
+    let v = std::json::parse(&line).expect("a JSON object")
+    assert_eq(v.get_str("err"), Some("unknown cmd: window.frobnicate"))
+    // A malformed `window.open` (no url) is refused under its own name, under its id.
+    assert_eq(
+        decode_cmd("{\"cmd\":\"window.open\",\"id\":22,\"label\":\"shiba-1\"}"),
+        Some(Cmd::Unknown { name: "window.open".to_string(), id: Some(22) }),
+    )
+    // A dialog command without an id cannot be answered at all.
+    assert_eq(
+        decode_cmd("{\"cmd\":\"dialog.open\",\"options\":{}}"),
+        Some(Cmd::Unknown { name: "dialog.open".to_string(), id: None }),
+    )
+}
+
+/// The `menu` event: a custom-menu click's id, exactly as the host reads
+/// it off the wire.
+#[test]
+fn the_menu_event_is_pinned() {
+    for id in ["settings", "new_window", "quit"] {
+        let v = std::json::parse(&encode_menu(id)).expect("a JSON object")
+        assert_eq(v.get_str("event"), Some("menu"))
+        assert_eq(v.get_str("id"), Some(id))
+    }
+}
+
+// ---- the alert's `default`/`decline` and the clipboard command ----------------------
+/// A `dialog.alert` carrying the host's `default` button index and
+/// `decline` label decodes both; absent, they default to `-1`/`""` (the
+/// round-trip case above pins the absent shape).
+#[test]
+fn an_alert_s_default_and_decline_round_trip_through_its_line() {
+    assert_eq(
+        decode_cmd(
+            "{\"cmd\":\"dialog.alert\",\"id\":31,\"title\":\"Quit?\",\"message\":\"Really?\",\"kind\":\"warning\",\"buttons\":[\"Cancel\",\"Quit\"],\"default\":1,\"decline\":\"Cancel\"}",
+        ),
+        Some(
+            Cmd::DialogAlert {
+                id: 31,
+                title: "Quit?".to_string(),
+                message: "Really?".to_string(),
+                kind: "warning".to_string(),
+                buttons: vec!["Cancel".to_string(), "Quit".to_string()],
+                default_index: 1,
+                decline: "Cancel".to_string(),
+            },
+        ),
+    )
+}
+
+/// `clipboard.read_image` is a request: without an `id` it decodes to
+/// `Unknown` under its own name, so the refusal is answered rather than
+/// the read silently dropped.
+#[test]
+fn a_clipboard_read_image_without_an_id_is_unknown() {
+    assert_eq(
+        decode_cmd("{\"cmd\":\"clipboard.read_image\"}"),
+        Some(Cmd::Unknown { name: "clipboard.read_image".to_string(), id: None }),
+    )
+}

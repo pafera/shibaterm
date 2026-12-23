@@ -1,0 +1,158 @@
+//! Tests for `shibacode.shiba`.
+use std::fs
+use std::io::Write
+use std::json
+use std::path::PathBuf
+use std::time::{Duration, SystemTime}
+
+use pkg::monitor::state::shibacode::{classify_shibacode_turn, shibacode_turn_cost_cents, shibacode_turn_usage, ShibacodeSource}
+use pkg::monitor::state_watcher::{StateSource, ToolState}
+
+fn bump_mtime_forward(path: &PathBuf, secs: u64) {
+    let t = SystemTime::now().checked_add(Duration::from_secs(secs)).unwrap()
+    fs::set_modified(path, t).unwrap()
+}
+
+fn parse_turn(text: &str) -> json::Value {
+    json::from_str(text).unwrap()
+}
+
+/// A turn written only to the sibling journal must be seen: shibacode
+/// appends every later turn there until it next compacts the snapshot.
+#[test]
+fn a_turn_only_in_the_journal_is_seen() {
+    let tmp = fs::TempDir::new().unwrap()
+    let p = tmp.path().join("abc.json")
+    fs::write(
+        &p,
+        r#"{"id":"abc","cwd":"/x","updated_unix":1,"turns":[{"turn_end_reason":"completed","prompt_tokens":10,"completion_tokens":1}]}"#,
+    ).unwrap()
+    let mut src = ShibacodeSource::new_with_path("/x".to_string(), p.clone())
+    assert_eq(src.poll_state(), None)
+    let journal = tmp.path().join("abc.journal")
+    fs::write(
+        &journal,
+        "{\"turns_from\":1,\"turns\":[{\"turn_end_reason\":\"error\",\"prompt_tokens\":5,\"completion_tokens\":1}]}\n",
+    ).unwrap()
+    bump_mtime_forward(&journal, 5)
+    assert_eq(src.poll_state(), Some(ToolState::Active))
+    assert_eq(src.take_usage().unwrap().tokens.output, 1)
+}
+
+#[test]
+fn completed_turn_is_waiting() {
+    let turn = parse_turn(r#"{"turn_end_reason":"completed"}"#)
+    assert_eq(classify_shibacode_turn(&turn), Some(ToolState::Waiting))
+}
+
+#[test]
+fn error_interrupted_and_max_tool_calls_are_active_not_waiting() {
+    let reasons = vec!["error", "interrupted", "max_tool_calls"]
+    for reason in reasons {
+        let text = format(r#"{{"turn_end_reason":"{reason}"}}"#)
+        let turn = parse_turn(&text)
+        assert_eq(classify_shibacode_turn(&turn), Some(ToolState::Active))
+    }
+}
+
+#[test]
+fn missing_turn_end_reason_yields_no_signal() {
+    let turn = parse_turn(r#"{"model":"x"}"#)
+    assert_eq(classify_shibacode_turn(&turn), None)
+}
+
+#[test]
+fn usage_splits_fresh_input_from_cache_hits() {
+    let turn = parse_turn(
+        r#"{"prompt_tokens":27239,"prompt_cache_hit_tokens":25856,"completion_tokens":3137,"model":"deepseek-v4-flash"}"#,
+    )
+    let s = shibacode_turn_usage(&turn).unwrap()
+    assert_eq(s.tokens.input, 27239 - 25856)
+    assert_eq(s.tokens.cached, 25856)
+    assert_eq(s.tokens.output, 3137)
+    assert_eq(s.tokens.cache_write, 0)
+    assert_eq(s.model.as_deref(), Some("deepseek-v4-flash"))
+}
+
+#[test]
+fn a_turn_with_neither_token_field_reports_no_usage() {
+    // Mid-migration: a turn may carry cost and everything else but not
+    // yet the token fields. Must degrade to unmeasured, never a zero.
+    let turn = parse_turn(r#"{"turn_end_reason":"completed","cost_cents":3}"#)
+    assert_eq(shibacode_turn_usage(&turn), None)
+}
+
+#[test]
+fn cost_cents_is_read_directly_with_no_price_lookup() {
+    let turn = parse_turn(r#"{"cost_cents":14}"#)
+    assert_eq(shibacode_turn_cost_cents(&turn), Some(14))
+    let no_cost = parse_turn(r#"{"prompt_tokens":10}"#)
+    assert_eq(shibacode_turn_cost_cents(&no_cost), None)
+}
+
+/// Real-world shape: a session document rewritten twice, each time with
+/// one more turn appended. First poll after `try_find` only seeds the
+/// baseline (matches the tail sources' "first poll seeks to EOF");
+/// state, usage and cost only bank the turn that lands afterward.
+#[test]
+fn source_over_a_rewritten_document_seeds_then_banks_only_new_turns() {
+    let tmp = fs::TempDir::new().unwrap()
+    let path = tmp.path().join("s1.json")
+    let write_doc = fn(turns: &str) -> String {
+        format(
+            r#"{{"version":3,"id":"s1","cwd":"/p","model":"deepseek-v4-flash","turns":[{turns}]}}"#,
+        )
+    }
+    fs::write(
+        &path,
+        write_doc(
+            r#"{"turn_end_reason":"completed","prompt_tokens":100,"prompt_cache_hit_tokens":0,"completion_tokens":10,"cost_cents":1,"model":"deepseek-v4-flash"}"#,
+        ),
+    ).unwrap()
+    let mut src = ShibacodeSource::new_with_path("/p".to_string(), path.clone())
+    assert(src.try_find(), &format("try_find"))
+    assert_eq(src.poll_state(), None)
+    assert_eq(src.take_usage(), None)
+    assert_eq(src.take_reported_cost_cents(), None)
+    fs::write(
+        &path,
+        write_doc(
+            r#"{"turn_end_reason":"completed","prompt_tokens":100,"prompt_cache_hit_tokens":0,"completion_tokens":10,"cost_cents":1,"model":"deepseek-v4-flash"},
+               {"turn_end_reason":"completed","prompt_tokens":50,"prompt_cache_hit_tokens":20,"completion_tokens":5,"cost_cents":2,"model":"deepseek-v4-flash"}"#,
+        ),
+    ).unwrap()
+    bump_mtime_forward(&path, 2)
+    assert_eq(src.poll_state(), Some(ToolState::Waiting))
+    let usage = src.take_usage().unwrap()
+    assert_eq(usage.tokens.input, 30)
+    assert_eq(usage.tokens.cached, 20)
+    assert_eq(usage.tokens.output, 5)
+    assert_eq(src.take_reported_cost_cents(), Some(2))
+    // A silent tick (mtime unchanged) reports nothing new.
+    assert_eq(src.poll_state(), None)
+    assert_eq(src.take_usage(), None)
+}
+
+#[test]
+fn a_turn_missing_both_token_fields_does_not_block_a_later_measured_turn() {
+    let tmp = fs::TempDir::new().unwrap()
+    let path = tmp.path().join("s1.json")
+    fs::write(&path, r#"{"version":3,"id":"s1","cwd":"/p","turns":[]}"#).unwrap()
+    let mut src = ShibacodeSource::new_with_path("/p".to_string(), path.clone())
+    assert(src.try_find(), &format("try_find"))
+    assert_eq(src.poll_state(), None)
+    let mut f = fs::OpenOptions::new().write(true).open(&path).unwrap()
+    f.write_all(
+        r#"{"version":3,"id":"s1","cwd":"/p","turns":[
+                {"turn_end_reason":"interrupted"},
+                {"turn_end_reason":"completed","prompt_tokens":10,"completion_tokens":2,"cost_cents":1}
+            ]}"#.as_bytes(),
+    ).unwrap()
+    drop(f)
+    bump_mtime_forward(&path, 2)
+    assert_eq(src.poll_state(), Some(ToolState::Waiting))
+    let usage = src.take_usage().unwrap()
+    assert_eq(usage.tokens.input, 10)
+    assert_eq(usage.tokens.output, 2)
+    assert_eq(src.take_reported_cost_cents(), Some(1))
+}

@@ -1,0 +1,35 @@
+/*
+ * Styles for the top-level error boundary only. It renders before (and
+ * instead of) the themed app, so it deliberately uses literal colours rather
+ * than the `--ui-*` custom properties: the crash it reports may be the very
+ * thing that prevented the theme from being applied.
+ */
+
+.crash {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  height: 100vh;
+  padding: 24px;
+  gap: 12px;
+  color: #e2e8f0;
+  background: #0a0a1a;
+  font-family: var(--ui-mono);
+  text-align: center;
+}
+
+.crashTitle {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.crashButton {
+  background: #1e293b;
+  color: #e2e8f0;
+  border: 1px solid #334155;
+  border-radius: 4px;
+  padding: 6px 14px;
+  font-size: 12px;
+  cursor: pointer;
+}

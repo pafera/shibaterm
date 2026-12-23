@@ -1,0 +1,48 @@
+.wrap {
+  position: relative;
+}
+
+.listbox {
+  position: absolute;
+  top: 100%;
+  left: 0;
+  right: 0;
+  z-index: 210;
+  margin: 2px 0 0;
+  padding: 4px 0;
+  list-style: none;
+  background: var(--chrome-bg-surface);
+  border: 1px solid var(--chrome-border);
+  border-radius: 6px;
+  box-shadow: 0 12px 32px #00000080;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.option {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+  padding: 5px 12px;
+  cursor: pointer;
+  color: var(--ui-text-primary);
+  font-size: var(--fs-11);
+}
+
+.option code {
+  font-family: inherit;
+  color: var(--ui-text-secondary);
+}
+
+.option[aria-selected='true'] {
+  background: var(--ui-hover-bg);
+  color: var(--ui-hover-text);
+}
+
+.option[aria-selected='true'] code {
+  color: inherit;
+}
+
+.means {
+  color: var(--ui-text-dim);
+}

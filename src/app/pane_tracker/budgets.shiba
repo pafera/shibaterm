@@ -1,0 +1,594 @@
+//! The budget phase of the monitor tick: has a session, today, or a project
+//! this month crossed a spending ceiling?
+//!
+//! `month_start_utc`/`day_start_utc` take a UTC `DateTime` already converted
+//! from local time by the caller (see `tick`'s callers in `state_watchers`):
+//! shiba's `DateTime` carries a fixed offset, so the local-midnight
+//! construction is `from_parts(..., Some(local_offset))` followed by
+//! `to_utc()`.
+use std::time::{DateTime, Duration, Instant}
+
+use pkg::app::notifications::{BudgetAlert, BudgetAlertKey, NotifySurface}
+use pkg::app::pane_tracker::core::{MonthSpendCache, PaneTracker, ProjectNotifyInfo, notify_subject}
+use pkg::base::types::{ModelUsage, Session, TokenTotals}
+use pkg::config::budgets::BudgetsConfig
+use pkg::config::pricing::PricingConfig
+use pkg::db::metrics::{RATE_SPIKE_MULTIPLE, rate_spike}
+use pkg::monitor::usage::UsageSample
+
+/// How many buckets of history the rate check looks at.
+///
+/// Twelve five-minute buckets is an hour: long enough for a session's baseline
+/// to be its actual pace, short enough that a quiet-morning-then-busy session
+/// is compared against *now* rather than making every afternoon look like a spike.
+const RATE_WINDOW_BUCKETS: i64 = 12
+
+/// How long a cached month-to-date figure is trusted before it is re-read.
+///
+/// The per-tick delta keeps the cached figure current in between; this bound
+/// exists only so a delta the cache cannot see — another process writing the
+/// same database, or a project whose ticks never reach this check — is picked
+/// up within a minute rather than never.
+const MONTH_SPEND_TTL: Duration = Duration::from_secs(60)
+
+/// The `(model, tokens)` rows a tick banks into `session_usage_samples`,
+/// mirroring `Database::add_session_usage_by_model` so a cached month-to-date
+/// accumulates exactly what `project_usage_by_model_since` would return: one
+/// row per `by_model` entry, with whatever they do not claim under no model.
+pub fn tick_buckets(sample: &UsageSample) -> Vec<(Option<String>, TokenTotals)> {
+    if sample.by_model.is_empty() {
+        return vec![(sample.model.clone(), sample.tokens)]
+    }
+    let mut attributed = TokenTotals::default()
+    let mut rows: Vec<(Option<String>, TokenTotals)> = Vec::new()
+    for (model, totals) in sample.by_model.iter() {
+        attributed.add(*totals)
+        rows.push((Some(model.clone()), *totals))
+    }
+    let remainder = TokenTotals {
+        input: sample.tokens.input.saturating_sub(attributed.input),
+        output: sample.tokens.output.saturating_sub(attributed.output),
+        cached: sample.tokens.cached.saturating_sub(attributed.cached),
+        cache_write: sample.tokens.cache_write.saturating_sub(attributed.cache_write),
+        cache_write_1h: sample.tokens.cache_write_1h.saturating_sub(attributed.cache_write_1h),
+    }
+    if remainder.total() > 0 {
+        rows.push((None, remainder))
+    }
+    rows
+}
+
+/// Add one tick's `(model, tokens)` to a cached month-to-date breakdown.
+///
+/// A model seen before has its tokens added; a new one is appended with
+/// `sessions = 1`. The session count is therefore a lower bound between
+/// re-reads — it feeds only the "N sessions ran unpriced" caveat, never the
+/// ceiling comparison, which reads `usage` alone.
+pub fn fold_bucket(by_model: &mut Vec<ModelUsage>, model: Option<String>, totals: TokenTotals) {
+    for bucket in by_model.iter_mut() {
+        if bucket.model == model {
+            bucket.usage.add(totals)
+            return
+        }
+    }
+    by_model.push(ModelUsage { model, sessions: 1, usage: totals })
+}
+
+/// Local midnight on the first of `now`'s month, converted to UTC.
+///
+/// `now` is the local wall time (its fields read as local); the result is the
+/// UTC instant of local midnight on the 1st. Local, not UTC: the query this
+/// feeds scopes by `session_usage_samples.bucket_start`, i.e. when tokens were
+/// actually banked, and the daily ceiling right below already uses the user's
+/// local day for the same reason — a UTC boundary rolls the month over
+/// mid-evening for anyone west of Greenwich. The status-bar meter calls this
+/// too, so the meter and the alert can never disagree about which month it is.
+pub fn month_start_utc(now: &DateTime) -> Option<DateTime> {
+    let local = DateTime::from_parts(
+        now.year() as i64,
+        now.month() as i64,
+        1,
+        0,
+        0,
+        0,
+        Some(now.offset_seconds()),
+    )?
+    // A fixed offset has no gap, so the construction above always lands.
+    Some(local.to_utc())
+}
+
+/// Local midnight at the start of `now`'s day, expressed in UTC.
+///
+/// `None` when that instant does not exist in the local zone (a DST
+/// transition skipping midnight itself — Chile, Lebanon, and others have done
+/// this). Skips the day's check rather than substituting UTC midnight: a
+/// silently wrong window is worse than one that doesn't run.
+pub fn day_start_utc(now: &DateTime) -> Option<DateTime> {
+    let local = DateTime::from_parts(
+        now.year() as i64,
+        now.month() as i64,
+        now.day() as i64,
+        0,
+        0,
+        0,
+        Some(now.offset_seconds()),
+    )?
+    Some(local.to_utc())
+}
+
+/// The local wall-clock reading of "now".
+pub fn local_now() -> DateTime {
+    DateTime::from_system_time_local(std::time::SystemTime::now())
+}
+
+impl PaneTracker {
+    /// Has this session — or its project this month — crossed a spending
+    /// ceiling?
+    ///
+    /// Called only from the branch that just banked a usage delta, since a
+    /// budget can only be crossed by spending. See `pkg::config::budgets` for
+    /// what a budget is and is not: this sends one notification and changes
+    /// nothing about the running session.
+    ///
+    /// The three checks are ordered cheapest first. The per-session ceiling is
+    /// a primary-key prefix lookup; the daily and per-project ceilings need a
+    /// `SUM` over a window, so both ask "have we already said this?" *before*
+    /// the query, or every tick for the rest of the day/month pays for an
+    /// answer that cannot change. Each ceiling is gated on being configured.
+    pub fn check_budgets(
+        &mut self,
+        session: &Session,
+        sample: UsageSample,
+        project: &ProjectNotifyInfo,
+        budgets: &BudgetsConfig,
+        pricing: &PricingConfig,
+        surface: NotifySurface,
+    ) {
+        // The row was read at the top of the tick, before `add_session_usage`
+        // wrote the delta. Folding it in locally is exact and free; re-reading
+        // the row would be a query per session per tick to learn a number we
+        // already hold.
+        let mut usage = session.usage()
+        usage.add(sample.tokens)
+        let model: Option<String> = match &sample.model {
+            Some(m) => Some(m.clone())
+            None => session.model.clone()
+        }
+        // A budget that cannot be enforced says so, once per model. An unpriced
+        // model yields `None`, not zero, so it moves no budget and raises no
+        // alert — but silently: `BudgetsConfig::warnings` only catches an
+        // *empty* price table, not one merely a generation stale. Gated on a
+        // *dollar* ceiling specifically, not `is_active()` — `rate_alerts`
+        // alone needs no price table, so it must not trigger this warning.
+        let ledger: Vec<ModelUsage> = if budgets.has_usd_ceiling() ||
+            budgets.session_ceiling().is_some() {
+            self.db.session_model_usage(session.id).unwrap_or_default()
+        } else {
+            Vec::new()
+        }
+        if budgets.has_usd_ceiling() && !usage.is_empty() {
+            // Every model the ledger names, not just this tick's: an unpriced
+            // subagent model that is not the current tick's is exactly the
+            // case that goes unreported when only `model` is inspected.
+            let mut models: Vec<String> = Vec::new()
+            if ledger.is_empty() {
+                if let Some(m) = &model {
+                    models.push(m.clone())
+                }
+            } else {
+                for b in ledger.iter() {
+                    if let Some(m) = &b.model {
+                        models.push(m.clone())
+                    }
+                }
+            }
+            for m in models.iter() {
+                if pricing.price_for(m).is_none() {
+                    let key = BudgetAlertKey::UnpricedModel(m.clone())
+                    if let Some(nm) = self.notification_manager.as_mut() {
+                        if !nm.budget_already_alerted(&key) {
+                            let _raised = nm.on_budget_exceeded(
+                                BudgetAlert {
+                                    key,
+                                    session_id: session.id,
+                                    pane_id: session.pane_id,
+                                    summary: "ShibaTerm: budget cannot be enforced".to_string(),
+                                    body: format(
+                                        "A spending budget is set, but `{m}` has no price, so nothing is being enforced for sessions on it. Set one from Settings → Pricing, or add a [pricing.models.\"{m}\"] block to config.toml with that model's input, output and cached rates.",
+                                    ),
+                                },
+                                surface,
+                            )
+                        }
+                    }
+                } else if pricing.resolved_generation_is_stale(m) {
+                    // Priced, but from an older generation's row than the id
+                    // names (`claude-opus-4-5` landing on `claude-opus-4`) —
+                    // the number moves a budget, it just may be the wrong one.
+                    let key = BudgetAlertKey::StaleGenerationModel(m.clone())
+                    if let Some(nm) = self.notification_manager.as_mut() {
+                        if !nm.budget_already_alerted(&key) {
+                            let _raised = nm.on_budget_exceeded(
+                                BudgetAlert {
+                                    key,
+                                    session_id: session.id,
+                                    pane_id: session.pane_id,
+                                    summary: "ShibaTerm: price table may be stale for this model".to_string(),
+                                    body: format(
+                                        "`{m}` is being priced from an older generation's row in the table, so budget figures for it may be off. Add a [pricing.models.\"{m}\"] block with its own rate, or update it from Settings → Pricing.",
+                                    ),
+                                },
+                                surface,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(ceiling) = budgets.session_ceiling() {
+            let key = BudgetAlertKey::Session(session.id)
+            // Priced from the session's per-model ledger, not `sessions.model`
+            // plus flat totals: that would price the whole session at whatever
+            // model it ran most recently, understating a session that dropped
+            // to a cheaper model for one subagent call. See
+            // `Database::ensure_session_model_usage_table`. `add_session_usage`
+            // has already committed this tick's delta, so the ledger is current.
+            let spent: Option<f64> = if ledger.is_empty() {
+                // No ledger rows at all — every sample so far arrived without
+                // a model id — so the flat totals are all there is to price.
+                match &model {
+                    Some(m) => pricing.cost_of(m, usage)
+                    None => None
+                }
+            } else {
+                // A priced floor, not `cost_of_ledger`: one unpriced model in
+                // the ledger would otherwise turn the whole ceiling off.
+                Some(pricing.estimate(&ledger).usd)
+            }
+            if let Some(spent_usd) = spent {
+                if spent_usd >= ceiling {
+                    if let Some(nm) = self.notification_manager.as_mut() {
+                        if !nm.budget_already_alerted(&key) {
+                            let _raised = nm.on_budget_exceeded(
+                                BudgetAlert {
+                                    key,
+                                    session_id: session.id,
+                                    pane_id: session.pane_id,
+                                    summary: "ShibaTerm: session over budget".to_string(),
+                                    body: format(
+                                        "{} · {} has spent about ${spent_usd:.2} of a ${ceiling:.2} budget and is still running.",
+                                        project.name,
+                                        session.tool,
+                                    ),
+                                },
+                                surface,
+                            )
+                        }
+                    }
+                } else {
+                    // Below the ceiling: warn as the session climbs, at the
+                    // highest band it has reached, once per band. A cumulative
+                    // session only grows, so the two fire in order.
+                    let bands: [(f64, BudgetAlertKey); 2] = [
+                        (0.8, BudgetAlertKey::SessionWarn80(session.id)),
+                        (0.5, BudgetAlertKey::SessionWarn50(session.id)),
+                    ]
+                    for (fraction, warn_key) in bands.iter() {
+                        if spent_usd < ceiling * *fraction {
+                            continue
+                        }
+                        if let Some(nm) = self.notification_manager.as_mut() {
+                            if !nm.budget_already_alerted(warn_key) {
+                                let _raised = nm.on_budget_exceeded(
+                                    BudgetAlert {
+                                        key: warn_key.clone(),
+                                        session_id: session.id,
+                                        pane_id: session.pane_id,
+                                        summary: "ShibaTerm: session approaching budget".to_string(),
+                                        body: format(
+                                            "{} · {} has spent about ${spent_usd:.2} of a ${ceiling:.2} budget ({}%) and is still running.",
+                                            project.name,
+                                            session.tool,
+                                            (spent_usd / ceiling * 100.0).round() as i64,
+                                        ),
+                                    },
+                                    surface,
+                                )
+                            }
+                        }
+                        break
+                    }
+                }
+            }
+        }
+        // Checked separately from the dollar ceiling: no price lookup, no
+        // ledger query, and no dependence on the model being priced at all —
+        // that's the reason it exists. `usage` is already in hand.
+        if let Some(ceiling) = budgets.session_token_ceiling() {
+            let spent = usage.total()
+            if spent >= ceiling {
+                let key = BudgetAlertKey::SessionTokens(session.id)
+                if let Some(nm) = self.notification_manager.as_mut() {
+                    if !nm.budget_already_alerted(&key) {
+                        let _raised = nm.on_budget_exceeded(
+                            BudgetAlert {
+                                key,
+                                session_id: session.id,
+                                pane_id: session.pane_id,
+                                summary: "ShibaTerm: session over token budget".to_string(),
+                                body: format(
+                                    "{} · {} has used {} tokens of a {} budget and is still running.",
+                                    project.name,
+                                    session.tool,
+                                    pkg::base::fmt::group_digits(spent),
+                                    pkg::base::fmt::group_digits(ceiling),
+                                ),
+                            },
+                            surface,
+                        )
+                    }
+                }
+            }
+        }
+        // The only check needing no configured number: it compares the session
+        // against itself. A runaway loop trips this minutes before either
+        // cumulative ceiling, which can only notice after crossing a threshold.
+        if budgets.rate_alerts && !usage.is_empty() {
+            let key = BudgetAlertKey::SessionRateSpike(session.id)
+            let already = match self.notification_manager.as_ref() {
+                Some(nm) => nm.budget_already_alerted(&key)
+                None => false
+            }
+            // Before the query: an already-reported session must not pay for a
+            // read on every subsequent tick.
+            if !already {
+                let samples: Vec<i64> = self.db.session_usage_rate(
+                    session.id,
+                    RATE_WINDOW_BUCKETS,
+                ).unwrap_or_default()
+                if rate_spike(&samples) == Some(true) {
+                    if let Some(nm) = self.notification_manager.as_mut() {
+                        let last = match samples.last() {
+                            Some(v) => *v
+                            None => 0
+                        }
+                        let _raised = nm.on_budget_exceeded(
+                            BudgetAlert {
+                                key,
+                                session_id: session.id,
+                                pane_id: session.pane_id,
+                                summary: "ShibaTerm: session spending faster than usual".to_string(),
+                                body: format(
+                                    "{} · {} just used {} tokens in five minutes — about {RATE_SPIKE_MULTIPLE}x its own recent pace. Worth a look in case it is looping.",
+                                    project.name,
+                                    session.tool,
+                                    pkg::base::fmt::group_digits(last),
+                                ),
+                            },
+                            surface,
+                        )
+                    }
+                }
+            }
+        }
+        self.check_daily_budget(session, budgets, pricing, surface)
+        let Some(ceiling) = budgets.monthly_for(&project.path) else {
+            return
+        }
+        // The user's month, not UTC's — see `month_start_utc`.
+        let now_local = local_now()
+        let month = now_local.format("%Y-%m")
+        let key = BudgetAlertKey::ProjectMonth(session.project_id, month.clone())
+        // Before the query: keeps a crossed monthly budget from costing a
+        // `SUM` on every subsequent tick for the rest of the month.
+        let Some(nm) = self.notification_manager.as_ref() else {
+            return
+        }
+        if nm.budget_already_alerted(&key) {
+            return
+        }
+        let Some(month_start) = month_start_utc(&now_local) else {
+            return
+        }
+        let by_model = self.project_month_spend(session.project_id, &month, &month_start, &sample)
+        let estimate = pricing.estimate(&by_model)
+        if estimate.usd < ceiling {
+            self.warn_near_ceiling(
+                session,
+                BudgetAlertKey::ProjectMonthWarn80(session.project_id, month.clone()),
+                &format("{} this month", project.name),
+                estimate.usd,
+                ceiling,
+                surface,
+            )
+            return
+        }
+        let mut body = format(
+            "{} has spent about ${:.2} of a ${ceiling:.2} budget so far in {month}.",
+            project.name,
+            estimate.usd,
+        )
+        if estimate.unpriced_sessions > 0 {
+            // The total is a floor: the real figure is higher than the one
+            // that just tripped the threshold.
+            body.push_str(
+                &format(
+                    " {} session{} ran on a model with no price set, so the real figure is higher.",
+                    estimate.unpriced_sessions,
+                    if estimate.unpriced_sessions == 1 {
+                        ""
+                    } else {
+                        "s"
+                    },
+                ),
+            )
+        }
+        if let Some(nm) = self.notification_manager.as_mut() {
+            let _raised = nm.on_budget_exceeded(
+                BudgetAlert {
+                    key,
+                    session_id: session.id,
+                    pane_id: session.pane_id,
+                    summary: "ShibaTerm: project over budget".to_string(),
+                    body: body.clone(),
+                },
+                surface,
+            )
+        }
+    }
+    /// Month-to-date spend for `project_id`, served from the cache when it is
+    /// current and re-read otherwise.
+    ///
+    /// A cache miss — no entry, a different month, or an entry older than
+    /// [`MONTH_SPEND_TTL`] — re-reads `project_usage_by_model_since`. A hit
+    /// folds this tick's own delta into the cached figure instead: the delta
+    /// was written to the database just before this call and every other tick's
+    /// delta was folded in the same way, so the running total stays the
+    /// database's own without re-running the window `SUM`.
+    ///
+    /// The month is part of the key, so a rollover re-reads rather than adding
+    /// onto last month's carry-over.
+    pub fn project_month_spend(
+        &mut self,
+        project_id: i64,
+        month: &str,
+        month_start: &DateTime,
+        sample: &UsageSample,
+    ) -> Vec<ModelUsage> {
+        let current = match self.month_spend.get(&project_id) {
+            Some(c) => c.month == month && c.fetched_at.elapsed() < MONTH_SPEND_TTL
+            None => false
+        }
+        if !current {
+            match self.db.project_usage_by_model_since(project_id, month_start) {
+                Ok(by_model) => {
+                    let entry = MonthSpendCache {
+                        month: month.to_string(),
+                        fetched_at: Instant::now(),
+                        by_model,
+                    }
+                    let _ = self.month_spend.insert(project_id, entry)
+                }
+                Err(e) => {
+                    eprintln(
+                        "[pane_tracker] month-to-date usage for project {project_id} failed: {e}",
+                    )
+                    return Vec::new()
+                }
+            }
+        } else if let Some(entry) = self.month_spend.get_mut(&project_id) {
+            for (model, totals) in tick_buckets(sample).iter() {
+                fold_bucket(&mut entry.by_model, model.clone(), *totals)
+            }
+        }
+        match self.month_spend.get(&project_id) {
+            Some(c) => c.by_model.clone()
+            None => Vec::new()
+        }
+    }
+    /// One heads-up per key at 80% of a daily or monthly ceiling.
+    fn warn_near_ceiling(
+        &mut self,
+        session: &Session,
+        key: BudgetAlertKey,
+        what: &str,
+        usd: f64,
+        ceiling: f64,
+        surface: NotifySurface,
+    ) {
+        if usd < ceiling * 0.8 {
+            return
+        }
+        if let Some(nm) = self.notification_manager.as_mut() {
+            let _raised = nm.on_budget_exceeded(
+                BudgetAlert {
+                    key,
+                    session_id: session.id,
+                    pane_id: session.pane_id,
+                    summary: "ShibaTerm: approaching budget".to_string(),
+                    body: format("{what}: about ${usd:.2} of a ${ceiling:.2} budget."),
+                },
+                surface,
+            )
+        }
+    }
+    /// Has spend across every project crossed today's ceiling?
+    ///
+    /// The window the session and month ceilings leave open: an afternoon of
+    /// ten individually-reasonable sessions crosses neither, and that's the
+    /// shape people actually overspend in. Needs a `SUM` across every project,
+    /// so the already-alerted gate is asked first, like the monthly check.
+    pub fn check_daily_budget(
+        &mut self,
+        session: &Session,
+        budgets: &BudgetsConfig,
+        pricing: &PricingConfig,
+        surface: NotifySurface,
+    ) {
+        let Some(ceiling) = budgets.daily_ceiling() else {
+            return
+        }
+        // The user's day, not UTC's: a UTC boundary would re-arm the alert
+        // mid-afternoon for anyone far enough east or west.
+        let now_local = local_now()
+        let day = now_local.format("%Y-%m-%d")
+        let key = BudgetAlertKey::Day(day.clone())
+        let Some(nm) = self.notification_manager.as_ref() else {
+            return
+        }
+        if nm.budget_already_alerted(&key) {
+            return
+        }
+        let Some(day_start) = day_start_utc(&now_local) else {
+            return
+        }
+        let by_model = match self.db.usage_by_model_since(&day_start) {
+            Ok(rows) => rows
+            Err(e) => {
+                eprintln("[pane_tracker] day-to-date usage failed: {e}")
+                return
+            }
+        }
+        let estimate = pricing.estimate(&by_model)
+        if estimate.usd < ceiling {
+            self.warn_near_ceiling(
+                session,
+                BudgetAlertKey::DayWarn80(day.clone()),
+                "All projects today",
+                estimate.usd,
+                ceiling,
+                surface,
+            )
+            return
+        }
+        let mut body = format(
+            "About ${:.2} spent across all projects today, against a ${ceiling:.2} daily budget.",
+            estimate.usd,
+        )
+        if estimate.unpriced_sessions > 0 {
+            body.push_str(
+                &format(
+                    " {} session{} ran on a model with no price set, so the real figure is higher.",
+                    estimate.unpriced_sessions,
+                    if estimate.unpriced_sessions == 1 {
+                        ""
+                    } else {
+                        "s"
+                    },
+                ),
+            )
+        }
+        if let Some(nm) = self.notification_manager.as_mut() {
+            let _raised = nm.on_budget_exceeded(
+                BudgetAlert {
+                    key,
+                    session_id: session.id,
+                    pane_id: session.pane_id,
+                    summary: "ShibaTerm: over today's budget".to_string(),
+                    body: body.clone(),
+                },
+                surface,
+            )
+        }
+    }
+}

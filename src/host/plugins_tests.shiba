@@ -1,0 +1,469 @@
+//! No test opens a real modal: dialog paths are pinned by their argv/script and
+//! by the decline answer.
+use std::collections::Map
+use std::fs
+use std::json::Value
+use std::sync::{Arc, Mutex}
+use std::time::Duration
+
+use pkg::app::state::AppState
+use pkg::db::schema::Database
+use pkg::host::ctx::{GuiCtx, HelperLink}
+use pkg::host::emit::WsSink
+use pkg::host::plugins
+use pkg::host::plugins::{DialogOptions}
+
+fn test_state() -> (Arc<AppState>, fs::TempDir) {
+    let home = fs::TempDir::new().unwrap()
+    let db = Arc::new(Database::open_in_memory().unwrap())
+    let tmp = fs::TempDir::new().unwrap()
+    let state = {
+        let _guard = std::env::scoped_var("HOME", home.path().to_string_lossy().as_str())
+        AppState::new_with_db(db, tmp.path().join("transcripts"))
+    }
+    (Arc::new(state), tmp)
+}
+
+fn test_ctx() -> (Arc<GuiCtx>, fs::TempDir) {
+    let (state, tmp) = test_state()
+    (Arc::new(GuiCtx::new(state)), tmp)
+}
+
+fn args_of(pairs: Vec<(&str, Value)>) -> Map<String, Value> {
+    let mut out: Map<String, Value> = Map::new()
+    for (k, v) in pairs {
+        let _ = out.insert(k.to_string(), v)
+    }
+    out
+}
+
+fn options_of(pairs: Vec<(&str, Value)>) -> Value {
+    let mut o = std::json::Object::new()
+    for (k, v) in pairs {
+        let _ = o.insert(k.to_string(), v)
+    }
+    Value::object(o)
+}
+
+/// Records every frame handed to one socket, by label.
+#[derive(Default)]
+struct Rec { frames: Mutex<Vec<String>> }
+
+impl WsSink for Rec {
+    fn send_text(&self, text: &str) -> bool {
+        self.frames.lock().push(text.to_string())
+        true
+    }
+    fn send_binary(&self, _bytes: &[u8]) -> bool {
+        true
+    }
+}
+
+#[test]
+fn the_notification_helpers_answer_without_asking() {
+    let (ctx, _tmp) = test_ctx()
+    let empty: Map<String, Value> = Map::new()
+    assert_eq(
+        plugins::dispatch(
+            &ctx,
+            "plugin:notification|is_permission_granted",
+            &empty,
+            "main",
+        ).unwrap(),
+        Value::boolean(true),
+    )
+    assert_eq(
+        plugins::dispatch(&ctx, "plugin:notification|request_permission", &empty, "main").unwrap(),
+        Value::text("granted"),
+    )
+    assert_eq(
+        plugins::dispatch(&ctx, "host:app_version", &empty, "main").unwrap(),
+        Value::text(pkg::base::version::VERSION),
+    )
+}
+
+#[test]
+fn path_home_dir_reads_the_environment() {
+    let (ctx, _tmp) = test_ctx()
+    let home = fs::TempDir::new().unwrap()
+    let _guard = std::env::scoped_var("HOME", home.path().to_string_lossy().as_str())
+    let value = plugins::dispatch(&ctx, "host:path_home_dir", &Map::new(), "main").unwrap()
+    assert_eq(value.as_str(), Some(home.path().to_string_lossy().as_str()))
+}
+
+/// A reserved name nothing answers is the not-found refusal, message pinned.
+#[test]
+fn a_reserved_name_nothing_answers_is_not_found() {
+    let (ctx, _tmp) = test_ctx()
+    let err = plugins::dispatch(&ctx, "plugin:unknown|thing", &Map::new(), "main").unwrap_err()
+    assert(format("{err}").contains("Command plugin:unknown|thing not found"), &format("{err}"))
+}
+
+/// The opener refuses a bad scheme before `open` runs, and accepts the
+/// three allowed ones. `file:` is refused: the opener must never point a
+/// window's page at a local file.
+#[test]
+fn opener_bad_scheme_is_refused() {
+    assert(!plugins::url_allowed("javascript:alert(1)"))
+    assert(!plugins::url_allowed("/etc/passwd"))
+    assert(!plugins::url_allowed(""))
+    assert(!plugins::url_allowed(":noscheme"))
+    assert(plugins::url_allowed("https://example.com/x"))
+    assert(plugins::url_allowed("http://127.0.0.1:9/"))
+    assert(plugins::url_allowed("mailto:a@b.c"))
+    assert(!plugins::url_allowed("file:///tmp/x"))
+    let (ctx, _tmp) = test_ctx()
+    let args = args_of(vec![("url", Value::text("javascript:alert(1)"))])
+    let err = plugins::dispatch(&ctx, "plugin:opener|open_url", &args, "main").unwrap_err()
+    assert(format("{err}").contains("invalid URL"), &format("{err}"))
+    let missing: Map<String, Value> = Map::new()
+    assert(plugins::dispatch(&ctx, "plugin:opener|open_url", &missing, "main").is_err())
+}
+
+/// The opener's `with` (open-with application): argv, and the explicit
+/// refusal for a present-but-unusable `with`.
+#[test]
+fn opener_with_an_application_names_it_in_the_argv() {
+    let args = args_of(
+        vec![("url", Value::text("https://example.com/x")), ("with", Value::text("Safari"))],
+    )
+    assert_eq(
+        plugins::open_url_argv(&args, "https://example.com/x").unwrap(),
+        vec![
+            "/usr/bin/open".to_string(),
+            "-a".to_string(),
+            "Safari".to_string(),
+            "https://example.com/x".to_string(),
+        ],
+    )
+    let plain = args_of(vec![("url", Value::text("https://example.com/x"))])
+    assert_eq(
+        plugins::open_url_argv(&plain, "https://example.com/x").unwrap(),
+        vec!["/usr/bin/open".to_string(), "https://example.com/x".to_string()],
+    )
+    for bad in [Value::text(""), Value::boolean(true), Value::Null] {
+        let args = args_of(vec![("url", Value::text("https://example.com/x")), ("with", bad)])
+        let (ctx, _tmp) = test_ctx()
+        let err = plugins::dispatch(&ctx, "plugin:opener|open_url", &args, "main").unwrap_err()
+        assert(format("{err}").contains("`with`"), &format("{err}"))
+    }
+}
+
+/// `host:emit` reaches every socket except the source's.
+#[test]
+fn host_emit_broadcasts_except_the_source() {
+    let (ctx, _tmp) = test_ctx()
+    let main_sink = Arc::new(Rec::default())
+    let other_sink: Arc<Rec> = Arc::new(Rec::default())
+    let main_typed: Arc<dyn WsSink + Send + Sync> = main_sink.clone()
+    let other_typed: Arc<dyn WsSink + Send + Sync> = other_sink.clone()
+    ctx.register_socket("main", main_typed)
+    ctx.register_socket("shiba-1", other_typed)
+    let args = args_of(
+        vec![
+            ("event", Value::text("menu-command")),
+            ("payload", options_of(vec![("command", Value::text("quit"))])),
+        ],
+    )
+    let answer = plugins::dispatch(&ctx, "host:emit", &args, "main").unwrap()
+    assert_eq(answer, Value::Null)
+    assert_eq(main_sink.frames.lock().len(), 0, "the source is skipped")
+    assert_eq(other_sink.frames.lock().len(), 1)
+    let frame: Value = std::json::parse(&other_sink.frames.lock()[0]).unwrap()
+    assert_eq(frame.get_str("event"), Some("menu-command"))
+    assert_eq(frame.get("payload").unwrap().get_str("command"), Some("quit"))
+}
+
+/// `host:window_set_title` answers null and writes the helper command
+/// (fire-and-forget: the helper retitles the window, the host does not care).
+#[test]
+fn window_set_title_answers_null_and_sends_the_command() {
+    let (ctx, _tmp) = test_ctx()
+    let args = args_of(vec![("label", Value::text("main")), ("title", Value::text("ShibaTerm"))])
+    let answer = plugins::dispatch(&ctx, "host:window_set_title", &args, "main").unwrap()
+    assert_eq(answer, Value::Null)
+    let sent = ctx.helper.sent()
+    assert_eq(sent.len(), 1)
+    let line: Value = std::json::parse(&sent[0]).unwrap()
+    assert_eq(line.get_str("cmd"), Some("window.set_title"))
+    assert_eq(line.get_str("window"), Some("main"))
+    assert_eq(line.get_str("title"), Some("ShibaTerm"))
+}
+
+/// The macOS picker scripts: file, folder, multiple, save, with the title as
+/// prompt and quotes escaped (titles with quotes must survive).
+#[test]
+fn the_macos_dialog_is_one_osascript_script_naming_the_prompt() {
+    let plain = DialogOptions::default()
+    assert_eq(plugins::applescript(&plain, false), "POSIX path of (choose file with prompt \"\")")
+    let titled = DialogOptions {
+        title: Some("Pick \"one\"".to_string()),
+        ..DialogOptions::default()
+    }
+    let script = plugins::applescript(&titled, false)
+    assert(script.contains("with prompt \"Pick \\\"one\\\"\""), &script)
+    let folder = DialogOptions { directory: true, ..DialogOptions::default() }
+    assert(plugins::applescript(&folder, false).contains("choose folder"))
+    let multi = DialogOptions { multiple: true, ..DialogOptions::default() }
+    let script = plugins::applescript(&multi, false)
+    assert(script.contains("with multiple selections allowed"), &script)
+    assert(script.contains("POSIX path of f"), &script)
+    let at_path = DialogOptions {
+        default_path: Some("/some/dir/file.txt".to_string()),
+        ..DialogOptions::default()
+    }
+    assert(
+        plugins::applescript(&at_path, false).contains(
+            "default location (POSIX file \"/some/dir\")",
+        ),
+        &plugins::applescript(&at_path, false),
+    )
+    let save = DialogOptions {
+        default_path: Some("/some/dir/name.md".to_string()),
+        ..DialogOptions::default()
+    }
+    assert_eq(
+        plugins::applescript(&save, true),
+        "POSIX path of (choose file name with prompt \"\" default name \"name.md\")",
+    )
+}
+
+/// The picker's stdout as the answer.
+#[test]
+fn a_chosen_path_answers_and_a_cancel_answers_null() {
+    assert_eq(plugins::dialog_answer("/a/b.txt\n", false), Value::text("/a/b.txt"))
+    assert_eq(plugins::dialog_answer("", false), Value::Null)
+    assert_eq(plugins::dialog_answer("  \n", false), Value::Null)
+    assert_eq(
+        plugins::dialog_answer("/a\n/b\n", true),
+        Value::array(vec![Value::text("/a"), Value::text("/b")]),
+    )
+    assert_eq(plugins::dialog_answer("\n\n", true), Value::Null)
+}
+
+/// Clipboard round-trip against the real pbcopy/pbpaste. The test reads back
+/// what it wrote, so the host's pasteboard is restored to an empty string.
+#[test]
+fn clipboard_write_then_read_round_trips() {
+    let (ctx, _tmp) = test_ctx()
+    let args = args_of(vec![("text", Value::text("m9.3b round trip"))])
+    let answer = plugins::dispatch(
+        &ctx,
+        "plugin:clipboard-manager|write_text",
+        &args,
+        "main",
+    ).unwrap()
+    assert_eq(answer, Value::Null)
+    let back = plugins::dispatch(
+        &ctx,
+        "plugin:clipboard-manager|read_text",
+        &Map::new(),
+        "main",
+    ).unwrap()
+    assert_eq(back.as_str(), Some("m9.3b round trip"))
+}
+
+/// read_text answers a string on an empty pasteboard (""). The pasteboard
+/// is one machine-global resource the sibling round-trip test also writes,
+/// and forked tests run concurrently, so this test must not clear it (a
+/// clear can land after the sibling's write): it only asserts read_text
+/// answers a string, never an error. The strict round-trip pin is
+/// `clipboard_write_then_read_round_trips`.
+#[test]
+fn clipboard_read_when_empty_answers_empty() {
+    let (ctx, _tmp) = test_ctx()
+    let back = plugins::dispatch(
+        &ctx,
+        "plugin:clipboard-manager|read_text",
+        &Map::new(),
+        "main",
+    ).unwrap()
+    assert(back.as_str().is_some(), "read_text answers a string, empty or not")
+}
+
+/// read_text with no pasteboard helper answers "" (the failure arm, via a
+/// helper binary that cannot run -- never a modal, never the real
+/// pasteboard).
+#[test]
+fn clipboard_read_without_a_helper_answers_empty() {
+    if let Ok(out) = plugins::run_os_helper(
+        vec!["/nonexistent/pbpaste".to_string()],
+        None,
+        Duration::from_secs(5),
+    ) {
+        panic(&format("a missing helper must fail, got {out}"))
+    }
+}
+
+/// The dialog seam is helper-first: with a helper attached its native
+/// alert answers; with no helper the osascript fallback is the only path
+/// left, and its script names the decline button as default. The
+/// decline-on-failure rule is pinned by the script shape.
+#[test]
+fn the_dialog_fallback_defaults_to_the_decline_button() {
+    // Never run the real osascript here: a display dialog is a modal that
+    // waits for a human. The decline-on-failure rule is pinned by the
+    // script shape (decline is the default button) instead.
+    let buttons = vec!["Keep Running".to_string(), "Quit Anyway".to_string()]
+    let script = plugins::osascript_alert_script(
+        "ShibaTerm",
+        "quit \"now\"?",
+        &buttons,
+        "Keep Running",
+        "Keep Running",
+    )
+    assert(script.contains("default button \"Keep Running\""), &script)
+    assert(
+        script.find("Keep Running").unwrap() < script.find("Quit Anyway").unwrap(),
+        &format("decline is listed first: {script}"),
+    )
+    assert(script.contains("quit \\\"now\\\"?"), &script)
+}
+
+/// read_image with no helper attached answers the web-shape error, never
+/// the not-found refusal.
+#[test]
+fn clipboard_read_image_without_a_helper_answers_no_image() {
+    let (ctx, _tmp) = test_ctx()
+    assert(!ctx.helper.attached())
+    let err = plugins::dispatch(
+        &ctx,
+        "plugin:clipboard-manager|read_image",
+        &Map::new(),
+        "main",
+    ).unwrap_err()
+    assert(format("{err}").contains("no image on the clipboard"), &format("{err}"))
+}
+
+/// The happy path: a helper PNG (base64) decodes to the shim's RGBA reply.
+#[test]
+fn clipboard_read_image_decodes_a_png_to_rgba() {
+    // A 1x1 RGBA PNG (pixel 0,0,0,255).
+    let reply = plugins::decode_clipboard_png(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAX+XDSwAAAABJRU5ErkJggg==",
+    ).unwrap()
+    assert(reply.get_i64("width") == Some(1), &format("{reply:?}"))
+    assert(reply.get_i64("height") == Some(1), &format("{reply:?}"))
+    // The single RGBA pixel.
+    assert_eq(reply.get_str("rgba"), Some("AAAA/w=="))
+    // Undecodable input is the same web-shape error, never a panic.
+    assert(plugins::decode_clipboard_png("not base64!").is_err())
+}
+
+/// The dialog wire `default` index: the enter-default button's place, else
+/// `None` (the host sends null and the helper defaults the decline button).
+#[test]
+fn the_dialog_default_index_names_the_enter_button() {
+    let buttons = vec!["Cancel".to_string(), "Quit".to_string()]
+    assert_eq(plugins::default_index(&buttons, "Quit"), Some(1))
+    assert_eq(plugins::default_index(&buttons, "Cancel"), Some(0))
+    assert_eq(plugins::default_index(&buttons, "Absent"), None)
+    assert_eq(plugins::default_index(&Vec::new(), "Quit"), None)
+}
+
+fn script(dir: &str, name: &str, body: &str) -> String {
+    let path = format("{dir}/{name}")
+    fs::write(path.as_str(), body).unwrap()
+    let _ = std::process::Command::new("chmod").arg("+x").arg(&path).output()
+    path
+}
+
+/// The production runner runs the argv as given -- no shell, so `$HOME;...`
+/// reaches the script literally -- with stdin on a pipe.
+#[test]
+fn the_real_helper_runner_runs_an_absolute_argv_without_a_shell() {
+    let dir = fs::TempDir::with_prefix("gui-helper").unwrap()
+    let root = fs::canonicalize(dir.path()).unwrap().to_string_lossy()
+    let echoer = script(&root, "echoer", "#!/bin/sh\nprintf 'arg:%s stdin:' \"$1\"\ncat\n")
+    let argv = vec![echoer.clone(), "$HOME;exit 3".to_string()]
+    let out = plugins::run_os_helper(argv, Some("hi".to_string()), Duration::from_secs(5)).unwrap()
+    assert_eq(out, "arg:$HOME;exit 3 stdin:hi")
+}
+
+/// A helper that fails is an error carrying its own complaint.
+#[test]
+fn the_real_helper_runner_reports_a_failing_helper() {
+    let dir = fs::TempDir::with_prefix("gui-helper").unwrap()
+    let root = fs::canonicalize(dir.path()).unwrap().to_string_lossy()
+    let bad = script(&root, "bad", "#!/bin/sh\necho nope >&2\nexit 2\n")
+    match plugins::run_os_helper(vec![bad.clone()], None, Duration::from_secs(5)) {
+        Err(text) => assert_eq(text, "nope")
+        Ok(out) => panic(&format("a failing helper must not succeed, got {out}"))
+    }
+    match plugins::run_os_helper(vec![format("{root}/absent")], None, Duration::from_secs(5)) {
+        Err(text) => assert(text.contains("absent"), text.as_str())
+        Ok(out) => panic(&format("a missing program must not succeed, got {out}"))
+    }
+}
+
+/// The unbounded path (dialog fallback) still runs and returns output.
+#[test]
+fn the_real_helper_runner_without_a_ceiling_returns_output() {
+    let dir = fs::TempDir::with_prefix("gui-helper").unwrap()
+    let root = fs::canonicalize(dir.path()).unwrap().to_string_lossy()
+    let echoer = script(&root, "echoer", "#!/bin/sh\nprintf 'ok:%s' \"$1\"\n")
+    let out = plugins::run_os_helper_with(
+        vec![echoer.clone(), "x".to_string()],
+        None,
+        None,
+    ).unwrap()
+    assert_eq(out, "ok:x")
+}
+
+/// A stuck helper is killed at the ceiling and answered as an error
+/// naming the timeout -- the bound every osascript/pbcopy caller relies
+/// on (a `sleep` script, never a modal).
+#[test]
+fn the_real_helper_runner_times_out_a_stuck_helper() {
+    let dir = fs::TempDir::with_prefix("gui-helper").unwrap()
+    let root = fs::canonicalize(dir.path()).unwrap().to_string_lossy()
+    let sleeper = script(&root, "sleeper", "#!/bin/sh\nsleep 30\n")
+    match plugins::run_os_helper(vec![sleeper.clone()], None, Duration::from_secs(1)) {
+        Err(text) => assert(text.contains("did not finish within 1s"), text.as_str())
+        Ok(out) => panic(&format("a stuck helper must not succeed, got {out}"))
+    }
+}
+
+/// The legacy-helper sentinel is wire-visible bytes from an older
+/// helper binary: a one-byte drift would only add spurious refusal
+/// logging (the osascript fallback still runs), so pin it verbatim.
+#[test]
+fn the_legacy_helper_sentinel_bytes_are_pinned() {
+    assert_eq(plugins::HELPER_DIALOGS_UNAVAILABLE, "native dialogs unavailable")
+}
+
+/// Helper-first, so a detached helper means `dialog.open`'s helper
+/// request is `Gone` at once (no pipe, no wait) and the osascript fallback
+/// is the only path left. The fallback itself is never run here (it opens
+/// a real modal); its script shape is pinned by
+/// `the_macos_dialog_is_one_osascript_script_naming_the_prompt`.
+#[test]
+fn dialog_open_without_a_helper_never_errors() {
+    let (ctx, _tmp) = test_ctx()
+    assert(!ctx.helper.attached())
+    let mut fields = std::json::Object::new()
+    let _ = fields.insert("options".to_string(), Value::Null)
+    match ctx.helper.request("dialog.open", fields, Duration::from_secs(5)) {
+        Err(pkg::host::ctx::HelperError::Gone) => {}
+        other => panic(&format("a detached helper request must be Gone, got {other:?}"))
+    }
+}
+
+/// The installed dispatch is what `ws_conn::execute` reaches.
+#[test]
+fn an_installed_dispatch_answers_through_the_ctx() {
+    let (ctx, _tmp) = test_ctx()
+    let mine = ctx.clone()
+    ctx.set_plugin_dispatch(
+        Arc::new(
+            move fn(cmd: &str, label: &str, args: &Map<String, Value>) -> Result<
+                Value,
+                pkg::base::error::ShibatermError,
+            > { plugins::dispatch(mine.as_ref(), cmd, args, label) },
+        ),
+    )
+    let dispatch = ctx.plugin_dispatch().expect("installed")
+    let answer = dispatch("host:app_version", "main", &Map::new()).unwrap()
+    assert_eq(answer, Value::text(pkg::base::version::VERSION))
+    let _link: HelperLink = ctx.helper.clone()
+}

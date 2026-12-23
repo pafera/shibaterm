@@ -1,0 +1,415 @@
+//! The token gate, the CSP, the launch URL, and the wire refusals.
+use std::fs
+use std::io::Read
+use std::io::Write
+use std::net::TcpStream
+use std::sync::Arc
+use std::time::{Duration, Instant}
+
+use pkg::app::state::AppState
+use pkg::db::schema::Database
+use pkg::host::ctx::GuiCtx
+use pkg::host::server
+
+fn test_ctx() -> (Arc<GuiCtx>, fs::TempDir) {
+    let home = fs::TempDir::new().unwrap()
+    let db = Arc::new(Database::open_in_memory().unwrap())
+    let tmp = fs::TempDir::new().unwrap()
+    let state = {
+        let _guard = std::env::scoped_var("HOME", home.path().to_string_lossy().as_str())
+        Arc::new(AppState::new_with_db(db, tmp.path().join("transcripts")))
+    }
+    (Arc::new(GuiCtx::new(state)), tmp)
+}
+
+fn running() -> (server::GuiServer, fs::TempDir) {
+    let (ctx, _tmp) = test_ctx()
+    let dist = fs::TempDir::new().unwrap()
+    fs::write(dist.path().join("index.html"), "<!doctype html>").unwrap()
+    let srv = server::start(ctx, dist.path().as_path().to_path_buf()).unwrap()
+    (srv, dist)
+}
+
+#[test]
+fn a_token_is_32_bytes_of_hex_and_differs_each_time() {
+    let a = server::make_token()
+    let b = server::make_token()
+    assert_eq(a.len(), 64)
+    assert(
+        a.chars().all(fn(c) { c.is_ascii_hexdigit() && !c.is_ascii_uppercase() }),
+        "lowercase hex",
+    )
+    assert(a != b, "two launches must not share a token")
+}
+
+#[test]
+fn only_this_loopback_host_is_accepted() {
+    assert(server::host_matches("127.0.0.1:1234", 1234))
+    assert(server::host_matches("localhost:1234", 1234))
+    assert(!server::host_matches("127.0.0.1:9999", 1234))
+    assert(!server::host_matches("evil.example:1234", 1234))
+    assert(!server::host_matches("127.0.0.1.evil.example:1234", 1234))
+    assert(!server::host_matches("127.0.0.1", 1234))
+}
+
+#[test]
+fn a_foreign_origin_is_refused() {
+    assert(server::origin_matches("http://127.0.0.1:1234", 1234))
+    assert(server::origin_matches("http://localhost:1234", 1234))
+    assert(!server::origin_matches("http://evil.example:1234", 1234))
+    assert(!server::origin_matches("https://127.0.0.1:1234", 1234))
+    assert(!server::origin_matches("null", 1234))
+    assert(!server::origin_matches("http://127.0.0.1:9999", 1234))
+}
+
+#[test]
+fn the_csp_is_rusts_with_only_the_connect_tail_swapped() {
+    let csp = server::csp_for(4321)
+    assert(
+        csp.contains(
+            "connect-src 'self' ws://127.0.0.1:4321 http://127.0.0.1:4321 https://platform.claude.com",
+        ),
+        &csp,
+    )
+    assert(!csp.contains("ipc:"), &format("no custom schemes: {csp}"))
+    assert(!csp.contains("ipc.localhost"), &format("no custom host: {csp}"))
+    assert(csp.contains("default-src 'self'"), &csp)
+    assert(csp.contains("script-src 'self'"), &csp)
+    assert(csp.contains("frame-ancestors 'none'"), &csp)
+    assert(csp.contains("base-uri 'none'"), &csp)
+}
+
+#[test]
+fn the_launch_url_carries_token_and_label_in_the_fragment() {
+    let (fake, _dist) = running()
+    assert_eq(fake.url("main"), format("http://{}/#token={}&label=main", fake.addr(), fake.token))
+    assert_eq(fake.bare_url("main"), format("http://{}/#label=main", fake.addr()))
+    assert_eq(fake.origin(), format("http://{}", fake.addr()))
+    assert(fake.port() > 0, "an ephemeral port was bound")
+    fake.stop()
+}
+
+#[test]
+fn the_token_file_is_written_and_removed_on_stop() {
+    let (ctx, _tmp) = test_ctx()
+    let dist = fs::TempDir::new().unwrap()
+    fs::write(dist.path().join("index.html"), "<!doctype html>").unwrap()
+    let dir = fs::TempDir::new().unwrap()
+    let path = dir.path().join("gui-token.txt")
+    let srv = server::start_with_token_file(
+        ctx,
+        dist.path().as_path().to_path_buf(),
+        Some(path.clone()),
+    ).unwrap()
+    let text = fs::read_to_string(&path).unwrap()
+    assert_eq(text.trim(), srv.token)
+    srv.stop()
+    assert(!path.exists(), "stop removes the token file")
+}
+
+#[test]
+fn startup_removes_only_dead_hosts_token_files() {
+    let (ctx, _tmp) = test_ctx()
+    let dist = fs::TempDir::new().unwrap()
+    fs::write(dist.path().join("index.html"), "<!doctype html>").unwrap()
+    let dir = fs::TempDir::new().unwrap()
+    let mut gone = std::process::Command::new("true").spawn().unwrap()
+    let dead = gone.id()
+    let _ = gone.wait().unwrap()
+    let mut live = std::process::Command::new("sleep").arg("30").spawn().unwrap()
+    let stale = dir.path().join(format("gui-token-{dead}.txt"))
+    let aside = dir.path().join(format("gui-token-{dead}.txt.stop-{dead}"))
+    let other = dir.path().join(format("gui-token-{}.txt", live.id()))
+    let odd = dir.path().join("gui-token-0.txt")
+    for p in [&stale, &aside, &other, &odd] {
+        fs::write(p, "t\n").unwrap()
+    }
+    let srv = server::start_with_token_file(
+        ctx,
+        dist.path().as_path().to_path_buf(),
+        Some(dir.path().join("gui-token.txt")),
+    ).unwrap()
+    let _ = live.kill()
+    let _ = live.wait()
+    srv.stop()
+    assert(!stale.exists(), "a dead host's token file is removed")
+    assert(!aside.exists(), "so is its aside")
+    assert(other.exists(), "a live instance keeps its file")
+    assert(odd.exists(), "pid 0 is not a process")
+}
+
+#[test]
+fn a_socket_with_a_wrong_token_never_opens() {
+    let (srv, _dist) = running()
+    let addr = srv.addr()
+    let request = format(
+        "GET /ipc?token=wrong HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+    )
+    let reply = exchange(&addr, &request)
+    assert_eq(reply.status, 403, "a wrong token is forbidden")
+    assert_eq(reply.body.as_str(), "", "the refusal has no body")
+    srv.stop()
+}
+
+#[test]
+fn a_socket_with_no_token_never_opens() {
+    let (srv, _dist) = running()
+    let addr = srv.addr()
+    let request = format(
+        "GET /ipc HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+    )
+    let reply = exchange(&addr, &request)
+    assert_eq(reply.status, 403, "no token is forbidden")
+    assert_eq(reply.body.as_str(), "", "the refusal has no body")
+    srv.stop()
+}
+
+#[test]
+fn the_websocket_upgrade_needs_the_token_over_the_wire() {
+    let (srv, _dist) = running()
+    let addr = srv.addr()
+    let request = format(
+        "GET /ipc HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+    )
+    let reply = exchange(&addr, &request)
+    assert_eq(reply.status, 403, "no token is forbidden")
+    assert_eq(reply.body.as_str(), "", "the refusal has no body")
+    srv.stop()
+}
+
+#[test]
+fn a_foreign_origin_is_forbidden_over_the_wire() {
+    let (srv, _dist) = running()
+    let addr = srv.addr()
+    let token = srv.token.clone()
+    let request = format(
+        "GET /ipc?token={token} HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://evil.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+    )
+    let reply = exchange(&addr, &request)
+    assert_eq(reply.status, 403, "a foreign origin is forbidden")
+    srv.stop()
+}
+
+#[test]
+fn a_wrong_host_header_is_forbidden_over_the_wire() {
+    let (srv, _dist) = running()
+    let addr = srv.addr()
+    let token = srv.token.clone()
+    let request = format(
+        "GET /ipc?token={token} HTTP/1.1\r\nHost: evil.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+    )
+    let reply = exchange(&addr, &request)
+    assert_eq(reply.status, 403, "a wrong Host is forbidden")
+    srv.stop()
+}
+
+#[test]
+fn the_csp_names_this_servers_own_socket() {
+    let (srv, _dist) = running()
+    let addr = srv.addr()
+    let port = srv.port()
+    let reply = exchange(
+        &addr,
+        &format("GET / HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
+    )
+    assert_eq(reply.status, 200)
+    let csp = reply.header("content-security-policy").unwrap_or("").to_string()
+    let want = format(
+        "connect-src 'self' ws://127.0.0.1:{port} http://127.0.0.1:{port} https://platform.claude.com",
+    )
+    assert(csp.contains(want.as_str()), &format("the CSP names the bound port: {csp}"))
+    assert(!csp.contains("ipc.localhost"), &format("no custom host: {csp}"))
+    srv.stop()
+}
+
+#[test]
+fn invoke_route_is_gated_and_method_checked() {
+    let (srv, _dist) = running()
+    let addr = srv.addr()
+    // No token: 403, no body.
+    let body: &[u8] = b"hello"
+    let request = format(
+        "POST /invoke/write_pty HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\nX-Session-Id: 1\r\n\r\n",
+        body.len(),
+    )
+    let mut raw = request.into_bytes()
+    raw.extend_from_slice(body)
+    let reply = exchange_bytes(&addr, &raw)
+    assert_eq(reply.status, 403, "an ungated invoke is forbidden")
+    assert_eq(reply.body.as_str(), "")
+    // GET on the invoke route: 405.
+    let reply = exchange(
+        &addr,
+        &format("GET /invoke/write_pty HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
+    )
+    assert_eq(reply.status, 405, "only POST invokes")
+    srv.stop()
+}
+
+#[test]
+fn invoke_cmd_parses_only_its_route() {
+    assert_eq(server::invoke_cmd("/invoke/write_pty"), Some("write_pty".to_string()))
+    assert_eq(server::invoke_cmd("/invoke/"), None)
+    assert_eq(server::invoke_cmd("/invoke/a/b"), None)
+    assert_eq(server::invoke_cmd("/ipc"), None)
+    assert_eq(server::invoke_cmd("/invoke"), None)
+}
+
+// ── raw HTTP exchange ─────────────────────
+fn complete_len(raw: &[u8]) -> Option<usize> {
+    let text = std::str::from_utf8(raw).ok()?
+    let split = text.find("\r\n\r\n")?
+    let mut length = 0usize
+    for line in text[..split].split("\r\n") {
+        if let Some(at) = line.find(':') {
+            if line[..at].eq_ignore_ascii_case("content-length") {
+                length = line[at + 1..].trim().parse::<usize>().unwrap_or(0)
+            }
+        }
+    }
+    Some(split + 4 + length)
+}
+
+struct Reply {
+    status: u16
+    headers: Vec<(String, String)>
+    body: String
+}
+
+impl Reply {
+    fn header(&self, name: &str) -> Option<&str> {
+        for (key, value) in self.headers.iter() {
+            if key == name {
+                return Some(value.as_str())
+            }
+        }
+        None
+    }
+}
+
+fn exchange(addr: &str, request: &str) -> Reply {
+    exchange_bytes(addr, request.as_bytes())
+}
+
+fn exchange_bytes(addr: &str, request: &[u8]) -> Reply {
+    let mut stream = match TcpStream::connect(addr) {
+        Ok(s) => s
+        Err(e) => panic(&format("connect {addr}: {e}"))
+    }
+    if let Err(e) = stream.write_all(request) {
+        panic(&format("write: {e}"))
+    }
+    let _ = stream.flush()
+    let mut raw: Vec<u8> = Vec::new()
+    let mut chunk = [0u8; 4096]
+    let mut want: Option<usize> = None
+    loop {
+        if let Some(total) = want {
+            if raw.len() >= total {
+                break
+            }
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => break
+            Ok(n) => {
+                for byte in &chunk[..n] {
+                    raw.push(*byte)
+                }
+                if want.is_none() {
+                    want = complete_len(raw.as_slice())
+                }
+            }
+            Err(_) => break
+        }
+    }
+    let Ok(t) = std::str::from_utf8(raw.as_slice()) else {
+        panic("the response is not UTF-8")
+    }
+    let text = t.to_string()
+    let Some(split) = text.find("\r\n\r\n") else {
+        panic(&format("no header terminator in {text:?}"))
+    }
+    let head = &text[..split]
+    let body = &text[split + 4..]
+    let mut lines = head.split("\r\n")
+    let status_line = lines.next().unwrap_or("")
+    let status = match status_line.split(' ').nth(1) {
+        Some(code) => code.parse::<u16>().unwrap_or_else(
+            fn(_) { panic(&format("bad status line {status_line:?}")) },
+        )
+        None => panic(&format("bad status line {status_line:?}"))
+    }
+    let mut headers: Vec<(String, String)> = Vec::new()
+    for line in lines {
+        if let Some(at) = line.find(':') {
+            headers.push((line[..at].to_ascii_lowercase(), line[at + 1..].trim().to_string()))
+        }
+    }
+    Reply { status, headers, body: body.to_string() }
+}
+
+/// Whether the page loads; a refused connection is `false`, not a panic.
+fn page_loads(addr: &str) -> bool {
+    let Ok(mut stream) = TcpStream::connect(addr) else {
+        return false
+    }
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)))
+    let _ = stream.write_all(
+        format("GET / HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").as_bytes(),
+    )
+    let mut chunk = [0u8; 64]
+    match stream.read(&mut chunk) {
+        Ok(n) => chunk[..n].starts_with(b"HTTP/1.1 200")
+        Err(_) => false
+    }
+}
+
+/// Fill every connection slot with `opening`, then one byte per try (2 s).
+fn page_loads_despite_slow(opening: &str) {
+    let (srv, _dist) = running()
+    let addr = srv.addr()
+    let mut held: Vec<TcpStream> = Vec::new()
+    for _ in 0..pkg::base::limits::GUI_SERVER_CONNECTIONS {
+        let mut stream = TcpStream::connect(&addr).unwrap()
+        let _ = stream.write_all(opening.replace("HOST", &addr).as_bytes())
+        held.push(stream)
+    }
+    let begun = Instant::now()
+    assert(!page_loads(&addr), "the slots are not full")
+    while !page_loads(&addr) {
+        assert(begun.elapsed() < Duration::from_secs(20), "slow connections hold every slot")
+        for stream in held.iter_mut() {
+            let _ = stream.write_all(b"G")
+        }
+    }
+    srv.stop()
+}
+
+#[test]
+fn slow_heads_cannot_hold_every_slot() {
+    page_loads_despite_slow("G")
+}
+
+#[test]
+fn a_body_without_a_token_is_refused_unread() {
+    let (srv, _dist) = running()
+    let addr = srv.addr()
+    let rows = [
+        ("POST /invoke/write_pty", "Content-Length: 1000", 403),
+        ("POST /invoke/write_pty", "Transfer-Encoding: chunked", 403),
+        ("POST /", "Content-Length: 1000", 405),
+        ("POST /ipc", "Content-Length: 1000", 405),
+        ("GET /", "Content-Length: 1000", 400),
+    ]
+    for (target, framing, status) in rows.iter() {
+        // No body follows: an answer proves none was waited for.
+        let begun = Instant::now()
+        let reply = exchange(
+            &addr,
+            &format("{target} HTTP/1.1\r\nHost: {addr}\r\n{framing}\r\n\r\n"),
+        )
+        assert_eq(reply.status, *status, &format("{target} {framing}"))
+        assert(begun.elapsed() < Duration::from_secs(4), &format("{target} waited for its body"))
+    }
+    srv.stop()
+}

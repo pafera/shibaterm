@@ -1,0 +1,46 @@
+use std::env
+use std::fs
+use std::sync::Arc
+
+use pkg::app::state::AppState
+use pkg::db::schema::Database
+use pkg::host::commands::projects::delete_project
+use pkg::host::commands::sessions::undo_delete
+
+fn state_in(home: &fs::TempDir) -> AppState {
+    let db = Arc::new(Database::open_in_memory().unwrap())
+    AppState::new_with_db(db, home.path().join("transcripts"))
+}
+
+fn sql(db: &Database, text: &str) {
+    let conn = db.conn().unwrap()
+    conn.exec(text).unwrap()
+    db.pool.put(conn)
+}
+
+fn scalar(db: &Database, text: &str) -> i64 {
+    let conn = db.conn().unwrap()
+    let n = conn.query_row(text, &[], fn(r) { Ok(r.i64(0)) }).unwrap()
+    db.pool.put(conn)
+    n
+}
+
+#[test]
+fn undoing_a_project_delete_restores_a_fork_and_its_parent_link() {
+    let home = fs::TempDir::new().unwrap()
+    let _g = env::scoped_var("HOME", home.path().to_string_lossy().as_str())
+    let state = state_in(&home)
+    let db = &state.storage.db
+    let p = db.upsert_project("p", "/code/p", None, false).unwrap()
+    let parent = db.create_session(p, "claude-code", None, None, "/code/p").unwrap()
+    let child = db.create_session(p, "claude-code", None, None, "/code/p").unwrap()
+    sql(db, &format("UPDATE sessions SET started_at='2026-01-01T00:00:00.000Z' WHERE id={parent}"))
+    sql(db, &format("UPDATE sessions SET parent_session_id={parent} WHERE id={child}"))
+    let token = delete_project(&state, p).unwrap()
+    assert(undo_delete(&state, token).unwrap())
+    assert_eq(scalar(db, "SELECT COUNT(*) FROM sessions"), 2)
+    assert_eq(
+        scalar(db, &format("SELECT COUNT(*) FROM sessions WHERE parent_session_id={parent}")),
+        1,
+    )
+}

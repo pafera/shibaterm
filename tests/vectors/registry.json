@@ -1,0 +1,306 @@
+{
+  "family": "registry",
+  "count": 29,
+  "cases": [
+    {
+      "name": "builtins",
+      "count": 6,
+      "specs": [
+        {
+          "id": "claude-code",
+          "display_name": "Claude Code",
+          "exe": "claude",
+          "resume_args": [
+            "--resume"
+          ],
+          "resume_id_inline": false,
+          "auto_accept_flag": "--dangerously-skip-permissions",
+          "new_session_args": [
+            "--session-id"
+          ],
+          "fork_args": [
+            "--fork-session"
+          ],
+          "name_args": [
+            "--name"
+          ],
+          "extra_args": [],
+          "source": "",
+          "is_imported": false,
+          "supports_fork": true
+        },
+        {
+          "id": "codex",
+          "display_name": "Codex",
+          "exe": "codex",
+          "resume_args": [
+            "resume"
+          ],
+          "resume_id_inline": false,
+          "auto_accept_flag": "--dangerously-bypass-approvals-and-sandbox",
+          "new_session_args": [],
+          "fork_args": [],
+          "name_args": [],
+          "extra_args": [],
+          "source": "",
+          "is_imported": false,
+          "supports_fork": false
+        },
+        {
+          "id": "copilot",
+          "display_name": "GitHub Copilot",
+          "exe": "copilot",
+          "resume_args": [
+            "--resume"
+          ],
+          "resume_id_inline": true,
+          "auto_accept_flag": "--allow-all-tools",
+          "new_session_args": [],
+          "fork_args": [],
+          "name_args": [],
+          "extra_args": [],
+          "source": "",
+          "is_imported": false,
+          "supports_fork": false
+        },
+        {
+          "id": "opencode",
+          "display_name": "OpenCode",
+          "exe": "opencode",
+          "resume_args": [
+            "--session"
+          ],
+          "resume_id_inline": false,
+          "auto_accept_flag": null,
+          "new_session_args": [],
+          "fork_args": [],
+          "name_args": [],
+          "extra_args": [],
+          "source": "",
+          "is_imported": false,
+          "supports_fork": false
+        },
+        {
+          "id": "pi",
+          "display_name": "pi",
+          "exe": "pi",
+          "resume_args": [
+            "--session"
+          ],
+          "resume_id_inline": false,
+          "auto_accept_flag": null,
+          "new_session_args": [],
+          "fork_args": [],
+          "name_args": [],
+          "extra_args": [],
+          "source": "",
+          "is_imported": false,
+          "supports_fork": false
+        },
+        {
+          "id": "shibacode",
+          "display_name": "ShibaCode",
+          "exe": "shibacode",
+          "resume_args": [
+            "--resume"
+          ],
+          "resume_id_inline": false,
+          "auto_accept_flag": null,
+          "new_session_args": [],
+          "fork_args": [],
+          "name_args": [],
+          "extra_args": [],
+          "source": "",
+          "is_imported": false,
+          "supports_fork": false
+        }
+      ]
+    },
+    {
+      "name": "validate:claude-code",
+      "output": "ok"
+    },
+    {
+      "name": "describe:claude-code",
+      "output": "claude-code (Claude Code; exe=claude; resume_args=[--resume]; new_session_args=[--session-id]; fork_args=[--fork-session]; name_args=[--name]; auto_accept_flag=--dangerously-skip-permissions)"
+    },
+    {
+      "name": "builtin-id:claude-code",
+      "output": true
+    },
+    {
+      "name": "validate:codex",
+      "output": "ok"
+    },
+    {
+      "name": "describe:codex",
+      "output": "codex (Codex; exe=codex; resume_args=[resume]; auto_accept_flag=--dangerously-bypass-approvals-and-sandbox)"
+    },
+    {
+      "name": "builtin-id:codex",
+      "output": true
+    },
+    {
+      "name": "validate:copilot",
+      "output": "ok"
+    },
+    {
+      "name": "describe:copilot",
+      "output": "copilot (GitHub Copilot; exe=copilot; resume_args=[--resume]; auto_accept_flag=--allow-all-tools)"
+    },
+    {
+      "name": "builtin-id:copilot",
+      "output": true
+    },
+    {
+      "name": "validate:opencode",
+      "output": "ok"
+    },
+    {
+      "name": "describe:opencode",
+      "output": "opencode (OpenCode; exe=opencode; resume_args=[--session])"
+    },
+    {
+      "name": "builtin-id:opencode",
+      "output": true
+    },
+    {
+      "name": "validate:pi",
+      "output": "ok"
+    },
+    {
+      "name": "describe:pi",
+      "output": "pi (pi; exe=pi; resume_args=[--session])"
+    },
+    {
+      "name": "builtin-id:pi",
+      "output": true
+    },
+    {
+      "name": "validate:shibacode",
+      "output": "ok"
+    },
+    {
+      "name": "describe:shibacode",
+      "output": "shibacode (ShibaCode; exe=shibacode; resume_args=[--resume])"
+    },
+    {
+      "name": "builtin-id:shibacode",
+      "output": true
+    },
+    {
+      "name": "validate-mut:exe-path",
+      "output": {
+        "error": "[[ai_tools]] \"claude-code\": exe must be a bare program name resolved through PATH, not a path (no '/' or '\\')"
+      }
+    },
+    {
+      "name": "validate-mut:exe-shell",
+      "output": {
+        "error": "[[ai_tools]] \"claude-code\": exe may not be a shell/script interpreter or package runner — its arguments would be a program to run or fetch, not flags"
+      }
+    },
+    {
+      "name": "validate-mut:exe-python",
+      "output": {
+        "error": "[[ai_tools]] \"claude-code\": exe may not be a shell/script interpreter or package runner — its arguments would be a program to run or fetch, not flags"
+      }
+    },
+    {
+      "name": "validate-mut:exe-ok",
+      "output": "ok"
+    },
+    {
+      "name": "validate-mut:arg-dash-c",
+      "output": {
+        "error": "[[ai_tools]] \"claude-code\": resume_args contains an inline-code flag ('-c' / '-e'), which would make the next argument a program"
+      }
+    },
+    {
+      "name": "validate-mut:arg-abs-path",
+      "output": {
+        "error": "[[ai_tools]] \"claude-code\": resume_args may not contain a path ('/' or '\\') — same rule as exe, so a wrapper (nohup, xargs, sudo, time, …) cannot be pointed at a file outside PATH"
+      }
+    },
+    {
+      "name": "validate-mut:empty-id",
+      "output": {
+        "error": "[[ai_tools]] entry has an empty id"
+      }
+    },
+    {
+      "name": "install",
+      "warnings": [],
+      "ordered": [
+        "claude-code",
+        "codex",
+        "copilot",
+        "opencode",
+        "pi",
+        "shibacode",
+        "mytool"
+      ],
+      "spec_for_mytool": {
+        "id": "mytool",
+        "display_name": "mytool",
+        "exe": "mytool",
+        "resume_args": [
+          "--resume"
+        ],
+        "resume_id_inline": false,
+        "auto_accept_flag": "--dangerously-skip-permissions",
+        "new_session_args": [
+          "--session-id"
+        ],
+        "fork_args": [
+          "--fork-session"
+        ],
+        "name_args": [
+          "--name"
+        ],
+        "extra_args": [],
+        "source": "",
+        "is_imported": false,
+        "supports_fork": true
+      },
+      "spec_for_missing": null
+    },
+    {
+      "name": "without-builtins",
+      "kept": [
+        "mytool"
+      ],
+      "skipped": [
+        "claude-code"
+      ]
+    },
+    {
+      "name": "exclude-toggle",
+      "spec": {
+        "id": "claude-code",
+        "display_name": "Claude Code",
+        "exe": "claude",
+        "resume_args": [
+          "--resume"
+        ],
+        "resume_id_inline": false,
+        "auto_accept_flag": "--dangerously-skip-permissions",
+        "new_session_args": [
+          "--session-id"
+        ],
+        "fork_args": [
+          "--fork-session"
+        ],
+        "name_args": [
+          "--name"
+        ],
+        "extra_args": [
+          "--exclude-dynamic-system-prompt-sections"
+        ],
+        "source": "",
+        "is_imported": false,
+        "supports_fork": true
+      }
+    }
+  ]
+}

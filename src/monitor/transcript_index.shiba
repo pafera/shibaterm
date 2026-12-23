@@ -1,0 +1,292 @@
+//! Full-text index over the stored transcripts, narrowing
+//! `TranscriptStore::search` from "decompress every candidate" to
+//! "decompress the sessions that can match".
+//!
+//! Tokenizer is `trigram`, not `unicode61`: FTS5's trigram tokenizer indexes
+//! overlapping three-character runs, so a quoted-phrase `MATCH` is exactly
+//! `LIKE '%needle%'` — a word tokenizer would turn `al prag` into a miss for
+//! `WAL pragma`. The index is an accelerator, never an authority: a session
+//! with no row is scanned, so missing/stale/corrupt/ still-backfilling costs
+//! speed and never results — every entry point returns `Result` and every
+//! caller degrades to a full scan.
+//!
+//! Lives in its own file rather than in `sessions.db`: it is derived data, so
+//! it must not enter the backup envelope. Deleting it is always safe — see
+//! `TranscriptStore::backfill_index`.
+//!
+//! SQL is byte-for-byte. `MIN_INDEXED_CHARS` lives in `pkg::base::limits`,
+//! shared with `conversation_index`'s floor.
+use std::collections::Set
+use std::fs
+use std::path::Path
+use std::sync::Mutex
+
+use pkg::base::limits::MIN_INDEXED_CHARS
+use pkg::base::lock_ext::MutexExt
+use pkg::base::paths::harden_database_files
+use pkg::db::schema::query_all
+
+/// The FTS table plus the bookkeeping that says which sessions it covers.
+/// `content = ''` keeps only the index, not a second copy of every transcript
+/// (the gzipped files remain the store of record). `contentless_delete = 1`
+/// is what lets the contentless table support the `DELETE` a re-index and a
+/// session deletion both need.
+const SCHEMA: &str = "
+CREATE VIRTUAL TABLE IF NOT EXISTS transcript_fts USING fts5(
+    body,
+    tokenize = 'trigram case_sensitive 0',
+    content = '',
+    contentless_delete = 1
+);
+CREATE TABLE IF NOT EXISTS indexed_transcripts (
+    session_id INTEGER PRIMARY KEY,
+    file_len   INTEGER NOT NULL
+);
+"
+
+pub struct TranscriptIndex { conn: Mutex<sqlite::Connection> }
+
+impl TranscriptIndex {
+    /// Open (or create) the index at `path`. A file that fails to open or
+    /// whose schema won't apply is deleted and recreated once — every row
+    /// here is derivable from the transcripts directory, so rebuilding loses
+    /// nothing.
+    pub fn open(path: Path) -> Result<Self, sqlite::Error> {
+        match Self::try_open(path) {
+            Ok(index) => Ok(index)
+            Err((_at_open, e)) => {
+                // BUSY/LOCKED is another process at work, not a bad file.
+                let primary = e.extended_code & 0xff
+                if primary == 5 || primary == 6 {
+                    return Err(e)
+                }
+                let path_text = path.to_string_lossy()
+                // Shiba's sqlite Display prefixes the numeric codes instead.
+                // Shiba's open is lazy, so CANTOPEN can surface at the PRAGMA
+                // or schema step rather than the open call itself — any
+                // CANTOPEN (primary code 14; extended codes count via their
+                // primary code) earns the suffix, untagged.
+                let shown = if e.code == 14 || (e.extended_code & 0xff) == 14 {
+                    format("{}: {path_text}", e.message)
+                } else {
+                    e.to_string()
+                }
+                eprintln("[transcript] index at {path_text} is unusable ({shown}); rebuilding")
+                let _ = fs::remove_file(path)
+                // WAL sidecars belong to the file we just removed; leaving them
+                // would have the retry reopen the very state that failed.
+                for suffix in ["-wal", "-shm"] {
+                    let _ = fs::remove_file(format("{path_text}{suffix}"))
+                }
+                match Self::try_open(path) {
+                    Ok(index) => Ok(index)
+                    Err((_at_open, e)) => {
+                        if e.code == 14 || (e.extended_code & 0xff) == 14 {
+                            Err(
+                                sqlite::Error {
+                                    code: e.code,
+                                    extended_code: e.extended_code,
+                                    message: format("{}: {path_text}", e.message),
+                                },
+                            )
+                        } else {
+                            Err(e)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    fn try_open(path: Path) -> Result<Self, (bool, sqlite::Error)> {
+        let conn = sqlite::Connection::open(
+            &path.to_string_lossy(),
+            sqlite::Flags::create(),
+        ).map_err(fn(e) { (true, e) })?
+        conn.busy_timeout(std::time::Duration::from_secs(5)).map_err(fn(e) { (true, e) })?
+        // `synchronous = OFF`: a torn write just costs a rebuild, same as a
+        // missing row already does — no reason to pay fsync for derived data.
+        if let Err(e) = conn.exec(
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=OFF; PRAGMA journal_size_limit=33554432; PRAGMA auto_vacuum=INCREMENTAL;",
+        ) {
+            return Err((false, e))
+        }
+        // Derived from terminal output, but the derivation is verbatim text:
+        // same mode as `sessions.db`, not the process umask.
+        let _ = harden_database_files(path)
+        Self::from_conn(conn).map_err(fn(e) { (false, e) })
+    }
+    /// Reclaim what deletions freed and truncate the write-ahead log.
+    ///
+    /// Run on a slow timer, never inline: both wait for readers.
+    pub fn reclaim(&self) -> Result<(), sqlite::Error> {
+        let conn = self.conn.lock_ignore_poison()
+        conn.exec("PRAGMA incremental_vacuum; PRAGMA wal_checkpoint(TRUNCATE);")
+    }
+    /// In-memory index for tests.
+    pub fn open_in_memory() -> Result<Self, sqlite::Error> {
+        Self::from_conn(sqlite::Connection::open_in_memory()?)
+    }
+    fn from_conn(conn: sqlite::Connection) -> Result<Self, sqlite::Error> {
+        conn.exec(SCHEMA)?
+        Ok(TranscriptIndex { conn: Mutex::new(conn) })
+    }
+    /// Run `f` against the index connection inside one transaction.
+    ///
+    /// Must be atomic: the FTS row and the `indexed_transcripts` row are one
+    /// fact, and a crash between the two would leave a session marked indexed
+    /// whose text isn't in the index — silently narrowed out of every future
+    /// search.
+    fn with_tx<T, F>(&self, f: F) -> Result<
+        T,
+        sqlite::Error,
+    > where F: FnOnce(&sqlite::Connection) -> Result<T, sqlite::Error> {
+        let conn = self.conn.lock_ignore_poison()
+        conn.transaction_immediate(f)
+    }
+    /// Record `body` as session `session_id`'s transcript, replacing whatever
+    /// was indexed before. `file_len` is the gzip size [`Self::is_current`]
+    /// compares against. Lowercased here so the index folds case the same way
+    /// `match_in_text` does.
+    pub fn index(&self, session_id: i64, body: &str, file_len: u64) -> Result<(), sqlite::Error> {
+        let lowered = body.to_lowercase()
+        self.with_tx(
+            fn(tx) -> Result<(), sqlite::Error> {
+                // Delete-then-insert, not upsert: an FTS5 rowid is not a column
+                // that can be conflicted on.
+                tx.execute(
+                    "DELETE FROM transcript_fts WHERE rowid = ?1",
+                    &[sqlite::Value::Integer(session_id)],
+                )?
+                tx.execute(
+                    "INSERT INTO transcript_fts(rowid, body) VALUES (?1, ?2)",
+                    &[sqlite::Value::Integer(session_id), sqlite::Value::Text(lowered.clone())],
+                )?
+                tx.execute(
+                    "INSERT INTO indexed_transcripts(session_id, file_len) VALUES (?1, ?2) ON CONFLICT(session_id) DO UPDATE SET file_len = excluded.file_len",
+                    &[
+                        sqlite::Value::Integer(session_id),
+                        sqlite::Value::Integer(i64::saturating_from(file_len)),
+                    ],
+                )?
+                Ok(())
+            },
+        )
+    }
+    /// Drop one session's entry.
+    pub fn forget(&self, session_id: i64) -> Result<(), sqlite::Error> {
+        self.with_tx(
+            fn(tx) -> Result<(), sqlite::Error> {
+                tx.execute(
+                    "DELETE FROM transcript_fts WHERE rowid = ?1",
+                    &[sqlite::Value::Integer(session_id)],
+                )?
+                tx.execute(
+                    "DELETE FROM indexed_transcripts WHERE session_id = ?1",
+                    &[sqlite::Value::Integer(session_id)],
+                )?
+                Ok(())
+            },
+        )
+    }
+    /// Drop every entry whose session is not in `keep`. Mirrors the store's
+    /// orphan sweep, so an index entry never outlives its transcript.
+    ///
+    /// One transaction for the whole sweep rather than one per orphan
+    /// (`forget` opens its own, which used to mean thousands of commits on a
+    /// single connection at startup) — widens the same atomicity `forget`
+    /// gives one entry, rather than weakening it.
+    pub fn retain(&self, keep: &Set<i64>) -> Result<(), sqlite::Error> {
+        let mut stale: Vec<i64> = Vec::new()
+        for id in self.known()?.iter() {
+            if !keep.contains(id) {
+                stale.push(*id)
+            }
+        }
+        if stale.is_empty() {
+            return Ok(())
+        }
+        self.with_tx(
+            fn(tx) -> Result<(), sqlite::Error> {
+                for id in &stale {
+                    tx.execute(
+                        "DELETE FROM transcript_fts WHERE rowid = ?1",
+                        &[sqlite::Value::Integer(*id)],
+                    )?
+                    tx.execute(
+                        "DELETE FROM indexed_transcripts WHERE session_id = ?1",
+                        &[sqlite::Value::Integer(*id)],
+                    )?
+                }
+                Ok(())
+            },
+        )
+    }
+    /// Drop everything. Paired with the store's `clear`, which removes the
+    /// files this describes.
+    pub fn clear(&self) -> Result<(), sqlite::Error> {
+        let conn = self.conn.lock_ignore_poison()
+        conn.exec("DELETE FROM transcript_fts; DELETE FROM indexed_transcripts;")
+    }
+    /// Sessions the index has an entry for. Anything outside this set is
+    /// scanned rather than trusted — the invariant that lets a backfill run in
+    /// the background without search returning short answers while it does.
+    pub fn known(&self) -> Result<Set<i64>, sqlite::Error> {
+        let conn = self.conn.lock_ignore_poison()
+        let ids = query_all(
+            &conn,
+            "SELECT session_id FROM indexed_transcripts",
+            &[],
+            fn(row) -> Result<i64, sqlite::Error> { Ok(row.i64(0)) },
+        )?
+        let mut out: Set<i64> = Set::new()
+        for id in ids {
+            out.insert(id)
+        }
+        Ok(out)
+    }
+    /// Is the entry for `session_id` derived from a gzip of exactly `file_len`
+    /// bytes? False for an unknown session, and false after a crash between the
+    /// transcript rename and the index write.
+    pub fn is_current(&self, session_id: i64, file_len: u64) -> Result<bool, sqlite::Error> {
+        let conn = self.conn.lock_ignore_poison()
+        let rows = query_all(
+            &conn,
+            "SELECT file_len FROM indexed_transcripts WHERE session_id = ?1",
+            &[sqlite::Value::Integer(session_id)],
+            fn(row) -> Result<i64, sqlite::Error> { Ok(row.i64(0)) },
+        )?
+        Ok(rows.len() == 1 && rows[0] == i64::saturating_from(file_len))
+    }
+    /// Sessions whose transcript contains `needle`, which must already be
+    /// lowercased and at least `MIN_INDEXED_CHARS` long.
+    ///
+    /// Passed in as an FTS5 quoted phrase so every character is literal,
+    /// never query syntax; embedded quotes are doubled to keep that closed.
+    pub fn matching(&self, needle: &str) -> Result<Set<i64>, sqlite::Error> {
+        {
+            #[cfg(debug_assertions)]
+            assert(
+                needle.chars().count() >= MIN_INDEXED_CHARS,
+                "assertion failed: needle.chars().count() >= MIN_INDEXED_CHARS",
+            )
+        }
+        let phrase = format("\"{}\"", needle.replace('"', "\"\""))
+        let conn = self.conn.lock_ignore_poison()
+        let ids = query_all(
+            &conn,
+            "SELECT rowid FROM transcript_fts WHERE transcript_fts MATCH ?1",
+            &[sqlite::Value::Text(phrase)],
+            fn(row) -> Result<i64, sqlite::Error> { Ok(row.i64(0)) },
+        )?
+        let mut out: Set<i64> = Set::new()
+        for id in ids {
+            out.insert(id)
+        }
+        Ok(out)
+    }
+}
+
+/// Can the index answer for this needle at all?
+pub fn is_indexable(needle: &str) -> bool {
+    needle.chars().count() >= MIN_INDEXED_CHARS
+}

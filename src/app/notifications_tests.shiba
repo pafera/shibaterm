@@ -1,0 +1,996 @@
+//! Tests for `notifications.shiba`, plus two checks for the `NotificationSink`
+//! seam.
+use std::collections::Set
+use std::json::Value
+use std::sync::atomic::AtomicBool
+use std::sync::{Arc, Mutex}
+use std::time::{DateTime, Duration, Instant, SystemTime}
+
+use pkg::app::notifications::{BudgetAlert, BudgetAlertKey, NotificationKind, NotificationManager, NotificationSink, NotifySurface, NotifySubject, bring_main_window_to_front, emit_notification_clicked, reply_bytes, waiting_on_background}
+use pkg::base::types::{NotificationMode, Session, SessionStatus, Tool}
+use pkg::config::loader::NotificationsConfig
+use pkg::config::quiet_hours::{in_quiet_window, parse_quiet_hour}
+use pkg::monitor::state_watcher::ToolState
+
+fn make_config() -> NotificationsConfig {
+    NotificationsConfig {
+        enabled: true,
+        notify_on_finish: true,
+        notify_on_waiting: true,
+        idle_threshold_secs: 5,
+        cooldown_secs: 60,
+        // Fire on the transition, which is what every test below this line
+        // was written against. The dwell path has its own tests, which set
+        // this explicitly — so those two sets together are also the check
+        // that `0` really does reproduce the old behaviour.
+        waiting_dwell_secs: 0,
+        quiet_hours_start: None,
+        quiet_hours_end: None,
+        stuck_after_mins: 10,
+        notify_on_stuck: true,
+    }
+}
+
+fn make_manager() -> NotificationManager {
+    NotificationManager::new(make_config())
+}
+
+// --- notification-action payload tests ---
+//
+// These are the exact bytes the macOS Reply action sends into a live PTY.
+// Pinned here, beside `reply_bytes`, so they run on every platform's CI.
+#[test]
+fn reply_strips_control_bytes_and_commits_with_one_return() {
+    // Payload reaches a PTY, where a control byte is a command: newline
+    // would submit a partial line, ESC would start an escape sequence.
+    let bytes = reply_bytes("run the\ntests\u{1b}[31m now").expect("non-empty")
+    assert_eq(bytes, b"run thetests[31m now\r".to_vec())
+    let mut returns = 0
+    for b in bytes.iter() {
+        if *b == b'\r' {
+            returns += 1
+        }
+    }
+    assert_eq(returns, 1, "exactly one submission in the payload")
+}
+
+#[test]
+fn reply_declines_to_send_an_empty_line() {
+    // A bare Return here is the Approve action wearing the wrong label.
+    assert_eq(reply_bytes(""), None)
+    assert_eq(reply_bytes("   \t "), None)
+    assert_eq(reply_bytes("\u{1b}\u{7f}"), None)
+}
+
+#[test]
+fn reply_preserves_ordinary_text_including_non_ascii() {
+    let bytes = reply_bytes("  yes — go ahead 👍  ").expect("non-empty")
+    assert_eq(bytes, "yes — go ahead 👍\r".as_bytes().to_vec())
+}
+
+// --- is_in_quiet_hours tests ---
+/// `is_in_quiet_hours` with the clock injected. Calls the same two helpers
+/// the real function does, so tests can't silently agree with a bug they'd
+/// otherwise duplicate.
+fn quiet_hours_check(start: &str, end: &str, current_mins: u32) -> bool {
+    let (Some(s), Some(e)) = (parse_quiet_hour(start), parse_quiet_hour(end)) else {
+        return false
+    }
+    in_quiet_window(current_mins, s, e)
+}
+
+#[test]
+fn test_quiet_hours_before_range() {
+    // Range 09:00 - 17:00 (540 - 1020)
+    // Time: 08:59 (539 mins) → NOT in quiet hours
+    assert(!quiet_hours_check("09:00", "17:00", 539))
+}
+
+#[test]
+fn test_quiet_hours_at_start() {
+    // Time: 09:00 (540) → IN quiet hours (inclusive start)
+    assert(quiet_hours_check("09:00", "17:00", 540))
+}
+
+#[test]
+fn test_quiet_hours_within_range() {
+    // Time: 12:00 (720) → IN quiet hours
+    assert(quiet_hours_check("09:00", "17:00", 720))
+}
+
+#[test]
+fn test_quiet_hours_at_end_exclusive() {
+    // Time: 17:00 (1020) → NOT in quiet hours (exclusive end)
+    assert(!quiet_hours_check("09:00", "17:00", 1020))
+}
+
+#[test]
+fn test_quiet_hours_after_range() {
+    // Time: 18:00 (1080) → NOT in quiet hours
+    assert(!quiet_hours_check("09:00", "17:00", 1080))
+}
+
+#[test]
+fn test_quiet_hours_overnight_before_midnight() {
+    // Range 22:00 - 08:00 (1320 - 480), overnight
+    // Time: 23:00 (1380) → IN quiet hours
+    assert(quiet_hours_check("22:00", "08:00", 1380))
+}
+
+#[test]
+fn test_quiet_hours_overnight_at_midnight() {
+    // Time: 00:00 (0) → IN quiet hours (in the 0–480 part)
+    assert(quiet_hours_check("22:00", "08:00", 0))
+}
+
+#[test]
+fn test_quiet_hours_overnight_after_end() {
+    // Time: 08:00 (480) → NOT in quiet hours (exclusive end)
+    assert(!quiet_hours_check("22:00", "08:00", 480))
+}
+
+#[test]
+fn test_quiet_hours_no_config() {
+    let mgr = make_manager()  // no quiet hours set
+    // Should always return false
+    assert(!mgr.is_in_quiet_hours())
+}
+
+#[test]
+fn test_out_of_range_bound_suppresses_nothing() {
+    // The window is unusable, so the honest behaviour is "not quiet" — a
+    // notification the user might not want beats silently swallowing every
+    // notification for the rest of the day.
+    assert(!quiet_hours_check("25:00", "08:00", 1380))
+    assert(!quiet_hours_check("22:00", "08:70", 1380))
+}
+
+/// A `NotificationsConfig` with just the quiet-hours bounds set.
+fn with_quiet_hours(start: Option<&str>, end: Option<&str>) -> NotificationsConfig {
+    let mut cfg = NotificationsConfig::default()
+    cfg.quiet_hours_start = match start {
+        Some(s) => Some(s.to_string())
+        None => None
+    }
+    cfg.quiet_hours_end = match end {
+        Some(s) => Some(s.to_string())
+        None => None
+    }
+    cfg
+}
+
+#[test]
+fn test_config_warnings_name_the_bad_quiet_hours_value() {
+    let warnings = with_quiet_hours(Some("25:00"), Some("08:00")).warnings()
+    assert_eq(warnings.len(), 1, "one warning for the bad bound")
+    assert(warnings[0].contains("quiet_hours_start"), "names the field")
+    assert(warnings[0].contains("25:00"), "names the value")
+}
+
+#[test]
+fn test_config_warnings_silent_for_valid_and_absent_quiet_hours() {
+    assert(NotificationsConfig::default().warnings().is_empty())
+    assert(with_quiet_hours(Some("22:00"), Some("08:00")).warnings().is_empty())
+}
+
+#[test]
+fn test_config_warnings_flags_a_half_configured_window() {
+    // One bound alone can never suppress anything (`is_in_quiet_hours`
+    // needs both), and the user who set it believes it does.
+    let warnings = with_quiet_hours(Some("22:00"), None).warnings()
+    assert_eq(warnings.len(), 1, "one warning for the missing bound")
+    assert(warnings[0].contains("quiet_hours_end"), "names the missing field")
+}
+
+// --- should_notify / cooldown tests ---
+#[test]
+fn test_should_notify_no_previous() {
+    let mgr = make_manager()
+    // No record → should always notify
+    assert(mgr.should_notify(1, NotificationKind::Waiting))
+    assert(mgr.should_notify(999, NotificationKind::Waiting))
+}
+
+#[test]
+fn test_should_notify_within_cooldown() {
+    let mut mgr = make_manager()
+    // Simulate a recent notification by inserting a recent Instant
+    mgr.last_notified.insert((42, NotificationKind::Waiting), Instant::now())
+    // Cooldown is 60s — we just inserted, so elapsed < 60s
+    assert(!mgr.should_notify(42, NotificationKind::Waiting))
+}
+
+#[test]
+fn test_should_notify_after_cooldown() {
+    let mut cfg = make_config()
+    cfg.cooldown_secs = 0  // zero cooldown so any elapsed time passes
+    let mut mgr = NotificationManager::new(cfg)
+    mgr.last_notified.insert((42, NotificationKind::Waiting), Instant::now())
+    // With cooldown_secs = 0, elapsed (even nanoseconds) >= 0
+    assert(mgr.should_notify(42, NotificationKind::Waiting))
+}
+
+#[test]
+fn test_should_notify_different_sessions_independent() {
+    let mut mgr = make_manager()
+    // Only session 1 has been notified recently
+    mgr.last_notified.insert((1, NotificationKind::Waiting), Instant::now())
+    assert(!mgr.should_notify(1, NotificationKind::Waiting))
+    assert(mgr.should_notify(2, NotificationKind::Waiting))  // session 2 unaffected
+}
+
+/// The bug this guards: a Finished notification (which fires even when
+/// the session crashed) must not be swallowed by a cooldown a prior
+/// Waiting ping left behind on the same session.
+#[test]
+fn a_finished_notification_is_not_swallowed_by_a_waiting_cooldown() {
+    let mut mgr = make_manager()
+    mgr.last_notified.insert((1, NotificationKind::Waiting), Instant::now())
+    assert(!mgr.should_notify(1, NotificationKind::Waiting))
+    assert(
+        mgr.should_notify(1, NotificationKind::Finished),
+        "Finished has its own cooldown clock, independent of Waiting",
+    )
+}
+
+/// A laptop closed overnight (Linux, where `Instant` keeps advancing
+/// across sleep) would fire a fresh notification on wake for every
+/// session whose cooldown had "elapsed". Applying the wall-clock gap
+/// shifts every stamp forward so no burst fires.
+#[test]
+fn apply_sleep_wake_gap_holds_cooldowns_across_a_wake() {
+    let mut mgr = make_manager()
+    // 60 s cooldown (make_manager's default). Session was notified
+    // 10 s ago; cooldown holds.
+    let ten_seconds_ago = Instant::now() - Duration::from_secs(10)
+    mgr.last_notified.insert((42, NotificationKind::Waiting), ten_seconds_ago)
+    assert(!mgr.should_notify(42, NotificationKind::Waiting), "precondition: within cooldown")
+    // Simulate a Linux sleep of 3600 s. `Instant::now()` here still
+    // advanced by the sleep — the pre-fix behaviour would fire a
+    // notification.
+    mgr.apply_sleep_wake_gap(Duration::from_secs(3600))
+    assert(
+        !mgr.should_notify(42, NotificationKind::Waiting),
+        "shifted stamp must keep the cooldown intact across the sleep",
+    )
+}
+
+// --- is_waiting / clear_waiting tests ---
+#[test]
+fn test_is_waiting_initially_false() {
+    let mgr = make_manager()
+    assert(!mgr.is_waiting(1))
+}
+
+#[test]
+fn test_clear_waiting() {
+    let mut mgr = make_manager()
+    mgr.waiting_sessions.insert(5)
+    assert(mgr.is_waiting(5))
+    mgr.clear_waiting(5)
+    assert(!mgr.is_waiting(5))
+}
+
+/// The three facts a notification is about, for a test that cares about
+/// none of them.
+fn subject(
+    session: &Session,
+    project_name: &str,
+    project_mode: Option<NotificationMode>,
+) -> NotifySubject {
+    NotifySubject {
+        session: session.clone(),
+        project_name: project_name.to_string(),
+        project_mode,
+    }
+}
+
+/// No window, so nothing is emitted anywhere. Every test in this module
+/// asserts on the manager's own state rather than on a surface.
+static SILENT: NotifySurface<'static> = NotifySurface { sink: None, is_banner: false }
+
+fn make_test_session() -> Session {
+    Session {
+        id: 1,
+        project_id: 1,
+        tool: Tool::ClaudeCode,
+        pane_id: None,
+        pid: Some(1234),
+        cwd: "/tmp".to_string(),
+        bg_color: None,
+        started_at: DateTime::from_system_time_utc(SystemTime::now()),
+        ended_at: None,
+        status: SessionStatus::Active,
+        external_id: None,
+        title: None,
+        exit_code: None,
+        tab_position: None,
+        auto_accept: false,
+        input_tokens: 0,
+        output_tokens: 0,
+        cached_tokens: 0,
+        cache_write_tokens: 0,
+        subagent_tokens: 0,
+        model: None,
+        git_branch: None,
+        git_head_start: None,
+        parent_session_id: None,
+        remote_host: None,
+        fan_out_group: None,
+        tags: None,
+        transcript_missing: false,
+        pending_approval: None,
+    }
+}
+
+#[test]
+fn on_authoritative_waiting_respects_disabled_config() {
+    let mut cfg = make_config()
+    cfg.enabled = false
+    let mut mgr = NotificationManager::new(cfg)
+    mgr.on_authoritative_waiting(
+        subject(&make_test_session(), "my-project", None),
+        "",
+        Instant::now(),
+        SILENT,
+    )
+    assert(!mgr.is_waiting(1), "must not mark waiting when disabled")
+}
+
+#[test]
+fn on_authoritative_waiting_respects_notify_on_waiting_config() {
+    let mut cfg = make_config()
+    cfg.notify_on_waiting = false
+    let mut mgr = NotificationManager::new(cfg)
+    mgr.on_authoritative_waiting(
+        subject(&make_test_session(), "my-project", None),
+        "",
+        Instant::now(),
+        SILENT,
+    )
+    assert(!mgr.is_waiting(1))
+}
+
+#[test]
+fn on_authoritative_waiting_marks_waiting_when_enabled() {
+    let mut mgr = NotificationManager::new(make_config())
+    mgr.on_authoritative_waiting(
+        subject(&make_test_session(), "my-project", None),
+        "",
+        Instant::now(),
+        SILENT,
+    )
+    assert(mgr.is_waiting(1), "should register waiting after authoritative signal")
+}
+
+/// A "waiting" ping a moment earlier must not swallow the approval
+/// through the shared cooldown, and the approval pre-empts a pending dwell.
+#[test]
+fn an_approval_has_its_own_cooldown_and_cancels_the_waiting_dwell() {
+    let mut mgr = NotificationManager::new(make_config())
+    let session = make_test_session()
+    mgr.last_notified.insert((1, NotificationKind::Waiting), Instant::now())
+    mgr.waiting_candidates.insert(1, Instant::now())
+    mgr.on_approval(subject(&session, "p", None), "Bash: ls", SILENT)
+    assert(
+        mgr.last_notified.contains_key(&(1, NotificationKind::Approval)),
+        "approval has its own cooldown",
+    )
+    assert(!mgr.waiting_candidates.contains_key(&1), "approval cancels the pending dwell")
+    assert(mgr.is_waiting(1))
+}
+
+#[test]
+fn stuck_notifications_are_opt_in_even_for_a_loud_project() {
+    let session = make_test_session()
+    let mut cfg = make_config()
+    cfg.notify_on_stuck = false
+    let mut off = NotificationManager::new(cfg)
+    off.on_stuck(
+        subject(&session, "p", Some(NotificationMode::All)),
+        Duration::from_secs(600),
+        SILENT,
+    )
+    assert(!off.was_notified(1))
+    let mut on = NotificationManager::new(make_config())
+    on.on_stuck(subject(&session, "p", None), Duration::from_secs(600), SILENT)
+    assert(on.was_notified(1))
+    let mut muted = NotificationManager::new(make_config())
+    muted.on_stuck(
+        subject(&session, "p", Some(NotificationMode::Mute)),
+        Duration::from_secs(600),
+        SILENT,
+    )
+    assert(!muted.was_notified(1))
+}
+
+/// The workflow the setting exists for: silence one project without
+/// touching the global settings, and keep a second project loud even if the
+/// globals later go quiet.
+#[test]
+fn a_project_mode_overrides_the_per_kind_toggles_in_both_directions() {
+    let mut mgr = NotificationManager::new(make_config())
+    mgr.on_authoritative_waiting(
+        subject(&make_test_session(), "muted-project", Some(NotificationMode::Mute)),
+        "",
+        Instant::now(),
+        SILENT,
+    )
+    assert(!mgr.is_waiting(1), "Mute silences a project the globals allow")
+    let mut cfg = make_config()
+    cfg.notify_on_waiting = false
+    let mut mgr = NotificationManager::new(cfg)
+    mgr.on_authoritative_waiting(
+        subject(&make_test_session(), "loud-project", Some(NotificationMode::All)),
+        "",
+        Instant::now(),
+        SILENT,
+    )
+    assert(
+        mgr.is_waiting(1),
+        "All keeps a project loud after the global toggle goes off — which is the difference between an explicit All and inheriting",
+    )
+}
+
+#[test]
+fn finish_only_lets_the_finish_through_and_stops_the_waiting_prompt() {
+    let mgr = NotificationManager::new(make_config())
+    assert(mgr.allows(NotificationKind::Finished, Some(NotificationMode::FinishOnly)))
+    assert(!mgr.allows(NotificationKind::Waiting, Some(NotificationMode::FinishOnly)))
+}
+
+/// `enabled = false` must stay unconditional — no project mode can
+/// re-enable it.
+#[test]
+fn no_project_mode_can_override_the_global_enabled_switch() {
+    let mut cfg = make_config()
+    cfg.enabled = false
+    let mgr = NotificationManager::new(cfg)
+    for mode in vec![NotificationMode::All, NotificationMode::FinishOnly, NotificationMode::Mute] {
+        assert(
+            !mgr.allows(NotificationKind::Finished, Some(mode)),
+            "enabled = false is unconditional",
+        )
+        assert(
+            !mgr.allows(NotificationKind::Waiting, Some(mode)),
+            "enabled = false is unconditional",
+        )
+    }
+}
+
+#[test]
+fn on_authoritative_waiting_suppresses_while_background_agents_running() {
+    // Background sub-agents can keep running after `end_turn`, showing
+    // "Waiting for N background agent(s)…" — must suppress like the
+    // stability heuristic does, or the user gets a bogus ding.
+    let mut mgr = NotificationManager::new(make_config())
+    let tail = "Running tool…\n✳ Waiting for 2 background agents to finish… (esc to interrupt)"
+    let session = make_test_session()
+    mgr.on_authoritative_waiting(
+        subject(&session, "my-project", None),
+        tail,
+        Instant::now(),
+        SILENT,
+    )
+    assert(!mgr.is_waiting(1), "must not mark waiting while background agents are running")
+    assert(
+        !mgr.was_notified(1),
+        "must not record a notification while background agents are running",
+    )
+}
+
+#[test]
+fn on_authoritative_waiting_skips_when_already_waiting() {
+    // Once a session is in waiting_sessions (e.g. heuristic fired first), a
+    // subsequent authoritative signal must not double-fire.
+    let mut cfg = make_config()
+    cfg.cooldown_secs = 0
+    let mut mgr = NotificationManager::new(cfg)
+    mgr.waiting_sessions.insert(1)
+    let before = mgr.last_notified.contains_key(&(1, NotificationKind::Waiting))
+    mgr.on_authoritative_waiting(
+        subject(&make_test_session(), "p", None),
+        "",
+        Instant::now(),
+        SILENT,
+    )
+    let after = mgr.last_notified.contains_key(&(1, NotificationKind::Waiting))
+    assert_eq(before, after, "must not record a second notification")
+}
+
+// --- waiting dwell ---
+//
+// `now` is threaded through `tick_dwell` rather than slept for, so these
+// exercise a five-second dwell in microseconds.
+fn dwell_manager(secs: u64) -> NotificationManager {
+    let mut cfg = make_config()
+    cfg.waiting_dwell_secs = secs
+    cfg.cooldown_secs = 0
+    NotificationManager::new(cfg)
+}
+
+fn tick(mgr: &mut NotificationManager, state: Option<ToolState>, now: Instant) {
+    mgr.tick_dwell(subject(&make_test_session(), "p", None), state, now, SILENT)
+}
+
+#[test]
+fn a_dwelling_session_does_not_notify_before_the_threshold() {
+    let mut mgr = dwell_manager(5)
+    let t0 = Instant::now()
+    mgr.on_authoritative_waiting(subject(&make_test_session(), "p", None), "", t0, SILENT)
+    assert(!mgr.is_waiting(1), "the transition alone must not fire while a dwell is configured")
+    tick(&mut mgr, Some(ToolState::Waiting), t0 + Duration::from_secs(4))
+    assert(!mgr.was_notified(1), "4s of a 5s dwell must stay silent")
+}
+
+#[test]
+fn a_sustained_wait_fires_once_after_the_threshold() {
+    let mut mgr = dwell_manager(5)
+    let t0 = Instant::now()
+    mgr.on_authoritative_waiting(subject(&make_test_session(), "p", None), "", t0, SILENT)
+    tick(&mut mgr, Some(ToolState::Waiting), t0 + Duration::from_secs(5))
+    assert(mgr.is_waiting(1), "a ripe candidate fires")
+    assert(mgr.was_notified(1))
+    // Candidate is consumed, so sitting in Waiting cannot re-fire — must
+    // hold even with cooldown at zero.
+    mgr.last_notified.remove(&(1, NotificationKind::Waiting))
+    tick(&mut mgr, Some(ToolState::Waiting), t0 + Duration::from_secs(60))
+    assert(!mgr.was_notified(1), "a fired candidate must not fire again on later ticks")
+}
+
+/// The flicker the whole mechanism exists to absorb: a tool-approval prompt
+/// resolved inside the dwell window.
+#[test]
+fn leaving_waiting_before_the_threshold_cancels_the_notification() {
+    let mut mgr = dwell_manager(5)
+    let t0 = Instant::now()
+    mgr.on_authoritative_waiting(subject(&make_test_session(), "p", None), "", t0, SILENT)
+    tick(&mut mgr, Some(ToolState::Active), t0 + Duration::from_secs(1))
+    tick(&mut mgr, Some(ToolState::Waiting), t0 + Duration::from_secs(9))
+    assert(
+        !mgr.was_notified(1),
+        "a cancelled candidate must not fire on a later tick, however long the session has been in Waiting since",
+    )
+}
+
+/// Re-entering Waiting restarts the clock rather than inheriting the
+/// cancelled candidate's age.
+#[test]
+fn re_entering_waiting_restarts_the_dwell() {
+    let mut mgr = dwell_manager(5)
+    let t0 = Instant::now()
+    mgr.on_authoritative_waiting(subject(&make_test_session(), "p", None), "", t0, SILENT)
+    tick(&mut mgr, Some(ToolState::Active), t0 + Duration::from_secs(4))
+    let t1 = t0 + Duration::from_secs(4)
+    mgr.on_authoritative_waiting(subject(&make_test_session(), "p", None), "", t1, SILENT)
+    tick(&mut mgr, Some(ToolState::Waiting), t1 + Duration::from_secs(4))
+    assert(!mgr.was_notified(1), "the second wait is only 4s old")
+    tick(&mut mgr, Some(ToolState::Waiting), t1 + Duration::from_secs(5))
+    assert(mgr.was_notified(1))
+}
+
+/// Quiet hours are checked when the dwell lands, not when it starts — so a
+/// wait that begins before the window and ripens inside it is suppressed.
+#[test]
+fn a_dwell_ripening_inside_quiet_hours_is_dropped() {
+    let mut cfg = make_config()
+    cfg.waiting_dwell_secs = 5
+    cfg.cooldown_secs = 0
+    // A window straddling the current local minute, so the check is
+    // deterministic whenever the suite runs.
+    let now_local = DateTime::from_system_time_local(SystemTime::now())
+    let mins: u32 = u32::saturating_from(now_local.hour()) * 60 +
+        u32::saturating_from(now_local.minute())
+    let start = (mins + 1439) % 1440
+    let end = (mins + 2) % 1440
+    cfg.quiet_hours_start = Some(format("{}:{}", start / 60, start % 60))
+    cfg.quiet_hours_end = Some(format("{}:{}", end / 60, end % 60))
+    let mut mgr = NotificationManager::new(cfg)
+    let t0 = Instant::now()
+    mgr.on_authoritative_waiting(subject(&make_test_session(), "p", None), "", t0, SILENT)
+    assert(
+        mgr.waiting_candidates.contains_key(&1),
+        "candidacy is not gated on quiet hours — only firing is",
+    )
+    tick(&mut mgr, Some(ToolState::Waiting), t0 + Duration::from_secs(5))
+    assert(!mgr.was_notified(1))
+    assert(
+        !mgr.waiting_candidates.contains_key(&1),
+        "a candidate dropped to quiet hours is consumed, not retried when the window ends — matching how quiet hours treat every other notification",
+    )
+}
+
+#[test]
+fn zero_dwell_fires_on_the_transition() {
+    let mut mgr = dwell_manager(0)
+    mgr.on_authoritative_waiting(
+        subject(&make_test_session(), "p", None),
+        "",
+        Instant::now(),
+        SILENT,
+    )
+    assert(mgr.is_waiting(1))
+    assert(mgr.was_notified(1))
+    assert(mgr.waiting_candidates.is_empty(), "nothing is deferred")
+}
+
+/// A session that never transitioned has no candidate, so the per-tick
+/// driver must not invent one — this is what keeps the suppressed
+/// first-emission Waiting suppressed.
+#[test]
+fn ticking_a_session_that_was_never_nominated_notifies_nothing() {
+    let mut mgr = dwell_manager(5)
+    let t0 = Instant::now()
+    tick(&mut mgr, Some(ToolState::Waiting), t0 + Duration::from_secs(60))
+    assert(!mgr.was_notified(1))
+    assert(!mgr.is_waiting(1))
+}
+
+fn make_idle_session() -> Session {
+    let mut s = make_test_session()
+    s.id = 7
+    s.pane_id = Some(7)
+    s
+}
+
+#[test]
+fn on_pane_output_screen_change_resets_timer_and_clears_waiting() {
+    let mut cfg = make_config()
+    cfg.idle_threshold_secs = 0
+    let mut mgr = NotificationManager::new(cfg)
+    let s = make_idle_session()
+    // Frame 1: establish baseline.
+    mgr.on_pane_output(subject(&s, "p", None), "first frame", SILENT)
+    // Frame 2 (different content): should be considered "active" again.
+    mgr.waiting_sessions.insert(s.id)  // pretend a previous fire set this
+    mgr.on_pane_output(subject(&s, "p", None), "second frame", SILENT)
+    assert(!mgr.is_waiting(s.id), "screen change must clear waiting state")
+}
+
+#[test]
+fn on_pane_output_fires_after_threshold_when_screen_stable() {
+    let mut cfg = make_config()
+    cfg.idle_threshold_secs = 0  // any elapsed time counts as stable
+    cfg.cooldown_secs = 0
+    let mut mgr = NotificationManager::new(cfg)
+    let s = make_idle_session()
+    // Tick 1: establish snapshot.
+    mgr.on_pane_output(subject(&s, "p", None), "Claude is thinking…", SILENT)
+    // Tick 2: same snapshot, threshold 0 → should mark as waiting.
+    mgr.on_pane_output(subject(&s, "p", None), "Claude is thinking…", SILENT)
+    assert(mgr.is_waiting(s.id))
+}
+
+#[test]
+fn on_pane_output_suppresses_while_waiting_on_background_agents() {
+    // A stable screen showing "Waiting for N background agent(s)…" is the
+    // tool working, not the user, so no notification.
+    let mut cfg = make_config()
+    cfg.idle_threshold_secs = 0
+    cfg.cooldown_secs = 0
+    let mut mgr = NotificationManager::new(cfg)
+    let s = make_idle_session()
+    let busy = "Running tool…\n✳ Waiting for 1 background agent to finish… (esc to interrupt)"
+    mgr.on_pane_output(subject(&s, "p", None), busy, SILENT)
+    mgr.on_pane_output(subject(&s, "p", None), busy, SILENT)
+    assert(!mgr.is_waiting(s.id), "must not notify while waiting on background agents")
+    // Plural form is matched too.
+    let busy2 = "✳ Waiting for 3 background agents to finish… (esc to interrupt)"
+    mgr.on_pane_output(subject(&s, "p", None), busy2, SILENT)
+    mgr.on_pane_output(subject(&s, "p", None), busy2, SILENT)
+    assert(!mgr.is_waiting(s.id), "plural form must also suppress")
+    // Reworded line still suppresses as long as "Waiting" and "background"
+    // share a line — the match is token-based, not a fixed phrase.
+    let busy3 = "⠴ Waiting on 2 background tasks… (esc to interrupt)"
+    mgr.on_pane_output(subject(&s, "p", None), busy3, SILENT)
+    mgr.on_pane_output(subject(&s, "p", None), busy3, SILENT)
+    assert(!mgr.is_waiting(s.id), "reworded line must also suppress")
+    // Matching is case-insensitive.
+    let busy4 = "⠦ waiting for 1 BACKGROUND agent to finish"
+    mgr.on_pane_output(subject(&s, "p", None), busy4, SILENT)
+    mgr.on_pane_output(subject(&s, "p", None), busy4, SILENT)
+    assert(!mgr.is_waiting(s.id), "lowercase/uppercase variants must suppress")
+    // Once the sub-agents finish and the screen goes genuinely idle (line
+    // gone), a stable screen notifies as usual.
+    let idle = "Done. Awaiting your next instruction."
+    mgr.on_pane_output(subject(&s, "p", None), idle, SILENT)
+    mgr.on_pane_output(subject(&s, "p", None), idle, SILENT)
+    assert(mgr.is_waiting(s.id), "genuine idle afterwards must still fire")
+}
+
+#[test]
+fn on_pane_output_ignores_ansi_only_changes() {
+    // A pure colour-attribute repaint (ANSI sequences without text changes)
+    // must not reset the idle timer — the user's view of the screen is
+    // identical, so the tool is still effectively waiting.
+    let mut cfg = make_config()
+    cfg.idle_threshold_secs = 0
+    cfg.cooldown_secs = 0
+    let mut mgr = NotificationManager::new(cfg)
+    let s = make_idle_session()
+    mgr.on_pane_output(subject(&s, "p", None), "\u{1b}[32mready\u{1b}[0m", SILENT)
+    mgr.on_pane_output(subject(&s, "p", None), "\u{1b}[31mready\u{1b}[0m", SILENT)
+    assert(mgr.is_waiting(s.id))
+}
+
+#[test]
+fn on_pane_output_never_fires_waiting_for_a_shell_tab() {
+    // A bare shell prompt sitting idle is the normal resting state, not
+    // the tool pausing for input.
+    let mut cfg = make_config()
+    cfg.idle_threshold_secs = 0
+    cfg.cooldown_secs = 0
+    let mut mgr = NotificationManager::new(cfg)
+    let mut s = make_idle_session()
+    s.tool = Tool::Shell
+    mgr.on_pane_output(subject(&s, "p", None), "$ ", SILENT)
+    mgr.on_pane_output(subject(&s, "p", None), "$ ", SILENT)
+    assert(!mgr.is_waiting(s.id), "shell tabs must never notify waiting")
+}
+
+#[test]
+fn on_pane_output_skips_empty_buffer() {
+    let mut cfg = make_config()
+    cfg.idle_threshold_secs = 0
+    cfg.cooldown_secs = 0
+    let mut mgr = NotificationManager::new(cfg)
+    let s = make_idle_session()
+    mgr.on_pane_output(subject(&s, "p", None), "", SILENT)
+    mgr.on_pane_output(subject(&s, "p", None), "", SILENT)
+    assert(!mgr.is_waiting(s.id), "empty buffer is not a 'waiting' signal")
+}
+
+#[test]
+fn waiting_on_background_recognizes_active_work_phrases() {
+    // Claude background sub-agents, on the tool's own status line.
+    assert(waiting_on_background("✳ Waiting for 2 background agents to finish… (esc to interrupt)"))
+    // Shell(s) still running — singular, plural, and varying counts.
+    assert(waiting_on_background("⠋ 1 shell still running"))
+    assert(waiting_on_background("⠙ 3 shells still running"))
+    // Generic "running in the background".
+    assert(waiting_on_background("✻ build task is running in the background"))
+    // Case-insensitive.
+    assert(waiting_on_background("⠸ 1 SHELL STILL RUNNING"))
+    // The interrupt hint alone is enough — no glyph needed.
+    assert(waiting_on_background("  1 shell still running · ctrl+c to cancel"))
+    // Genuinely idle output must NOT match.
+    assert(!waiting_on_background("Done. Awaiting your next instruction."))
+    // "shell" alone (no "still running") must not match.
+    assert(!waiting_on_background("shell prompt is ready"))
+}
+
+/// The suppression's cost is asymmetric: a spurious notification costs a
+/// glance, a suppressed one costs the turn. These are the assistant's own
+/// closing sentences, which read exactly like the tool's status line.
+#[test]
+fn the_assistants_own_prose_does_not_suppress_the_notification() {
+    assert(
+        !waiting_on_background(
+            "I've started the test suite; it is running in the background and I'll report when it finishes.",
+        ),
+        "an end-of-turn sentence must still notify",
+    )
+    assert(
+        !waiting_on_background("Note that 1 shell still running from earlier may hold the port."),
+    )
+    assert(!waiting_on_background("- waiting on the background job is the slow part here"))
+    // A glyph that is part of a word, not a spinner in its own cell.
+    assert(!waiting_on_background("→running in the background is what the flag does"))
+}
+
+#[test]
+fn notification_kind_as_str_matches_serde_lowercase() {
+    // The frontend parses and matches both spellings.
+    assert_eq(NotificationKind::Waiting.as_str(), "waiting")
+    assert_eq(NotificationKind::Finished.as_str(), "finished")
+}
+
+/// Every per-session map must empty when the session is gone. The normal
+/// exit path calls only `clear_waiting`; `on_pane_removed` is reachable
+/// solely from the idle-reap path, so these entries used to survive for
+/// the life of a process designed to run for weeks.
+#[test]
+fn retain_sessions_drops_every_per_session_map_for_a_gone_session() {
+    let mut mgr = make_manager()
+    let session = make_test_session()
+    mgr.on_authoritative_waiting(subject(&session, "p", None), "", Instant::now(), SILENT)
+    mgr.on_pane_output(subject(&session, "p", None), "some output", SILENT)
+    for key in vec![
+        BudgetAlertKey::Session(1),
+        BudgetAlertKey::SessionTokens(1),
+        BudgetAlertKey::SessionRateSpike(1),
+    ] {
+        let _ = mgr.on_budget_exceeded(
+            BudgetAlert { key, session_id: 1, pane_id: None, summary: "over", body: "budget" },
+            SILENT,
+        )
+    }
+    assert(!mgr.last_notified.is_empty())
+    assert(!mgr.last_output_change.is_empty())
+    assert_eq(mgr.budget_alerts.len(), 3)
+    let empty: Set<i64> = Set::new()
+    mgr.retain_sessions(&empty)
+    assert(mgr.last_notified.is_empty(), "cooldown stamp leaked")
+    assert(mgr.last_output_change.is_empty(), "output hash leaked")
+    assert(mgr.waiting_sessions.is_empty(), "waiting flag leaked")
+    assert(mgr.waiting_candidates.is_empty(), "dwell candidate leaked")
+    assert(mgr.budget_alerts.is_empty(), "budget alert keys leaked")
+}
+
+/// The keys that are not per-session must survive the sweep: they exist
+/// to fire once per month/day/model, and dropping them re-announces a
+/// ceiling the user has already been told about.
+#[test]
+fn retain_sessions_keeps_the_alert_keys_that_are_not_per_session() {
+    let mut mgr = make_manager()
+    for key in vec![
+        BudgetAlertKey::ProjectMonth(1, "2026-08"),
+        BudgetAlertKey::Day("2026-08-31"),
+        BudgetAlertKey::UnpricedModel("some-model"),
+    ] {
+        let _ = mgr.on_budget_exceeded(
+            BudgetAlert { key, session_id: 1, pane_id: None, summary: "over", body: "budget" },
+            SILENT,
+        )
+    }
+    let empty: Set<i64> = Set::new()
+    mgr.retain_sessions(&empty)
+    assert_eq(mgr.budget_alerts.len(), 3)
+}
+
+// --- the NotificationSink seam (pins the wire shapes) ---
+struct RecordingSink {
+    events: Arc<Mutex<Vec<(String, String)>>>
+    focused: Arc<AtomicBool>
+}
+
+impl RecordingSink {
+    fn new() -> RecordingSink {
+        RecordingSink {
+            events: Arc::new(Mutex::new(Vec::new())),
+            focused: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+impl NotificationSink for RecordingSink {
+    fn emit(&self, event: &str, payload: Value) -> Result<(), String> {
+        self.events.lock().push((event.to_string(), std::json::to_string(&payload)))
+        Ok(())
+    }
+    fn bring_main_window_to_front(&self) {
+        self.focused.store(true)
+    }
+    fn notify_desktop(
+        &self,
+        _summary: &str,
+        _body: &str,
+        _session_id: i64,
+        _kind: NotificationKind,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+    fn handle(&self) -> Arc<dyn NotificationSink> {
+        Arc::new(RecordingSink { events: self.events.clone(), focused: self.focused.clone() })
+    }
+}
+
+#[test]
+fn app_notification_carries_the_wire_shape_on_the_banner_surface() {
+    let recorder = RecordingSink::new()
+    let sink: &dyn NotificationSink = &recorder
+    let surface = NotifySurface { sink: Some(sink), is_banner: true }
+    let mut mgr = make_manager()
+    mgr.on_authoritative_waiting(
+        subject(&make_test_session(), "my-project", None),
+        "",
+        Instant::now(),
+        surface,
+    )
+    let events = recorder.events.lock()
+    assert_eq(events.len(), 1)
+    let first = &events[0]
+    assert_eq(first.0, "app_notification")
+    assert_eq(
+        first.1,
+        "{\"kind\":\"waiting\",\"title\":\"ShibaTerm: claude-code waiting for input\",\"body\":\"Project: my-project\",\"session_id\":1,\"pane_id\":null}",
+    )
+}
+
+#[test]
+fn notification_clicked_event_carries_session_id_and_kind() {
+    let recorder = RecordingSink::new()
+    let sink: &dyn NotificationSink = &recorder
+    emit_notification_clicked(sink, 7, "waiting")
+    bring_main_window_to_front(sink)
+    let events = recorder.events.lock()
+    assert_eq(events.len(), 1)
+    let first = &events[0]
+    assert_eq(first.0, "notification_clicked")
+    assert_eq(first.1, "{\"session_id\":7,\"kind\":\"waiting\"}")
+    assert(recorder.focused.load(), "window brought to front")
+}
+
+// --- held back by the cooldown, not lost ---
+/// Pretend the last `kind` for session 1 went out `secs` ago.
+fn sent_ago(mgr: &mut NotificationManager, kind: NotificationKind, secs: u64) {
+    let _ = mgr.last_notified.insert((1, kind), Instant::now() - Duration::from_secs(secs))
+}
+
+fn just_sent(mgr: &NotificationManager, kind: NotificationKind) -> bool {
+    match mgr.last_notified.get(&(1, kind)) {
+        Some(at) => at.elapsed() < Duration::from_secs(5)
+        None => false
+    }
+}
+
+/// A manager holding a second approval, 20 s into the 60 s cooldown.
+fn holding_an_approval() -> NotificationManager {
+    let mut mgr = make_manager()
+    sent_ago(&mut mgr, NotificationKind::Approval, 20)
+    mgr.on_approval(subject(&make_test_session(), "p", None), "Bash: rm -rf build", SILENT)
+    mgr
+}
+
+#[test]
+fn a_second_approval_inside_the_cooldown_is_announced_when_it_ends() {
+    let mut mgr = holding_an_approval()
+    tick(&mut mgr, Some(ToolState::Waiting), Instant::now())
+    assert(!just_sent(&mgr, NotificationKind::Approval), "the cooldown still holds")
+    sent_ago(&mut mgr, NotificationKind::Approval, 61)
+    tick(&mut mgr, Some(ToolState::Waiting), Instant::now())
+    assert(just_sent(&mgr, NotificationKind::Approval), "second approval never announced")
+    // Once only.
+    sent_ago(&mut mgr, NotificationKind::Approval, 61)
+    tick(&mut mgr, Some(ToolState::Waiting), Instant::now())
+    assert(!just_sent(&mgr, NotificationKind::Approval), "announced twice")
+}
+
+#[test]
+fn a_waiting_inside_the_cooldown_is_announced_when_it_ends() {
+    for dwell in [0u64, 5] {
+        let mut mgr = dwell_manager(dwell)
+        mgr.config.cooldown_secs = 60
+        sent_ago(&mut mgr, NotificationKind::Waiting, 20)
+        let t0 = Instant::now()
+        mgr.on_authoritative_waiting(subject(&make_test_session(), "p", None), "", t0, SILENT)
+        tick(&mut mgr, Some(ToolState::Waiting), t0 + Duration::from_secs(6))
+        assert(!just_sent(&mgr, NotificationKind::Waiting), "the cooldown still holds")
+        sent_ago(&mut mgr, NotificationKind::Waiting, 61)
+        tick(&mut mgr, Some(ToolState::Waiting), t0 + Duration::from_secs(45))
+        assert(just_sent(&mgr, NotificationKind::Waiting), "waiting never announced")
+    }
+}
+
+#[test]
+fn a_held_approval_dies_with_its_reason() {
+    // Answered: the tool is Active again.
+    let mut mgr = holding_an_approval()
+    sent_ago(&mut mgr, NotificationKind::Approval, 61)
+    tick(&mut mgr, Some(ToolState::Active), Instant::now())
+    tick(&mut mgr, Some(ToolState::Waiting), Instant::now())
+    assert(!just_sent(&mgr, NotificationKind::Approval), "answered, then announced")
+    // Dismissed: still Waiting, but the user typed after the hold.
+    let mut mgr = holding_an_approval()
+    sent_ago(&mut mgr, NotificationKind::Approval, 61)
+    mgr.drop_held_if_seen(1, Some(Instant::now() + Duration::from_secs(1)))
+    tick(&mut mgr, Some(ToolState::Waiting), Instant::now())
+    assert(!just_sent(&mgr, NotificationKind::Approval), "dismissed, then announced")
+    // Ended.
+    let mut mgr = holding_an_approval()
+    mgr.retain_sessions(&Set::new())
+    assert(mgr.held_approvals.is_empty(), "outlived its session")
+    // Typed before the hold: that answered the previous prompt, not this one.
+    let mut mgr = holding_an_approval()
+    mgr.drop_held_if_seen(1, Instant::now().checked_sub(Duration::from_secs(5)))
+    assert(!mgr.held_approvals.is_empty(), "dropped on old input")
+}
+
+#[test]
+fn a_held_waiting_is_not_repeated_after_the_screen_heuristic_announced_it() {
+    let mut mgr = make_manager()
+    let _ = mgr.waiting_candidates.insert(1, Instant::now())
+    mgr.waiting_sessions.insert(1)
+    tick(&mut mgr, Some(ToolState::Waiting), Instant::now())
+    assert(mgr.waiting_candidates.is_empty(), "kept a candidate already announced")
+}

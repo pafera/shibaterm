@@ -1,0 +1,23 @@
+//! Clipboard images arrive compressed: RGBA is over the body cap.
+use std::fs
+
+use pkg::host::commands::pty::{save_clipboard_file, save_clipboard_image}
+
+#[test]
+fn an_encoded_clipboard_image_is_stored_as_sent() {
+    let png = fs::read(&save_clipboard_image(&[0u8, 0, 0, 255], 1, 1).unwrap()).unwrap()
+    let path = save_clipboard_file(&png).unwrap()
+    assert(path.ends_with(".png"), &path)
+    assert_eq(fs::read(&path).unwrap(), png)
+    let jpeg: Vec<u8> = vec![255, 216, 255, 224, 0]
+    let path = save_clipboard_file(&jpeg).unwrap()
+    assert(path.ends_with(".jpg"), &path)
+    assert_eq(fs::read(&path).unwrap(), jpeg)
+    assert(save_clipboard_file(b"GIF89a..................").is_err())
+    // A PNG header claiming 0x0.
+    let mut empty = png.clone()
+    for i in 16..24 {
+        empty[i] = 0
+    }
+    assert(save_clipboard_file(&empty).is_err())
+}

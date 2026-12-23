@@ -1,0 +1,171 @@
+//! Tests for `terminals.shiba`. `delete_session` is the real `db::sessions`
+//! method.
+use pkg::db::test_support::{create_session_fixture_for_tests, setup, upsert_project_for_tests}
+
+/// `PaneTracker` caches `session_id -> terminal_ids` against this counter
+/// instead of re-scanning every 2s tick, so it must bump on every insert,
+/// delete, or cascade delete — else the sidebar silently serves a stale
+/// grouping.
+#[test]
+fn supporting_terminal_generation_bumps_on_membership_change() {
+    let (db, proj_id) = setup().unwrap()
+    let sess_id = create_session_fixture_for_tests(
+        &db,
+        proj_id,
+        "claude",
+        None,
+        None,
+        "/code",
+    ).unwrap()
+    let start = db.supporting_terminals_generation()
+    let tid = db.insert_supporting_terminal(sess_id, "t1", "terminal 1").unwrap()
+    let after_insert = db.supporting_terminals_generation()
+    assert(after_insert > start, &format("insert must invalidate"))
+    // A label rewrite changes a row, not the grouping, and fires on every
+    // OSC title change — bumping here would defeat the cache.
+    db.update_supporting_terminal_label(tid, "renamed").unwrap()
+    assert_eq(
+        db.supporting_terminals_generation(),
+        after_insert,
+        "a label update must not invalidate",
+    )
+    db.delete_supporting_terminal(tid).unwrap()
+    let after_delete = db.supporting_terminals_generation()
+    assert(after_delete > after_insert, &format("delete must invalidate"))
+    db.insert_supporting_terminal(sess_id, "t2", "terminal 2").unwrap()
+    let before_cascade = db.supporting_terminals_generation()
+    db.delete_session(sess_id).unwrap()
+    // The real `delete_session` bumps the generation after the commit, on top
+    // of the cascade.
+    assert(
+        db.supporting_terminals_generation() > before_cascade,
+        &format("delete_session must invalidate the cached grouping"),
+    )
+    assert(
+        db.list_supporting_terminals_for_session(sess_id).unwrap().is_empty(),
+        &format("the cascade must take the terminal rows with the session"),
+    )
+}
+
+/// A supporting-terminal label is attacker-influenced (a shell's OSC 0/2
+/// title) and shown in the sidebar and the OSC 52 trust prompt, so it is
+/// stripped of control/bidi/zero-width characters and length-capped before
+/// it is stored — the same treatment a scraped session title gets.
+#[test]
+fn a_supporting_terminal_label_is_stripped_and_capped_before_it_is_stored() {
+    let (db, proj_id) = setup().unwrap()
+    let sess_id = create_session_fixture_for_tests(
+        &db,
+        proj_id,
+        "claude",
+        None,
+        None,
+        "/code",
+    ).unwrap()
+    let tid = db.insert_supporting_terminal(sess_id, "t1", "terminal 1").unwrap()
+    let hostile = format("\u{202e}exe.fix\u{0007}\u{200b}{}", "x".repeat(500))
+    db.update_supporting_terminal_label(tid, &hostile).unwrap()
+    let list = db.list_supporting_terminals_for_session(sess_id).unwrap()
+    let label = &list[0].label
+    assert(!label.contains('\u{202e}'), &format("{label:?}"))
+    assert(!label.chars().any(fn(c) { c.is_control() }), &format("{label:?}"))
+    assert(!label.contains('\u{200b}'), &format("{label:?}"))
+    assert(label.chars().count() <= 256, &format("{}", label.chars().count()))
+    // A clean label passes through unchanged.
+    db.update_supporting_terminal_label(tid, "zsh").unwrap()
+    let list = db.list_supporting_terminals_for_session(sess_id).unwrap()
+    assert_eq(list[0].label, "zsh")
+}
+
+#[test]
+fn test_insert_and_list_supporting_terminals() {
+    let (db, proj_id) = setup().unwrap()
+    let sess_id = create_session_fixture_for_tests(
+        &db,
+        proj_id,
+        "claude",
+        None,
+        None,
+        "/code",
+    ).unwrap()
+    let t1 = db.insert_supporting_terminal(sess_id, "t1", "terminal 1").unwrap()
+    let t2 = db.insert_supporting_terminal(sess_id, "t2", "terminal 2").unwrap()
+    let list = db.list_supporting_terminals_for_session(sess_id).unwrap()
+    assert_eq(list.len(), 2)
+    assert_eq(list[0].id, t1)
+    assert_eq(list[0].pty_key, "t1")
+    assert_eq(list[0].label, "terminal 1")
+    assert_eq(list[1].id, t2)
+}
+
+#[test]
+fn test_list_supporting_terminals_for_project_groups_across_sessions() {
+    let (db, proj_id) = setup().unwrap()
+    let s1 = create_session_fixture_for_tests(&db, proj_id, "claude", None, None, "/code").unwrap()
+    let s2 = create_session_fixture_for_tests(&db, proj_id, "claude", None, None, "/code").unwrap()
+    let s3 = create_session_fixture_for_tests(&db, proj_id, "claude", None, None, "/code").unwrap()
+    for sid in [s1, s2, s3] {
+        db.insert_supporting_terminal(sid, &format("k{sid}-a"), "a").unwrap()
+        db.insert_supporting_terminal(sid, &format("k{sid}-b"), "b").unwrap()
+    }
+    let terms = db.list_supporting_terminals_for_project(proj_id).unwrap()
+    assert_eq(terms.len(), 6, "every supporting terminal in the project must appear")
+    // Terminals from another project must NOT appear.
+    let other_proj = upsert_project_for_tests(&db, "other", "/code/other", None, true).unwrap()
+    let other_sess = create_session_fixture_for_tests(
+        &db,
+        other_proj,
+        "claude",
+        None,
+        None,
+        "/code/other",
+    ).unwrap()
+    db.insert_supporting_terminal(other_sess, "other-k", "other").unwrap()
+    let terms_after = db.list_supporting_terminals_for_project(proj_id).unwrap()
+    assert_eq(terms_after.len(), 6, "terminals from other projects must not leak in")
+}
+
+#[test]
+fn test_delete_supporting_terminals_for_session() {
+    let (db, proj_id) = setup().unwrap()
+    let sess_id = create_session_fixture_for_tests(
+        &db,
+        proj_id,
+        "claude",
+        None,
+        None,
+        "/code",
+    ).unwrap()
+    db.insert_supporting_terminal(sess_id, "t1", "terminal 1").unwrap()
+    db.insert_supporting_terminal(sess_id, "t2", "terminal 2").unwrap()
+    db.delete_supporting_terminals_for_session(sess_id).unwrap()
+    let list = db.list_supporting_terminals_for_session(sess_id).unwrap()
+    assert(list.is_empty(), "assertion failed: list.is_empty()")
+}
+
+#[test]
+fn test_delete_single_supporting_terminal() {
+    let (db, proj_id) = setup().unwrap()
+    let sess_id = create_session_fixture_for_tests(
+        &db,
+        proj_id,
+        "claude",
+        None,
+        None,
+        "/code",
+    ).unwrap()
+    let t1 = db.insert_supporting_terminal(sess_id, "t1", "terminal 1").unwrap()
+    let t2 = db.insert_supporting_terminal(sess_id, "t2", "terminal 2").unwrap()
+    db.delete_supporting_terminal(t1).unwrap()
+    let list = db.list_supporting_terminals_for_session(sess_id).unwrap()
+    assert_eq(list.len(), 1)
+    assert_eq(list[0].id, t2)
+}
+
+#[test]
+fn test_delete_nonexistent_supporting_terminal_is_noop() {
+    let (db, _) = setup().unwrap()
+    // Should not error on missing ID
+    let result = db.delete_supporting_terminal(99999)
+    assert(result.is_ok(), "assertion failed: result.is_ok()")
+}

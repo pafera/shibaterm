@@ -1,0 +1,533 @@
+{
+  "kind": "cli",
+  "scenarios": [
+    {
+      "name": "version-long",
+      "data": "seeded",
+      "exit": 0,
+      "stdout": "shibaterm 0.2.8\n",
+      "stderr": "",
+      "argv": [
+        "--version"
+      ]
+    },
+    {
+      "name": "version-short",
+      "data": "seeded",
+      "exit": 0,
+      "stdout": "shibaterm 0.2.8\n",
+      "stderr": "",
+      "argv": [
+        "-V"
+      ]
+    },
+    {
+      "name": "version-word",
+      "data": "seeded",
+      "exit": 0,
+      "stdout": "shibaterm 0.2.8\n",
+      "stderr": "",
+      "argv": [
+        "version"
+      ]
+    },
+    {
+      "name": "help-long",
+      "data": "seeded",
+      "exit": 0,
+      "stdout": "shibaterm — read-only companion to the ShibaTerm desktop app\n\nUSAGE:\n    shibaterm <command> [options]\n\nCOMMANDS:\n    ls                     Recent sessions, newest first\n        --limit <n>        How many to print (default 20)\n        --project <text>   Only projects whose name or path contains <text>\n        --tool <name>      Only this tool (claude-code, codex, shell, …)\n        --since <dur>      Only sessions active since <dur> ago\n        --tag <name>       Only sessions carrying this tag\n        --status <name>    Only this status (active, waiting, ended, crashed)\n        --failed           Only failed sessions (crashed, or a non-zero exit)\n        --quiet            No notice, and exit 1 when nothing matched\n        --json             One JSON array instead of a table\n\n    resume <id>            Print the shell command that resumes session <id>\n        --auto-accept      Include the tool's skip-approvals flag\n\n    transcript <id>        Print session <id>'s recorded terminal output\n        --tail [<bytes>]   Only the last <bytes> (default 65536)\n        --raw              Print the stored transcript as-is (no redaction pass)\n\n    cost                   Spend and activity by project\n        --since <dur>      Window to report (default 7d)\n        --json             One JSON object instead of a table\n\n    search <query>         Sessions whose recorded output contains <query>\n        --limit <n>        How many to print (default 10)\n        --project <text>   Only projects whose name or path contains <text>\n        --tool <name>      Only this tool (claude-code, codex, shell, …)\n        --since <dur>      Only sessions active since <dur> ago\n        --tag <name>       Only sessions carrying this tag\n        --regex            Treat <query> as a regular expression\n        --case-sensitive   Match case exactly\n        --json             One JSON array instead of a table\n\n    touched <path>         Sessions that read or edited a file matching <path>\n\n    hook                   Claude Code hook entry point (installed from the\n                           app's Settings; does nothing outside a ShibaTerm tab)\n\n    doctor                 Security posture and install health\n        --perms            Report and repair file modes (data dir, logs,\n                           transcripts, ~/.claude/settings.json)\n        --json             One JSON object instead of text\n\n    diag                   PTY output-path health for the app's live sessions\n        --frozen-after <dur>  Silence after which a session reads as frozen\n                           (default 120s)\n        --json             One JSON object instead of a table\n\n    help, version\n\nDURATIONS:\n    A number and a unit: 90m, 24h, 7d, 6w. No unit means days.\n\nNOTES:\n    Every command but `hook` and `doctor --perms` reads, and `hook` only files a\n    note for the app to act on. `doctor` without `--perms` reports and changes\n    nothing; `doctor --perms` repairs file modes and prints each change.\n    Nothing here starts, stops, or modifies a session, and\n    `resume` prints a command rather than running it — the process that owns a\n    session should be the one that owns its terminal.\n\n    `transcript` prints the stored transcript, which is redacted as it is\n    written, so a credential the user printed is already `[redacted]` on disk.\n    `--raw` skips the (redundant) redaction pass and prints the stored bytes.\n\n    `doctor` exits 1 when the backup round-trip check finds a table whose rows\n    did not survive an export-and-restore into a scratch database.\n",
+      "stderr": "",
+      "argv": [
+        "--help"
+      ]
+    },
+    {
+      "name": "help-word",
+      "data": "seeded",
+      "exit": 0,
+      "stdout": "shibaterm — read-only companion to the ShibaTerm desktop app\n\nUSAGE:\n    shibaterm <command> [options]\n\nCOMMANDS:\n    ls                     Recent sessions, newest first\n        --limit <n>        How many to print (default 20)\n        --project <text>   Only projects whose name or path contains <text>\n        --tool <name>      Only this tool (claude-code, codex, shell, …)\n        --since <dur>      Only sessions active since <dur> ago\n        --tag <name>       Only sessions carrying this tag\n        --status <name>    Only this status (active, waiting, ended, crashed)\n        --failed           Only failed sessions (crashed, or a non-zero exit)\n        --quiet            No notice, and exit 1 when nothing matched\n        --json             One JSON array instead of a table\n\n    resume <id>            Print the shell command that resumes session <id>\n        --auto-accept      Include the tool's skip-approvals flag\n\n    transcript <id>        Print session <id>'s recorded terminal output\n        --tail [<bytes>]   Only the last <bytes> (default 65536)\n        --raw              Print the stored transcript as-is (no redaction pass)\n\n    cost                   Spend and activity by project\n        --since <dur>      Window to report (default 7d)\n        --json             One JSON object instead of a table\n\n    search <query>         Sessions whose recorded output contains <query>\n        --limit <n>        How many to print (default 10)\n        --project <text>   Only projects whose name or path contains <text>\n        --tool <name>      Only this tool (claude-code, codex, shell, …)\n        --since <dur>      Only sessions active since <dur> ago\n        --tag <name>       Only sessions carrying this tag\n        --regex            Treat <query> as a regular expression\n        --case-sensitive   Match case exactly\n        --json             One JSON array instead of a table\n\n    touched <path>         Sessions that read or edited a file matching <path>\n\n    hook                   Claude Code hook entry point (installed from the\n                           app's Settings; does nothing outside a ShibaTerm tab)\n\n    doctor                 Security posture and install health\n        --perms            Report and repair file modes (data dir, logs,\n                           transcripts, ~/.claude/settings.json)\n        --json             One JSON object instead of text\n\n    diag                   PTY output-path health for the app's live sessions\n        --frozen-after <dur>  Silence after which a session reads as frozen\n                           (default 120s)\n        --json             One JSON object instead of a table\n\n    help, version\n\nDURATIONS:\n    A number and a unit: 90m, 24h, 7d, 6w. No unit means days.\n\nNOTES:\n    Every command but `hook` and `doctor --perms` reads, and `hook` only files a\n    note for the app to act on. `doctor` without `--perms` reports and changes\n    nothing; `doctor --perms` repairs file modes and prints each change.\n    Nothing here starts, stops, or modifies a session, and\n    `resume` prints a command rather than running it — the process that owns a\n    session should be the one that owns its terminal.\n\n    `transcript` prints the stored transcript, which is redacted as it is\n    written, so a credential the user printed is already `[redacted]` on disk.\n    `--raw` skips the (redundant) redaction pass and prints the stored bytes.\n\n    `doctor` exits 1 when the backup round-trip check finds a table whose rows\n    did not survive an export-and-restore into a scratch database.\n",
+      "stderr": "",
+      "argv": [
+        "help"
+      ]
+    },
+    {
+      "name": "noargs",
+      "data": "seeded",
+      "exit": 0,
+      "stdout": "shibaterm — read-only companion to the ShibaTerm desktop app\n\nUSAGE:\n    shibaterm <command> [options]\n\nCOMMANDS:\n    ls                     Recent sessions, newest first\n        --limit <n>        How many to print (default 20)\n        --project <text>   Only projects whose name or path contains <text>\n        --tool <name>      Only this tool (claude-code, codex, shell, …)\n        --since <dur>      Only sessions active since <dur> ago\n        --tag <name>       Only sessions carrying this tag\n        --status <name>    Only this status (active, waiting, ended, crashed)\n        --failed           Only failed sessions (crashed, or a non-zero exit)\n        --quiet            No notice, and exit 1 when nothing matched\n        --json             One JSON array instead of a table\n\n    resume <id>            Print the shell command that resumes session <id>\n        --auto-accept      Include the tool's skip-approvals flag\n\n    transcript <id>        Print session <id>'s recorded terminal output\n        --tail [<bytes>]   Only the last <bytes> (default 65536)\n        --raw              Print the stored transcript as-is (no redaction pass)\n\n    cost                   Spend and activity by project\n        --since <dur>      Window to report (default 7d)\n        --json             One JSON object instead of a table\n\n    search <query>         Sessions whose recorded output contains <query>\n        --limit <n>        How many to print (default 10)\n        --project <text>   Only projects whose name or path contains <text>\n        --tool <name>      Only this tool (claude-code, codex, shell, …)\n        --since <dur>      Only sessions active since <dur> ago\n        --tag <name>       Only sessions carrying this tag\n        --regex            Treat <query> as a regular expression\n        --case-sensitive   Match case exactly\n        --json             One JSON array instead of a table\n\n    touched <path>         Sessions that read or edited a file matching <path>\n\n    hook                   Claude Code hook entry point (installed from the\n                           app's Settings; does nothing outside a ShibaTerm tab)\n\n    doctor                 Security posture and install health\n        --perms            Report and repair file modes (data dir, logs,\n                           transcripts, ~/.claude/settings.json)\n        --json             One JSON object instead of text\n\n    diag                   PTY output-path health for the app's live sessions\n        --frozen-after <dur>  Silence after which a session reads as frozen\n                           (default 120s)\n        --json             One JSON object instead of a table\n\n    help, version\n\nDURATIONS:\n    A number and a unit: 90m, 24h, 7d, 6w. No unit means days.\n\nNOTES:\n    Every command but `hook` and `doctor --perms` reads, and `hook` only files a\n    note for the app to act on. `doctor` without `--perms` reports and changes\n    nothing; `doctor --perms` repairs file modes and prints each change.\n    Nothing here starts, stops, or modifies a session, and\n    `resume` prints a command rather than running it — the process that owns a\n    session should be the one that owns its terminal.\n\n    `transcript` prints the stored transcript, which is redacted as it is\n    written, so a credential the user printed is already `[redacted]` on disk.\n    `--raw` skips the (redundant) redaction pass and prints the stored bytes.\n\n    `doctor` exits 1 when the backup round-trip check finds a table whose rows\n    did not survive an export-and-restore into a scratch database.\n",
+      "stderr": "",
+      "argv": []
+    },
+    {
+      "name": "unknown-command",
+      "data": "seeded",
+      "exit": 2,
+      "stdout": "",
+      "stderr": "shibaterm: unknown command \"frobnicate\". Run `shibaterm help` for the list.\n",
+      "argv": [
+        "frobnicate"
+      ]
+    },
+    {
+      "name": "ls-bad-limit",
+      "data": "seeded",
+      "exit": 2,
+      "stdout": "",
+      "stderr": "shibaterm: --limit wants a whole number, got \"abc\"\n",
+      "argv": [
+        "ls",
+        "--limit",
+        "abc"
+      ]
+    },
+    {
+      "name": "ls",
+      "data": "seeded",
+      "exit": 0,
+      "stdout": "ID  STATUS   TOOL         PROJECT     LABEL           LAST ACTIVE\n 3  crashed  pi           oracleproj  /oracle/work           <AGE>d\n 2  ended    codex        oracleproj  Ship the thing         <AGE>d\n 1  active   claude-code  oracleproj  Fix the parser         <AGE>d\n",
+      "stderr": "",
+      "argv": [
+        "ls"
+      ]
+    },
+    {
+      "name": "ls-json",
+      "data": "seeded",
+      "exit": 0,
+      "stdout": "{\n  \"version\": 1,\n  \"rows\": [\n    {\n      \"id\": 3,\n      \"status\": \"crashed\",\n      \"tool\": \"pi\",\n      \"project\": \"oracleproj\",\n      \"path\": \"/oracle/work\",\n      \"label\": \"/oracle/work\",\n      \"age_secs\": <AGE>\n    },\n    {\n      \"id\": 2,\n      \"status\": \"ended\",\n      \"tool\": \"codex\",\n      \"project\": \"oracleproj\",\n      \"path\": \"/oracle/work\",\n      \"label\": \"Ship the thing\",\n      \"age_secs\": <AGE>\n    },\n    {\n      \"id\": 1,\n      \"status\": \"active\",\n      \"tool\": \"claude-code\",\n      \"project\": \"oracleproj\",\n      \"path\": \"/oracle/work\",\n      \"label\": \"Fix the parser\",\n      \"age_secs\": <AGE>\n    }\n  ]\n}\n",
+      "stderr": "",
+      "argv": [
+        "ls",
+        "--json"
+      ]
+    },
+    {
+      "name": "ls-limit2",
+      "data": "seeded",
+      "exit": 0,
+      "stdout": "ID  STATUS   TOOL   PROJECT     LABEL           LAST ACTIVE\n 3  crashed  pi     oracleproj  /oracle/work           <AGE>d\n 2  ended    codex  oracleproj  Ship the thing         <AGE>d\n",
+      "stderr": "",
+      "argv": [
+        "ls",
+        "--limit",
+        "2"
+      ]
+    },
+    {
+      "name": "ls-tool-pi",
+      "data": "seeded",
+      "exit": 0,
+      "stdout": "ID  STATUS   TOOL  PROJECT     LABEL         LAST ACTIVE\n 3  crashed  pi    oracleproj  /oracle/work         <AGE>d\n",
+      "stderr": "",
+      "argv": [
+        "ls",
+        "--tool",
+        "pi"
+      ]
+    },
+    {
+      "name": "ls-tag-needle",
+      "data": "seeded",
+      "exit": 0,
+      "stdout": "ID  STATUS   TOOL         PROJECT     LABEL           LAST ACTIVE\n 3  crashed  pi           oracleproj  /oracle/work           <AGE>d\n 1  active   claude-code  oracleproj  Fix the parser         <AGE>d\n",
+      "stderr": "",
+      "argv": [
+        "ls",
+        "--tag",
+        "needle"
+      ]
+    },
+    {
+      "name": "ls-status-crashed",
+      "data": "seeded",
+      "exit": 0,
+      "stdout": "ID  STATUS   TOOL  PROJECT     LABEL         LAST ACTIVE\n 3  crashed  pi    oracleproj  /oracle/work         <AGE>d\n",
+      "stderr": "",
+      "argv": [
+        "ls",
+        "--status",
+        "crashed"
+      ]
+    },
+    {
+      "name": "ls-failed",
+      "data": "seeded",
+      "exit": 0,
+      "stdout": "ID  STATUS   TOOL  PROJECT     LABEL         LAST ACTIVE\n 3  crashed  pi    oracleproj  /oracle/work         <AGE>d\n",
+      "stderr": "",
+      "argv": [
+        "ls",
+        "--failed"
+      ]
+    },
+    {
+      "name": "ls-project-oracle",
+      "data": "seeded",
+      "exit": 0,
+      "stdout": "ID  STATUS   TOOL         PROJECT     LABEL           LAST ACTIVE\n 3  crashed  pi           oracleproj  /oracle/work           <AGE>d\n 2  ended    codex        oracleproj  Ship the thing         <AGE>d\n 1  active   claude-code  oracleproj  Fix the parser         <AGE>d\n",
+      "stderr": "",
+      "argv": [
+        "ls",
+        "--project",
+        "oracle"
+      ]
+    },
+    {
+      "name": "ls-since-400d",
+      "data": "seeded",
+      "exit": 0,
+      "stdout": "ID  STATUS   TOOL         PROJECT     LABEL           LAST ACTIVE\n 3  crashed  pi           oracleproj  /oracle/work           <AGE>d\n 2  ended    codex        oracleproj  Ship the thing         <AGE>d\n 1  active   claude-code  oracleproj  Fix the parser         <AGE>d\n",
+      "stderr": "",
+      "argv": [
+        "ls",
+        "--since",
+        "400d"
+      ]
+    },
+    {
+      "name": "ls-since-400d-json",
+      "data": "seeded",
+      "exit": 0,
+      "stdout": "{\n  \"version\": 1,\n  \"rows\": [\n    {\n      \"id\": 3,\n      \"status\": \"crashed\",\n      \"tool\": \"pi\",\n      \"project\": \"oracleproj\",\n      \"path\": \"/oracle/work\",\n      \"label\": \"/oracle/work\",\n      \"age_secs\": <AGE>\n    },\n    {\n      \"id\": 2,\n      \"status\": \"ended\",\n      \"tool\": \"codex\",\n      \"project\": \"oracleproj\",\n      \"path\": \"/oracle/work\",\n      \"label\": \"Ship the thing\",\n      \"age_secs\": <AGE>\n    },\n    {\n      \"id\": 1,\n      \"status\": \"active\",\n      \"tool\": \"claude-code\",\n      \"project\": \"oracleproj\",\n      \"path\": \"/oracle/work\",\n      \"label\": \"Fix the parser\",\n      \"age_secs\": <AGE>\n    }\n  ]\n}\n",
+      "stderr": "",
+      "argv": [
+        "ls",
+        "--since",
+        "400d",
+        "--json"
+      ]
+    },
+    {
+      "name": "ls-since-1d",
+      "data": "seeded",
+      "exit": 0,
+      "stdout": "",
+      "stderr": "no sessions matched\n",
+      "argv": [
+        "ls",
+        "--since",
+        "1d"
+      ]
+    },
+    {
+      "name": "ls-quiet-hit",
+      "data": "seeded",
+      "exit": 0,
+      "stdout": "ID  STATUS  TOOL         PROJECT     LABEL           LAST ACTIVE\n 1  active  claude-code  oracleproj  Fix the parser         <AGE>d\n",
+      "stderr": "",
+      "argv": [
+        "ls",
+        "--quiet",
+        "--status",
+        "active"
+      ]
+    },
+    {
+      "name": "ls-quiet-miss",
+      "data": "seeded",
+      "exit": 1,
+      "stdout": "",
+      "stderr": "",
+      "argv": [
+        "ls",
+        "--quiet",
+        "--status",
+        "waiting"
+      ]
+    },
+    {
+      "name": "resume-1",
+      "data": "seeded",
+      "exit": 0,
+      "stdout": "cd /oracle/work && claude --resume 11111111-2222-3333-4444-555555555555\n",
+      "stderr": "",
+      "argv": [
+        "resume",
+        "1"
+      ]
+    },
+    {
+      "name": "resume-1-auto",
+      "data": "seeded",
+      "exit": 0,
+      "stdout": "cd /oracle/work && claude --resume 11111111-2222-3333-4444-555555555555 --dangerously-skip-permissions\n",
+      "stderr": "",
+      "argv": [
+        "resume",
+        "1",
+        "--auto-accept"
+      ]
+    },
+    {
+      "name": "resume-2",
+      "data": "seeded",
+      "exit": 0,
+      "stdout": "cd /oracle/work && codex resume 22222222-3333-4444-5555-666666666666\n",
+      "stderr": "",
+      "argv": [
+        "resume",
+        "2"
+      ]
+    },
+    {
+      "name": "resume-2-auto",
+      "data": "seeded",
+      "exit": 0,
+      "stdout": "cd /oracle/work && codex resume 22222222-3333-4444-5555-666666666666 --dangerously-bypass-approvals-and-sandbox\n",
+      "stderr": "",
+      "argv": [
+        "resume",
+        "2",
+        "--auto-accept"
+      ]
+    },
+    {
+      "name": "resume-99",
+      "data": "seeded",
+      "exit": 1,
+      "stdout": "",
+      "stderr": "shibaterm: no session 99 — try `shibaterm ls`\n",
+      "argv": [
+        "resume",
+        "99"
+      ]
+    },
+    {
+      "name": "transcript-1",
+      "data": "seeded",
+      "exit": 0,
+      "stdout": "hello needle world\nsecond line\nthird needle line\n\n",
+      "stderr": "",
+      "argv": [
+        "transcript",
+        "1"
+      ]
+    },
+    {
+      "name": "transcript-1-tail10",
+      "data": "seeded",
+      "exit": 0,
+      "stdout": "\n",
+      "stderr": "",
+      "argv": [
+        "transcript",
+        "1",
+        "--tail",
+        "10"
+      ]
+    },
+    {
+      "name": "transcript-1-tail",
+      "data": "seeded",
+      "exit": 0,
+      "stdout": "hello needle world\nsecond line\nthird needle line\n\n",
+      "stderr": "",
+      "argv": [
+        "transcript",
+        "1",
+        "--tail"
+      ]
+    },
+    {
+      "name": "transcript-3",
+      "data": "seeded",
+      "exit": 0,
+      "stdout": "aws key [redacted] here\n\n",
+      "stderr": "shibaterm: redacted 1 secret-looking value(s); pass --raw for the verbatim text\n",
+      "argv": [
+        "transcript",
+        "3"
+      ]
+    },
+    {
+      "name": "transcript-3-raw",
+      "data": "seeded",
+      "exit": 0,
+      "stdout": "aws key [redacted] here\n\n",
+      "stderr": "",
+      "argv": [
+        "transcript",
+        "3",
+        "--raw"
+      ]
+    },
+    {
+      "name": "transcript-99",
+      "data": "seeded",
+      "exit": 1,
+      "stdout": "",
+      "stderr": "shibaterm: no transcript for session 99 — recording may have been off, or it may have been purged\n",
+      "argv": [
+        "transcript",
+        "99"
+      ]
+    },
+    {
+      "name": "cost-default",
+      "data": "seeded",
+      "exit": 0,
+      "stdout": "PROJECT  SESSIONS  TOKENS  COST  UNPRICED\n",
+      "stderr": "since <TS> UTC\n",
+      "argv": [
+        "cost"
+      ]
+    },
+    {
+      "name": "cost-json",
+      "data": "seeded",
+      "exit": 0,
+      "stdout": "{\n  \"version\": 1,\n  \"since\": \"<TS>\",\n  \"rows\": []\n}\n",
+      "stderr": "",
+      "argv": [
+        "cost",
+        "--json"
+      ]
+    },
+    {
+      "name": "cost-400d",
+      "data": "seeded",
+      "exit": 0,
+      "stdout": "PROJECT     SESSIONS  TOKENS  COST  UNPRICED\noracleproj         3       0     —\n",
+      "stderr": "since <TS> UTC\n",
+      "argv": [
+        "cost",
+        "--since",
+        "400d"
+      ]
+    },
+    {
+      "name": "cost-400d-json",
+      "data": "seeded",
+      "exit": 0,
+      "stdout": "{\n  \"version\": 1,\n  \"since\": \"<TS>\",\n  \"rows\": [\n    {\n      \"project\": \"oracleproj\",\n      \"path\": \"/oracle/work\",\n      \"sessions\": 3,\n      \"tokens\": 0,\n      \"usd\": 0.0,\n      \"unpriced_sessions\": 0\n    }\n  ]\n}\n",
+      "stderr": "",
+      "argv": [
+        "cost",
+        "--since",
+        "400d",
+        "--json"
+      ]
+    },
+    {
+      "name": "search-needle",
+      "data": "seeded",
+      "exit": 0,
+      "stdout": "1  claude-code  oracleproj  (2 matches)\n    Fix the parser\n         1: hello needle world\n         3: third needle line\n\n",
+      "stderr": "",
+      "argv": [
+        "search",
+        "needle"
+      ]
+    },
+    {
+      "name": "search-needle-json",
+      "data": "seeded",
+      "exit": 0,
+      "stdout": "{\n  \"version\": 1,\n  \"rows\": [\n    {\n      \"id\": 1,\n      \"tool\": \"claude-code\",\n      \"project\": \"oracleproj\",\n      \"path\": \"/oracle/work\",\n      \"label\": \"Fix the parser\",\n      \"match_count\": 2,\n      \"snippets\": [\n        {\n          \"line\": 1,\n          \"text\": \"hello needle world\"\n        },\n        {\n          \"line\": 3,\n          \"text\": \"third needle line\"\n        }\n      ]\n    }\n  ]\n}\n",
+      "stderr": "",
+      "argv": [
+        "search",
+        "needle",
+        "--json"
+      ]
+    },
+    {
+      "name": "search-needle-limit1",
+      "data": "seeded",
+      "exit": 0,
+      "stdout": "1  claude-code  oracleproj  (2 matches)\n    Fix the parser\n         1: hello needle world\n         3: third needle line\n\n",
+      "stderr": "",
+      "argv": [
+        "search",
+        "needle",
+        "--limit",
+        "1"
+      ]
+    },
+    {
+      "name": "search-absent",
+      "data": "seeded",
+      "exit": 0,
+      "stdout": "",
+      "stderr": "no session transcript contains \"absentword\"\n",
+      "argv": [
+        "search",
+        "absentword"
+      ]
+    },
+    {
+      "name": "hook",
+      "data": "seeded",
+      "exit": 0,
+      "stdout": "",
+      "stderr": "",
+      "argv": [
+        "hook"
+      ]
+    },
+    {
+      "name": "doctor",
+      "data": "seeded",
+      "exit": 0,
+      "stdout": "Security posture (what loosens the defaults):\n  OSC 52 clipboard writes: ask (default)\n  terminal link clicks: enabled\n\nHealth:\n  database: opened, 1 project(s)\n  database integrity: ok\n  price table: no stale recent model\n  claude hooks: not installed\n  backup round-trip: ok (projects 1, project_favorites 0, sessions 3, supporting_terminals 0, session_model_usage 0)\n\nFile modes:\n  data dir: 755 (should be 700; run `shibaterm doctor --perms`)\n  transcripts: 755 (should be 700; run `shibaterm doctor --perms`)\n  logs: absent (<HOME>/Library/Logs/ShibaTerm)\n  claude settings.json: absent (<HOME>/.claude/settings.json)\n",
+      "stderr": "",
+      "argv": [
+        "doctor"
+      ]
+    },
+    {
+      "name": "doctor-json",
+      "data": "seeded",
+      "exit": 0,
+      "stdout": "{\n  \"posture\": [\n    \"OSC 52 clipboard writes: ask (default)\",\n    \"terminal link clicks: enabled\"\n  ],\n  \"health\": [\n    \"database: opened, 1 project(s)\",\n    \"database integrity: ok\",\n    \"price table: no stale recent model\",\n    \"claude hooks: not installed\",\n    \"backup round-trip: ok (projects 1, project_favorites 0, sessions 3, supporting_terminals 0, session_model_usage 0)\"\n  ],\n  \"permissions\": [\n    \"data dir: 755 (should be 700; run `shibaterm doctor --perms`)\",\n    \"transcripts: 755 (should be 700; run `shibaterm doctor --perms`)\",\n    \"logs: absent (<HOME>/Library/Logs/ShibaTerm)\",\n    \"claude settings.json: absent (<HOME>/.claude/settings.json)\"\n  ]\n}\n",
+      "stderr": "",
+      "argv": [
+        "doctor",
+        "--json"
+      ]
+    },
+    {
+      "name": "diag",
+      "data": "seeded",
+      "exit": 1,
+      "stdout": "",
+      "stderr": "shibaterm: no PTY health snapshot at <DATA>/pty-health.json — is the app running?\n",
+      "argv": [
+        "diag"
+      ]
+    },
+    {
+      "name": "diag-json",
+      "data": "seeded",
+      "exit": 1,
+      "stdout": "",
+      "stderr": "shibaterm: no PTY health snapshot at <DATA>/pty-health.json — is the app running?\n",
+      "argv": [
+        "diag",
+        "--json"
+      ]
+    },
+    {
+      "name": "ls-nodb",
+      "data": "empty",
+      "exit": 1,
+      "stdout": "",
+      "stderr": "shibaterm: no ShibaTerm database at <DATA>/sessions.db. Start the ShibaTerm app once to create it, or set SHIBATERM_DATA_DIR to another data directory.\n",
+      "argv": [
+        "ls"
+      ]
+    },
+    {
+      "name": "ls-json-nodb",
+      "data": "empty",
+      "exit": 1,
+      "stdout": "",
+      "stderr": "shibaterm: no ShibaTerm database at <DATA>/sessions.db. Start the ShibaTerm app once to create it, or set SHIBATERM_DATA_DIR to another data directory.\n",
+      "argv": [
+        "ls",
+        "--json"
+      ]
+    }
+  ]
+}

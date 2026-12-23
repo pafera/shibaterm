@@ -1,0 +1,69 @@
+# Redaction corpus — one line per provider.
+#
+# Format: `<needle>\t<text>`. `needle` is the substring that must NOT survive
+# `redact_secrets(text)`. Add one line when a provider is added; the test that
+# reads this file fails if the needle is still present.
+#
+# Every value here is fake and format-shaped only — never a real credential.
+sk-ant-api03-AbCdEf0123456789ghijklmn	export ANTHROPIC_API_KEY=sk-ant-api03-AbCdEf0123456789ghijklmn
+sk-proj-0123456789abcdefghij	OPENAI_API_KEY=sk-proj-0123456789abcdefghij
+sk_live_abcdefghij0123456789	STRIPE_KEY=sk_live_abcdefghij0123456789
+rk_live_51H8xYzAbCdEfGhIjKlMnOp	stripe rk_live_51H8xYzAbCdEfGhIjKlMnOp end
+whsec_abcdefghij0123456789	stripe whsec_abcdefghij0123456789 end
+glpat-abcdefghij0123456789	glpat-abcdefghij0123456789
+hf_abcdefghij0123456789	hf_abcdefghij0123456789
+ghp_0123456789abcdefghij0123456789abcd	export GITHUB_TOKEN=ghp_0123456789abcdefghij0123456789abcd
+github_pat_11ABCDEFG0123456789_abcdefghij	github_pat_11ABCDEFG0123456789_abcdefghij
+AKIAIOSFODNN7EXAMPLE	aws_access_key_id = AKIAIOSFODNN7EXAMPLE
+ASIAIOSFODNN7EXAMPLE	aws_session_key: ASIAIOSFODNN7EXAMPLE
+xoxb-1234567890-abcdefghijkl	xoxb-1234567890-abcdefghijkl
+xapp-1-A1B2C3D4E5-abcdefghij	xapp-1-A1B2C3D4E5-abcdefghij
+https://hooks.slack.com/services/T00000000/B11111111/XYZabc123	post https://hooks.slack.com/services/T00000000/B11111111/XYZabc123
+AIzaSyA0123456789abcdefghijklmnopqrstuv	AIzaSyA0123456789abcdefghijklmnopqrstuv
+ya29.a0AbCdEf0123456789ghijklmnop	ya29.a0AbCdEf0123456789ghijklmnop
+GOCSPX-abcdefghij0123456789	google GOCSPX-abcdefghij0123456789 end
+SG.abc123DEFghi456jkl789.xyz012mnopqrs789012345TUV	SG.abc123DEFghi456jkl789.xyz012mnopqrs789012345TUV
+npm_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa	npm_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+pypi-aaaaaaaaaaaaaaaaaaaa	pypi-aaaaaaaaaaaaaaaaaaaa
+shpat_aaaaaaaaaaaaaaaaaaaa	shpat_aaaaaaaaaaaaaaaaaaaa
+AC0123456789abcdef0123456789abcdef	AC0123456789abcdef0123456789abcdef
+SK0123456789abcdef0123456789abcdef	SK0123456789abcdef0123456789abcdef
+key-0123456789abcdef0123456789abcdef	key-0123456789abcdef0123456789abcdef
+sq0atp-aaaaaaaaaaaaaaaaaaaaaaaa	sq0atp-aaaaaaaaaaaaaaaaaaaaaaaa
+secret_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa	secret_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+pataaaaaaaaaaaaaa.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb	pataaaaaaaaaaaaaa.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+dop_v1_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef	dop_v1_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+dckr_pat_aaaaaaaaaaaaaaaaaaaa	dckr_pat_aaaaaaaaaaaaaaaaaaaa
+eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dBjftJeZ4CVPmB92K27uhbUJU1p1r_wW1gFWFOEjXk	eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dBjftJeZ4CVPmB92K27uhbUJU1p1r_wW1gFWFOEjXk
+gsk_abcdefghij0123456789	groq gsk_abcdefghij0123456789 end
+xai-abcdefghij0123456789	xai xai-abcdefghij0123456789 end
+r8_abcdefghij0123456789	replicate r8_abcdefghij0123456789 end
+110201543:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw	telegram 110201543:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw end
+abcdefghijklmnopqrstuvwxyz012345	Authorization: Bearer abcdefghijklmnopqrstuvwxyz012345
+dXNlcjpwYXNzd29yZDEyMzQ1Ng==	Authorization: Basic dXNlcjpwYXNzd29yZDEyMzQ1Ng==
+mypassword	postgres://myuser:mypassword@db:5432/app
+abcdefghij0123456789	{"access_token": "abcdefghij0123456789"}
+abcdefghij0123456789	{"accessToken": "abcdefghij0123456789"}
+abcdefghij0123456789	const apiKey = "abcdefghij0123456789";
+correcthorsebattery	os.environ["SERVICE_PASSWORD"] = "correcthorsebattery"
+7f3a9b2c1d4e5f60718293a4b5c6d7e8	x-api-key: 7f3a9b2c1d4e5f60718293a4b5c6d7e8
+hunter2	curl -u admin:hunter2 https://api.example.com
+hunter2	DB_PASSWORD=hunter2
+abcdef0123456789	GET /callback?state=abc&access_token=abcdef0123456789&scope=read
+Hunter2Secret	mysql -u root -pHunter2Secret -h db.internal
+SuperSecret123	PGPASSWORD=SuperSecret123 psql -U app -h db.internal
+hunter2hunter2	{"db_pass": "hunter2hunter2"}
+abcdef0123456789ghijklmn	> X-Api-Key: abcdef0123456789ghijklmn
+abcdefghijklmnop	curl --token abcdefghijklmnop https://api.example.com
+MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEA	{"type": "service_account", "private_key": "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEA\n-----END PRIVATE KEY-----\n"}
+wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY	docker run -e AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY img
+wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY	AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY aws s3 ls
+0123456789abcdef0123	Authorization: token 0123456789abcdef0123456789abcdef01234567
+Eby8vdM02xNOcqFlqUwJPLlm	AccountName=acct;AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq==;EndpointSuffix=core.windows.net
+0f1e2d3c-4b5a	//registry.npmjs.org/:_authToken=0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0
+glrt-t1_abcdefghijklmnopqrstu	glab runner register glrt-t1_abcdefghijklmnopqrstu
+gldt-abcdefghijklmnopqrst	glab deploy token gldt-abcdefghijklmnopqrst
+ATATT3xFfGF0abc	atlassian ATATT3xFfGF0abcdefghijklmnopqrstuvwxyz0123456789ABCDEF=12345678
+lin_api_abcdefghijklmnopqrstuvwxyz0123456789ABCD	linear lin_api_abcdefghijklmnopqrstuvwxyz0123456789ABCD
+abcdefghijklmnopqrstuvwxyz0123456	client.login('MTAxNzQ4MjM0NTY3ODkwMTIzNA.GhIjKl.abcdefghijklmnopqrstuvwxyz0123456')
+MIIEowIBAAKCAQEAu1SU1LfVLPHCozMxH2Mo4lgOEePzNm0tRgeLezV6ffAt0gun	-----BEGIN RSA PRIVATE KEY----- MIIEowIBAAKCAQEAu1SU1LfVLPHCozMxH2Mo4lgOEePzNm0tRgeLezV6ffAt0gun -----END RSA PRIVATE KEY-----

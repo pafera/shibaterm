@@ -1,0 +1,330 @@
+{
+  "family": "pricing",
+  "count": 27,
+  "cases": [
+    {
+      "name": "defaults",
+      "models": 53,
+      "billing_mode": "estimated spend",
+      "dollars_are_billed": true,
+      "monthly_fee_usd": null,
+      "overrides": 0
+    },
+    {
+      "name": "price:claude-opus-4-6",
+      "input": "claude-opus-4-6",
+      "price": {
+        "input": 5.0,
+        "output": 25.0,
+        "cached": null,
+        "cache_write": null,
+        "cached_rate": 0.5,
+        "cache_write_rate": 6.25,
+        "cache_write_1h_rate": 10.0,
+        "long_prompt": null
+      },
+      "stale": false
+    },
+    {
+      "name": "price:claude-sonnet-4-5",
+      "input": "claude-sonnet-4-5",
+      "price": {
+        "input": 3.0,
+        "output": 15.0,
+        "cached": null,
+        "cache_write": null,
+        "cached_rate": 0.30000000000000004,
+        "cache_write_rate": 3.75,
+        "cache_write_1h_rate": 6.0,
+        "long_prompt": null
+      },
+      "stale": false
+    },
+    {
+      "name": "price:gpt-5.5",
+      "input": "gpt-5.5",
+      "price": {
+        "input": 5.0,
+        "output": 30.0,
+        "cached": null,
+        "cache_write": 5.0,
+        "cached_rate": 0.5,
+        "cache_write_rate": 5.0,
+        "cache_write_1h_rate": 10.0,
+        "long_prompt": null
+      },
+      "stale": false
+    },
+    {
+      "name": "price:gpt-4o-mini",
+      "input": "gpt-4o-mini",
+      "price": {
+        "input": 0.15,
+        "output": 0.6,
+        "cached": 0.075,
+        "cache_write": 0.15,
+        "cached_rate": 0.075,
+        "cache_write_rate": 0.15,
+        "cache_write_1h_rate": 0.3,
+        "long_prompt": null
+      },
+      "stale": false
+    },
+    {
+      "name": "price:gpt-4o",
+      "input": "gpt-4o",
+      "price": {
+        "input": 2.5,
+        "output": 10.0,
+        "cached": 1.25,
+        "cache_write": 2.5,
+        "cached_rate": 1.25,
+        "cache_write_rate": 2.5,
+        "cache_write_1h_rate": 5.0,
+        "long_prompt": null
+      },
+      "stale": false
+    },
+    {
+      "name": "price:unknown-model-x",
+      "input": "unknown-model-x",
+      "price": null,
+      "stale": false
+    },
+    {
+      "name": "price:claude-opus-5-5[1m]",
+      "input": "claude-opus-5-5[1m]",
+      "price": {
+        "input": 4.0,
+        "output": 20.0,
+        "cached": 0.2,
+        "cache_write": null,
+        "cached_rate": 0.2,
+        "cache_write_rate": 5.0,
+        "cache_write_1h_rate": 8.0,
+        "long_prompt": null
+      },
+      "stale": false
+    },
+    {
+      "name": "price:claude-opus-5-5#fast",
+      "input": "claude-opus-5-5#fast",
+      "price": {
+        "input": 4.0,
+        "output": 20.0,
+        "cached": 0.2,
+        "cache_write": null,
+        "cached_rate": 0.2,
+        "cache_write_rate": 5.0,
+        "cache_write_1h_rate": 8.0,
+        "long_prompt": null
+      },
+      "stale": false
+    },
+    {
+      "name": "price:deepseek-v4-flash",
+      "input": "deepseek-v4-flash",
+      "price": null,
+      "stale": false
+    },
+    {
+      "name": "cost:claude-opus-4-6",
+      "input": "claude-opus-4-6",
+      "tokens": {
+        "input": 1000000,
+        "output": 500000,
+        "cached": 2000000,
+        "cache_write": 100000,
+        "cache_write_1h": 50000
+      },
+      "cost": 19.625,
+      "savings": 8.625,
+      "tagged": "claude-opus-4-6"
+    },
+    {
+      "name": "cost:gpt-5.5",
+      "input": "gpt-5.5",
+      "tokens": {
+        "input": 1000000,
+        "output": 500000,
+        "cached": 2000000,
+        "cache_write": 100000,
+        "cache_write_1h": 50000
+      },
+      "cost": 22.0,
+      "savings": 8.75,
+      "tagged": "gpt-5.5"
+    },
+    {
+      "name": "cost:claude-opus-5-5#fast",
+      "input": "claude-opus-5-5#fast",
+      "tokens": {
+        "input": 1000000,
+        "output": 500000,
+        "cached": 2000000,
+        "cache_write": 100000,
+        "cache_write_1h": 50000
+      },
+      "cost": 30.6,
+      "savings": 14.6,
+      "tagged": "claude-opus-5-5#fast"
+    },
+    {
+      "name": "cost:claude-opus-5-5#us",
+      "input": "claude-opus-5-5#us",
+      "tokens": {
+        "input": 1000000,
+        "output": 500000,
+        "cached": 2000000,
+        "cache_write": 100000,
+        "cache_write_1h": 50000
+      },
+      "cost": 16.830000000000002,
+      "savings": 8.030000000000001,
+      "tagged": "claude-opus-5-5#us"
+    },
+    {
+      "name": "cost:claude-opus-5-5#fast+us",
+      "input": "claude-opus-5-5#fast+us",
+      "tokens": {
+        "input": 1000000,
+        "output": 500000,
+        "cached": 2000000,
+        "cache_write": 100000,
+        "cache_write_1h": 50000
+      },
+      "cost": 33.660000000000004,
+      "savings": 16.060000000000002,
+      "tagged": "claude-opus-5-5#fast+us"
+    },
+    {
+      "name": "cost:unknown-model-x",
+      "input": "unknown-model-x",
+      "tokens": {
+        "input": 1000000,
+        "output": 500000,
+        "cached": 2000000,
+        "cache_write": 100000,
+        "cache_write_1h": 50000
+      },
+      "cost": null,
+      "savings": null,
+      "tagged": "unknown-model-x"
+    },
+    {
+      "name": "split:claude-opus-5-5#fast",
+      "input": "claude-opus-5-5#fast",
+      "surcharge": [
+        "claude-opus-5-5",
+        "fast"
+      ],
+      "context": [
+        "claude-opus-5-5",
+        null
+      ]
+    },
+    {
+      "name": "split:claude-opus-5-5#bogus",
+      "input": "claude-opus-5-5#bogus",
+      "surcharge": [
+        "claude-opus-5-5#bogus",
+        null
+      ],
+      "context": [
+        "claude-opus-5-5#bogus",
+        null
+      ]
+    },
+    {
+      "name": "split:claude-opus-5-5#",
+      "input": "claude-opus-5-5#",
+      "surcharge": [
+        "claude-opus-5-5#",
+        null
+      ],
+      "context": [
+        "claude-opus-5-5#",
+        null
+      ]
+    },
+    {
+      "name": "split:claude-opus-5-5[1m]",
+      "input": "claude-opus-5-5[1m]",
+      "surcharge": [
+        "claude-opus-5-5[1m]",
+        null
+      ],
+      "context": [
+        "claude-opus-5-5",
+        "1m"
+      ]
+    },
+    {
+      "name": "split:claude-opus-5-5[200k]",
+      "input": "claude-opus-5-5[200k]",
+      "surcharge": [
+        "claude-opus-5-5[200k]",
+        null
+      ],
+      "context": [
+        "claude-opus-5-5",
+        "200k"
+      ]
+    },
+    {
+      "name": "split:plain",
+      "input": "plain",
+      "surcharge": [
+        "plain",
+        null
+      ],
+      "context": [
+        "plain",
+        null
+      ]
+    },
+    {
+      "name": "estimate",
+      "usd": 19.625,
+      "unpriced_sessions": 2,
+      "unmeasured_sessions": 1,
+      "long_context_sessions": 0,
+      "stale_priced_sessions": 0,
+      "cost_of_ledger": null
+    },
+    {
+      "name": "reprice",
+      "current_usd": 0.0,
+      "reprice_usd": 39.25,
+      "delta_usd": 39.25
+    },
+    {
+      "name": "unpriced-warnings",
+      "output": [
+        "`unknown-model-x` has recent recorded usage and no price — add a [pricing.models.\"unknown-model-x\"] block, or set one from Settings → Pricing."
+      ]
+    },
+    {
+      "name": "consts",
+      "derived_cache_write": 1.25,
+      "derived_cache_read": 0.1,
+      "derived_cache_write_1h": 2.0,
+      "fast": 2.0,
+      "us": 1.1
+    },
+    {
+      "name": "custom-row",
+      "price": {
+        "input": 1.0,
+        "output": 2.0,
+        "cached": null,
+        "cache_write": null,
+        "cached_rate": 0.1,
+        "cache_write_rate": 1.25,
+        "cache_write_1h_rate": 2.0,
+        "long_prompt": null
+      },
+      "cost": 2.425
+    }
+  ]
+}

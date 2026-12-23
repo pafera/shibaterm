@@ -1,0 +1,207 @@
+//! `diag`: a health read over the PTY output-path counters.
+//!
+//! The counters live in the running app's memory, out of reach of this
+//! process, so `diag` reads a snapshot the app writes to disk and judges it.
+use std::io
+use std::path::PathBuf
+use std::time::Duration
+
+use pkg::base::fmt::human_bytes
+use pkg::base::paths::data_root
+use pkg::cli::render::sanitise_line
+
+/// Seconds without a byte read after which a session reads as frozen.
+pub const DEFAULT_FROZEN_AFTER_SECS: u64 = 120
+
+/// File the app writes the snapshot to and `diag` reads it from, inside the
+/// app data root.
+pub const SNAPSHOT_FILE: &str = "pty-health.json"
+
+/// Where the snapshot lives. Shared by the writer (the app) and the reader
+/// (`diag`), so the two cannot disagree about the path.
+pub fn snapshot_path() -> Result<PathBuf, io::Error> {
+    Ok(data_root()?.join(SNAPSHOT_FILE))
+}
+
+/// One session's output-path counters at a moment in time.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PtyHealthSession {
+    pub session_id: i64
+    pub label: String
+    pub bytes_read: u64
+    pub bytes_emitted: u64
+    pub bytes_dropped: u64
+    pub drops: u64
+    pub resyncs: u64
+    /// Emitted but not yet acknowledged by a renderer.
+    pub outstanding_credit: u64
+    pub credit_limit: u64
+    /// Renderer-bound bytes held back since the last emit.
+    pub held_bytes: u64
+    pub held_limit: u64
+    /// A drop happened and its repaint has not been sent yet.
+    pub resync_pending: bool
+    /// Seconds since `bytes_read` last grew; `None` when never observed moving.
+    #[json(default, skip_if_none)]
+    pub idle_secs: Option<u64>
+}
+
+/// The whole snapshot: when it was taken, and what every live session looked
+/// like.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PtyHealthSnapshot {
+    pub generated_at_ms: i64
+    pub sessions: Vec<PtyHealthSession>
+}
+
+/// A problem `diag` can name without reading logs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[json(rename_all = "snake_case")]
+pub enum HealthIssue {
+    /// No bytes read for a while — the child is wedged or has stopped writing.
+    Frozen
+    /// The renderer is behind: credit spent to its ceiling, or bytes held at
+    /// the cap it will not let grow.
+    RendererBehind
+    /// Output was dropped and its repaint has not been sent yet.
+    ResyncPending
+}
+
+impl HealthIssue {
+    /// Short tag for the table's state column.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HealthIssue::Frozen => "frozen"
+            HealthIssue::RendererBehind => "renderer-behind"
+            HealthIssue::ResyncPending => "resync-pending"
+        }
+    }
+    /// One line for a findings list.
+    pub fn describe(self) -> &'static str {
+        match self {
+            HealthIssue::Frozen => "frozen: no PTY output for a while"
+            HealthIssue::RendererBehind => "renderer behind: credit or held bytes at the ceiling"
+            HealthIssue::ResyncPending => "resync pending: dropped output not yet repainted"
+        }
+    }
+}
+
+/// Name the problems one session's counters show, judged against
+/// `frozen_after`. Advisory: an idle session that has simply finished its
+/// turn also reads as Frozen, which is why the report prints the idle age.
+pub fn assess(session: &PtyHealthSession, frozen_after: Duration) -> Vec<HealthIssue> {
+    let mut issues: Vec<HealthIssue> = Vec::new()
+    let frozen = match session.idle_secs {
+        Some(idle) => idle >= frozen_after.as_secs()
+        None => false
+    }
+    if frozen {
+        issues.push(HealthIssue::Frozen)
+    }
+    let credit_pinned = session.credit_limit > 0 &&
+        session.outstanding_credit >= session.credit_limit
+    let held_pinned = session.held_limit > 0 && session.held_bytes >= session.held_limit
+    if credit_pinned || held_pinned {
+        issues.push(HealthIssue::RendererBehind)
+    }
+    if session.resync_pending {
+        issues.push(HealthIssue::ResyncPending)
+    }
+    issues
+}
+
+/// Every session in `snapshot` with at least one issue, in order.
+pub fn findings(snapshot: &PtyHealthSnapshot, frozen_after: Duration) -> Vec<(
+    i64,
+    Vec<HealthIssue>,
+)> {
+    let mut out: Vec<(i64, Vec<HealthIssue>)> = Vec::new()
+    for s in snapshot.sessions.iter() {
+        let issues = assess(s, frozen_after)
+        if !issues.is_empty() {
+            out.push((s.session_id, issues))
+        }
+    }
+    out
+}
+
+/// Render the snapshot as a table plus a findings list — the human form.
+pub fn render_report(snapshot: &PtyHealthSnapshot, frozen_after: Duration) -> String {
+    let mut out = String::new()
+    out.push_str(
+        &format(
+            "PTY health — {} live session(s), snapshot at {} ms\n",
+            snapshot.sessions.len(),
+            snapshot.generated_at_ms,
+        ),
+    )
+    out.push_str(
+        &format(
+            "{:<8}{:<24}{:>10}{:>11}{:>10}{:>7}{:>16}{:>14}{:>7}  {}\n",
+            "SESSION",
+            "LABEL",
+            "READ",
+            "EMITTED",
+            "DROPPED",
+            "DROPS",
+            "CREDIT",
+            "HELD",
+            "IDLE",
+            "STATE",
+        ),
+    )
+    for s in snapshot.sessions.iter() {
+        let issues = assess(s, frozen_after)
+        let state = if issues.is_empty() {
+            "ok".to_string()
+        } else {
+            let tags: Vec<&str> = issues.iter().map(fn(i) { i.as_str() }).collect()
+            tags.join(",")
+        }
+        let idle = match s.idle_secs {
+            Some(i) => format("{i}s")
+            None => "-".to_string()
+        }
+        let credit = format("{}/{}", s.outstanding_credit, s.credit_limit)
+        let held = format("{}/{}", s.held_bytes, s.held_limit)
+        out.push_str(
+            &format(
+                "{:<8}{:<24}{:>10}{:>11}{:>10}{:>7}{credit:>16}{held:>14}{idle:>7}  {state}\n",
+                s.session_id,
+                truncate_label(&sanitise_line(&s.label), 23),
+                human_bytes(s.bytes_read),
+                human_bytes(s.bytes_emitted),
+                human_bytes(s.bytes_dropped),
+                s.drops,
+            ),
+        )
+    }
+    if snapshot.sessions.is_empty() {
+        out.push_str("  (no live sessions)\n")
+    }
+    let problems = findings(snapshot, frozen_after)
+    if problems.is_empty() {
+        out.push_str("\nNo problems: every live session is reading and emitting.\n")
+    } else {
+        out.push_str(&format("\n{} session(s) need a look:\n", problems.len()))
+        for (id, issues) in problems.iter() {
+            for issue in issues.iter() {
+                out.push_str(&format("  session {id}: {}\n", issue.describe()))
+            }
+        }
+    }
+    out
+}
+
+/// Cut `label` to `max` characters, with an ellipsis — a table row is one line.
+pub fn truncate_label(label: &str, max: usize) -> String {
+    if label.chars().count() <= max {
+        return label.to_string()
+    }
+    let keep = max.saturating_sub(1)
+    let mut kept = String::new()
+    for c in label.chars().take(keep) {
+        kept.push(c)
+    }
+    format("{kept}…")
+}

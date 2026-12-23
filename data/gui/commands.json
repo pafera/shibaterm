@@ -1,0 +1,479 @@
+[
+  {
+    "cmd": "add_favorite"
+  },
+  {
+    "cmd": "can_fork_session"
+  },
+  {
+    "cmd": "check_pricing_against_published"
+  },
+  {
+    "cmd": "check_remote_occupancy"
+  },
+  {
+    "cmd": "clear_model_price"
+  },
+  {
+    "cmd": "close_session"
+  },
+  {
+    "cmd": "close_supporting_terminal"
+  },
+  {
+    "cmd": "compact_usage_samples"
+  },
+  {
+    "cmd": "config_corrupt_backup_path"
+  },
+  {
+    "cmd": "create_manual_session"
+  },
+  {
+    "cmd": "create_prompt_template"
+  },
+  {
+    "cmd": "delete_project"
+  },
+  {
+    "cmd": "delete_prompt_template"
+  },
+  {
+    "cmd": "delete_session"
+  },
+  {
+    "cmd": "delete_session_preset"
+  },
+  {
+    "cmd": "digest_markdown"
+  },
+  {
+    "cmd": "edit_session_file"
+  },
+  {
+    "cmd": "export_digest"
+  },
+  {
+    "cmd": "export_prompt_stats_csv"
+  },
+  {
+    "cmd": "export_session_transcript"
+  },
+  {
+    "cmd": "export_settings"
+  },
+  {
+    "cmd": "export_settings_to_path"
+  },
+  {
+    "cmd": "export_transcripts"
+  },
+  {
+    "cmd": "export_trends"
+  },
+  {
+    "cmd": "fork_session"
+  },
+  {
+    "cmd": "get_active_sessions"
+  },
+  {
+    "cmd": "get_activity_trends"
+  },
+  {
+    "cmd": "get_budget_status"
+  },
+  {
+    "cmd": "get_claude_hooks_status"
+  },
+  {
+    "cmd": "get_config"
+  },
+  {
+    "cmd": "get_config_path"
+  },
+  {
+    "cmd": "get_config_warnings"
+  },
+  {
+    "cmd": "get_discovery_scan_stats"
+  },
+  {
+    "cmd": "get_exclude_dynamic_system_prompt_sections"
+  },
+  {
+    "cmd": "get_fork_lineage"
+  },
+  {
+    "cmd": "get_integrations"
+  },
+  {
+    "cmd": "get_open_tab_sessions"
+  },
+  {
+    "cmd": "get_pricing_gaps"
+  },
+  {
+    "cmd": "get_project_wait_time"
+  },
+  {
+    "cmd": "get_pty_diagnostics"
+  },
+  {
+    "cmd": "get_pty_replay"
+  },
+  {
+    "cmd": "get_pty_scrollback"
+  },
+  {
+    "cmd": "get_session_cost_timeline"
+  },
+  {
+    "cmd": "get_session_diff"
+  },
+  {
+    "cmd": "get_session_digest"
+  },
+  {
+    "cmd": "get_session_git_context"
+  },
+  {
+    "cmd": "get_session_metrics"
+  },
+  {
+    "cmd": "get_session_model_costs"
+  },
+  {
+    "cmd": "get_session_resume_command"
+  },
+  {
+    "cmd": "get_session_transcript"
+  },
+  {
+    "cmd": "get_state_source_diagnosis"
+  },
+  {
+    "cmd": "get_storage_stats"
+  },
+  {
+    "cmd": "get_terminal_foreground_jobs"
+  },
+  {
+    "cmd": "grant_pty_credit"
+  },
+  {
+    "cmd": "import_settings"
+  },
+  {
+    "cmd": "import_settings_from_path"
+  },
+  {
+    "cmd": "inspect_import_config"
+  },
+  {
+    "cmd": "inspect_import_config_from_path"
+  },
+  {
+    "cmd": "inspect_import_file"
+  },
+  {
+    "cmd": "inspect_import_paths"
+  },
+  {
+    "cmd": "inspect_import_paths_from_path"
+  },
+  {
+    "cmd": "install_claude_hooks"
+  },
+  {
+    "cmd": "list_all_supporting_terminals"
+  },
+  {
+    "cmd": "list_conversation_tools"
+  },
+  {
+    "cmd": "list_declared_tools"
+  },
+  {
+    "cmd": "list_failed_sessions"
+  },
+  {
+    "cmd": "list_fan_out_group"
+  },
+  {
+    "cmd": "list_favorites"
+  },
+  {
+    "cmd": "list_monospace_fonts"
+  },
+  {
+    "cmd": "list_priced_models"
+  },
+  {
+    "cmd": "list_projects"
+  },
+  {
+    "cmd": "list_prompt_templates"
+  },
+  {
+    "cmd": "list_recent_projects"
+  },
+  {
+    "cmd": "list_remote_host_profiles"
+  },
+  {
+    "cmd": "list_remote_hosts"
+  },
+  {
+    "cmd": "list_session_activity"
+  },
+  {
+    "cmd": "list_session_events"
+  },
+  {
+    "cmd": "list_session_presets"
+  },
+  {
+    "cmd": "list_session_tags"
+  },
+  {
+    "cmd": "list_sessions"
+  },
+  {
+    "cmd": "list_sessions_by_branch"
+  },
+  {
+    "cmd": "list_sessions_by_tag"
+  },
+  {
+    "cmd": "list_stuck_sessions"
+  },
+  {
+    "cmd": "list_supporting_terminals"
+  },
+  {
+    "cmd": "list_tool_capabilities"
+  },
+  {
+    "cmd": "log_diagnostic"
+  },
+  {
+    "cmd": "open_new_window"
+  },
+  {
+    "cmd": "open_session_file"
+  },
+  {
+    "cmd": "place_session_file"
+  },
+  {
+    "cmd": "preview_session_purge"
+  },
+  {
+    "cmd": "preview_transcript_redaction"
+  },
+  {
+    "cmd": "purge_session_transcript"
+  },
+  {
+    "cmd": "purge_sessions_older_than"
+  },
+  {
+    "cmd": "read_import_from_path"
+  },
+  {
+    "cmd": "record_session_preset"
+  },
+  {
+    "cmd": "remove_declared_tool"
+  },
+  {
+    "cmd": "remove_favorite"
+  },
+  {
+    "cmd": "remove_remote_host_profile"
+  },
+  {
+    "cmd": "rename_session"
+  },
+  {
+    "cmd": "renderer_heartbeat"
+  },
+  {
+    "cmd": "reprice_window"
+  },
+  {
+    "cmd": "rescan_external_sessions"
+  },
+  {
+    "cmd": "resize_pty"
+  },
+  {
+    "cmd": "resume_session"
+  },
+  {
+    "cmd": "resume_supporting_terminal"
+  },
+  {
+    "cmd": "reveal_app_file"
+  },
+  {
+    "cmd": "revert_session_commits"
+  },
+  {
+    "cmd": "save_actions"
+  },
+  {
+    "cmd": "save_appearance"
+  },
+  {
+    "cmd": "save_billing"
+  },
+  {
+    "cmd": "save_budgets"
+  },
+  {
+    "cmd": "save_clipboard_image"
+  },
+  {
+    "cmd": "save_declared_tool"
+  },
+  {
+    "cmd": "save_dormancy"
+  },
+  {
+    "cmd": "save_exclude_dynamic_system_prompt_sections"
+  },
+  {
+    "cmd": "save_notifications"
+  },
+  {
+    "cmd": "save_remote_host_profile"
+  },
+  {
+    "cmd": "save_session_discovery"
+  },
+  {
+    "cmd": "save_shortcuts"
+  },
+  {
+    "cmd": "save_sidebar"
+  },
+  {
+    "cmd": "save_tab_order"
+  },
+  {
+    "cmd": "save_terminal_permissions"
+  },
+  {
+    "cmd": "save_terminals"
+  },
+  {
+    "cmd": "save_transcripts"
+  },
+  {
+    "cmd": "save_updates"
+  },
+  {
+    "cmd": "scan_external_sessions_now"
+  },
+  {
+    "cmd": "search_conversations"
+  },
+  {
+    "cmd": "search_transcripts"
+  },
+  {
+    "cmd": "session_handoff_pack"
+  },
+  {
+    "cmd": "session_secret_report"
+  },
+  {
+    "cmd": "session_transcript_markdown"
+  },
+  {
+    "cmd": "set_app_frontmost"
+  },
+  {
+    "cmd": "set_focused_sessions"
+  },
+  {
+    "cmd": "set_model_price"
+  },
+  {
+    "cmd": "set_project_archived"
+  },
+  {
+    "cmd": "set_project_auto_accept"
+  },
+  {
+    "cmd": "set_project_notifications"
+  },
+  {
+    "cmd": "set_project_transcripts_enabled"
+  },
+  {
+    "cmd": "set_project_workspace"
+  },
+  {
+    "cmd": "set_pty_subscriptions"
+  },
+  {
+    "cmd": "set_session_tags"
+  },
+  {
+    "cmd": "set_sessions_tags"
+  },
+  {
+    "cmd": "set_terminal_label"
+  },
+  {
+    "cmd": "spawn_shell"
+  },
+  {
+    "cmd": "start_new_session"
+  },
+  {
+    "cmd": "start_worktree_session"
+  },
+  {
+    "cmd": "transcript_retention_notice"
+  },
+  {
+    "cmd": "trends_markdown"
+  },
+  {
+    "cmd": "undo_delete"
+  },
+  {
+    "cmd": "uninstall_claude_hooks"
+  },
+  {
+    "cmd": "update_project_color"
+  },
+  {
+    "cmd": "update_project_terminal_theme"
+  },
+  {
+    "cmd": "update_prompt_template"
+  },
+  {
+    "cmd": "validate_declared_tool"
+  },
+  {
+    "cmd": "wake_monitor"
+  },
+  {
+    "cmd": "was_config_corrupted_on_startup"
+  },
+  {
+    "cmd": "write_data_export_to_path"
+  },
+  {
+    "cmd": "write_export_to_path"
+  },
+  {
+    "cmd": "write_pty"
+  }
+]

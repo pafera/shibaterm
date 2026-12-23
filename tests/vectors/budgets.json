@@ -1,0 +1,79 @@
+{
+  "family": "budgets",
+  "count": 10,
+  "cases": [
+    {
+      "name": "default",
+      "is_active": true,
+      "has_usd": false,
+      "session_ceiling": null,
+      "daily_ceiling": null,
+      "session_token_ceiling": null,
+      "warnings": []
+    },
+    {
+      "name": "full",
+      "is_active": true,
+      "has_usd": true,
+      "session_ceiling": 5.0,
+      "daily_ceiling": 20.0,
+      "monthly_for_work": 50.0,
+      "monthly_for_other": 100.0,
+      "session_token_ceiling": 100000,
+      "warnings": []
+    },
+    {
+      "name": "bad-values",
+      "warnings": [
+        "budgets.session_usd = 0 is not a spending limit — a budget must be greater than zero, so nothing is being enforced for it.",
+        "budgets.session_tokens = -5 is not a limit — a token budget must be greater than zero, so nothing is being enforced for it.",
+        "budgets.projects.\"/x\" = -1 is not a spending limit — that project has no budget."
+      ],
+      "session_ceiling": null,
+      "session_token_ceiling": null
+    },
+    {
+      "name": "empty-pricing",
+      "warnings": [
+        "a budget is set but [pricing.models] is empty — every session is unpriced, so no budget can ever be reached."
+      ]
+    },
+    {
+      "name": "will-cross",
+      "output": {
+        "kind": "will_cross",
+        "days_from_now": 10
+      }
+    },
+    {
+      "name": "already-over",
+      "output": {
+        "kind": "already_over"
+      }
+    },
+    {
+      "name": "no-burn",
+      "output": {
+        "kind": "no_burn"
+      }
+    },
+    {
+      "name": "past-reset",
+      "output": {
+        "kind": "no_burn"
+      }
+    },
+    {
+      "name": "no-budget",
+      "output": {
+        "kind": "no_budget"
+      }
+    },
+    {
+      "name": "zero-elapsed",
+      "output": {
+        "kind": "no_burn"
+      }
+    }
+  ]
+}

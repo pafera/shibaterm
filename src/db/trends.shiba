@@ -1,0 +1,1499 @@
+//! Activity and spend *over time* — the series behind the trends charts.
+//!
+//! Buckets are local days, at each row's own UTC offset (see
+//! [`LocalOffsets`]); one expression (`ACTIVE_AT`) filters and buckets, so
+//! bars sum to the total. Tokens are dated by the sample bucket they were
+//! banked in. Prices nothing: pricing lives with the caller.
+//!
+//! Instants are unix seconds (`i64`) and window bounds are RFC 3339 text passed in
+//! by callers; the zone probe takes an offset function. For pre-epoch (negative)
+//! shifted seconds, SQL buckets a row into the next local day instead of the
+//! floored day used everywhere else (`floor_div`/`local_day`).
+use pkg::base::limits::MAX_DAY_BUCKETS
+use pkg::base::limits::USAGE_DAY_SECS
+use pkg::base::types::{BranchSpend, DayActivity, FailureBreakdown, FailureCounts, FirstResponse, ModelUsage, ProjectOutcome, StateDuration, TokenTotals}
+use pkg::db::schema::query_all
+use pkg::db::schema::{Database, db_err, week_key_sql}
+
+/// Widest day series the charts will render. Truncates the *oldest* days;
+/// totals alongside still cover the whole window.
+pub const DAY_BUCKET_LIMIT: i64 = MAX_DAY_BUCKETS
+
+/// The window predicate and the bucket key, spelled once.
+pub const ACTIVE_AT: &str = "datetime(COALESCE(s.ended_at, s.started_at))"
+
+const WINDOW: &str = "datetime(COALESCE(s.ended_at, s.started_at)) >= datetime(?1)
+     AND datetime(COALESCE(s.ended_at, s.started_at)) <= datetime(?2)"
+
+/// Floored division (rounds toward −inf, unlike shiba's truncating `/`).
+pub fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r != 0 && (r < 0) != (b < 0) {
+        q - 1
+    } else {
+        q
+    }
+}
+
+/// `a` modulo `b` in `[0, |b|)`.
+pub fn rem_euclid(a: i64, b: i64) -> i64 {
+    let r = a % b
+    if r < 0 {
+        r + b
+    } else {
+        r
+    }
+}
+
+// --- Civil-date arithmetic (days since 1970-01-01), Howard Hinnant's
+// algorithms. 719468 is the days from 0000-03-01 to 1970-01-01. ---
+/// `YYYY-MM-DD` label of a days-since-epoch value (zero-padded like chrono).
+pub fn date_label(days: i64) -> String {
+    let (y, m, d) = std::time::civil_from_days(days)
+    if y >= 0 && y <= 9999 {
+        format("{y:04}-{m:02}-{d:02}")
+    } else if y < 0 {
+        format("-{:04}-{m:02}-{d:02}", -y)
+    } else {
+        format("{y:04}-{m:02}-{d:02}")
+    }
+}
+
+/// Weekday of a days-since-epoch value, Monday=0 … Sunday=6 (chrono
+/// `num_days_from_monday`). 1970-01-01 was a Thursday (=3).
+pub fn weekday_from_monday(days: i64) -> i64 {
+    rem_euclid(days + 3, 7)
+}
+
+/// The Monday that starts `days`' week.
+pub fn week_start_of(days: i64) -> i64 {
+    days - weekday_from_monday(days)
+}
+
+/// `YYYY-MM-DD` Monday of the week `days` falls in.
+pub fn week_label(days: i64) -> String {
+    date_label(week_start_of(days))
+}
+
+/// Local `YYYY-MM-DD` of unix second `secs` at offset `offset_minutes`.
+pub fn local_day_label(secs: i64, offset_minutes: i64) -> String {
+    date_label(floor_div(secs + offset_minutes * 60, USAGE_DAY_SECS))
+}
+
+/// A zone's UTC offset over time: `(from unix secs, offset minutes)` steps,
+/// ascending, the first reaching back indefinitely. Rows are bucketed at
+/// the offset in force at their own instant.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LocalOffsets { pub steps: Vec<(i64, i64)> }
+
+impl LocalOffsets {
+    /// One offset for all time. Clamped to ±24h (1440 minutes).
+    pub fn from_minutes(offset_minutes: i64) -> LocalOffsets {
+        let clamped = if offset_minutes < -1440 {
+            -1440
+        } else if offset_minutes > 1440 {
+            1440
+        } else {
+            offset_minutes
+        }
+        LocalOffsets { steps: vec![(i64::MIN, clamped)] }
+    }
+    /// Probe `off` (unix secs → offset minutes) across `[since, until]`
+    /// (padded a day each side), binary-searching each transition to the
+    /// second. Instants before the padded range take the earliest offset.
+    pub fn of_zone(off: fn(i64) -> i64, since_secs: i64, until_secs: i64) -> LocalOffsets {
+        let start = since_secs - USAGE_DAY_SECS
+        let mut end = until_secs
+        if since_secs > end {
+            end = since_secs
+        }
+        end += USAGE_DAY_SECS
+        let mut steps: Vec<(i64, i64)> = vec![(i64::MIN, off(start))]
+        // No zone changes offset twice within six hours.
+        const PROBE_SECS: i64 = 6 * 3600
+        let mut t = start
+        while t < end {
+            let mut next = t + PROBE_SECS
+            if next > end {
+                next = end
+            }
+            let before = off(t)
+            if off(next) != before {
+                let mut lo = t
+                let mut hi = next
+                while hi - lo > 1 {
+                    let mid = lo + (hi - lo) / 2
+                    if off(mid) == before {
+                        lo = mid
+                    } else {
+                        hi = mid
+                    }
+                }
+                steps.push((hi, off(hi)))
+            }
+            t = next
+        }
+        LocalOffsets { steps }
+    }
+    /// The offset in force at unix second `secs` (minutes).
+    pub fn at(&self, secs: i64) -> i64 {
+        let mut i = self.steps.len()
+        while i > 0 {
+            i -= 1
+            if self.steps[i].0 <= secs {
+                return self.steps[i].1
+            }
+        }
+        0
+    }
+    /// A SQLite date-modifier expression for the instant `unix_expr`. Every
+    /// inlined value is an integer this type computed, never caller text.
+    pub fn modifier_sql(&self, unix_expr: &str) -> String {
+        if self.steps.len() == 1 {
+            return format("'{} minutes'", self.steps[0].1)
+        }
+        if self.steps.is_empty() {
+            return "'0 minutes'".to_string()
+        }
+        let mut sql = String::from("(CASE")
+        let mut current = self.steps[0].1
+        for i in 1..self.steps.len() {
+            sql.push_str(
+                &format(" WHEN {unix_expr} < {} THEN '{current} minutes'", self.steps[i].0),
+            )
+            current = self.steps[i].1
+        }
+        sql.push_str(&format(" ELSE '{current} minutes' END)"))
+        sql
+    }
+    /// Integer offset in seconds at `unix_expr`, for arithmetic day grouping.
+    pub fn offset_secs_sql(&self, unix_expr: &str) -> String {
+        if self.steps.len() == 1 {
+            return format("{}", self.steps[0].1 * 60)
+        }
+        if self.steps.is_empty() {
+            return "0".to_string()
+        }
+        let mut sql = String::from("(CASE")
+        let mut current = self.steps[0].1
+        for i in 1..self.steps.len() {
+            sql.push_str(&format(" WHEN {unix_expr} < {} THEN {}", self.steps[i].0, current * 60))
+            current = self.steps[i].1
+        }
+        sql.push_str(&format(" ELSE {} END)", current * 60))
+        sql
+    }
+}
+
+impl From<i64> for LocalOffsets {
+    fn from(offset_minutes: i64) -> LocalOffsets {
+        LocalOffsets::from_minutes(offset_minutes)
+    }
+}
+
+/// One project's sessions inside one local calendar week, ungrouped by tool,
+/// carrying the per-model split for pricing.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProjectWeekRollup {
+    pub project_id: i64
+    pub name: String
+    pub week_start: String
+    pub sessions: i64
+    pub usage: TokenTotals
+    pub by_model: Vec<ModelUsage>
+}
+
+/// How long each measurable session took to come back the first time, in
+/// seconds, plus the count that recorded no such interval.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FirstResponseSamples {
+    pub secs: Vec<f64>
+    pub unmeasured_sessions: i64
+}
+
+/// The four windowed spend rollups the trends view renders.
+#[derive(Debug, Clone)]
+pub struct TrendsRollups {
+    pub by_day: Vec<DayActivity>
+    pub day_models: Map<String, Vec<ModelUsage>>
+    pub cells: Vec<ProjectWeekRollup>
+    pub models: Vec<ModelUsage>
+    pub branches: Vec<BranchSpend>
+}
+
+/// One `session_usage_samples` row inside a window, with the session's
+/// project and branch joined in.
+#[derive(Debug, Clone)]
+pub struct UsageRow {
+    pub bucket_start: i64
+    pub session_id: i64
+    pub project_id: i64
+    pub project_name: String
+    pub branch: Option<String>
+    pub model: Option<String>
+    pub totals: TokenTotals
+}
+
+/// One `(project, local week, model)` bucket of the usage window.
+#[derive(Debug, Clone)]
+pub struct WeekEntry {
+    pub project_id: i64
+    pub name: String
+    pub week_start: String
+    pub bucket: ModelUsage
+}
+
+fn opt_text(r: &sqlite::Row, index: i64) -> Option<String> {
+    if r.is_null(index) {
+        None
+    } else {
+        Some(r.text_lossy(index))
+    }
+}
+
+fn totals_from_row(
+    r: &sqlite::Row,
+    input: i64,
+    output: i64,
+    cached: i64,
+    cache_write: i64,
+    cache_write_1h: i64,
+) -> TokenTotals {
+    TokenTotals {
+        input: r.i64(input),
+        output: r.i64(output),
+        cached: r.i64(cached),
+        cache_write: r.i64(cache_write),
+        cache_write_1h: r.i64(cache_write_1h),
+    }
+}
+
+/// Chrono `DateTime::from_timestamp(secs, 0)` range (NaiveDate -262144-01-01
+/// ..= 262143-12-31).
+fn in_chrono_range(secs: i64) -> bool {
+    secs >= -8334632937600 && secs <= 8210298412799
+}
+
+/// The local `YYYY-MM-DD` day `bucket_start` falls on, honoring the offset in
+/// force at that instant. `None` outside chrono's timestamp range.
+pub fn local_day(bucket_start: i64, offsets: &LocalOffsets) -> Option<String> {
+    if !in_chrono_range(bucket_start) {
+        return None
+    }
+    let local_secs = bucket_start + offsets.at(bucket_start) * 60
+    if !in_chrono_range(local_secs) {
+        return None
+    }
+    Some(local_day_label(bucket_start, offsets.at(bucket_start)))
+}
+
+/// The `YYYY-MM-DD` Monday that starts the local week `bucket_start` falls in.
+/// `None` outside chrono's timestamp range, as [`local_day`].
+pub fn local_week(bucket_start: i64, offsets: &LocalOffsets) -> Option<String> {
+    if !in_chrono_range(bucket_start) {
+        return None
+    }
+    let local_secs = bucket_start + offsets.at(bucket_start) * 60
+    if !in_chrono_range(local_secs) {
+        return None
+    }
+    Some(week_label(floor_div(bucket_start + offsets.at(bucket_start) * 60, USAGE_DAY_SECS)))
+}
+
+/// `labels` equality helper for `None` models is plain `==` on
+/// `Option<String>`. Order a model list most-tokens-first, ties by model id.
+pub fn sort_model_usage(models: &mut [ModelUsage]) {
+    models.sort_by(
+        fn(a, b) {
+            let ta = a.usage.total()
+            let tb = b.usage.total()
+            if ta != tb {
+                if tb > ta {
+                    std::cmp::Ordering::Less
+                } else {
+                    std::cmp::Ordering::Greater
+                }
+            } else {
+                cmp_opt_str(&a.model, &b.model)
+            }
+        },
+    )
+}
+
+fn cmp_opt_str(a: &Option<String>, b: &Option<String>) -> std::cmp::Ordering {
+    match a {
+        None => match b {
+            None => std::cmp::Ordering::Equal
+            Some(_) => std::cmp::Ordering::Less
+        }
+        Some(x) => match b {
+            None => std::cmp::Ordering::Greater
+            Some(y) => {
+                if x < y {
+                    std::cmp::Ordering::Less
+                } else if x > y {
+                    std::cmp::Ordering::Greater
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            }
+        }
+    }
+}
+
+/// Fold `src` into `dst` by model, summing tokens and session counts.
+pub fn merge_model_usage(dst: &mut Vec<ModelUsage>, src: Vec<ModelUsage>) {
+    for bucket in src.iter() {
+        let mut found = false
+        for existing in dst.iter_mut() {
+            if existing.model == bucket.model {
+                existing.usage.add(bucket.usage)
+                existing.sessions += bucket.sessions
+                found = true
+                break
+            }
+        }
+        if !found {
+            dst.push(bucket.clone())
+        }
+    }
+}
+
+/// [`merge_model_usage`] keyed by `(project, model)`.
+pub fn merge_project_models(dst: &mut Vec<(i64, ModelUsage)>, src: Vec<(i64, ModelUsage)>) {
+    for (project_id, bucket) in src.iter() {
+        let mut found = false
+        for (p, existing) in dst.iter_mut() {
+            if *p == *project_id && existing.model == bucket.model {
+                existing.usage.add(bucket.usage)
+                existing.sessions += bucket.sessions
+                found = true
+                break
+            }
+        }
+        if !found {
+            dst.push((*project_id, bucket.clone()))
+        }
+    }
+}
+
+/// Token totals per local calendar day, split by model. Many rows share a
+/// bucket, so the local-day resolution runs once per bucket.
+pub fn day_usage_by_model(rows: &[UsageRow], offsets: &LocalOffsets) -> Map<
+    String,
+    Vec<ModelUsage>,
+> {
+    // Per-bucket accumulator first: distinct session sets per (bucket, model).
+    let mut per_bucket: Map<String, (Vec<i64>, TokenTotals, Option<String>)> = Map::new()
+    for row in rows.iter() {
+        let key = format("{}|{}", row.bucket_start, model_key(&row.model))
+        let entry = match per_bucket.get(&key) {
+            Some(v) => v.clone()
+            None => (Vec::new(), TokenTotals::default(), row.model.clone())
+        }
+        let mut sessions = entry.0
+        if !sessions.contains(&row.session_id) {
+            sessions.push(row.session_id)
+        }
+        let mut usage = entry.1
+        usage.add(row.totals)
+        per_bucket.insert(key, (sessions, usage, entry.2))
+    }
+    let mut by_day: Map<String, Map<String, (Vec<i64>, TokenTotals, Option<String>)>> = Map::new()
+    for ((bucket_start, _model), (sessions, usage, model)) in per_bucket.iter().map(
+        fn(item) {
+            let (k, v) = item
+            (parse_bucket_key(k, &v.2), v.clone())
+        },
+    ) {
+        let Some(day) = local_day(bucket_start, offsets) else {
+            continue
+        }
+        let key = model_key(&model)
+        let mut day_map = match by_day.get(&day) {
+            Some(m) => m.clone()
+            None => Map::new()
+        }
+        let entry = match day_map.get(&key) {
+            Some(v) => v.clone()
+            None => (Vec::new(), TokenTotals::default(), model.clone())
+        }
+        let mut merged = entry.0
+        for s in sessions.iter() {
+            if !merged.contains(s) {
+                merged.push(*s)
+            }
+        }
+        let mut merged_usage = entry.1
+        merged_usage.add(usage)
+        day_map.insert(key, (merged, merged_usage, entry.2))
+        by_day.insert(day, day_map)
+    }
+    let mut out: Map<String, Vec<ModelUsage>> = Map::new()
+    for (day, models) in by_day.iter() {
+        let mut buckets: Vec<ModelUsage> = Vec::new()
+        for (_key, (sessions, usage, model)) in models.iter() {
+            buckets.push(
+                ModelUsage {
+                    model: model.clone(),
+                    sessions: sessions.len() as i64,
+                    usage: *usage,
+                },
+            )
+        }
+        out.insert(day.clone(), buckets)
+    }
+    out
+}
+
+fn model_key(model: &Option<String>) -> String {
+    match model {
+        None => "\u{0}".to_string()
+        Some(m) => format("S{m}")
+    }
+}
+
+fn parse_bucket_key(key: &str, model: &Option<String>) -> (i64, String) {
+    // Key is "{bucket_start}|{model_key}"; recover the bucket.
+    let mut end = 0
+    let chars: Vec<char> = key.chars().collect()
+    for (i, &char) in chars.iter().enumerate() {
+        if char == '|' {
+            end = i
+            break
+        }
+    }
+    let head: String = chars[0..end].iter().collect()
+    let bucket: i64 = head.parse().unwrap_or(0)
+    (bucket, model_key(model))
+}
+
+/// One bucket per `(project, local week, model)` in the loaded window.
+pub fn week_entries_from(rows: &[UsageRow], offsets: &LocalOffsets) -> Vec<WeekEntry> {
+    let mut names: Map<i64, String> = Map::new()
+    let mut per_bucket: Map<String, (Vec<i64>, TokenTotals, i64, Option<String>)> = Map::new()
+    for row in rows.iter() {
+        if !names.contains_key(&row.project_id) {
+            names.insert(row.project_id, row.project_name.clone())
+        }
+        let key = format("{}|{}|{}", row.bucket_start, row.project_id, model_key(&row.model))
+        let entry = match per_bucket.get(&key) {
+            Some(v) => v.clone()
+            None => (Vec::new(), TokenTotals::default(), row.project_id, row.model.clone())
+        }
+        let mut sessions = entry.0
+        if !sessions.contains(&row.session_id) {
+            sessions.push(row.session_id)
+        }
+        let mut usage = entry.1
+        usage.add(row.totals)
+        per_bucket.insert(key, (sessions, usage, entry.2, entry.3))
+    }
+    let mut grouped: Map<String, (Vec<i64>, TokenTotals, i64, String, Option<String>)> = Map::new()
+    for (_key, (sessions, usage, project_id, model)) in per_bucket.iter() {
+        let bucket_start = parse_bucket_of_key(_key)
+        let Some(week_start) = local_week(bucket_start, offsets) else {
+            continue
+        }
+        let gkey = format("{project_id}|{week_start}|{}", model_key(&model))
+        let entry = match grouped.get(&gkey) {
+            Some(v) => v.clone()
+            None => (
+                Vec::new(),
+                TokenTotals::default(),
+                *project_id,
+                week_start.clone(),
+                model.clone(),
+            )
+        }
+        let mut merged = entry.0.clone()
+        for s in sessions.iter() {
+            if !merged.contains(s) {
+                merged.push(*s)
+            }
+        }
+        let mut merged_usage = entry.1
+        merged_usage.add(*usage)
+        grouped.insert(gkey, (merged, merged_usage, entry.2, entry.3, entry.4))
+    }
+    let mut out: Vec<WeekEntry> = Vec::new()
+    for (_k, (sessions, usage, project_id, week_start, model)) in grouped.iter() {
+        let name = match names.get(project_id) {
+            Some(n) => n.clone()
+            None => String::new()
+        }
+        out.push(
+            WeekEntry {
+                project_id: *project_id,
+                name,
+                week_start: week_start.clone(),
+                bucket: ModelUsage {
+                    model: model.clone(),
+                    sessions: sessions.len() as i64,
+                    usage: *usage,
+                },
+            },
+        )
+    }
+    out
+}
+
+fn parse_bucket_of_key(key: &str) -> i64 {
+    let mut end = 0
+    let chars: Vec<char> = key.chars().collect()
+    for (i, &char) in chars.iter().enumerate() {
+        if char == '|' {
+            end = i
+            break
+        }
+    }
+    let head: String = chars[0..end].iter().collect()
+    head.parse().unwrap_or(0)
+}
+
+/// Token spend per git branch, from the loaded window. Non-git sessions
+/// (`git_branch IS NULL`) are excluded.
+pub fn branches_from(rows: &[UsageRow]) -> Vec<BranchSpend> {
+    let mut totals: Map<String, (Vec<i64>, TokenTotals)> = Map::new()
+    let mut per_model: Map<
+        String,
+        Map<String, (Vec<i64>, TokenTotals, Option<String>)>,
+    > = Map::new()
+    for row in rows.iter() {
+        let Some(b) = &row.branch else {
+            continue
+        }
+        let branch = b.clone()
+        let entry = match totals.get(&branch) {
+            Some(v) => v.clone()
+            None => (Vec::new(), TokenTotals::default())
+        }
+        let mut sessions = entry.0
+        if !sessions.contains(&row.session_id) {
+            sessions.push(row.session_id)
+        }
+        let mut usage = entry.1
+        usage.add(row.totals)
+        totals.insert(branch.clone(), (sessions, usage))
+        let mut models = match per_model.get(&branch) {
+            Some(m) => m.clone()
+            None => Map::new()
+        }
+        let mkey = model_key(&row.model)
+        let mentry = match models.get(&mkey) {
+            Some(v) => v.clone()
+            None => (Vec::new(), TokenTotals::default(), row.model.clone())
+        }
+        let mut msessions = mentry.0
+        if !msessions.contains(&row.session_id) {
+            msessions.push(row.session_id)
+        }
+        let mut musage = mentry.1
+        musage.add(row.totals)
+        models.insert(mkey, (msessions, musage, mentry.2))
+        per_model.insert(branch, models)
+    }
+    let mut out: Vec<BranchSpend> = Vec::new()
+    for (branch, (sessions, usage)) in totals.iter() {
+        let mut by_model: Vec<ModelUsage> = Vec::new()
+        if let Some(models) = per_model.get(branch) {
+            for (_k, (msessions, musage, model)) in models.iter() {
+                by_model.push(
+                    ModelUsage {
+                        model: model.clone(),
+                        sessions: msessions.len() as i64,
+                        usage: *musage,
+                    },
+                )
+            }
+        }
+        sort_model_usage(&mut by_model)
+        out.push(
+            BranchSpend {
+                branch: branch.clone(),
+                sessions: sessions.len() as i64,
+                usage: *usage,
+                by_model,
+            },
+        )
+    }
+    out.sort_by(
+        fn(a, b) {
+            let ta = a.usage.total()
+            let tb = b.usage.total()
+            if ta != tb {
+                if tb > ta {
+                    std::cmp::Ordering::Less
+                } else {
+                    std::cmp::Ordering::Greater
+                }
+            } else if a.branch < b.branch {
+                std::cmp::Ordering::Less
+            } else if a.branch > b.branch {
+                std::cmp::Ordering::Greater
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        },
+    )
+    out
+}
+
+/// The half-open UTC-day interior of `[since, until]` the daily rollup can
+/// serve exactly, as unix seconds, or `None` when the window holds no complete
+/// UTC day. Bounds are unix seconds; `now_secs` stands in for `Utc::now()`.
+pub fn utc_day_interior(since: i64, until: i64, now_secs: i64) -> Option<(i64, i64)> {
+    let since_floor = floor_div(since, USAGE_DAY_SECS) * USAGE_DAY_SECS
+    let start = if since_floor < since {
+        since_floor + USAGE_DAY_SECS
+    } else {
+        since_floor
+    }
+    let mut end = floor_div(until, USAGE_DAY_SECS) * USAGE_DAY_SECS
+    let now_floor = floor_div(now_secs, USAGE_DAY_SECS) * USAGE_DAY_SECS
+    if now_floor < end {
+        end = now_floor
+    }
+    if start < end {
+        Some((start, end))
+    } else {
+        None
+    }
+}
+
+fn now_secs() -> i64 {
+    std::time::SystemTime::now().unix_seconds()
+}
+
+/// The first and last local calendar day (days-since-epoch) the window
+/// touches, capped to the most recent [`DAY_BUCKET_LIMIT`]. `until` before
+/// `since` collapses to a single day.
+fn local_day_span(since: i64, until: i64, offsets: &LocalOffsets) -> (i64, i64) {
+    let first = floor_div(since + offsets.at(since) * 60, USAGE_DAY_SECS)
+    let mut last = floor_div(until + offsets.at(until) * 60, USAGE_DAY_SECS)
+    if last < first {
+        last = first
+    }
+    let capped = last - (DAY_BUCKET_LIMIT - 1)
+    if first > capped {
+        (first, last)
+    } else {
+        (capped, last)
+    }
+}
+
+/// Walk `first..=last`, taking each day's row from `rows` or emitting a zero.
+fn fill_days(first: i64, last: i64, rows: &Map<String, DayActivity>) -> Vec<DayActivity> {
+    let mut out: Vec<DayActivity> = Vec::new()
+    let mut day = first
+    while day <= last {
+        let key = date_label(day)
+        match rows.get(&key) {
+            Some(r) => out.push(r.clone())
+            None => out.push(
+                DayActivity {
+                    day: key,
+                    sessions: 0,
+                    usage: TokenTotals::default(),
+                    crashed: 0,
+                    cache_hit_rate: None,
+                    cache_savings_usd: None,
+                },
+            )
+        }
+        day += 1
+    }
+    out
+}
+
+/// The value at `q` (0.0–1.0) of `samples`, by nearest rank.
+pub fn percentile(samples: &mut [f64], q: f64) -> Option<i64> {
+    if samples.is_empty() {
+        return None
+    }
+    samples.sort_by(fn(a, b) { a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal) })
+    let mut qc = q
+    if qc < 0.0 {
+        qc = 0.0
+    }
+    if qc > 1.0 {
+        qc = 1.0
+    }
+    let mut rank = (qc * samples.len() as f64).ceil() as usize
+    if rank < 1 {
+        rank = 1
+    }
+    if rank > samples.len() {
+        rank = samples.len()
+    }
+    Some(samples[rank - 1].round() as i64)
+}
+
+impl ProjectWeekRollup {
+    /// `ProjectWeekRollup` minus the model split, which the pricing pass
+    /// replaces with a `CostEstimate`.
+    pub fn into_wire(
+        self,
+        cost: pkg::base::types::CostEstimate,
+    ) -> pkg::base::types::ProjectWeekUsage {
+        pkg::base::types::ProjectWeekUsage {
+            project_id: self.project_id,
+            name: self.name,
+            week_start: self.week_start,
+            sessions: self.sessions,
+            usage: self.usage,
+            cost,
+        }
+    }
+}
+
+impl Database {
+    /// Sessions and tokens per local calendar day across `[since, until]`
+    /// (RFC 3339 bounds), contiguous including empty days, at most
+    /// [`DAY_BUCKET_LIMIT`] days from the recent end.
+    pub fn daily_activity(&self, since: &str, until: &str, offsets: LocalOffsets) -> Result<
+        Vec<DayActivity>,
+        sqlite::Error,
+    > {
+        let window = self.usage_window(try_parse_secs(since)?, try_parse_secs(until)?, &offsets)?
+        let day_models = day_usage_by_model(&window, &offsets)
+        self.day_series(since, until, &offsets, &day_models)
+    }
+    fn day_series(
+        &self,
+        since: &str,
+        until: &str,
+        offsets: &LocalOffsets,
+        day_models: &Map<String, Vec<ModelUsage>>,
+    ) -> Result<Vec<DayActivity>, sqlite::Error> {
+        let tz = offsets.modifier_sql(&format("unixepoch({ACTIVE_AT})"))
+        let conn = self.conn()?
+        let sql = format(
+            "SELECT date({ACTIVE_AT}, {tz}) AS day,
+                    COUNT(*),
+                    COALESCE(SUM(s.status = 'crashed'), 0)
+             FROM sessions s
+             WHERE {WINDOW}
+             GROUP BY day",
+        )
+        let queried = query_all(
+            &conn,
+            &sql,
+            &[sqlite::Value::Text(since.to_string()), sqlite::Value::Text(until.to_string())],
+            fn(r) {
+                Ok(
+                    (
+                        opt_text(r, 0),
+                        DayActivity {
+                            day: String::new(),
+                            sessions: r.i64(1),
+                            usage: TokenTotals::default(),
+                            crashed: r.i64(2),
+                            cache_hit_rate: None,
+                            cache_savings_usd: None,
+                        },
+                    ),
+                )
+            },
+        )
+        self.pool.put(conn)
+        let queried = queried?
+        let mut rows: Map<String, DayActivity> = Map::new()
+        for (day, activity) in queried.iter() {
+            let mut activity = activity.clone()
+            if let Some(d) = day {
+                activity.day = d.clone()
+                rows.insert(d.clone(), activity.clone())
+            }
+        }
+        // Tokens dated by the bucket they were banked in.
+        for (day, buckets) in day_models.iter() {
+            let mut usage = TokenTotals::default()
+            for bucket in buckets.iter() {
+                usage.add(bucket.usage)
+            }
+            let mut row = match rows.get(day) {
+                Some(r) => r.clone()
+                None => DayActivity {
+                    day: day.clone(),
+                    sessions: 0,
+                    usage: TokenTotals::default(),
+                    crashed: 0,
+                    cache_hit_rate: None,
+                    cache_savings_usd: None,
+                }
+            }
+            row.usage = usage
+            row.cache_hit_rate = usage.cache_hit_rate()
+            rows.insert(day.clone(), row)
+        }
+        let since_secs = try_parse_secs(since)?
+        let until_secs = try_parse_secs(until)?
+        let (first, last) = local_day_span(since_secs, until_secs, offsets)
+        Ok(fill_days(first, last, &rows))
+    }
+    /// How long sessions in the window spent in each state, in seconds,
+    /// longest first.
+    pub fn state_durations(&self, since: &str, until: &str) -> Result<
+        Vec<StateDuration>,
+        sqlite::Error,
+    > {
+        let _ = try_parse_secs(since)?
+        let _ = try_parse_secs(until)?
+        self.paired_state_durations(
+            WINDOW,
+            &[sqlite::Value::Text(since.to_string()), sqlite::Value::Text(until.to_string())],
+        )
+    }
+    /// [`Self::state_durations`] scoped to one project's whole history.
+    pub fn project_state_durations(&self, project_id: i64) -> Result<
+        Vec<StateDuration>,
+        sqlite::Error,
+    > {
+        self.paired_state_durations("s.project_id = ?1", &[sqlite::Value::Integer(project_id)])
+    }
+    fn paired_state_durations(&self, where_clause: &str, params: &[sqlite::Value]) -> Result<
+        Vec<StateDuration>,
+        sqlite::Error,
+    > {
+        let conn = self.conn()?
+        let sql = format(
+            "WITH paired AS (
+                 SELECT e.kind,
+                        e.at AS started,
+                        LEAD(e.at) OVER (PARTITION BY e.session_id ORDER BY e.id) AS ended
+                 FROM session_events e
+                 JOIN sessions s ON s.id = e.session_id
+                 WHERE {where_clause}
+             )
+             SELECT kind,
+                    COALESCE(SUM(MAX(0, (julianday(ended) - julianday(started)) * 86400.0)), 0.0)
+             FROM paired
+             WHERE ended IS NOT NULL
+             GROUP BY kind
+             ORDER BY 2 DESC",
+        )
+        let rows = query_all(
+            &conn,
+            &sql,
+            params,
+            fn(r) {
+                Ok(
+                    StateDuration {
+                        state: r.text_lossy(0),
+                        seconds: r.f64(1).round() as i64,
+                    },
+                )
+            },
+        )
+        self.pool.put(conn)
+        rows
+    }
+    /// Session ids in the window, newest first, bounded by `limit`.
+    pub fn session_ids_in_window(&self, since: &str, until: &str, limit: i64) -> Result<
+        Vec<i64>,
+        sqlite::Error,
+    > {
+        let _ = try_parse_secs(since)?
+        let _ = try_parse_secs(until)?
+        let conn = self.conn()?
+        let sql = format(
+            "SELECT s.id FROM sessions s
+             WHERE {WINDOW}
+             ORDER BY datetime(s.started_at) DESC
+             LIMIT ?3",
+        )
+        let ids = query_all(
+            &conn,
+            &sql,
+            &[
+                sqlite::Value::Text(since.to_string()),
+                sqlite::Value::Text(until.to_string()),
+                sqlite::Value::Integer(limit),
+            ],
+            fn(r) { Ok(r.i64(0)) },
+        )
+        self.pool.put(conn)
+        ids
+    }
+    /// [`FailureCounts`] for the window, and again for auto-accept sessions.
+    pub fn failure_breakdown(&self, since: &str, until: &str) -> Result<
+        FailureBreakdown,
+        sqlite::Error,
+    > {
+        let _ = try_parse_secs(since)?
+        let _ = try_parse_secs(until)?
+        let conn = self.conn()?
+        let sql = format(
+            "SELECT
+                COALESCE(SUM(s.status = 'ended' AND s.exit_code = 0), 0),
+                COALESCE(SUM(s.status = 'crashed'
+                             OR (s.status = 'ended' AND s.exit_code <> 0)), 0),
+                COALESCE(SUM(s.status = 'ended' AND s.exit_code IS NULL), 0),
+                COALESCE(SUM(s.auto_accept = 1
+                             AND s.status = 'ended' AND s.exit_code = 0), 0),
+                COALESCE(SUM(s.auto_accept = 1
+                             AND (s.status = 'crashed'
+                                  OR (s.status = 'ended' AND s.exit_code <> 0))), 0),
+                COALESCE(SUM(s.auto_accept = 1
+                             AND s.status = 'ended' AND s.exit_code IS NULL), 0)
+             FROM sessions s
+             WHERE {WINDOW}",
+        )
+        let row = conn.query_row(
+            &sql,
+            &[sqlite::Value::Text(since.to_string()), sqlite::Value::Text(until.to_string())],
+            fn(r) {
+                Ok(
+                    FailureBreakdown {
+                        overall: FailureCounts {
+                            ok: r.i64(0),
+                            failed: r.i64(1),
+                            unmeasured: r.i64(2),
+                        },
+                        auto_accept: FailureCounts {
+                            ok: r.i64(3),
+                            failed: r.i64(4),
+                            unmeasured: r.i64(5),
+                        },
+                    },
+                )
+            },
+        )
+        self.pool.put(conn)
+        row
+    }
+    /// Every (project, local week) pair with at least one session in the
+    /// window, oldest week first then by project name.
+    pub fn project_week_usage(&self, since: &str, until: &str, offsets: LocalOffsets) -> Result<
+        Vec<ProjectWeekRollup>,
+        sqlite::Error,
+    > {
+        let window = self.usage_window(try_parse_secs(since)?, try_parse_secs(until)?, &offsets)?
+        self.week_series(since, until, &offsets, &window)
+    }
+    fn week_series(
+        &self,
+        since: &str,
+        until: &str,
+        offsets: &LocalOffsets,
+        window_rows: &[UsageRow],
+    ) -> Result<Vec<ProjectWeekRollup>, sqlite::Error> {
+        let week = week_key_sql(ACTIVE_AT, &offsets.modifier_sql(&format("unixepoch({ACTIVE_AT})")))
+        let conn = self.conn()?
+        let sql = format(
+            "SELECT p.id, p.name, {week} AS week_start,
+                    COUNT(*)
+             FROM sessions s
+             JOIN projects p ON p.id = s.project_id
+             WHERE {WINDOW}
+             GROUP BY p.id, week_start
+             HAVING week_start IS NOT NULL",
+        )
+        let queried = query_all(
+            &conn,
+            &sql,
+            &[sqlite::Value::Text(since.to_string()), sqlite::Value::Text(until.to_string())],
+            fn(r) {
+                Ok(
+                    ProjectWeekRollup {
+                        project_id: r.i64(0),
+                        name: r.text_lossy(1),
+                        week_start: r.text_lossy(2),
+                        sessions: r.i64(3),
+                        usage: TokenTotals::default(),
+                        by_model: Vec::new(),
+                    },
+                )
+            },
+        )
+        self.pool.put(conn)
+        let mut rows = queried?
+        // Usage and its per-model split, dated by `bucket_start`.
+        for entry in week_entries_from(window_rows, offsets).iter() {
+            let mut idx: i64 = -1
+            for (i, row) in rows.iter().enumerate() {
+                if row.project_id == entry.project_id && row.week_start == entry.week_start {
+                    idx = i64::saturating_from(i)
+                }
+            }
+            if idx < 0 {
+                rows.push(
+                    ProjectWeekRollup {
+                        project_id: entry.project_id,
+                        name: entry.name.clone(),
+                        week_start: entry.week_start.clone(),
+                        sessions: 0,
+                        usage: TokenTotals::default(),
+                        by_model: Vec::new(),
+                    },
+                )
+                idx = i64::saturating_from(rows.len() - 1)
+            }
+            let cell = &mut rows[usize::saturating_from(idx)]
+            cell.usage.add(entry.bucket.usage)
+            cell.by_model.push(entry.bucket.clone())
+        }
+        for cell in rows.iter_mut() {
+            cell.by_model.sort_by(
+                fn(a, b) {
+                    let ta = a.usage.total()
+                    let tb = b.usage.total()
+                    if tb > ta {
+                        std::cmp::Ordering::Less
+                    } else if ta > tb {
+                        std::cmp::Ordering::Greater
+                    } else {
+                        std::cmp::Ordering::Equal
+                    }
+                },
+            )
+        }
+        rows.sort_by(
+            fn(a, b) {
+                if a.week_start != b.week_start {
+                    if a.week_start < b.week_start {
+                        std::cmp::Ordering::Less
+                    } else {
+                        std::cmp::Ordering::Greater
+                    }
+                } else if a.name < b.name {
+                    std::cmp::Ordering::Less
+                } else if a.name > b.name {
+                    std::cmp::Ordering::Greater
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            },
+        )
+        Ok(rows)
+    }
+    /// Token totals grouped by model over the window: whole UTC days from
+    /// the daily rollup, edge days from the samples, distinct sessions from
+    /// the samples. Bounds are unix seconds.
+    pub fn window_usage_by_model_secs(&self, since: i64, until: i64) -> Result<
+        Vec<ModelUsage>,
+        sqlite::Error,
+    > {
+        match utc_day_interior(since, until, now_secs()) {
+            None => self.samples_models(since, until, None)
+            Some((start, end)) => {
+                let mut models = self.usage_daily_models(start, end, None)?
+                merge_model_usage(&mut models, self.samples_models(since, start - 1, None)?)
+                merge_model_usage(&mut models, self.samples_models(end, until, None)?)
+                let distinct = self.distinct_model_sessions(since, until, None)?
+                for (_project, model, sessions) in distinct.iter() {
+                    for existing in models.iter_mut() {
+                        if existing.model == *model {
+                            existing.sessions = *sessions
+                        }
+                    }
+                }
+                sort_model_usage(&mut models)
+                Ok(models)
+            }
+        }
+    }
+    /// [`Self::window_usage_by_model_secs`] with RFC 3339 bounds.
+    pub fn window_usage_by_model(&self, since: &str, until: &str) -> Result<
+        Vec<ModelUsage>,
+        sqlite::Error,
+    > {
+        self.window_usage_by_model_secs(try_parse_secs(since)?, try_parse_secs(until)?)
+    }
+    /// Per-model token totals over a window from `session_usage_samples`.
+    pub fn samples_models(&self, since: i64, until: i64, project: Option<i64>) -> Result<
+        Vec<ModelUsage>,
+        sqlite::Error,
+    > {
+        let conn = self.conn()?
+        let project_value = match project {
+            Some(id) => sqlite::Value::Integer(id)
+            None => sqlite::Value::Null
+        }
+        let rows = query_all(
+            &conn,
+            "SELECT NULLIF(u.model, ''),
+                    COUNT(DISTINCT u.session_id),
+                    COALESCE(SUM(u.input), 0),
+                    COALESCE(SUM(u.output), 0),
+                    COALESCE(SUM(u.cached), 0),
+                    COALESCE(SUM(u.cache_write), 0),
+                    COALESCE(SUM(u.cache_write_1h), 0)
+               FROM session_usage_samples u
+               JOIN sessions s ON s.id = u.session_id
+              WHERE u.bucket_start >= ?1 AND u.bucket_start <= ?2
+                AND (?3 IS NULL OR s.project_id = ?3)
+              GROUP BY NULLIF(u.model, '')",
+            &[sqlite::Value::Integer(since), sqlite::Value::Integer(until), project_value],
+            fn(r) {
+                Ok(
+                    ModelUsage {
+                        model: opt_text(r, 0),
+                        sessions: r.i64(1),
+                        usage: totals_from_row(r, 2, 3, 4, 5, 6),
+                    },
+                )
+            },
+        )
+        self.pool.put(conn)
+        rows
+    }
+    /// Per-model token totals over whole UTC days `[start, end)` from the
+    /// rollup. `sessions` is a session-day count, not distinct sessions.
+    pub fn usage_daily_models(&self, start: i64, end: i64, project: Option<i64>) -> Result<
+        Vec<ModelUsage>,
+        sqlite::Error,
+    > {
+        let conn = self.conn()?
+        let project_value = match project {
+            Some(id) => sqlite::Value::Integer(id)
+            None => sqlite::Value::Null
+        }
+        let rows = query_all(
+            &conn,
+            "SELECT NULLIF(model, ''),
+                    COALESCE(SUM(sessions), 0),
+                    COALESCE(SUM(input), 0),
+                    COALESCE(SUM(output), 0),
+                    COALESCE(SUM(cached), 0),
+                    COALESCE(SUM(cache_write), 0),
+                    COALESCE(SUM(cache_write_1h), 0)
+               FROM usage_daily
+              WHERE day >= ?1 AND day < ?2
+                AND (?3 IS NULL OR project_id = ?3)
+              GROUP BY NULLIF(model, '')",
+            &[
+                sqlite::Value::Text(date_label(floor_div(start, USAGE_DAY_SECS))),
+                sqlite::Value::Text(date_label(floor_div(end, USAGE_DAY_SECS))),
+                project_value,
+            ],
+            fn(r) {
+                Ok(
+                    ModelUsage {
+                        model: opt_text(r, 0),
+                        sessions: r.i64(1),
+                        usage: totals_from_row(r, 2, 3, 4, 5, 6),
+                    },
+                )
+            },
+        )
+        self.pool.put(conn)
+        rows
+    }
+    /// Distinct sessions per `(project, model)` over `[since, until]`.
+    pub fn distinct_model_sessions(&self, since: i64, until: i64, project: Option<i64>) -> Result<
+        Vec<(i64, Option<String>, i64)>,
+        sqlite::Error,
+    > {
+        let conn = self.conn()?
+        let project_value = match project {
+            Some(id) => sqlite::Value::Integer(id)
+            None => sqlite::Value::Null
+        }
+        let rows = query_all(
+            &conn,
+            "SELECT s.project_id, NULLIF(u.model, ''), COUNT(DISTINCT u.session_id)
+               FROM session_usage_samples u
+               JOIN sessions s ON s.id = u.session_id
+              WHERE u.bucket_start >= ?1 AND u.bucket_start <= ?2
+                AND (?3 IS NULL OR s.project_id = ?3)
+              GROUP BY s.project_id, NULLIF(u.model, '')",
+            &[sqlite::Value::Integer(since), sqlite::Value::Integer(until), project_value],
+            fn(r) { Ok((r.i64(0), opt_text(r, 1), r.i64(2))) },
+        )
+        self.pool.put(conn)
+        rows
+    }
+    /// [`Self::samples_models`] keyed by project as well as model.
+    pub fn samples_models_by_project(&self, since: i64, until: i64) -> Result<
+        Vec<(i64, ModelUsage)>,
+        sqlite::Error,
+    > {
+        let conn = self.conn()?
+        let rows = query_all(
+            &conn,
+            "SELECT s.project_id, NULLIF(u.model, ''),
+                    COUNT(DISTINCT u.session_id),
+                    COALESCE(SUM(u.input), 0),
+                    COALESCE(SUM(u.output), 0),
+                    COALESCE(SUM(u.cached), 0),
+                    COALESCE(SUM(u.cache_write), 0),
+                    COALESCE(SUM(u.cache_write_1h), 0)
+               FROM session_usage_samples u
+               JOIN sessions s ON s.id = u.session_id
+              WHERE u.bucket_start >= ?1 AND u.bucket_start <= ?2
+              GROUP BY s.project_id, NULLIF(u.model, '')",
+            &[sqlite::Value::Integer(since), sqlite::Value::Integer(until)],
+            fn(r) {
+                Ok(
+                    (
+                        r.i64(0),
+                        ModelUsage {
+                            model: opt_text(r, 1),
+                            sessions: r.i64(2),
+                            usage: totals_from_row(r, 3, 4, 5, 6, 7),
+                        },
+                    ),
+                )
+            },
+        )
+        self.pool.put(conn)
+        rows
+    }
+    /// Per-`(project, model)` token totals over whole UTC days `[start, end)`
+    /// from the rollup.
+    pub fn usage_daily_by_project_models(&self, start: i64, end: i64) -> Result<
+        Vec<(i64, ModelUsage)>,
+        sqlite::Error,
+    > {
+        let conn = self.conn()?
+        let rows = query_all(
+            &conn,
+            "SELECT project_id, NULLIF(model, ''),
+                    COALESCE(SUM(sessions), 0),
+                    COALESCE(SUM(input), 0),
+                    COALESCE(SUM(output), 0),
+                    COALESCE(SUM(cached), 0),
+                    COALESCE(SUM(cache_write), 0),
+                    COALESCE(SUM(cache_write_1h), 0)
+               FROM usage_daily
+              WHERE day >= ?1 AND day < ?2
+              GROUP BY project_id, NULLIF(model, '')",
+            &[
+                sqlite::Value::Text(date_label(floor_div(start, USAGE_DAY_SECS))),
+                sqlite::Value::Text(date_label(floor_div(end, USAGE_DAY_SECS))),
+            ],
+            fn(r) {
+                Ok(
+                    (
+                        r.i64(0),
+                        ModelUsage {
+                            model: opt_text(r, 1),
+                            sessions: r.i64(2),
+                            usage: totals_from_row(r, 3, 4, 5, 6, 7),
+                        },
+                    ),
+                )
+            },
+        )
+        self.pool.put(conn)
+        rows
+    }
+    /// Per-`(project, model)` token totals over `[since, until]`: whole days
+    /// from the rollup, partial edge days from the samples.
+    pub fn project_models_in_window(&self, since: i64, until: i64) -> Result<
+        Vec<(i64, ModelUsage)>,
+        sqlite::Error,
+    > {
+        match utc_day_interior(since, until, now_secs()) {
+            None => self.samples_models_by_project(since, until)
+            Some((start, end)) => {
+                let mut rows = self.usage_daily_by_project_models(start, end)?
+                merge_project_models(&mut rows, self.samples_models_by_project(since, start - 1)?)
+                merge_project_models(&mut rows, self.samples_models_by_project(end, until)?)
+                Ok(rows)
+            }
+        }
+    }
+    /// Token spend grouped by branch since `since_secs`. Excludes non-git
+    /// sessions. No upper bound.
+    pub fn branch_spend_since(&self, since_secs: i64) -> Result<Vec<BranchSpend>, sqlite::Error> {
+        let zero = LocalOffsets::from_minutes(0)
+        let window = self.usage_window(since_secs, i64::MAX, &zero)?
+        Ok(branches_from(&window))
+    }
+    /// The window's `session_usage_samples` rows, read once, grouped per
+    /// (session, model, local day) with project and branch joined in.
+    pub fn usage_window(&self, since: i64, until: i64, offsets: &LocalOffsets) -> Result<
+        Vec<UsageRow>,
+        sqlite::Error,
+    > {
+        let conn = self.conn()?
+        let day_key = format(
+            "(u.bucket_start + {}) / 86400",
+            offsets.offset_secs_sql("u.bucket_start"),
+        )
+        let sql = format(
+            "SELECT MIN(u.bucket_start), u.session_id, s.project_id, p.name, s.git_branch,
+                    NULLIF(u.model, ''),
+                    SUM(u.input), SUM(u.output), SUM(u.cached), SUM(u.cache_write),
+                    SUM(u.cache_write_1h)
+               FROM session_usage_samples u
+               JOIN sessions s ON s.id = u.session_id
+               JOIN projects p ON p.id = s.project_id
+              WHERE u.bucket_start >= ?1 AND u.bucket_start <= ?2
+              GROUP BY u.session_id, u.model, {day_key}",
+        )
+        let params = vec![sqlite::Value::Integer(since), sqlite::Value::Integer(until)]
+        let rows = query_all(
+            &conn,
+            &sql,
+            &params,
+            fn(r) {
+                Ok(
+                    UsageRow {
+                        bucket_start: r.i64(0),
+                        session_id: r.i64(1),
+                        project_id: r.i64(2),
+                        project_name: r.text_lossy(3),
+                        branch: opt_text(r, 4),
+                        model: opt_text(r, 5),
+                        totals: totals_from_row(r, 6, 7, 8, 9, 10),
+                    },
+                )
+            },
+        )
+        self.pool.put(conn)
+        rows
+    }
+    /// The four windowed spend rollups the trends view renders, from a single
+    /// scan of the usage window.
+    pub fn trends_rollups(&self, since: &str, until: &str, offsets: LocalOffsets) -> Result<
+        TrendsRollups,
+        sqlite::Error,
+    > {
+        let window = self.usage_window(try_parse_secs(since)?, try_parse_secs(until)?, &offsets)?
+        let day_models = day_usage_by_model(&window, &offsets)
+        Ok(
+            TrendsRollups {
+                by_day: self.day_series(since, until, &offsets, &day_models)?,
+                day_models,
+                cells: self.week_series(since, until, &offsets, &window)?,
+                models: self.window_usage_by_model(since, until)?,
+                branches: branches_from(&window),
+            },
+        )
+    }
+    /// Seconds between a session's first `active` and the first `waiting`
+    /// after it, for every session in the window that recorded both.
+    pub fn first_response_samples(&self, since: &str, until: &str) -> Result<
+        FirstResponseSamples,
+        sqlite::Error,
+    > {
+        let _ = try_parse_secs(since)?
+        let _ = try_parse_secs(until)?
+        let conn = self.conn()?
+        let sql = format(
+            "WITH scoped AS (SELECT s.id FROM sessions s WHERE {WINDOW})
+             SELECT MAX(0, (julianday(MIN(w.at)) - julianday(a.at)) * 86400.0)
+             FROM scoped s
+             JOIN (SELECT session_id, MIN(at) AS at
+                     FROM session_events
+                    WHERE kind = 'active'
+                      AND session_id IN (SELECT id FROM scoped)
+                    GROUP BY session_id) a ON a.session_id = s.id
+             JOIN session_events w
+                  ON w.session_id = s.id AND w.kind = 'waiting'
+                     AND w.session_id IN (SELECT id FROM scoped)
+                     AND w.at > a.at
+             GROUP BY s.id",
+        )
+        let params = vec![
+            sqlite::Value::Text(since.to_string()),
+            sqlite::Value::Text(until.to_string()),
+        ]
+        let queried = query_all(
+            &conn,
+            &sql,
+            &params,
+            fn(r) {
+                Ok(
+                    if r.is_null(0) {
+                        None
+                    } else {
+                        Some(r.f64(0))
+                    },
+                )
+            },
+        )
+        let total = conn.query_row(
+            &format("SELECT COUNT(*) FROM sessions s WHERE {WINDOW}"),
+            &params,
+            fn(r) { Ok(r.i64(0)) },
+        )
+        self.pool.put(conn)
+        let queried = queried?
+        let total = total?
+        let mut secs: Vec<f64> = Vec::new()
+        for v in queried.iter() {
+            if let Some(x) = v {
+                secs.push(*x)
+            }
+        }
+        let unmeasured = total - secs.len() as i64
+        Ok(
+            FirstResponseSamples {
+                secs,
+                unmeasured_sessions: if unmeasured > 0 {
+                    unmeasured
+                } else {
+                    0
+                },
+            },
+        )
+    }
+    /// [`FirstResponse`] summary (median/p90 by nearest rank) over the
+    /// window's samples — the pricing-free half of the wire shape.
+    pub fn first_response(&self, since: &str, until: &str) -> Result<FirstResponse, sqlite::Error> {
+        let samples = self.first_response_samples(since, until)?
+        let mut secs = samples.secs.clone()
+        Ok(
+            FirstResponse {
+                samples: secs.len() as i64,
+                median_secs: percentile(&mut secs, 0.5),
+                p90_secs: percentile(&mut secs, 0.9),
+                unmeasured_sessions: samples.unmeasured_sessions,
+            },
+        )
+    }
+}
+
+/// Parse an RFC 3339 (or `YYYY-MM-DD HH:MM:SS`) bound to unix seconds.
+/// Unparseable bounds are an error: silently widening a garbage window
+/// to the epoch would report all of history. Window bounds throughout
+/// are produced by this module's own callers and parse by construction.
+pub fn try_parse_secs(text: &str) -> Result<i64, sqlite::Error> {
+    match std::time::DateTime::parse_rfc3339(text) {
+        Ok(d) => Ok(d.to_utc().unix_seconds())
+        Err(_) => {
+            // `YYYY-MM-DD HH:MM:SS` (the sqlite `datetime('now')` spelling):
+            // normalize the separator and retry as RFC 3339.
+            let normalized = text.replacen(' ', "T", 1)
+            match std::time::DateTime::parse_rfc3339(&format("{normalized}Z")) {
+                Ok(d) => Ok(d.to_utc().unix_seconds())
+                Err(_) => Err(db_err(&format("unparseable timestamp bound: {text}")))
+            }
+        }
+    }
+}
+
+/// [`try_parse_secs`] collapsing garbage to 0, kept for test callers that
+/// feed it labels they formatted themselves.
+pub fn parse_secs(text: &str) -> i64 {
+    try_parse_secs(text).unwrap_or(0)
+}
+
+/// Format unix seconds as RFC 3339 UTC (`...Z`), the bound spelling the
+/// window queries compare against.
+pub fn rfc3339(secs: i64) -> String {
+    std::time::DateTime::from_unix(secs, 0).to_utc().format("%Y-%m-%dT%H:%M:%SZ")
+}
+
+/// A per-project outcome rollup row, for [`Database::project_outcomes`] callers
+/// outside this module (the struct lives in base types).
+pub fn empty_outcome(project_id: i64, name: &str) -> ProjectOutcome {
+    ProjectOutcome {
+        project_id,
+        name: name.to_string(),
+        sessions: 0,
+        commits: 0,
+        changed_lines: 0,
+        files_truncated: false,
+        usage: TokenTotals::default(),
+        cost: pkg::base::types::CostEstimate::default(),
+        usd_per_commit: None,
+        tokens_per_changed_line: None,
+    }
+}

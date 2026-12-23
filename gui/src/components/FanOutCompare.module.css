@@ -1,0 +1,138 @@
+.scrim {
+  position: fixed;
+  inset: 0;
+  background: #00000060;
+  z-index: 99;
+}
+
+.panel {
+  position: fixed;
+  inset: 8% 50% auto 50%;
+  width: min(720px, 92vw);
+  max-height: 84vh;
+  transform: translateX(-50%);
+  display: flex;
+  flex-direction: column;
+  background: var(--chrome-bg-surface);
+  border: 1px solid var(--chrome-border);
+  border-radius: 8px;
+  box-shadow: 0 8px 40px #00000070;
+  z-index: 100;
+  padding-bottom: 8px;
+}
+
+.header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--chrome-border);
+  flex-shrink: 0;
+}
+
+.title {
+  color: var(--ui-text-primary);
+  font-size: var(--fs-12);
+  font-weight: 600;
+}
+
+.close {
+  background: none;
+  border: none;
+  color: var(--ui-text-dim);
+  font-size: var(--fs-16);
+  line-height: 1;
+  padding: 0 4px;
+  cursor: pointer;
+}
+
+.close:hover {
+  color: var(--ui-hover-text);
+}
+
+.rows {
+  overflow-y: auto;
+  min-height: 0;
+  padding: 4px 12px;
+}
+
+/* One row per variant, in the order the fan-out created them — a "newest
+   first" board would reorder itself as sessions ended, which is the one thing a
+   comparison must not do while it is being read. */
+.row {
+  padding: 8px 0;
+  border-bottom: 1px solid var(--chrome-border);
+}
+
+.row:last-child {
+  border-bottom: none;
+}
+
+.rowHeader {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  width: 100%;
+  text-align: left;
+  background: none;
+  border: none;
+  padding: 0 0 4px;
+  cursor: pointer;
+  font: inherit;
+}
+
+.rowHeader:hover .tool {
+  color: var(--ui-accent-primary);
+}
+
+.tool {
+  color: var(--ui-text-primary);
+  font-size: var(--fs-11);
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.branch {
+  color: var(--ui-text-secondary);
+  font-size: var(--fs-9);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.status {
+  color: var(--ui-text-dim);
+  font-size: var(--fs-8);
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
+.facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+}
+
+.fact {
+  display: flex;
+  flex-direction: column;
+}
+
+.factLabel {
+  color: var(--ui-text-dim);
+  font-size: var(--fs-8);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.factValue {
+  color: var(--ui-text-muted);
+  font-size: var(--fs-10);
+  font-variant-numeric: tabular-nums;
+}
+
+.delta {
+  color: var(--ui-text-dim);
+  font-size: var(--fs-9);
+}

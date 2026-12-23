@@ -1,0 +1,6 @@
+//! The app layer: state, startup/shutdown, notifications and the task loops.
+//!
+//! Modules: `memory_sample`, `notifications`, `notify_mac`, `shutdown`,
+//! `state`, `startup`, `pane_tracker::core`, `tasks::*`.
+//!
+//! Layering: above `pty`, below `host`.

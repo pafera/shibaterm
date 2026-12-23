@@ -1,0 +1,158 @@
+//! Config hot-reload.
+//!
+//! One detached thread waits on `wake` for at most 30 s. The load runs on a joined
+//! worker thread: a panic keeps the loaded settings and the watcher loops on.
+use std::json::{Object, Value}
+use std::path::Path
+use std::sync::Arc
+use std::thread
+use std::time::Duration
+
+use pkg::app::notifications::NotificationSink
+use pkg::app::state::AppState
+use pkg::base::lock_ext::RwLockExt
+use pkg::config::loader::Config
+use pkg::registry::tool_registry::{install_declared, set_exclude_dynamic_system_prompt_sections}
+
+/// How long the config hot-reload watcher waits before stat-ing `config.toml`
+/// unprompted.
+///
+/// A backstop, not the mechanism: `fs_wake` watches the config directory and
+/// wakes this on a change. Covers the cases where that watcher stood down (no
+/// platform backend, no watch descriptors, directory missing at startup).
+/// Thirty seconds because a fallback that normally never fires shouldn't be
+/// priced as if it did.
+const CONFIG_POLL_SECS: Duration = Duration::from_secs(30)
+
+/// A cheap fingerprint of the config file: `(mtime nanos, length)`, or `None`
+/// when it does not exist.
+///
+/// Not a content hash — that would mean reading the file on every poll to
+/// avoid reading it on one where nothing changed. Only misses a same-length
+/// edit within one filesystem timestamp tick.
+///
+/// `None` for a missing file compares unequal to any present one, so
+/// deleting the config registers as a change and reloads defaults.
+pub fn config_file_signature(path: Path) -> Option<(u128, u64)> {
+    let meta = std::fs::metadata(path).ok()?
+    let mtime = meta.modified().duration_since_epoch().as_nanos()
+    Some((mtime, meta.len()))
+}
+
+/// Tell the user about config values that parsed but are unusable, one banner
+/// carrying all of them.
+///
+/// Not routed through `was_config_corrupted_on_startup`: that banner reads
+/// "Settings reset to defaults … the previous values are lost", which would
+/// be a lie here — the file loaded and every other setting in it is live.
+///
+/// `kind: "error"` because these never auto-dismiss (see
+/// `lib/notifications.ts`) and the condition is otherwise silent.
+pub fn emit_config_warnings(sink: &dyn NotificationSink, warnings: &[String]) {
+    if warnings.is_empty() {
+        return
+    }
+    for w in warnings {
+        eprintln("[config] {w}")
+    }
+    let title = if warnings.len() == 1 {
+        "A setting could not be applied".to_string()
+    } else {
+        format("{} settings could not be applied", warnings.len())
+    }
+    let mut o = Object::new()
+    o.insert("kind".to_string(), Value::text("error"))
+    o.insert("title".to_string(), Value::text(&title))
+    o.insert("body".to_string(), Value::text(&warnings.join("\n\n")))
+    o.insert("session_id".to_string(), Value::int(0))
+    o.insert("pane_id".to_string(), Value::Null)
+    if let Err(e) = sink.emit("app_notification", Value::object(o)) {
+        eprintln("[config] emit config warning banner failed: {e}")
+    }
+}
+
+/// Poll `config.toml` and reload it when it changes on disk.
+///
+/// Event-driven via `fs_wake`'s directory watch, with the 30 s backstop. A
+/// directory watch, not a file watch: `Config::save_to` writes a temp file
+/// and renames over the target (as do vim and most editors), so a watch on
+/// the file's *inode* stops seeing changes after the first save.
+///
+/// A wake means "look", not "reload" — the signature comparison below still
+/// decides that, so a spurious event costs one `stat` and nothing else.
+pub fn spawn(state: Arc<AppState>, sink: Arc<dyn NotificationSink>) {
+    let _ = thread::spawn(
+        move fn() {
+            let Ok(path) = Config::config_path() else {
+                eprintln("[config] no resolvable config path \u{2014} hot-reload disabled")
+                return
+            }
+            let mut last_seen = config_file_signature(&path)
+            loop {
+                state.config.wake.notified_timeout(CONFIG_POLL_SECS)
+                let signature = config_file_signature(&path)
+                if signature == last_seen {
+                    continue
+                }
+                last_seen = signature
+                // A malformed file mid-edit is normal, not an error: keep the
+                // loaded config and wait for the next write rather than
+                // resetting the user's settings under them. The load runs on a
+                // joined worker: a panic there is a join error, folded into
+                // this same arm.
+                let load_path = path.clone()
+                let worker = thread::spawn(move fn() { Config::load_from(&load_path) })
+                let Ok(Ok(loaded)) = worker.join() else {
+                    eprintln(
+                        "[config] {} changed but does not parse \u{2014} keeping the loaded settings",
+                        path.display(),
+                    )
+                    continue
+                }
+                loaded.install_redaction()
+                // Compare under a read guard, write guard only to apply: the
+                // common outcome (the app's own save) is "no change", and an
+                // exclusive lock to decide that would block every reader
+                // (e.g. the monitor tick) needlessly.
+                let differs = {
+                    let current = state.config.current.read_ignore_poison()
+                    loaded.differs_from(&current)
+                }
+                if !differs {
+                    // The app's own save, or a formatting-only edit.
+                    // Re-applying it would stamp on whatever the user is
+                    // currently interacting with.
+                    continue
+                }
+                {
+                    let mut current = state.config.current.write_ignore_poison()
+                    *current = loaded.clone()
+                }
+                eprintln("[config] reloaded {}", path.display())
+                // Before the `config_changed` emit: the frontend re-fetches
+                // the tool list on that event and must not see stale
+                // declarations.
+                install_declared(&loaded.ai_tools)
+                // Must follow `install_declared`: that call rebuilds
+                // claude-code's entry from the built-in and would otherwise
+                // erase this — a hand-edited `config.toml` reload must not
+                // silently drop the opt-in the Settings toggle had applied.
+                set_exclude_dynamic_system_prompt_sections(
+                    loaded.claude_code.exclude_dynamic_system_prompt_sections,
+                )
+                // The monitor reads notification config through the same lock
+                // on every tick, so it needs no notification of its own — but
+                // the renderer holds its own copy and does.
+                let payload = std::json::from_str::<Value>(
+                    &std::json::to_string(&loaded),
+                ).unwrap_or(Value::Null)
+                if let Err(e) = sink.emit("config_changed", payload) {
+                    eprintln("[config] emit config_changed failed: {e}")
+                }
+                // Re-checked on every reload, not just startup: the typo
+                // this catches is usually made while the app is running.
+                emit_config_warnings(sink.as_ref(), &loaded.warnings())
+            }
+        },
+    )
+}

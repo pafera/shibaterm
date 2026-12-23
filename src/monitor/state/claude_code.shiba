@@ -1,0 +1,646 @@
+//! Claude Code JSONL parser + `StateSource`.
+//!
+//! Transcript location converges on the canonical `title_watcher` finders.
+use std::collections::Map
+use std::env
+use std::fs
+use std::json
+use std::path::PathBuf
+use std::time::{DateTime, SystemTime}
+
+use pkg::base::types::Tool
+use pkg::monitor::jsonl_tail::JsonlTailFollower
+use pkg::monitor::state::BackoffState
+use pkg::monitor::state_watcher::{Activity, ActivityKind, CwdProbeGate, StateSource, ToolState, open_cwd_probe_gate, summarise_detail}
+use pkg::monitor::title_watcher::{claude_code_path_from_external_id, find_claude_code_file, find_claude_subagent_files}
+use pkg::monitor::usage::{claude_code_usage, ResponseCollapse, ResponseEntry, UsageSample}
+
+/// Classify a single Claude Code JSONL line. Returns None for lines that don't
+/// contribute a state signal (meta lines, malformed JSON, unknown types).
+///
+/// An `"assistant"` entry is written per API response, including mid-turn tool
+/// calls — only a terminal `stop_reason` (`end_turn` etc.) means Waiting;
+/// `tool_use`/`pause_turn` must stay Active or every tool call dings as
+/// "waiting for input".
+pub fn classify_claude_code_line(line: &str) -> Option<ToolState> {
+    let val: json::Value = match json::from_str(line) {
+        Ok(v) => v
+        Err(_) => return None
+    }
+    match val.get("type").and_then(fn(v) { v.as_str() }) {
+        Some("assistant") => {
+            match val.pointer("/message/stop_reason").and_then(fn(v) { v.as_str() }) {
+                Some("end_turn") | Some("stop_sequence") | Some("max_tokens") | Some("refusal") => {
+                    Some(ToolState::Waiting)
+                }
+                Some("tool_use") | Some("pause_turn") => Some(ToolState::Active)
+                _ => None
+            }
+        }
+        Some("user") => {
+            if val.get("isMeta").and_then(fn(v) { v.as_bool() }).unwrap_or(false) {
+                return None
+            }
+            if is_local_command_record(&val) {
+                return None
+            }
+            if is_interrupt_marker(&val) {
+                return Some(ToolState::Waiting)
+            }
+            Some(ToolState::Active)
+        }
+        _ => None
+    }
+}
+
+/// Is this user record the marker Claude Code writes when the user interrupts
+/// a turn? The turn is over and the prompt is back, so it reads as Waiting.
+fn is_interrupt_marker(val: &json::Value) -> bool {
+    match val.pointer("/message/content") {
+        Some(v) => match v.as_str() {
+            Some(s) => s.starts_with("[Request interrupted by user")
+            None => match v.as_array() {
+                Some(blocks) => {
+                    for b in blocks {
+                        if b.get("type").and_then(fn(x) { x.as_str() }) == Some("text") {
+                            if let Some(t) = b.get("text").and_then(fn(x) { x.as_str() }) {
+                                if t.starts_with("[Request interrupted by user") {
+                                    return true
+                                }
+                            }
+                        }
+                    }
+                    false
+                }
+                None => false
+            }
+        }
+        None => false
+    }
+}
+
+/// Is this user record one of Claude Code's *local* commands — a `/clear`,
+/// `/model`, `/compact`, or a `!cmd` bash line — rather than a turn?
+///
+/// None of them is followed by an assistant record, so classifying one as
+/// Active leaves a session sitting at its prompt reading "working" until the
+/// stuck timer fires and badges it. A prompt-type custom slash command also
+/// starts with `<command-name>`, but the assistant record that follows it
+/// flips the state a moment later, so returning `None` costs nothing there.
+fn is_local_command_record(val: &json::Value) -> bool {
+    let prefixes: Vec<&str> = vec![
+        "<command-name>",
+        "<local-command-stdout>",
+        "<local-command-stderr>",
+        "<bash-input>",
+        "<bash-stdout>",
+        "<bash-stderr>",
+    ]
+    if val.get("isCompactSummary").and_then(fn(v) { v.as_bool() }).unwrap_or(false) {
+        return true
+    }
+    let starts_local = fn(s: &str) -> bool {
+        for p in &prefixes {
+            if s.trim_start().starts_with(p) {
+                return true
+            }
+        }
+        false
+    }
+    match val.pointer("/message/content") {
+        Some(v) => match v.as_str() {
+            Some(s) => starts_local(s)
+            None => match v.as_array() {
+                Some(blocks) => {
+                    for b in blocks {
+                        if b.get("type").and_then(fn(x) { x.as_str() }) == Some("text") {
+                            if let Some(t) = b.get("text").and_then(fn(x) { x.as_str() }) {
+                                if starts_local(t) {
+                                    return true
+                                }
+                            }
+                        }
+                    }
+                    false
+                }
+                None => false
+            }
+        }
+        None => false
+    }
+}
+
+/// Does this rendered screen show Claude Code asking the user to approve an
+/// action — a "Do you want to …?" question with a numbered `1. Yes` choice
+/// below it? Returns the question.
+///
+/// The transcript records nothing while that dialog is up, so the screen is
+/// the only witness. Both halves are required: the question alone is ordinary
+/// prose an assistant can write, and the choice list alone is any menu.
+pub fn approval_prompt_question(screen: &str) -> Option<String> {
+    let mut lines: Vec<String> = Vec::new()
+    for l in screen.lines() {
+        lines.push(
+            l.trim_matches(fn(c: char) { c.is_whitespace() || c == '│' || c == '|' }).to_string(),
+        )
+    }
+    let mut question: Option<usize> = None
+    let mut i = lines.len()
+    while i > 0 {
+        i -= 1
+        let l = &lines[i]
+        if (l.starts_with("Do you want to") || l.starts_with("Would you like to")) &&
+            l.ends_with('?') {
+            question = Some(i)
+            break
+        }
+    }
+    let q = question?
+    for j in q + 1..lines.len() {
+        let t = lines[j].trim_start_matches(
+            fn(c: char) { c.is_whitespace() || c == '❯' || c == '>' },
+        )
+        if t.starts_with("1. Yes") {
+            return Some(lines[q].clone())
+        }
+    }
+    None
+}
+
+/// What one Claude Code JSONL line says the tool is doing, if anything.
+///
+/// Turns the same records `classify_claude_code_line` reduces to Active/Waiting
+/// into detail: a `tool_use` stop names the tool being invoked, an `end_turn`
+/// stop carries the question the user is being asked.
+///
+/// Only the *last* block of each kind is used — Claude Code batches parallel
+/// tool calls into one message, and the last is what the terminal ends on.
+pub fn classify_claude_code_activity(line: &str) -> Option<Activity> {
+    let val: json::Value = match json::from_str(line) {
+        Ok(v) => v
+        Err(_) => return None
+    }
+    match val.get("type").and_then(fn(v) { v.as_str() }) {
+        Some("assistant") => {
+            let content_v = val.pointer("/message/content")?
+            let content = content_v.as_array()?
+            let stop = val.pointer("/message/stop_reason").and_then(fn(v) { v.as_str() })
+            // A message with both text and a tool call reads as the tool call.
+            if let Some(block) = last_block(content, "tool_use") {
+                return Some(
+                    Activity {
+                        kind: ActivityKind::RunningTool,
+                        detail: describe_tool_use(block),
+                    },
+                )
+            }
+            let text = match last_block(content, "text") {
+                Some(b) => b.get("text").and_then(fn(v) { v.as_str() }).and_then(summarise_detail)
+                None => None
+            }
+            let kind = match stop {
+                Some("end_turn") | Some("stop_sequence") | Some("max_tokens") | Some("refusal") => {
+                    ActivityKind::AwaitingInput
+                }
+                _ => ActivityKind::Thinking
+            }
+            Some(Activity { kind, detail: text })
+        }
+        Some("user") => {
+            if val.get("isMeta").and_then(fn(v) { v.as_bool() }).unwrap_or(false) {
+                return None
+            }
+            if is_local_command_record(&val) {
+                return None
+            }
+            if is_interrupt_marker(&val) {
+                return Some(Activity { kind: ActivityKind::AwaitingInput, detail: None })
+            }
+            // User typing or a tool result fed back — either way the model is
+            // about to work, and neither is worth a sidebar detail.
+            Some(Activity { kind: ActivityKind::Thinking, detail: None })
+        }
+        _ => None
+    }
+}
+
+/// Last content block of `kind` in a message's content array.
+fn last_block<'a>(content: &'a [json::Value], kind: &str) -> Option<&'a json::Value> {
+    let mut i = content.len()
+    while i > 0 {
+        i -= 1
+        let b = &content[i]
+        if b.get("type").and_then(fn(v) { v.as_str() }) == Some(kind) {
+            return Some(b)
+        }
+    }
+    None
+}
+
+/// Hint fields are tried most-specific first; an MCP tool with none of them
+/// still contributes its name alone.
+fn describe_tool_use(block: &json::Value) -> Option<String> {
+    let name = block.get("name").and_then(fn(v) { v.as_str() })?
+    let input = block.get("input")
+    let keys: Vec<&str> = vec!["description", "command", "file_path", "pattern", "path"]
+    let mut hint: Option<String> = None
+    for key in &keys {
+        let Some(inp) = input else {
+            break
+        }
+        if let Some(s) = inp.get(key).and_then(fn(v) { v.as_str() }) {
+            hint = Some(s.to_string())
+            break
+        }
+    }
+    let hint = match hint {
+        Some(h) => summarise_detail(&h)
+        None => None
+    }
+    match hint {
+        Some(h) => summarise_detail(&format("{name}: {h}"))
+        None => Some(name.to_string())
+    }
+}
+
+/// The `timestamp` field of one Claude Code transcript line.
+///
+/// Top level, not under `payload`: Claude Code stamps each record itself.
+/// `None` for a line that carries none (a summary or a malformed record),
+/// which callers treat as "cannot be dated", never as "now".
+pub fn line_timestamp(line: &str) -> Option<DateTime> {
+    let value: json::Value = match json::from_str(line) {
+        Ok(v) => v
+        Err(_) => return None
+    }
+    let raw = value.get("timestamp").and_then(fn(v) { v.as_str() })?
+    match DateTime::parse_rfc3339(raw) {
+        Ok(dt) => Some(dt.to_utc())
+        Err(_) => None
+    }
+}
+
+pub struct ClaudeCodeSource {
+    pub tool: Tool
+    pub cwd: String
+    pub path: Option<PathBuf>
+    /// External id the row claims (`claude-code::<enc>::<stem>`). When set,
+    /// the path is derived from it and the cwd probe stays quiet — the row
+    /// already names the transcript this process is writing.
+    pub external_id: Option<String>
+    pub backoff: BackoffState
+    pub poll_count: u64
+    /// Owns the byte-offset cursor, mtime fast-path, seek-to-EOF, truncation
+    /// reset, and partial-line buffering. Re-armed (`rearm`) when `path`
+    /// changes so a rotated JSONL also starts from EOF.
+    pub tail: JsonlTailFollower
+    /// Per-response usage from the last `poll_state`, drained by
+    /// `take_responses`.
+    pub pending_responses: Vec<ResponseEntry>
+    /// Subagent transcripts under `<project>/<uuid>/subagents/`, each with
+    /// its own cursor. Usage only.
+    pub subagents: Map<PathBuf, JsonlTailFollower>
+    /// Whether `rescan_subagents` has run its first scan for the current
+    /// `path`.
+    pub subagents_first_scan_done: bool
+    /// Usage from the last `poll_state`'s lines, drained by `take_usage`.
+    pub pending_usage: Option<UsageSample>
+    /// Last activity from the last `poll_state`'s lines, drained by
+    /// `take_activity`. Last, not accumulated.
+    pub pending_activity: Option<Activity>
+    /// Drained by `take_context_tokens`.
+    pub last_context_tokens: Option<i64>
+    /// Timestamp of the newest line this source has billed.
+    pub last_billed_at: Option<DateTime>
+    /// While set, lines at or before it are history, not new work.
+    pub bill_after: Option<DateTime>
+    /// Whether the cwd probe below may answer. See `CwdProbeGate`.
+    pub cwd_probe: CwdProbeGate
+}
+
+impl ClaudeCodeSource {
+    pub fn new(tool: Tool, cwd: String, external_id: Option<String>) -> Self {
+        let mut s = ClaudeCodeSource {
+            tool,
+            cwd,
+            path: None,
+            external_id: None,
+            backoff: BackoffState::new(),
+            poll_count: 0,
+            tail: JsonlTailFollower::new(),
+            pending_responses: Vec::new(),
+            subagents: Map::new(),
+            subagents_first_scan_done: false,
+            pending_usage: None,
+            pending_activity: None,
+            last_context_tokens: None,
+            last_billed_at: None,
+            bill_after: None,
+            cwd_probe: open_cwd_probe_gate(),
+        }
+        if let Some(id) = external_id {
+            s.set_external_id(&id)
+        }
+        s
+    }
+    /// Test constructor.
+    pub fn new_with_path(tool: Tool, cwd: String, path: PathBuf) -> Self {
+        let mut s = ClaudeCodeSource::new(tool, cwd, None)
+        s.path = Some(path)
+        s
+    }
+    fn cwd_probe_allowed(&self) -> bool {
+        self.cwd_probe.load()
+    }
+    /// Bind a follower to every subagent transcript that has appeared, and
+    /// drop the ones that are gone. Entries are keyed by path, so a rescan
+    /// never re-arms a file already being tailed.
+    fn rescan_subagents(&mut self) {
+        let Some(p) = &self.path else {
+            return
+        }
+        let path = p.clone()
+        let is_first_scan = !self.subagents_first_scan_done
+        self.subagents_first_scan_done = true
+        let found = find_claude_subagent_files(&path)
+        let mut stale: Vec<PathBuf> = Vec::new()
+        for (p, _) in self.subagents.iter() {
+            let mut keep = false
+            for f in &found {
+                if f == p {
+                    keep = true
+                    break
+                }
+            }
+            if !keep {
+                stale.push(p.clone())
+            }
+        }
+        for p in stale {
+            self.subagents.remove(&p)
+        }
+        for p in found {
+            if let None = self.subagents.get(&p) {
+                let mut tail = JsonlTailFollower::new()
+                if !is_first_scan {
+                    tail.rearm_from_start()
+                }
+                self.subagents.insert(p, tail)
+            }
+        }
+    }
+}
+
+impl StateSource for ClaudeCodeSource {
+    fn set_cwd_probe_gate(&mut self, gate: CwdProbeGate) {
+        self.cwd_probe = gate
+    }
+    fn set_external_id(&mut self, external_id: &str) {
+        let Some(new_path) = claude_code_path_from_external_id(external_id) else {
+            return
+        }
+        if let Some(p) = &self.path {
+            if *p == new_path {
+                return
+            }
+        }
+        // A rebind after an initial path bind is a rotation. Read the new
+        // file from byte 0 rather than seeking to EOF, so usage written
+        // between the rotation and this poll is not lost — and bound the
+        // read by `bill_after`, so the copied history a fork or in-TUI
+        // resume puts at the head of that file is not billed twice.
+        let is_rotation = self.path.is_some()
+        self.path = Some(new_path)
+        self.external_id = Some(external_id.to_string())
+        if is_rotation {
+            self.tail.rearm_from_start()
+            // Falls back to now only when nothing has been billed yet.
+            self.bill_after = Some(
+                match self.last_billed_at {
+                    Some(t) => t
+                    None => DateTime::from_system_time_utc(SystemTime::now())
+                },
+            )
+        } else {
+            self.tail.rearm()
+        }
+        self.subagents.clear()
+        self.subagents_first_scan_done = false
+        self.last_context_tokens = None
+        self.backoff.reset()
+    }
+    fn diagnosis(&self) -> &'static str {
+        if self.path.is_some() {
+            "following its transcript"
+        } else if self.external_id.is_some() {
+            "the transcript this row names is not on disk yet"
+        } else if !self.cwd_probe_allowed() {
+            "cwd probe paused: another live session shares this directory"
+        } else {
+            "waiting for its transcript to appear"
+        }
+    }
+    fn try_find(&mut self) -> bool {
+        if self.path.is_some() {
+            return true
+        }
+        // Exponential backoff, no hard cap — a slow network home dir still recovers.
+        if !self.backoff.should_attempt() {
+            return false
+        }
+        // A bound session names its own transcript; the cwd probe stays quiet.
+        if self.external_id.is_some() {
+            self.backoff.record_miss()
+            return false
+        }
+        // Closed while a sibling session shares this cwd. Not a
+        // `record_miss`: nothing was attempted.
+        if !self.cwd_probe_allowed() {
+            return false
+        }
+        match find_claude_code_file(&self.cwd) {
+            Some(p) => {
+                self.path = Some(p)
+                self.backoff.reset()
+                true
+            }
+            None => {
+                self.backoff.record_miss()
+                false
+            }
+        }
+    }
+    fn poll_state(&mut self) -> Option<ToolState> {
+        self.poll_count = self.poll_count.wrapping_add(1)
+        // Poll 1 as well as every thirtieth: the subagent scan below has to
+        // happen once the path is first bound, not half a minute later.
+        if self.poll_count == 1 || self.poll_count % 30 == 0 {
+            // Bound sessions do not re-probe by cwd.
+            if self.external_id.is_none() && self.cwd_probe_allowed() {
+                if let Some(p) = find_claude_code_file(&self.cwd) {
+                    let same = match &self.path {
+                        Some(cur) => *cur == p
+                        None => false
+                    }
+                    if !same {
+                        self.path = Some(p)
+                        self.tail.rearm()
+                        self.subagents.clear()
+                        self.subagents_first_scan_done = false
+                    }
+                }
+            }
+            self.rescan_subagents()
+        }
+        let path = self.path.clone()?
+        // Classify each newly-appended line; the last non-None signal wins.
+        let mut last_state: Option<ToolState> = None
+        let mut parent_collapse = ResponseCollapse::default()
+        let lines = self.tail.poll(&path)
+        for line in lines.iter() {
+            let mut skip_line = false
+            if let Some(boundary) = self.bill_after {
+                match line_timestamp(&line) {
+                    Some(ts) if datetime_le(&ts, &boundary) => {
+                        skip_line = true
+                    }
+                    Some(_) => {
+                        self.bill_after = None
+                    }
+                    None => {}
+                }
+            }
+            if skip_line {
+                continue
+            }
+            if let Some(s) = classify_claude_code_line(&line) {
+                last_state = Some(s)
+            }
+            // Same line reused for usage — no extra I/O.
+            if let Some((id, sample)) = claude_code_usage(&line) {
+                let t = sample.tokens
+                // `cache_write` excludes the 1h share (`cache_write_split`).
+                let context = t.input.saturating_add(t.cached).saturating_add(
+                    t.cache_write,
+                ).saturating_add(t.cache_write_1h)
+                if context > 0 && !is_sidechain(&line) {
+                    self.last_context_tokens = Some(context)
+                }
+                match id {
+                    Some(id) => parent_collapse.accept(
+                        &id,
+                        sample.tokens,
+                        sample.model.clone(),
+                        line_timestamp(&line),
+                    )
+                    // Nothing to key on, so the ledger cannot dedupe it: bank
+                    // it directly, since dropping it would lose the usage.
+                    None => match self.pending_usage {
+                        Some(_) => {
+                            let mut u = self.pending_usage.take().unwrap()
+                            u.merge(sample)
+                            self.pending_usage = Some(u)
+                        }
+                        None => {
+                            let mut u = UsageSample::default()
+                            u.merge(sample)
+                            self.pending_usage = Some(u)
+                        }
+                    }
+                }
+            }
+            if let Some(ts) = line_timestamp(&line) {
+                self.last_billed_at = Some(
+                    match self.last_billed_at {
+                        Some(prev) => {
+                            if datetime_le(&prev, &ts) {
+                                ts
+                            } else {
+                                prev
+                            }
+                        }
+                        None => ts
+                    },
+                )
+            }
+            if let Some(activity) = classify_claude_code_activity(&line) {
+                self.pending_activity = Some(activity)
+            }
+        }
+        let mut parent_entries = parent_collapse.into_entries(false)
+        self.pending_responses.append(&mut parent_entries)
+        // Subagent files, usage only. A file present at the first scan seeks
+        // to EOF; a file found by a later scan is read from byte 0.
+        let sub_paths: Vec<PathBuf> = {
+            let mut ps: Vec<PathBuf> = Vec::new()
+            for (p, _) in self.subagents.iter() {
+                ps.push(p.clone())
+            }
+            ps
+        }
+        for subpath in sub_paths {
+            let mut sub_collapse = ResponseCollapse::default()
+            let lines: Vec<String> = match self.subagents.get_mut(&subpath) {
+                Some(tail) => tail.poll(&subpath)
+                None => Vec::new()
+            }
+            for line in lines.iter() {
+                if let Some((id, sample)) = claude_code_usage(line) {
+                    match id {
+                        Some(id) => sub_collapse.accept(
+                            &id,
+                            sample.tokens,
+                            sample.model.clone(),
+                            line_timestamp(line),
+                        )
+                        None => match self.pending_usage {
+                            Some(_) => {
+                                let mut u = self.pending_usage.take().unwrap()
+                                u.merge_subagent(sample)
+                                self.pending_usage = Some(u)
+                            }
+                            None => {
+                                let mut u = UsageSample::default()
+                                u.merge_subagent(sample)
+                                self.pending_usage = Some(u)
+                            }
+                        }
+                    }
+                }
+            }
+            // The subagent's tokens are the session's spend, banked through
+            // the same ledger and named here as the subagent share of it.
+            let mut sub_entries = sub_collapse.into_entries(true)
+            self.pending_responses.append(&mut sub_entries)
+        }
+        last_state
+    }
+    fn take_usage(&mut self) -> Option<UsageSample> {
+        self.pending_usage.take()
+    }
+    fn take_responses(&mut self) -> Vec<ResponseEntry> {
+        let out = self.pending_responses.clone()
+        self.pending_responses.clear()
+        out
+    }
+    fn take_activity(&mut self) -> Option<Activity> {
+        self.pending_activity.take()
+    }
+    fn take_context_tokens(&mut self) -> Option<i64> {
+        self.last_context_tokens.take()
+    }
+}
+
+/// A subagent line written into the parent transcript.
+fn is_sidechain(line: &str) -> bool {
+    match json::from_str::<json::Value>(line) {
+        Ok(v) => v.get("isSidechain").and_then(fn(x) { x.as_bool() }) == Some(true)
+        Err(_) => false
+    }
+}
+
+/// `a <= b` for timestamps (compares the instant). Used for the `bill_after` boundary and the billed-max.
+fn datetime_le(a: &DateTime, b: &DateTime) -> bool {
+    a.unix_seconds() < b.unix_seconds() ||
+        (a.unix_seconds() == b.unix_seconds() && a.nanosecond() <= b.nanosecond())
+}

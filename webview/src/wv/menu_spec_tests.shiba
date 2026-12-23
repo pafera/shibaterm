@@ -1,0 +1,155 @@
+//! The spec is data, so the rules
+//! are asserted over the items directly.
+use webview::menu::MenuEntry
+
+use pkg::wv::menu_spec::menu_ids
+use pkg::wv::menu_spec::renderer_items
+use pkg::wv::menu_spec::spec
+
+/// The renderer tables' ids plus Settings/New Window/Quit, with no duplicate.
+#[test]
+fn every_menu_id_is_unique() {
+    let ids = menu_ids()
+    // The exact renderer ids, in table order, plus the host-global three.
+    // Pinning the list — not just uniqueness — is what catches an id typo (e.g.
+    // `show_titles` for `show_tutorial`), which would strand a live menu item.
+    let expected_ids = vec![
+        "new_session".to_string(),
+        "new_shell_tab".to_string(),
+        "fan_out".to_string(),
+        "close_tab".to_string(),
+        "reopen_closed_tab".to_string(),
+        "rescan_external".to_string(),
+        "find_in_terminal".to_string(),
+        "search_history".to_string(),
+        "search_failed_this_week".to_string(),
+        "open_palette".to_string(),
+        "toggle_sidebar".to_string(),
+        "toggle_overview".to_string(),
+        "toggle_mission_control".to_string(),
+        "toggle_attention_inbox".to_string(),
+        "next_waiting".to_string(),
+        "toggle_digest".to_string(),
+        "toggle_trends".to_string(),
+        "show_notification_centre".to_string(),
+        "font_bigger".to_string(),
+        "font_smaller".to_string(),
+        "font_reset".to_string(),
+        "insert_prompt_template".to_string(),
+        "manage_prompt_templates".to_string(),
+        "broadcast_prompt".to_string(),
+        "split_pane_right".to_string(),
+        "split_pane_down".to_string(),
+        "unsplit_panes".to_string(),
+        "focus_next_pane".to_string(),
+        "focus_prev_pane".to_string(),
+        "zoom_pane".to_string(),
+        "toggle_broadcast_input".to_string(),
+        "next_tab".to_string(),
+        "prev_tab".to_string(),
+        "show_tutorial".to_string(),
+        "start_tour".to_string(),
+        "show_shortcuts".to_string(),
+        "show_integrations".to_string(),
+        "reveal_config".to_string(),
+        "reveal_logs".to_string(),
+        "settings".to_string(),
+        "new_window".to_string(),
+        "quit".to_string(),
+    ]
+    assert_eq(ids.clone(), expected_ids)
+    // The titles, in the same order: a retitle that drifts, so pin it.
+    let mut titles: Vec<String> = Vec::new()
+    for entry in renderer_items().iter() {
+        if let MenuEntry::Item(item) = entry {
+            titles.push(item.title.clone())
+        }
+    }
+    let expected_titles = vec![
+        "New Session...".to_string(),
+        "New Shell Tab".to_string(),
+        "Fan Out...".to_string(),
+        "Close Tab".to_string(),
+        "Reopen Closed Tab".to_string(),
+        "Rescan External Sessions".to_string(),
+        "Find in Terminal".to_string(),
+        "Search History...".to_string(),
+        "Failed Sessions This Week".to_string(),
+        "Command Palette...".to_string(),
+        "Toggle Sidebar".to_string(),
+        "Tab Overview".to_string(),
+        "Mission Control".to_string(),
+        "Attention Inbox".to_string(),
+        "Next Waiting Session".to_string(),
+        "Digest".to_string(),
+        "Trends".to_string(),
+        "Notification Centre".to_string(),
+        "Bigger Terminal Text".to_string(),
+        "Smaller Terminal Text".to_string(),
+        "Reset Terminal Text Size".to_string(),
+        "Insert Prompt Template...".to_string(),
+        "Manage Prompt Templates".to_string(),
+        "Broadcast Prompt...".to_string(),
+        "Split Right".to_string(),
+        "Split Down".to_string(),
+        "Unsplit".to_string(),
+        "Next Pane".to_string(),
+        "Previous Pane".to_string(),
+        "Zoom Pane".to_string(),
+        "Broadcast Input to All Panes".to_string(),
+        "Next Tab".to_string(),
+        "Previous Tab".to_string(),
+        "ShibaTerm Tutorial".to_string(),
+        "Show Me Around".to_string(),
+        "Keyboard Shortcuts".to_string(),
+        "MCP Server & CLI".to_string(),
+        "Reveal Config File".to_string(),
+        "Reveal Logs Folder".to_string(),
+    ]
+    assert_eq(titles, expected_titles)
+    let mut sorted = ids
+    let count = sorted.len()
+    sorted.sort()
+    sorted.dedup()
+    assert_eq(sorted.len(), count, &format("duplicate menu id: {sorted:?}"))
+}
+
+/// AppKit consumes an accelerator before the renderer sees a keydown, silently
+/// stealing the chord from the rebindable in-page table. Only the host-global
+/// Settings/New Window/Quit items may carry one.
+#[test]
+fn no_renderer_answered_item_carries_an_accelerator() {
+    for entry in renderer_items().iter() {
+        if let MenuEntry::Item(item) = entry {
+            assert(
+                item.accelerator.is_none(),
+                &format("{} must not carry a menu accelerator", item.id),
+            )
+        }
+    }
+    // The converse, over the installed spec: the only accelerator-carrying
+    // items are the host-global three (`new_window` twice, deduplicated).
+    let menus = spec()
+    let mut with_accelerator: Vec<String> = Vec::new()
+    for submenu in menus.iter() {
+        for entry in submenu.items.iter() {
+            if let MenuEntry::Item(item) = entry {
+                if item.accelerator.is_some() {
+                    with_accelerator.push(
+                        format("{}={}", item.id, item.accelerator.clone().unwrap_or_default()),
+                    )
+                }
+            }
+        }
+    }
+    with_accelerator.sort()
+    with_accelerator.dedup()
+    assert_eq(
+        with_accelerator,
+        vec![
+            "new_window=CmdOrCtrl+Shift+N".to_string(),
+            "quit=CmdOrCtrl+Q".to_string(),
+            "settings=CmdOrCtrl+,".to_string(),
+        ],
+    )
+}

@@ -1,0 +1,63 @@
+//! Tests for `db_maintenance.shiba`.
+//!
+//! This file exists so the sibling pair is complete and the count is on record.
+use std::fs
+
+use pkg::app::tasks::db_maintenance::{BackupOutcome, backup_database, has_room}
+use pkg::db::schema::Database
+
+fn mode(path: std::path::Path) -> u32 {
+    fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+#[test]
+fn backup_is_private_complete_and_once_a_day() {
+    let tmp = fs::TempDir::new().unwrap()
+    let db = Database::open(&tmp.path().join("sessions.db")).unwrap()
+    db.upsert_project("p", "/work/p", None, false).unwrap()
+    let dir = tmp.path().join("backups")
+    assert_eq(backup_database(&db, &dir, "20260102").unwrap(), BackupOutcome::Written)
+    let file = dir.join("sessions-20260102.db")
+    assert_eq(mode(&dir), 0o700)
+    assert_eq(mode(&file), 0o600)
+    assert_eq(backup_database(&db, &dir, "20260102").unwrap(), BackupOutcome::AlreadyDone)
+    assert_eq(fs::read_dir(&dir).unwrap().into_iter().count(), 1)
+    // Opened last: opening creates WAL sidecars.
+    let copy = Database::open_existing(&file).unwrap()
+    assert_eq(copy.list_projects().unwrap().len(), 1)
+}
+
+#[test]
+fn backup_rotation_keeps_seven_and_only_deletes_its_own_names() {
+    let tmp = fs::TempDir::new().unwrap()
+    let db = Database::open(&tmp.path().join("sessions.db")).unwrap()
+    let dir = tmp.path().join("backups")
+    fs::create_dir(&dir).unwrap()
+    let others = [
+        "sessions-2025.db",
+        "sessions-20250101.db.bak",
+        "sessions-2025010a.db",
+        "notes.txt",
+    ]
+    for name in others {
+        fs::write(&dir.join(name), "keep").unwrap()
+    }
+    fs::create_dir(&dir.join("sessions-20000101.db")).unwrap()
+    for day in 1..=8 {
+        fs::write(&dir.join(&format("sessions-2025010{day}.db")), "old").unwrap()
+    }
+    backup_database(&db, &dir, "20260101").unwrap()
+    for name in others {
+        assert(dir.join(name).exists(), name)
+    }
+    assert(dir.join("sessions-20000101.db").exists(), "a directory is not a backup")
+    assert(!dir.join("sessions-20250102.db").exists(), "oldest goes")
+    assert(dir.join("sessions-20250103.db").exists(), "seventh newest stays")
+    assert(dir.join("sessions-20260101.db").exists(), "today stays")
+}
+
+#[test]
+fn backup_needs_more_free_space_than_the_database() {
+    assert(has_room(10, 11), "fits")
+    assert(!has_room(10, 10), "full")
+}

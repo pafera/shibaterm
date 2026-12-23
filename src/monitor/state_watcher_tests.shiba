@@ -1,0 +1,878 @@
+//! Tests for `state_watcher.shiba`.
+//!
+//! `tool_state_derives_eq_copy` plus the 13 dispatcher tests.
+use std::env
+use std::fs
+use std::io::Write
+use std::json
+use std::path::PathBuf
+use std::time::{Duration, Instant, SystemTime}
+
+use pkg::base::types::{TokenTotals, Tool}
+use pkg::monitor::rate_limits::RateLimitWindow
+use pkg::monitor::state_watcher::{Activity, ActivityKind, NullStateSource, StateSource, StateWatcher, ToolState, extracts_usage, has_authoritative_source, open_cwd_probe_gate, summarise_detail}
+use pkg::monitor::title_watcher::encode_claude_project_dir
+use pkg::monitor::usage::UsageSample
+
+#[test]
+fn tool_state_derives_eq_copy() {
+    let a = ToolState::Active
+    let b = a
+    assert_eq(a, b)
+    assert(ToolState::Active != ToolState::Waiting, "variants differ")
+}
+
+#[test]
+fn null_source_never_finds_or_emits_and_its_defaults_are_empty() {
+    let mut src = NullStateSource
+    assert(!src.try_find(), "null never finds")
+    assert_eq(src.poll_state(), None)
+    assert_eq(src.diagnosis(), "no state source for this tool")
+    assert_eq(src.take_activity(), None)
+    assert_eq(src.take_usage(), None)
+    assert_eq(src.take_responses().len(), 0)
+    assert_eq(src.take_reported_cost_cents(), None)
+    assert_eq(src.take_rate_limits(), None)
+    // Default setters are no-ops (must not panic or change answers).
+    src.set_cwd_probe_gate(open_cwd_probe_gate())
+    src.set_external_id("whatever")
+    src.set_session_start(None)
+    assert_eq(src.poll_state(), None)
+}
+
+#[test]
+fn null_source_works_as_a_trait_object() {
+    let mut src: Box<dyn StateSource> = Box::new(NullStateSource)
+    assert(!src.try_find(), "boxed null never finds")
+    assert_eq(src.poll_state(), None)
+    assert_eq(src.diagnosis(), "no state source for this tool")
+}
+
+#[test]
+fn authoritative_and_usage_tool_lists_are_pinned() {
+    let yes = vec![
+        Tool::ClaudeCode,
+        Tool::Codex,
+        Tool::OpenCode,
+        Tool::Copilot,
+        Tool::Pi,
+        Tool::ShibaCode,
+    ]
+    for tool in &yes {
+        assert(has_authoritative_source(tool), "authoritative")
+        assert(extracts_usage(tool), "extracts usage")
+    }
+    assert(!has_authoritative_source(&Tool::Shell), "shell not authoritative")
+    assert(!extracts_usage(&Tool::Shell), "shell no usage")
+    let custom = Tool::Custom("bash".to_string())
+    assert(!has_authoritative_source(&custom), "custom not authoritative")
+    assert(!extracts_usage(&custom), "custom no usage")
+}
+
+#[test]
+fn open_cwd_probe_gate_starts_open() {
+    let gate = open_cwd_probe_gate()
+    assert(gate.load(), "gate open by default")
+    gate.store(false)
+    assert(!gate.load(), "gate closes on store")
+}
+
+#[test]
+fn summarise_detail_collapses_whitespace_and_caps_with_ellipsis() {
+    assert_eq(summarise_detail("  a  b\n\tc  "), Some("a b c".to_string()))
+    assert_eq(summarise_detail(""), None)
+    assert_eq(summarise_detail("   \n "), None)
+    let long = "x".repeat(200)
+    let capped = summarise_detail(&long).unwrap()
+    assert_eq(capped.chars().count(), 121)
+    assert(capped.ends_with('…'), "cap ends with ellipsis")
+    // Exactly at the cap still gains the ellipsis.
+    let exact = "y".repeat(120)
+    let at_cap = summarise_detail(&exact).unwrap()
+    assert_eq(at_cap.chars().count(), 121)
+}
+
+/// Test-only source that emits a scripted sequence of `Option<ToolState>`
+/// values.
+struct StubSource {
+    script: Vec<Option<ToolState>>
+    index: usize
+}
+
+impl StubSource {
+    fn new(script: Vec<Option<ToolState>>) -> Self {
+        StubSource { script, index: 0 }
+    }
+}
+
+impl StateSource for StubSource {
+    fn try_find(&mut self) -> bool {
+        true
+    }
+    fn poll_state(&mut self) -> Option<ToolState> {
+        let v = match self.script.get(self.index) {
+            Some(s) => *s
+            None => None
+        }
+        self.index += 1
+        v
+    }
+}
+
+struct ToolCallSource { state: Option<ToolState> }
+
+impl StateSource for ToolCallSource {
+    fn try_find(&mut self) -> bool {
+        true
+    }
+    fn poll_state(&mut self) -> Option<ToolState> {
+        self.state.take()
+    }
+    fn take_activity(&mut self) -> Option<Activity> {
+        Some(Activity { kind: ActivityKind::RunningTool, detail: None })
+    }
+}
+
+#[test]
+fn prefers_external_id_over_cwd() {
+    // `env::scoped_var` is the shiba equivalent and `shibac test` forks per
+    // test.
+    let tmp = fs::TempDir::new().unwrap()
+    let home_text = tmp.path().to_string_lossy()
+    let _home = env::scoped_var("HOME", home_text.as_str())
+    // One shared cwd, two distinct minted stems.
+    let cwd = "/Users/x/proj/shared"
+    let enc = encode_claude_project_dir(cwd)
+    let stem_a = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+    let stem_b = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+    let proj_dir = tmp.path().join(".claude").join("projects").join(&enc)
+    fs::create_dir_all(&proj_dir).unwrap()
+    let file_a = proj_dir.join(format("{stem_a}.jsonl"))
+    let file_b = proj_dir.join(format("{stem_b}.jsonl"))
+    fs::write(&file_a, "").unwrap()
+    fs::write(&file_b, "").unwrap()
+    let id_a = format("claude-code::{enc}::{stem_a}")
+    let id_b = format("claude-code::{enc}::{stem_b}")
+    let mut w_a = StateWatcher::new(&Tool::ClaudeCode, cwd, Some(id_a.as_str()), None)
+    let mut w_b = StateWatcher::new(&Tool::ClaudeCode, cwd, Some(id_b.as_str()), None)
+    assert(w_a.try_find(), "A finds its named transcript")
+    assert(w_b.try_find(), "B finds its named transcript")
+    assert_eq(w_a.poll_state(), None, "first poll seeks to EOF")
+    assert_eq(w_b.poll_state(), None, "first poll seeks to EOF")
+    // Bump A's mtime past low-res filesystems and append a user line to
+    // A only — B must see nothing on this tick.
+    bump_mtime_forward(&file_a, 2)
+    append_text(&file_a, "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"a\"}}\n")
+    assert_eq(w_a.poll_state(), Some((ToolState::Active, true)))
+    assert_eq(w_b.poll_state(), None, "B must not see A's transcript")
+    // Symmetric: append to B only, confirm B ticks and A does not.
+    bump_mtime_forward(&file_b, 4)
+    append_text(
+        &file_b,
+        "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":\"h\",\"stop_reason\":\"end_turn\"}}\n",
+    )
+    assert_eq(w_b.poll_state(), Some((ToolState::Waiting, true)))
+    assert_eq(w_a.poll_state(), None, "A must not see B's transcript")
+}
+
+fn bump_mtime_forward(path: &PathBuf, secs: u64) {
+    let t = SystemTime::now().checked_add(Duration::from_secs(secs)).unwrap()
+    fs::set_modified(path, t).unwrap()
+}
+
+fn append_text(path: &PathBuf, text: &str) {
+    let mut file = fs::OpenOptions::new().append(true).open(path).unwrap()
+    file.write_all(text.as_bytes()).unwrap()
+}
+
+#[test]
+fn unknown_tool_gets_null_source() {
+    let mut w = StateWatcher::new(&Tool::from("bash"), "/tmp", None, None)
+    assert(!w.try_find(), "bash tool should dispatch to NullStateSource whose try_find is false")
+    assert_eq(w.poll_state(), None, "null source should never emit")
+}
+
+#[test]
+fn first_emission_returns_was_first_true() {
+    let src = StubSource::new(vec![Some(ToolState::Waiting)])
+    let mut w = StateWatcher::with_source(Box::new(src))
+    assert_eq(w.poll_state(), Some((ToolState::Waiting, true)))
+}
+
+#[test]
+fn second_different_state_returns_was_first_false() {
+    let src = StubSource::new(vec![Some(ToolState::Waiting), Some(ToolState::Active)])
+    let mut w = StateWatcher::with_source(Box::new(src))
+    let _ = w.poll_state()
+    assert_eq(w.poll_state(), Some((ToolState::Active, false)))
+}
+
+#[test]
+fn same_state_twice_returns_none_the_second_time() {
+    let src = StubSource::new(vec![Some(ToolState::Waiting), Some(ToolState::Waiting)])
+    let mut w = StateWatcher::with_source(Box::new(src))
+    let _ = w.poll_state()
+    assert_eq(w.poll_state(), None)
+}
+
+#[test]
+fn none_from_source_produces_none() {
+    let src = StubSource::new(vec![None])
+    let mut w = StateWatcher::with_source(Box::new(src))
+    assert_eq(w.poll_state(), None)
+    assert(!w.has_emitted_any(), "watcher should not mark emitted when source returns None")
+}
+
+#[test]
+fn has_emitted_any_flips_on_first_real_emission() {
+    let src = StubSource::new(vec![None, Some(ToolState::Active)])
+    let mut w = StateWatcher::with_source(Box::new(src))
+    assert(!w.has_emitted_any())
+    let _ = w.poll_state()
+    assert(!w.has_emitted_any())
+    let _ = w.poll_state()
+    assert(w.has_emitted_any())
+}
+
+#[test]
+fn answered_last_poll_tracks_the_source_not_the_transition() {
+    // Repeated state still answers — no transition, but coverage holds.
+    let src = StubSource::new(vec![Some(ToolState::Active), Some(ToolState::Active)])
+    let mut w = StateWatcher::with_source(Box::new(src))
+    let _ = w.poll_state()
+    assert(w.answered_last_poll())
+    assert_eq(w.poll_state(), None, "no transition on a repeated state")
+    assert(
+        w.answered_last_poll(),
+        "a repeated state is still coverage — gating on the transition instead would hand every steady-state tick back to the heuristic",
+    )
+}
+
+#[test]
+fn answered_last_poll_goes_false_when_the_source_falls_silent() {
+    // Hung-tool case: last_state latches Active forever; coverage must
+    // not — one silent tick re-arms the backstop.
+    let src = StubSource::new(vec![Some(ToolState::Active), None, None])
+    let mut w = StateWatcher::with_source(Box::new(src))
+    let _ = w.poll_state()
+    assert(w.answered_last_poll())
+    let _ = w.poll_state()
+    assert(!w.answered_last_poll(), "a silent source must drop coverage on the very next tick")
+    assert_eq(
+        w.last_known_state(),
+        Some(ToolState::Active),
+        "…while last_known_state deliberately keeps latching",
+    )
+    let _ = w.poll_state()
+    assert(!w.answered_last_poll(), "and stays uncovered while silent")
+}
+
+#[test]
+fn bound_source_stays_covered_across_a_quiet_tick() {
+    let src = StubSource::new(vec![Some(ToolState::Active), None, None])
+    let mut w = StateWatcher::with_source(Box::new(src))
+    w.ensure_external_id("bound-id")
+    let _ = w.poll_state()
+    assert(w.answered_last_poll(), "first tick answers")
+    let _ = w.poll_state()
+    assert(w.answered_last_poll(), "a bound tail source stays covered on a quiet tick")
+    let _ = w.poll_state()
+    assert(
+        w.answered_last_poll(),
+        "…and stays covered for as long as the standing state is trusted",
+    )
+}
+
+#[test]
+fn a_tool_call_followed_by_silence_is_flagged_and_adopting_waiting_rearms_active() {
+    let src = ToolCallSource { state: Some(ToolState::Active) }
+    let mut w = StateWatcher::with_source(Box::new(src))
+    let _ = w.poll_state()
+    let _ = w.take_activity()
+    let silence = Duration::from_secs(3)
+    assert(!w.silent_on_a_tool_call(Instant::now(), silence))
+    w.backdate_last_answer(silence)
+    assert(w.silent_on_a_tool_call(Instant::now(), silence))
+    w.adopt_waiting()
+    assert_eq(w.last_known_state(), Some(ToolState::Waiting))
+    assert(!w.silent_on_a_tool_call(Instant::now(), silence))
+}
+
+#[test]
+fn silence_is_measured_only_while_active_and_after_a_first_answer() {
+    let src = ToolCallSource { state: Some(ToolState::Active) }
+    let mut w = StateWatcher::with_source(Box::new(src))
+    let before = Instant::now()
+    assert_eq(w.silent_while_active(before), None, "never heard from")
+    let _ = w.poll_state()
+    w.backdate_last_answer(Duration::from_secs(600))
+    let silent = w.silent_while_active(Instant::now()).unwrap()
+    assert(silent >= Duration::from_secs(600), "silent at least the backdated span")
+    w.adopt_waiting()
+    assert_eq(w.silent_while_active(Instant::now()), None)
+}
+
+#[test]
+fn null_source_never_claims_coverage() {
+    // No authoritative source — heuristic is the only detector, must
+    // never be gated off.
+    let mut w = StateWatcher::new(&Tool::from("bash"), "/tmp", None, None)
+    assert(!w.answered_last_poll())
+    let _ = w.poll_state()
+    assert(!w.answered_last_poll())
+}
+
+#[test]
+fn dispatcher_wires_session_start_external_id_and_cwd_gate() {
+    // Additional coverage: `new` arms for the other tools, idempotent
+    // `set_session_start`/`ensure_external_id`, and drain pass-throughs on the
+    // Null source.
+    let shell = StateWatcher::new(&Tool::Shell, "/tmp", None, None)
+    assert_eq(shell.diagnosis(), "no state source for this tool")
+    assert_eq(shell.bound_external_id(), None)
+    let mut w = StateWatcher::new(&Tool::Custom("bash".to_string()), "/tmp", None, None)
+    assert_eq(w.bound_external_id(), None)
+    w.ensure_external_id("bound-1")
+    assert_eq(w.bound_external_id(), Some("bound-1"))
+    w.ensure_external_id("bound-1")
+    assert_eq(w.bound_external_id(), Some("bound-1"))
+    w.set_session_start(None)
+    w.set_cwd_probe_allowed(false)
+    w.set_cwd_probe_allowed(true)
+    assert_eq(w.take_usage(), None)
+    assert_eq(w.take_responses().len(), 0)
+    assert_eq(w.take_reported_cost_cents(), None)
+    assert_eq(w.take_rate_limits(), None)
+    assert_eq(w.take_activity(), None)
+    assert_eq(w.last_known_state(), None)
+    assert(!w.has_emitted_any())
+}
+
+#[test]
+fn activity_carries_kind_and_optional_detail() {
+    let a = Activity {
+        kind: ActivityKind::RunningTool,
+        detail: Some("Bash".to_string()),
+    }
+    assert_eq(a.kind, ActivityKind::RunningTool)
+    assert_eq(a.detail.as_deref(), Some("Bash"))
+    let b = Activity {
+        kind: ActivityKind::AwaitingInput,
+        detail: None,
+    }
+    assert(a != b, "activities differ")
+}
+
+// --- Oracle vectors (`tests/vectors/state.json`, 11 cases) ---
+fn vec_note(failures: &mut Vec<String>, msg: String) {
+    if failures.len() < 5 {
+        failures.push(msg)
+    }
+}
+
+fn vec_state_name(s: &ToolState) -> &'static str {
+    match s {
+        ToolState::Active => "active"
+        ToolState::Waiting => "waiting"
+    }
+}
+
+fn vec_kind_name(k: &ActivityKind) -> &'static str {
+    match k {
+        ActivityKind::Thinking => "thinking"
+        ActivityKind::RunningTool => "running_tool"
+        ActivityKind::AwaitingInput => "awaiting_input"
+    }
+}
+
+fn vec_check_totals(
+    got: &TokenTotals,
+    want: &json::Value,
+    label: &str,
+    failures: &mut Vec<String>,
+) {
+    if got.input != want.get_i64("input").unwrap() ||
+        got.output != want.get_i64("output").unwrap() ||
+        got.cached != want.get_i64("cached").unwrap() ||
+        got.cache_write != want.get_i64("cache_write").unwrap() ||
+        got.cache_write_1h != want.get_i64("cache_write_1h").unwrap() {
+        vec_note(failures, format("{label}: totals {got:?}"))
+    }
+}
+
+fn vec_check_sample(
+    got: &UsageSample,
+    want: &json::Value,
+    label: &str,
+    failures: &mut Vec<String>,
+) {
+    vec_check_totals(&got.tokens, want.get("tokens").unwrap(), label, failures)
+    if got.model.as_deref() != want.get("model").unwrap().as_str() {
+        vec_note(failures, format("{label}: model {got:?}"))
+    }
+    vec_check_totals(&got.subagent, want.get("subagent").unwrap(), label, failures)
+    let want_by_model = want.get("by_model").unwrap()
+    if got.by_model.len() != want_by_model.as_object().unwrap().len() {
+        vec_note(failures, format("{label}: by_model len"))
+    }
+    for (model, totals) in got.by_model.iter() {
+        match want_by_model.get(model) {
+            Some(w) => vec_check_totals(totals, w, label, failures)
+            None => vec_note(failures, format("{label}: by_model {model}"))
+        }
+    }
+}
+
+fn vec_check_usage(
+    got: &Option<UsageSample>,
+    want: &json::Value,
+    label: &str,
+    failures: &mut Vec<String>,
+) {
+    match (got.as_ref(), want.is_null()) {
+        (Some(s), false) => vec_check_sample(s, want, label, failures)
+        (None, true) => {}
+        _ => vec_note(failures, format("{label}: usage presence"))
+    }
+}
+
+fn vec_check_poll(
+    got: &Option<(ToolState, bool)>,
+    want: &json::Value,
+    label: &str,
+    failures: &mut Vec<String>,
+) {
+    match (got.as_ref(), want.is_null()) {
+        (Some(pair), false) => {
+            let (s, first) = *pair
+            if vec_state_name(&s) != want.at(0).unwrap().as_str().unwrap() {
+                vec_note(failures, format("{label}: state {s:?}"))
+            }
+            if Some(first) != want.at(1).unwrap().as_bool() {
+                vec_note(failures, format("{label}: was_first {first}"))
+            }
+        }
+        (None, true) => {}
+        _ => vec_note(failures, format("{label}: poll presence"))
+    }
+}
+
+fn vec_check_window(
+    got: &Option<RateLimitWindow>,
+    want: &json::Value,
+    label: &str,
+    failures: &mut Vec<String>,
+) {
+    match got.as_ref() {
+        Some(w) => {
+            if w.used_percent != want.get("used_percent").unwrap().as_f64().unwrap() {
+                vec_note(failures, format("{label}: used_percent {}", w.used_percent))
+            }
+            if w.window_minutes != want.get_i64("window_minutes").unwrap() {
+                vec_note(failures, format("{label}: window_minutes {}", w.window_minutes))
+            }
+            if w.resets_at != want.get("resets_at").unwrap().as_i64() {
+                vec_note(failures, format("{label}: resets_at {:?}", w.resets_at))
+            }
+        }
+        None => vec_note(failures, format("{label}: window missing"))
+    }
+}
+
+fn vec_write_home(home: &PathBuf, rel: &str, content: &str) -> PathBuf {
+    let p = home.join(rel)
+    fs::create_dir_all(p.parent().unwrap()).unwrap()
+    fs::write(&p, content).unwrap()
+    p
+}
+
+fn vec_find_case(cases: &Vec<json::Value>, name: &str) -> json::Value {
+    for case in cases {
+        if case.get_str("name") == Some(name) {
+            return case.clone()
+        }
+    }
+    assert(false, &format("vector case {name} not found"))
+    json::Value::Null
+}
+
+fn vec_state_case(
+    home: &PathBuf,
+    name: &str,
+    tool: &str,
+    ext: Option<&str>,
+    files: Vec<(&str, String)>,
+    appends: Vec<(&str, String)>,
+    want: &json::Value,
+    failures: &mut Vec<String>,
+) {
+    for (rel, content) in files {
+        vec_write_home(home, rel, &content)
+    }
+    let t = Tool::from(tool)
+    let mut w = StateWatcher::new(&t, "/oracle/work", ext, None)
+    let found1 = w.try_find()
+    if Some(found1) != want.get_bool("found1") {
+        vec_note(failures, format("{name}: found1 {found1}"))
+    }
+    let poll1 = w.poll_state()
+    vec_check_poll(&poll1, want.get("poll1").unwrap(), &format("{name} poll1"), failures)
+    let usage1 = w.take_usage()
+    vec_check_usage(&usage1, want.get("usage1").unwrap(), &format("{name} usage1"), failures)
+    for (rel, content) in appends {
+        let p = home.join(rel)
+        fs::create_dir_all(p.parent().unwrap()).unwrap()
+        let cur = fs::read_to_string(&p).unwrap_or_default()
+        fs::write(&p, format("{cur}{content}")).unwrap()
+        bump_mtime_forward(&p, 30)
+    }
+    let found2 = w.try_find()
+    if Some(found2) != want.get_bool("found2") {
+        vec_note(failures, format("{name}: found2 {found2}"))
+    }
+    let poll2 = w.poll_state()
+    vec_check_poll(&poll2, want.get("poll2").unwrap(), &format("{name} poll2"), failures)
+    let usage2 = w.take_usage()
+    vec_check_usage(&usage2, want.get("usage2").unwrap(), &format("{name} usage2"), failures)
+    let mut responses = w.take_responses()
+    responses.sort_by(fn(x, y) { x.id.cmp(&y.id) })
+    let want_responses = want.get("responses").unwrap().as_array().unwrap()
+    if responses.len() != want_responses.len() {
+        vec_note(failures, format("{name}: responses {}", responses.len()))
+    } else {
+        for (entry, wr) in responses.iter().zip(want_responses.iter()) {
+            if entry.id != wr.get_str("id").unwrap() ||
+                entry.model.as_deref() != wr.get("model").unwrap().as_str() ||
+                entry.subagent != wr.get_bool("subagent").unwrap() {
+                vec_note(failures, format("{name}: response {}", entry.id))
+            }
+            vec_check_totals(
+                &entry.totals,
+                wr.get("totals").unwrap(),
+                &format("{name} response {}", entry.id),
+                failures,
+            )
+        }
+    }
+    let activity = w.take_activity()
+    let want_activity = want.get("activity").unwrap()
+    match (activity.as_ref(), want_activity.is_null()) {
+        (Some(a), false) => {
+            if vec_kind_name(&a.kind) != want_activity.get_str("kind").unwrap() {
+                vec_note(failures, format("{name}: activity kind {:?}", a.kind))
+            }
+            if a.detail.as_deref() != want_activity.get("detail").unwrap().as_str() {
+                vec_note(failures, format("{name}: activity detail {:?}", a.detail))
+            }
+        }
+        (None, true) => {}
+        _ => vec_note(failures, format("{name}: activity presence"))
+    }
+    let rate = w.take_rate_limits()
+    let want_rate = want.get("rate_limits").unwrap()
+    match (rate.as_ref(), want_rate.is_null()) {
+        (Some(r), false) => {
+            vec_check_window(
+                &r.primary,
+                want_rate.get("primary").unwrap(),
+                &format("{name} rate primary"),
+                failures,
+            )
+            vec_check_window(
+                &r.secondary,
+                want_rate.get("secondary").unwrap(),
+                &format("{name} rate secondary"),
+                failures,
+            )
+        }
+        (None, true) => {}
+        _ => vec_note(failures, format("{name}: rate_limits presence"))
+    }
+    if w.take_reported_cost_cents() != want.get("cost_cents").unwrap().as_i64() {
+        vec_note(failures, format("{name}: cost_cents"))
+    }
+    if w.diagnosis() != want.get_str("diagnosis").unwrap() {
+        vec_note(failures, format("{name}: diagnosis {}", w.diagnosis()))
+    }
+    if Some(w.answered_last_poll()) != want.get_bool("answered") {
+        vec_note(failures, format("{name}: answered {}", w.answered_last_poll()))
+    }
+    let lk = match w.last_known_state() {
+        Some(s) => Some(vec_state_name(&s))
+        None => None
+    }
+    if lk != want.get("last_known").unwrap().as_str() {
+        vec_note(failures, format("{name}: last_known {lk:?}"))
+    }
+}
+
+fn vec_oc_insert(path: &PathBuf, id: &str, session_id: &str, time: i64, data: &str) {
+    let conn = sqlite::Connection::open(&path.to_string_lossy(), sqlite::Flags::create()).unwrap()
+    let _changed = conn.execute(
+        "INSERT INTO message (id, session_id, time_created, time_updated, data) VALUES (?1, ?2, ?3, ?3, ?4)",
+        &[
+            sqlite::Value::Text(id.to_string()),
+            sqlite::Value::Text(session_id.to_string()),
+            sqlite::Value::Integer(time),
+            sqlite::Value::Text(data.to_string()),
+        ],
+    ).unwrap()
+}
+
+fn vec_make_opencode_db(home: &PathBuf) -> PathBuf {
+    let p = home.join(".local/share/opencode/opencode.db")
+    fs::create_dir_all(p.parent().unwrap()).unwrap()
+    let conn = sqlite::Connection::open(&p.to_string_lossy(), sqlite::Flags::create()).unwrap()
+    conn.exec(
+        "CREATE TABLE session (id TEXT PRIMARY KEY, project_id TEXT NOT NULL DEFAULT '', slug TEXT NOT NULL DEFAULT '', directory TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', version TEXT NOT NULL DEFAULT '', time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL DEFAULT 0); CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL);",
+    ).unwrap()
+    let _changed = conn.execute(
+        "INSERT INTO session (id, directory, time_created) VALUES (?1, ?2, ?3)",
+        &[
+            sqlite::Value::Text("ses_oracle1".to_string()),
+            sqlite::Value::Text("/oracle/work".to_string()),
+            sqlite::Value::Integer(1700000000000),
+        ],
+    ).unwrap()
+    drop(conn)
+    vec_oc_insert(
+        &p,
+        "msg1",
+        "ses_oracle1",
+        1700000001000,
+        r#"{"role":"assistant","finish":"stop","modelID":"gpt-5.5","cost":0.01,"tokens":{"input":100,"output":20,"reasoning":5,"cache":{"read":40,"write":3}},"time":{"created":1700000001000}}"#,
+    )
+    p
+}
+
+#[test]
+fn state_vectors_match_the_oracle() {
+    let text = fs::read_to_string("tests/vectors/state.json").unwrap()
+    let root: json::Value = json::from_str(&text).unwrap()
+    let cases = root.get("cases").unwrap().as_array().unwrap()
+    assert(cases.len() > 0, "no state vectors loaded")
+    if cases.len() != usize::saturating_from(root.get_i64("count").unwrap()) {
+        assert(false, "state vector count mismatch")
+    }
+    let tmp = fs::TempDir::new().unwrap()
+    let home: PathBuf = tmp.path().clone()
+    let home_text = home.to_string_lossy()
+    let _home_guard = env::scoped_var("HOME", home_text.as_str())
+    let mut failures: Vec<String> = Vec::new()
+    let cwd = "/oracle/work"
+    let encd = encode_claude_project_dir(cwd)
+    // claude-bound / claude-unbound / claude-missing
+    let claude_uuid = "11111111-2222-3333-4444-555555555555"
+    let claude_rel = format(".claude/projects/{encd}/{claude_uuid}.jsonl")
+    let claude_seed = "{\"type\":\"user\",\"message\":{\"content\":\"go\"}}\n"
+    let claude_append = "{\"type\":\"assistant\",\"message\":{\"id\":\"msg_1\",\"model\":\"claude-opus-4-6\",\"stop_reason\":\"tool_use\",\"content\":[{\"type\":\"tool_use\",\"name\":\"Bash\",\"input\":{\"command\":\"cargo test\"}}],\"usage\":{\"input_tokens\":10,\"output_tokens\":20,\"cache_read_input_tokens\":30,\"cache_creation_input_tokens\":40}}}\n{\"type\":\"assistant\",\"message\":{\"id\":\"msg_1\",\"model\":\"claude-opus-4-6\",\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"text\",\"text\":\"done\"}],\"usage\":{\"input_tokens\":10,\"output_tokens\":99,\"cache_read_input_tokens\":30,\"cache_creation_input_tokens\":40}}}\n"
+    let bound_ext = format("claude-code::{encd}::{claude_uuid}")
+    let want = vec_find_case(cases, "claude-bound")
+    vec_state_case(
+        &home,
+        "claude-bound",
+        "claude-code",
+        Some(bound_ext.as_str()),
+        vec![(claude_rel.as_str(), claude_seed.to_string())],
+        vec![(claude_rel.as_str(), claude_append.to_string())],
+        &want,
+        &mut failures,
+    )
+    let want = vec_find_case(cases, "claude-unbound")
+    vec_state_case(
+        &home,
+        "claude-unbound",
+        "claude-code",
+        None,
+        vec![(claude_rel.as_str(), claude_seed.to_string())],
+        vec![(claude_rel.as_str(), claude_append.to_string())],
+        &want,
+        &mut failures,
+    )
+    let missing_ext = format("claude-code::{encd}::99999999-8888-7777-6666-555555555555")
+    let want = vec_find_case(cases, "claude-missing")
+    vec_state_case(
+        &home,
+        "claude-missing",
+        "claude-code",
+        Some(missing_ext.as_str()),
+        Vec::new(),
+        Vec::new(),
+        &want,
+        &mut failures,
+    )
+    // codex-bound
+    let codex_uuid = "22222222-3333-4444-5555-666666666666"
+    let codex_rel = format(
+        ".codex/sessions/2026/01/01/rollout-2026-01-01T00-00-00-{codex_uuid}.jsonl",
+    )
+    let mut codex_seed = String::from("{\"type\":\"session_meta\",\"payload\":{\"id\":\"")
+    codex_seed.push_str(codex_uuid)
+    codex_seed.push_str("\",\"cwd\":\"")
+    codex_seed.push_str(cwd)
+    codex_seed.push_str("\",\"timestamp\":\"2026-01-01T00:00:00Z\"}}\n")
+    let codex_append = "{\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-5.5\"}}\n{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":1000,\"cached_input_tokens\":200,\"output_tokens\":300}},\"rate_limits\":{\"primary\":{\"used_percent\":4.0,\"window_minutes\":300,\"resets_at\":1776255257},\"secondary\":{\"used_percent\":1.0,\"window_minutes\":10080}}}}\n{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\"}}\n"
+    let codex_ext = format("codex::{codex_uuid}")
+    let want = vec_find_case(cases, "codex-bound")
+    vec_state_case(
+        &home,
+        "codex-bound",
+        "codex",
+        Some(codex_ext.as_str()),
+        vec![(codex_rel.as_str(), codex_seed)],
+        vec![(codex_rel.as_str(), codex_append.to_string())],
+        &want,
+        &mut failures,
+    )
+    // pi-bound
+    let pi_uuid = "33333333-4444-5555-6666-777777777777"
+    let pi_rel = format(".pi/agent/sessions/{encd}/2026-01-01_{pi_uuid}.jsonl")
+    let mut pi_seed = String::from("{\"type\":\"session\",\"id\":\"")
+    pi_seed.push_str(pi_uuid)
+    pi_seed.push_str("\",\"cwd\":\"")
+    pi_seed.push_str(cwd)
+    pi_seed.push_str("\",\"timestamp\":\"2026-01-01T00:00:00Z\"}\n")
+    let pi_append = "{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}\n{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"stopReason\":\"stop\",\"model\":\"gpt-5-mini\",\"usage\":{\"input\":1060,\"output\":102,\"cacheRead\":50,\"cacheWrite\":4,\"totalTokens\":1216}}}\n"
+    let pi_ext = format("pi::{pi_uuid}")
+    let want = vec_find_case(cases, "pi-bound")
+    vec_state_case(
+        &home,
+        "pi-bound",
+        "pi",
+        Some(pi_ext.as_str()),
+        vec![(pi_rel.as_str(), pi_seed)],
+        vec![(pi_rel.as_str(), pi_append.to_string())],
+        &want,
+        &mut failures,
+    )
+    // copilot-cwd
+    let cop_uuid = "44444444-5555-6666-7777-888888888888"
+    let cop_ws = format(".copilot/session-state/{cop_uuid}/workspace.yaml")
+    let cop_ev = format(".copilot/session-state/{cop_uuid}/events.jsonl")
+    let cop_yaml = format("id: {cop_uuid}\ncwd: {cwd}\n")
+    let want = vec_find_case(cases, "copilot-cwd")
+    vec_state_case(
+        &home,
+        "copilot-cwd",
+        "copilot",
+        None,
+        vec![
+            (cop_ws.as_str(), cop_yaml),
+            (cop_ev.as_str(), "{\"type\":\"session.start\",\"data\":{}}\n".to_string()),
+        ],
+        vec![(cop_ev.as_str(), "{\"type\":\"assistant.turn_end\",\"data\":{}}\n".to_string())],
+        &want,
+        &mut failures,
+    )
+    // opencode-bound then opencode-append
+    let oc_db = vec_make_opencode_db(&home)
+    let want = vec_find_case(cases, "opencode-bound")
+    vec_state_case(
+        &home,
+        "opencode-bound",
+        "opencode",
+        Some("opencode::ses_oracle1"),
+        Vec::new(),
+        Vec::new(),
+        &want,
+        &mut failures,
+    )
+    let want_oc = vec_find_case(cases, "opencode-append")
+    let mut woc = StateWatcher::new(
+        &Tool::OpenCode,
+        "/oracle/work",
+        Some("opencode::ses_oracle1"),
+        None,
+    )
+    let found_oc = woc.try_find()
+    if Some(found_oc) != want_oc.get_bool("found") {
+        vec_note(&mut failures, format("opencode-append: found {found_oc}"))
+    }
+    let oc_poll1 = woc.poll_state()
+    vec_check_poll(&oc_poll1, want_oc.get("poll1").unwrap(), "opencode-append poll1", &mut failures)
+    let oc_usage1 = woc.take_usage()
+    vec_check_usage(
+        &oc_usage1,
+        want_oc.get("usage1").unwrap(),
+        "opencode-append usage1",
+        &mut failures,
+    )
+    vec_oc_insert(
+        &oc_db,
+        "msg2",
+        "ses_oracle1",
+        1700000002000,
+        r#"{"role":"assistant","finish":"stop","modelID":"gpt-5.5","cost":0.02,"tokens":{"input":50,"output":10,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":1700000002000}}"#,
+    )
+    let oc_poll2 = woc.poll_state()
+    vec_check_poll(&oc_poll2, want_oc.get("poll2").unwrap(), "opencode-append poll2", &mut failures)
+    let oc_usage2 = woc.take_usage()
+    vec_check_usage(
+        &oc_usage2,
+        want_oc.get("usage2").unwrap(),
+        "opencode-append usage2",
+        &mut failures,
+    )
+    if woc.diagnosis() != want_oc.get_str("diagnosis").unwrap() {
+        vec_note(&mut failures, format("opencode-append: diagnosis {}", woc.diagnosis()))
+    }
+    // shibacode-bound (whole-document store; no usage drain after poll1)
+    let shiba_uuid = "55555555-6666-7777-8888-999999999999"
+    let shiba_root = home.join("Library").join("Application Support").join(
+        "dev.shibacode.shibacode",
+    ).join("sessions")
+    fs::create_dir_all(&shiba_root).unwrap()
+    let shiba_file = shiba_root.join(format("{shiba_uuid}.json"))
+    let doc1 = "{\"id\":\"55555555-6666-7777-8888-999999999999\",\"cwd\":\"/oracle/work\",\"created_unix\":1700000000,\"updated_unix\":1700000100,\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"turns\":[{\"turn_end_reason\":\"completed\",\"prompt_tokens\":10,\"completion_tokens\":1,\"model\":\"m1\"}]}"
+    let doc2 = "{\"id\":\"55555555-6666-7777-8888-999999999999\",\"cwd\":\"/oracle/work\",\"created_unix\":1700000000,\"updated_unix\":1700000200,\"messages\":[{\"role\":\"user\",\"content\":\"hello\"},{\"role\":\"user\",\"content\":\"again\"}],\"turns\":[{\"turn_end_reason\":\"completed\",\"prompt_tokens\":10,\"completion_tokens\":1,\"model\":\"m1\"},{\"turn_end_reason\":\"error\",\"prompt_tokens\":5,\"completion_tokens\":2,\"prompt_cache_hit_tokens\":3,\"model\":\"m1\",\"cost_cents\":7}]}"
+    fs::write(&shiba_file, doc1).unwrap()
+    let shiba_ext = format("shibacode::{shiba_uuid}")
+    let mut wsh = StateWatcher::new(
+        &Tool::ShibaCode,
+        "/oracle/work",
+        Some(shiba_ext.as_str()),
+        None,
+    )
+    let want_sh = vec_find_case(cases, "shibacode-bound")
+    let found_sh = wsh.try_find()
+    if Some(found_sh) != want_sh.get_bool("found1") {
+        vec_note(&mut failures, format("shibacode-bound: found1 {found_sh}"))
+    }
+    let sh_poll1 = wsh.poll_state()
+    vec_check_poll(&sh_poll1, want_sh.get("poll1").unwrap(), "shibacode-bound poll1", &mut failures)
+    fs::write(&shiba_file, doc2).unwrap()
+    bump_mtime_forward(&shiba_file, 30)
+    let sh_poll2 = wsh.poll_state()
+    vec_check_poll(&sh_poll2, want_sh.get("poll2").unwrap(), "shibacode-bound poll2", &mut failures)
+    let sh_usage2 = wsh.take_usage()
+    vec_check_usage(
+        &sh_usage2,
+        want_sh.get("usage2").unwrap(),
+        "shibacode-bound usage2",
+        &mut failures,
+    )
+    if wsh.take_reported_cost_cents() != want_sh.get("cost_cents").unwrap().as_i64() {
+        vec_note(&mut failures, "shibacode-bound: cost_cents".to_string())
+    }
+    if wsh.diagnosis() != want_sh.get_str("diagnosis").unwrap() {
+        vec_note(&mut failures, format("shibacode-bound: diagnosis {}", wsh.diagnosis()))
+    }
+    // shell-null / custom-null
+    let want = vec_find_case(cases, "shell-null")
+    vec_state_case(&home, "shell-null", "shell", None, Vec::new(), Vec::new(), &want, &mut failures)
+    let want = vec_find_case(cases, "custom-null")
+    vec_state_case(
+        &home,
+        "custom-null",
+        "mytool",
+        Some("mytool::x"),
+        Vec::new(),
+        Vec::new(),
+        &want,
+        &mut failures,
+    )
+    for failure in &failures {
+        println("{failure}")
+    }
+    assert(failures.is_empty(), "state vector mismatches")
+}

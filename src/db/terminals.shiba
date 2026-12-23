@@ -1,0 +1,191 @@
+//! Supporting terminals — the extra shell panes attached to a session, in their
+//! own table with its own lifecycle, sharing only the foreign key.
+//!
+//! Renamed for the limits gate.
+//!
+//! `parse_db_timestamp` is the shared `db::sessions` copy.
+use std::time::{DateTime, SystemTime}
+
+use pkg::base::types::SupportingTerminal
+use pkg::db::schema::Database
+use pkg::db::schema::query_all
+use pkg::db::sessions::parse_db_timestamp
+
+/// Longest supporting-terminal label persisted. An OSC 0/2 title is
+/// attacker-influenced and unbounded (xterm accepts up to 10 MB), so the cap
+/// keeps one hostile title from bloating the row and every view that renders
+/// it.
+pub const SUPPORTING_LABEL_CHAR_LIMIT: usize = 256
+
+fn is_bidi_or_zero_width(c: char) -> bool {
+    let cp = c as u32
+    cp == 0x200E || cp == 0x200F || (0x202A <= cp && cp <= 0x202E) ||
+        (0x2066 <= cp && cp <= 0x2069) ||
+        (0x200B <= cp && cp <= 0x200D) ||
+        cp == 0xFEFF
+}
+
+fn is_disallowed_title_char(c: char) -> bool {
+    c.is_control() || is_bidi_or_zero_width(c)
+}
+
+pub fn sanitize_label(label: &str) -> String {
+    let mut cleaned = String::new()
+    for c in label.chars() {
+        if !is_disallowed_title_char(c) {
+            cleaned.push(c)
+        }
+    }
+    if cleaned.chars().count() <= SUPPORTING_LABEL_CHAR_LIMIT {
+        return cleaned
+    }
+    let mut prefix = String::new()
+    for c in cleaned.chars().take(SUPPORTING_LABEL_CHAR_LIMIT - 1) {
+        prefix.push(c)
+    }
+    format("{prefix}…")
+}
+
+fn row_to_terminal(r: &sqlite::Row) -> Result<SupportingTerminal, sqlite::Error> {
+    let created_str = r.text(4)?
+    let created_at = parse_db_timestamp(&created_str).unwrap_or_else(
+        fn() { DateTime::from_system_time_utc(SystemTime::now()) },
+    )
+    Ok(
+        SupportingTerminal {
+            id: r.i64(0),
+            session_id: r.i64(1),
+            pty_key: r.text(2)?,
+            label: r.text(3)?,
+            created_at,
+        },
+    )
+}
+
+impl Database {
+    pub fn insert_supporting_terminal(
+        &self,
+        session_id: i64,
+        tmux_window: &str,
+        label: &str,
+    ) -> Result<i64, sqlite::Error> {
+        let conn = self.conn()?
+        let result = conn.execute(
+            "INSERT INTO supporting_terminals (session_id, tmux_window, label)
+             VALUES (?1, ?2, ?3)",
+            &[
+                sqlite::Value::Integer(session_id),
+                sqlite::Value::Text(tmux_window.to_string()),
+                sqlite::Value::Text(sanitize_label(label)),
+            ],
+        )
+        let id = conn.last_insert_rowid()
+        self.pool.put(conn)
+        result?
+        self.bump_supporting_terminals_generation()
+        Ok(id)
+    }
+    pub fn list_supporting_terminals_for_session(&self, session_id: i64) -> Result<
+        Vec<SupportingTerminal>,
+        sqlite::Error,
+    > {
+        let conn = self.conn()?
+        let rows = query_all(
+            &conn,
+            "SELECT id, session_id, tmux_window, label, created_at
+             FROM supporting_terminals
+             WHERE session_id = ?1
+             ORDER BY id ASC",
+            &[sqlite::Value::Integer(session_id)],
+            row_to_terminal,
+        )
+        self.pool.put(conn)
+        rows
+    }
+    /// One-query variant of `list_supporting_terminals_for_session` that fetches
+    /// every supporting terminal across every session in a single project. Used
+    /// by `delete_project` to avoid the N+1 of looping per-session. Callers
+    /// group the result by `session_id` to match the per-session teardown shape.
+    pub fn list_supporting_terminals_for_project(&self, project_id: i64) -> Result<
+        Vec<SupportingTerminal>,
+        sqlite::Error,
+    > {
+        let conn = self.conn()?
+        let rows = query_all(
+            &conn,
+            "SELECT st.id, st.session_id, st.tmux_window, st.label, st.created_at
+             FROM supporting_terminals st
+             JOIN sessions s ON s.id = st.session_id
+             WHERE s.project_id = ?1
+             ORDER BY st.session_id ASC, st.id ASC",
+            &[sqlite::Value::Integer(project_id)],
+            row_to_terminal,
+        )
+        self.pool.put(conn)
+        rows
+    }
+    pub fn list_all_supporting_terminals(&self) -> Result<Vec<SupportingTerminal>, sqlite::Error> {
+        let conn = self.conn()?
+        let rows = query_all(
+            &conn,
+            "SELECT id, session_id, tmux_window, label, created_at
+             FROM supporting_terminals
+             ORDER BY id ASC",
+            &[],
+            row_to_terminal,
+        )
+        self.pool.put(conn)
+        rows
+    }
+    pub fn delete_supporting_terminals_for_session(&self, session_id: i64) -> Result<
+        (),
+        sqlite::Error,
+    > {
+        let conn = self.conn()?
+        let result = conn.execute(
+            "DELETE FROM supporting_terminals WHERE session_id = ?1",
+            &[sqlite::Value::Integer(session_id)],
+        )
+        self.pool.put(conn)
+        result?
+        self.bump_supporting_terminals_generation()
+        Ok(())
+    }
+    pub fn update_supporting_terminal_window(&self, terminal_id: i64, tmux_window: &str) -> Result<
+        (),
+        sqlite::Error,
+    > {
+        let conn = self.conn()?
+        let result = conn.execute(
+            "UPDATE supporting_terminals SET tmux_window = ?1 WHERE id = ?2",
+            &[sqlite::Value::Text(tmux_window.to_string()), sqlite::Value::Integer(terminal_id)],
+        )
+        self.pool.put(conn)
+        result?
+        Ok(())
+    }
+    pub fn update_supporting_terminal_label(&self, terminal_id: i64, label: &str) -> Result<
+        (),
+        sqlite::Error,
+    > {
+        let conn = self.conn()?
+        let result = conn.execute(
+            "UPDATE supporting_terminals SET label = ?1 WHERE id = ?2",
+            &[sqlite::Value::Text(sanitize_label(label)), sqlite::Value::Integer(terminal_id)],
+        )
+        self.pool.put(conn)
+        result?
+        Ok(())
+    }
+    pub fn delete_supporting_terminal(&self, terminal_id: i64) -> Result<(), sqlite::Error> {
+        let conn = self.conn()?
+        let result = conn.execute(
+            "DELETE FROM supporting_terminals WHERE id = ?1",
+            &[sqlite::Value::Integer(terminal_id)],
+        )
+        self.pool.put(conn)
+        result?
+        self.bump_supporting_terminals_generation()
+        Ok(())
+    }
+}

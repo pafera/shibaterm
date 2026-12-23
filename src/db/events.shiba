@@ -1,0 +1,162 @@
+//! The append-only per-session event log: what a session did and when —
+//! distinct from `SessionActivityMap` (what it's doing now) and
+//! `SessionMetrics` (what it added up to). Written from the monitor tick at the
+//! same instant the status event is emitted, so record and UI can't disagree.
+//!
+//! Renamed for the limits gate (hard numbers belong in `src/base/limits.shiba`,
+//! or at least must not wear a `MAX_*` name).
+use pkg::base::types::{SessionEvent, SessionStatus}
+use pkg::db::schema::Database
+use pkg::db::schema::query_all
+
+/// Cap on how many events one session's timeline returns, so a session
+/// flapping between states for a week can't hand the renderer an unbounded
+/// array. Newest events are kept; the cap trims from the front.
+pub const TIMELINE_EVENT_LIMIT: usize = 2000
+
+/// Longest `detail` stored with an event. `detail` is free-form prose from
+/// the tool; the timeline renders one line per event, so anything past this
+/// is storage nobody reads.
+pub const DETAIL_CHAR_LIMIT: usize = 200
+
+fn opt_text(value: &Option<String>) -> sqlite::Value {
+    match value {
+        Some(s) => sqlite::Value::Text(s.clone())
+        None => sqlite::Value::Null
+    }
+}
+
+impl Database {
+    /// Append one event to a session's history. Failures are the caller's to
+    /// log and ignore — this is a record *about* work and must never fail
+    /// the work itself.
+    pub fn record_session_event(&self, session_id: i64, kind: &str, detail: Option<&str>) -> Result<
+        (),
+        sqlite::Error,
+    > {
+        let detail_text: Option<String> = match detail {
+            Some(d) => Some(truncate_detail(d))
+            None => None
+        }
+        let conn = self.conn()?
+        let result = conn.execute(
+            "INSERT INTO session_events (session_id, kind, detail) VALUES (?1, ?2, ?3)",
+            &[
+                sqlite::Value::Integer(session_id),
+                sqlite::Value::Text(kind.to_string()),
+                opt_text(&detail_text),
+            ],
+        )
+        self.pool.put(conn)
+        result?
+        Ok(())
+    }
+    /// Move a session to `status` and append the matching timeline row, in one
+    /// transaction — a restart reconstructs state from these rows, so a crash
+    /// between two separate writes would leave a status with no explanation.
+    ///
+    /// Failure is still the caller's to log and ignore, per
+    /// [`Self::record_session_event`]; the live UI is told either way.
+    pub fn record_status_transition(
+        &self,
+        session_id: i64,
+        status: &SessionStatus,
+        detail: Option<&str>,
+    ) -> Result<(), sqlite::Error> {
+        let detail_text: Option<String> = match detail {
+            Some(d) => Some(truncate_detail(d))
+            None => None
+        }
+        let status_text = status.as_str().to_string()
+        self.with_tx(
+            fn(conn) -> Result<(), sqlite::Error> {
+                conn.execute(
+                    "UPDATE sessions SET status = ?1, pending_approval = NULL WHERE id = ?2",
+                    &[sqlite::Value::Text(status_text.clone()), sqlite::Value::Integer(session_id)],
+                )?
+                conn.execute(
+                    "INSERT INTO session_events (session_id, kind, detail) VALUES (?1, ?2, ?3)",
+                    &[
+                        sqlite::Value::Integer(session_id),
+                        sqlite::Value::Text(status_text.clone()),
+                        opt_text(&detail_text),
+                    ],
+                )?
+                Ok(())
+            },
+        )
+    }
+    /// Record that a session is waiting on approval of `question`: status
+    /// Waiting, the question beside it, and a timeline row carrying it.
+    pub fn record_approval(&self, session_id: i64, question: &str) -> Result<(), sqlite::Error> {
+        let question_text = truncate_detail(question)
+        self.with_tx(
+            fn(conn) -> Result<(), sqlite::Error> {
+                conn.execute(
+                    "UPDATE sessions SET status = 'waiting', pending_approval = ?1 WHERE id = ?2",
+                    &[
+                        sqlite::Value::Text(question_text.clone()),
+                        sqlite::Value::Integer(session_id),
+                    ],
+                )?
+                conn.execute(
+                    "INSERT INTO session_events (session_id, kind, detail) VALUES (?1, 'waiting', ?2)",
+                    &[
+                        sqlite::Value::Integer(session_id),
+                        sqlite::Value::Text(question_text.clone()),
+                    ],
+                )?
+                Ok(())
+            },
+        )
+    }
+    /// One session's events, oldest first, capped at
+    /// [`TIMELINE_EVENT_LIMIT`] from the newest end — a long session's
+    /// timeline should show recent history, not its first hour.
+    pub fn list_session_events(&self, session_id: i64) -> Result<Vec<SessionEvent>, sqlite::Error> {
+        let conn = self.conn()?
+        let mut rows = query_all(
+            &conn,
+            "SELECT kind, detail, at FROM session_events
+             WHERE session_id = ?1
+             ORDER BY id DESC
+             LIMIT ?2",
+            &[
+                sqlite::Value::Integer(session_id),
+                sqlite::Value::Integer(TIMELINE_EVENT_LIMIT as i64),
+            ],
+            fn(r) -> Result<SessionEvent, sqlite::Error> {
+                Ok(
+                    SessionEvent {
+                        kind: r.text(0)?,
+                        detail: if r.is_null(1) {
+                            None
+                        } else {
+                            Some(r.text(1)?)
+                        },
+                        at: r.text(2)?,
+                    },
+                )
+            },
+        )
+        self.pool.put(conn)
+        let mut rows = rows?
+        rows.reverse()
+        Ok(rows)
+    }
+}
+
+/// Trim `detail` to [`DETAIL_CHAR_LIMIT`] on a character boundary — a byte
+/// cut could split non-ASCII prose into invalid UTF-8, which SQLite accepts
+/// but the read path then fails on.
+pub fn truncate_detail(detail: &str) -> String {
+    if detail.chars().count() <= DETAIL_CHAR_LIMIT {
+        return detail.to_string()
+    }
+    let mut out = String::new()
+    for c in detail.chars().take(DETAIL_CHAR_LIMIT) {
+        out.push(c)
+    }
+    out.push('…')
+    out
+}

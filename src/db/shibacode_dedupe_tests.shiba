@@ -1,0 +1,188 @@
+//! Tests for `shibacode_dedupe.shiba`.
+use std::fs
+use std::time::{DateTime, SystemTime}
+
+use pkg::base::types::{TokenTotals, Tool}
+use pkg::db::schema::Database
+use pkg::db::shibacode_dedupe::{MergeTally, is_path_keyed, run}
+
+fn open() -> Database {
+    Database::open_in_memory().unwrap()
+}
+
+fn shibacode(db: &Database, external_id: &str) {
+    let _ = db.insert_external_session(
+        pkg::db::r#import::ExternalSession::new(
+            "/code/demo",
+            "demo",
+            Tool::ShibaCode,
+            "/code/demo",
+            DateTime::from_unix(SystemTime::now().unix_seconds(), 0),
+            external_id,
+        ),
+    ).unwrap()
+}
+
+/// A session file whose sidecar names `id`.
+fn write_session(dir: std::path::Path, id: &str) -> std::path::PathBuf {
+    let path = dir.join(format("{id}.json"))
+    fs::write(
+        &path,
+        format("{{\"id\":\"{id}\",\"cwd\":\"/code/demo\",\"updated_unix\":1}}"),
+    ).unwrap()
+    path
+}
+
+#[test]
+fn a_path_keyed_row_folds_into_its_id_keyed_twin() {
+    let dir = fs::TempDir::new().unwrap()
+    let id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    let path = write_session(dir.path(), id)
+    let db = open()
+    // The old row first, so it is the older of the two.
+    shibacode(&db, &format("shibacode::{}", path.display()))
+    shibacode(&db, &format("shibacode::{id}"))
+    let project = db.list_projects().unwrap()[0].id
+    assert_eq(db.list_sessions_for_project(project, true, 10).unwrap().len(), 2)
+    let tally = run(&db).unwrap()
+    assert_eq(tally.merged, 1)
+    let left = db.list_sessions_for_project(project, true, 10).unwrap()
+    assert_eq(left.len(), 1)
+    assert_eq(left[0].external_id, Some(format("shibacode::{id}")))
+    assert(run(&db).unwrap().already_done)
+}
+
+#[test]
+fn a_path_keyed_row_with_no_twin_is_rekeyed_in_place() {
+    let dir = fs::TempDir::new().unwrap()
+    let id = "11111111-2222-3333-4444-555555555555"
+    let path = write_session(dir.path(), id)
+    let db = open()
+    shibacode(&db, &format("shibacode::{}", path.display()))
+    let tally = run(&db).unwrap()
+    assert_eq(tally.rekeyed, 1)
+    assert_eq(tally.merged, 0)
+    let project = db.list_projects().unwrap()[0].id
+    let left = db.list_sessions_for_project(project, true, 10).unwrap()
+    assert_eq(left.len(), 1)
+    assert_eq(left[0].external_id, Some(format("shibacode::{id}")))
+}
+
+#[test]
+fn a_row_whose_file_is_gone_is_left_alone() {
+    let db = open()
+    shibacode(&db, "shibacode::/nowhere/at/all/x.json")
+    let tally = run(&db).unwrap()
+    assert_eq(tally.unresolved, 1)
+    assert_eq(tally.merged, 0)
+    assert_eq(tally.rekeyed, 0)
+    let project = db.list_projects().unwrap()[0].id
+    assert_eq(db.list_sessions_for_project(project, true, 10).unwrap().len(), 1)
+}
+
+#[test]
+fn an_already_id_keyed_row_is_not_touched() {
+    let db = open()
+    shibacode(&db, "shibacode::99999999-2222-3333-4444-555555555555")
+    let tally = run(&db).unwrap()
+    assert_eq(
+        tally,
+        MergeTally {
+            merged: 0,
+            rekeyed: 0,
+            unresolved: 0,
+            already_done: false,
+        },
+    )
+}
+
+#[test]
+fn a_uuid_is_never_mistaken_for_a_path() {
+    assert(!is_path_keyed("shibacode::aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"))
+    assert(is_path_keyed("shibacode::/Users/x/sessions/a.json"))
+}
+
+/// The dropped twin's token totals, ledger and end time are folded onto
+/// the survivor before the cascade can take them.
+#[test]
+fn a_merge_keeps_the_dropped_twins_usage() {
+    let dir = fs::TempDir::new().unwrap()
+    let id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    let path = write_session(dir.path(), id)
+    let db = open()
+    // Older path-keyed row, untallied; its newer id-keyed twin billed live.
+    shibacode(&db, &format("shibacode::{}", path.display()))
+    shibacode(&db, &format("shibacode::{id}"))
+    let project = db.list_projects().unwrap()[0].id
+    let mut twin = -1i64
+    for s in db.list_sessions_for_project(project, true, 10).unwrap().iter() {
+        if s.external_id == Some(format("shibacode::{id}")) {
+            twin = s.id
+        }
+    }
+    assert(twin > 0)
+    db.add_session_usage(
+        twin,
+        TokenTotals {
+            input: 0,
+            output: 5000,
+            cached: 0,
+            cache_write: 0,
+            cache_write_1h: 0,
+        },
+        Some("m"),
+        0,
+    ).unwrap()
+    let tally = run(&db).unwrap()
+    assert_eq(tally.merged, 1)
+    let left = db.list_sessions_for_project(project, true, 10).unwrap()
+    assert_eq(left.len(), 1)
+    assert_eq(left[0].usage().output, 5000)
+    let conn = db.conn().unwrap()
+    let ledger = conn.query_row(
+        "SELECT output FROM session_model_usage WHERE session_id = ?1",
+        &[sqlite::Value::Integer(left[0].id)],
+        fn(r) { Ok(r.i64(0)) },
+    ).unwrap()
+    db.pool.put(conn)
+    assert_eq(ledger, 5000)
+}
+
+/// A merge moves the dropped twin's samples onto the survivor, bypassing
+/// the incremental rollup, so the rollup must equal a rebuild afterwards.
+#[test]
+fn a_merge_leaves_the_rollup_equal_to_a_rebuild() {
+    let dir = fs::TempDir::new().unwrap()
+    let id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    let path = write_session(dir.path(), id)
+    let db = open()
+    shibacode(&db, &format("shibacode::{}", path.display()))
+    shibacode(&db, &format("shibacode::{id}"))
+    let project = db.list_projects().unwrap()[0].id
+    let mut ids: Vec<i64> = Vec::new()
+    for s in db.list_sessions_for_project(project, true, 10).unwrap().iter() {
+        ids.push(s.id)
+    }
+    assert_eq(ids.len(), 2)
+    // Both rows billed, in one partition: before the merge the rollup
+    // counts two sessions, after it there is one.
+    for sid in ids.iter() {
+        db.add_session_usage(
+            *sid,
+            TokenTotals {
+                input: 0,
+                output: 5000,
+                cached: 0,
+                cache_write: 0,
+                cache_write_1h: 0,
+            },
+            Some("m"),
+            0,
+        ).unwrap()
+    }
+    assert_eq(run(&db).unwrap().merged, 1)
+    let incremental = db.usage_daily().unwrap()
+    assert(!incremental.is_empty())
+    db.rebuild_usage_daily().unwrap()
+    assert_eq(db.usage_daily().unwrap(), incremental)
+}

@@ -1,0 +1,411 @@
+//! Tests for `opencode.shiba`.
+use std::fs
+use std::path::PathBuf
+use std::time::{Duration, SystemTime}
+
+use pkg::db::schema::Database
+use pkg::discovery::opencode::{OpenCodeSource, newest_wal_mtime}
+use pkg::discovery::{SessionSource, WATERMARK_KEY_PREFIX, ScanWatermark}
+
+fn open_db() -> Database {
+    Database::open_in_memory().unwrap()
+}
+
+fn watermark_committed(db: &Database, key: &str) -> bool {
+    let conn = db.conn().unwrap()
+    let got = Database::meta_get(&conn, key).unwrap()
+    db.pool.put(conn)
+    got.is_some()
+}
+
+fn open_oc(path: &PathBuf) -> sqlite::Connection {
+    sqlite::Connection::open(&path.to_string_lossy(), sqlite::Flags::create()).unwrap()
+}
+
+fn make_opencode_db(root: &PathBuf, id: &str, directory: &str, time_created_ms: i64) {
+    let conn = open_oc(&root.join("opencode.db"))
+    conn.exec(
+        "CREATE TABLE session (id TEXT PRIMARY KEY, project_id TEXT NOT NULL DEFAULT '', slug TEXT NOT NULL DEFAULT '', directory TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', version TEXT NOT NULL DEFAULT '', time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL DEFAULT 0);",
+    ).unwrap()
+    let _changed = conn.execute(
+        "INSERT INTO session (id, directory, time_created) VALUES (?1, ?2, ?3)",
+        &[
+            sqlite::Value::Text(id.to_string()),
+            sqlite::Value::Text(directory.to_string()),
+            sqlite::Value::Integer(time_created_ms),
+        ],
+    ).unwrap()
+}
+
+fn make_opencode_db_with_title(
+    root: &PathBuf,
+    id: &str,
+    directory: &str,
+    time_created_ms: i64,
+    title: &str,
+) {
+    let conn = open_oc(&root.join("opencode.db"))
+    conn.exec(
+        "CREATE TABLE session (id TEXT PRIMARY KEY, project_id TEXT NOT NULL DEFAULT '', slug TEXT NOT NULL DEFAULT '', directory TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', version TEXT NOT NULL DEFAULT '', time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL DEFAULT 0);",
+    ).unwrap()
+    let _changed = conn.execute(
+        "INSERT INTO session (id, directory, time_created, title) VALUES (?1, ?2, ?3, ?4)",
+        &[
+            sqlite::Value::Text(id.to_string()),
+            sqlite::Value::Text(directory.to_string()),
+            sqlite::Value::Integer(time_created_ms),
+            sqlite::Value::Text(title.to_string()),
+        ],
+    ).unwrap()
+}
+
+fn make_opencode_db_with_children(root: &PathBuf) {
+    let conn = open_oc(&root.join("opencode.db"))
+    conn.exec(
+        "CREATE TABLE session (id TEXT PRIMARY KEY, project_id TEXT NOT NULL DEFAULT '', slug TEXT NOT NULL DEFAULT '', directory TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', version TEXT NOT NULL DEFAULT '', parent_id TEXT, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL DEFAULT 0); CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL);",
+    ).unwrap()
+}
+
+fn add_session(root: &PathBuf, id: &str, dir: &str, parent: Option<&str>) {
+    let conn = open_oc(&root.join("opencode.db"))
+    let parent_value = match parent {
+        Some(p) => sqlite::Value::Text(p.to_string())
+        None => sqlite::Value::Null
+    }
+    let _changed = conn.execute(
+        "INSERT INTO session (id, directory, parent_id, time_created) VALUES (?1, ?2, ?3, 1000)",
+        &[sqlite::Value::Text(id.to_string()), sqlite::Value::Text(dir.to_string()), parent_value],
+    ).unwrap()
+}
+
+fn add_message(root: &PathBuf, id: &str, session: &str, created: i64, input: i64, output: i64) {
+    let conn = open_oc(&root.join("opencode.db"))
+    let data = "{\"role\":\"assistant\",\"tokens\":{\"input\":__IN__,\"output\":__OUT__,\"cache\":{\"read\":0,\"write\":0}},\"modelID\":\"deepseek-v4-flash\",\"time\":{\"created\":__C__}}".replace(
+        "__IN__",
+        &input.to_string(),
+    ).replace("__OUT__", &output.to_string()).replace("__C__", &created.to_string())
+    let _changed = conn.execute(
+        "INSERT INTO message (id, session_id, time_created, time_updated, data) VALUES (?1, ?2, ?3, ?3, ?4)",
+        &[
+            sqlite::Value::Text(id.to_string()),
+            sqlite::Value::Text(session.to_string()),
+            sqlite::Value::Integer(created),
+            sqlite::Value::Text(data),
+        ],
+    ).unwrap()
+}
+
+fn reported_cents(db: &Database, session_id: i64) -> i64 {
+    let conn = db.conn().unwrap()
+    let cents: i64 = conn.query_row(
+        "SELECT reported_cost_cents FROM sessions WHERE id = ?1",
+        &[sqlite::Value::Integer(session_id)],
+        fn(r) { Ok(r.i64(0)) },
+    ).unwrap()
+    db.pool.put(conn)
+    cents
+}
+
+#[test]
+fn test_opencode_scan_discovers_sessions() {
+    let tmp = fs::TempDir::new().unwrap()
+    let root = tmp.path().clone()
+    make_opencode_db(&root, "ses_abc123", "/Users/alice/projects/myproject", 1772960981117)
+    let source = OpenCodeSource { root }
+    let db = open_db()
+    let count = source.scan(&db).unwrap().imported
+    assert_eq(count, 1, "should import 1 session")
+    let projects = db.list_projects().unwrap()
+    assert_eq(projects.len(), 1, "should create exactly 1 project")
+    assert_eq(projects[0].name, "myproject")
+}
+
+#[test]
+fn test_opencode_scan_idempotent() {
+    let tmp = fs::TempDir::new().unwrap()
+    let root = tmp.path().clone()
+    make_opencode_db(&root, "ses_def456", "/Users/alice/projects/shibaterm", 1773000000000)
+    let source = OpenCodeSource { root }
+    let db = open_db()
+    let count1 = source.scan(&db).unwrap().imported
+    let count2 = source.scan(&db).unwrap().imported
+    assert_eq(count1, 1)
+    assert_eq(count2, 0, "second scan must be idempotent")
+}
+
+#[test]
+fn test_opencode_nonexistent_root_returns_zero() {
+    let source = OpenCodeSource { root: PathBuf::from("/nonexistent/opencode/does/not/exist") }
+    let db = open_db()
+    let count = source.scan(&db).unwrap().imported
+    assert_eq(count, 0)
+}
+
+#[test]
+fn test_opencode_skips_unparseable_files() {
+    let tmp = fs::TempDir::new().unwrap()
+    let root = tmp.path().clone()
+    fs::write(root.join("opencode.db"), b"this is not a sqlite database").unwrap()
+    let source = OpenCodeSource { root }
+    let db = open_db()
+    let count = source.scan(&db).unwrap().imported
+    assert_eq(count, 0, "corrupt db should be skipped gracefully, count=0")
+}
+
+#[test]
+fn test_opencode_scan_populates_title_from_title_column() {
+    let tmp = fs::TempDir::new().unwrap()
+    let root = tmp.path().clone()
+    make_opencode_db_with_title(
+        &root,
+        "ses_title_test",
+        "/Users/alice/projects/myproject",
+        1772960981117,
+        "implement the login flow",
+    )
+    let source = OpenCodeSource { root }
+    let db = open_db()
+    source.scan(&db).unwrap()
+    let projects = db.list_projects().unwrap()
+    let sessions = db.list_sessions_for_project(projects[0].id, true, 10).unwrap()
+    assert_eq(sessions[0].title, Some("implement the login flow".to_string()))
+}
+
+#[test]
+fn row_read_failure_counts_as_failed() {
+    let tmp = fs::TempDir::new().unwrap()
+    let root = tmp.path().clone()
+    let db_path = root.join("opencode.db")
+    {
+        let conn = open_oc(&db_path)
+        conn.exec(
+            "CREATE TABLE session (id TEXT PRIMARY KEY, project_id TEXT NOT NULL DEFAULT '', slug TEXT NOT NULL DEFAULT '', directory TEXT, title TEXT NOT NULL DEFAULT '', version TEXT NOT NULL DEFAULT '', time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL DEFAULT 0);",
+        ).unwrap()
+        let _changed = conn.execute(
+            "INSERT INTO session (id, directory, time_created) VALUES ('bad', NULL, 1)",
+            &[],
+        ).unwrap()
+    }
+    let source = OpenCodeSource { root }
+    let db = open_db()
+    let tally = source.scan(&db).unwrap()
+    assert_eq(tally.failed, 1, "unreadable row must count as failed")
+    assert_eq(tally.imported, 0)
+    let key = format("{WATERMARK_KEY_PREFIX}{}", source.name())
+    assert(!watermark_committed(&db, &key), "a failed scan must not commit the watermark")
+}
+
+#[test]
+fn scan_uses_max_mtime_across_wal_files() {
+    let tmp = fs::TempDir::new().unwrap()
+    let root = tmp.path().clone()
+    let db_path = root.join("opencode.db")
+    make_opencode_db(&root, "A", "/proj", 1)
+    let source = OpenCodeSource { root: root.clone() }
+    let db = open_db()
+    assert_eq(source.scan(&db).unwrap().imported, 1)
+    let db_mtime_before = fs::metadata(&db_path).unwrap().modified()
+    {
+        let conn = open_oc(&db_path)
+        let _changed = conn.execute(
+            "INSERT INTO session (id, directory, time_created) VALUES ('B', '/proj', 2)",
+            &[],
+        ).unwrap()
+    }
+    fs::set_modified(&db_path, db_mtime_before).unwrap()
+    let wal_path = db_path.with_extension("db-wal")
+    fs::write(&wal_path, b"wal placeholder").unwrap()
+    let wal_stamp = SystemTime::now() + Duration::from_secs(30)
+    fs::set_modified(&wal_path, wal_stamp).unwrap()
+    assert_eq(
+        source.scan(&db).unwrap().imported,
+        1,
+        "row written to the WAL must import before checkpoint",
+    )
+}
+
+#[test]
+fn test_opencode_scan_no_title_when_blank() {
+    let tmp = fs::TempDir::new().unwrap()
+    let root = tmp.path().clone()
+    make_opencode_db_with_title(
+        &root,
+        "ses_blank_title",
+        "/Users/alice/projects/other",
+        1772960981117,
+        "",
+    )
+    let source = OpenCodeSource { root }
+    let db = open_db()
+    source.scan(&db).unwrap()
+    let projects = db.list_projects().unwrap()
+    let sessions = db.list_sessions_for_project(projects[0].id, true, 10).unwrap()
+    assert_eq(sessions[0].title, None, "blank title should remain null")
+}
+
+/// An OpenCode database in WAL mode with one committed, checkpointed row.
+fn make_wal_db(root: &PathBuf) -> PathBuf {
+    let db_path = root.join("opencode.db")
+    {
+        let conn = open_oc(&db_path)
+        conn.pragma_update("journal_mode", "WAL").unwrap()
+        conn.exec(
+            "CREATE TABLE session (id TEXT PRIMARY KEY, project_id TEXT NOT NULL DEFAULT '', slug TEXT NOT NULL DEFAULT '', directory TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', version TEXT NOT NULL DEFAULT '', time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL DEFAULT 0); INSERT INTO session (id, directory, time_created) VALUES ('ses_wal', '/Users/alice/projects/wal', 1772960981117);",
+        ).unwrap()
+        conn.pragma_update("wal_checkpoint", "TRUNCATE").unwrap()
+    }
+    db_path
+}
+
+#[test]
+fn a_scan_leaves_the_shared_memory_sidecar_alone() {
+    let tmp = fs::TempDir::new().unwrap()
+    let root = tmp.path().clone()
+    let db_path = make_wal_db(&root)
+    let shm = db_path.with_extension("db-shm")
+    let before = match fs::metadata(&shm) {
+        Ok(m) => Some((m.len(), m.modified()))
+        Err(_) => None
+    }
+    let source = OpenCodeSource { root }
+    let db = open_db()
+    source.scan(&db).unwrap()
+    let after = match fs::metadata(&shm) {
+        Ok(m) => Some((m.len(), m.modified()))
+        Err(_) => None
+    }
+    assert_eq(before, after, "the scan disturbed opencode.db-shm")
+}
+
+#[test]
+fn the_watermark_ignores_the_shared_memory_sidecar() {
+    let tmp = fs::TempDir::new().unwrap()
+    let root = tmp.path().clone()
+    let db_path = make_wal_db(&root)
+    let db = open_db()
+    let mut watermark = ScanWatermark::load(&db, "OpenCode", "opencode::")
+    let first = newest_wal_mtime(&db_path, &mut watermark).unwrap()
+    assert(first.unix_seconds() > 0, "watermark sees the db pair")
+    let candidates = vec![db_path.clone(), db_path.with_extension("db-wal")]
+    let mut newest_without_shm: i64 = 0
+    for p in &candidates {
+        if let Ok(m) = fs::metadata(p) {
+            let secs = std::time::DateTime::from_system_time_utc(m.modified()).unix_seconds()
+            if secs > newest_without_shm {
+                newest_without_shm = secs
+            }
+        }
+    }
+    let shm = db_path.with_extension("db-shm")
+    fs::write(&shm, b"x").unwrap()
+    let shm_stamp = SystemTime::now() + Duration::from_secs(3600)
+    fs::set_modified(&shm, shm_stamp).unwrap()
+    let mut watermark2 = ScanWatermark::load(&db, "OpenCode", "opencode::")
+    let seen = newest_wal_mtime(&db_path, &mut watermark2).unwrap()
+    assert_eq(seen.unix_seconds(), newest_without_shm)
+}
+
+#[test]
+fn a_session_imports_its_message_tokens() {
+    let tmp = fs::TempDir::new().unwrap()
+    let root = tmp.path().clone()
+    make_opencode_db_with_children(&root)
+    add_session(&root, "ses_p", "/proj/p", None)
+    add_message(&root, "m1", "ses_p", 1772960981000, 279, 276)
+    let source = OpenCodeSource { root }
+    let db = open_db()
+    assert_eq(source.scan(&db).unwrap().imported, 1)
+    let projects = db.list_projects().unwrap()
+    let sessions = db.list_sessions_for_project(projects[0].id, true, 10).unwrap()
+    assert_eq(sessions[0].usage().input, 279)
+    assert_eq(sessions[0].usage().output, 276)
+}
+
+#[test]
+fn a_child_sessions_spend_is_billed_to_its_parent_not_imported_alone() {
+    let tmp = fs::TempDir::new().unwrap()
+    let root = tmp.path().clone()
+    make_opencode_db_with_children(&root)
+    add_session(&root, "ses_p", "/proj/p", None)
+    add_session(&root, "ses_child", "/proj/p", Some("ses_p"))
+    add_message(&root, "m_parent", "ses_p", 1772960981000, 100, 10)
+    add_message(&root, "m_child", "ses_child", 1772960982000, 900, 90)
+    let source = OpenCodeSource { root }
+    let db = open_db()
+    assert_eq(source.scan(&db).unwrap().imported, 1, "only the parent imports")
+    let projects = db.list_projects().unwrap()
+    let sessions = db.list_sessions_for_project(projects[0].id, true, 10).unwrap()
+    assert_eq(sessions.len(), 1, "the child must not appear as a session")
+    assert_eq(sessions[0].usage().input, 1000, "the child's tokens are the parent's")
+    assert_eq(sessions[0].usage().output, 100)
+}
+
+#[test]
+fn a_session_imports_the_cost_the_tool_reported() {
+    let tmp = fs::TempDir::new().unwrap()
+    let root = tmp.path().clone()
+    make_opencode_db_with_children(&root)
+    add_session(&root, "ses_cost", "/proj/p", None)
+    {
+        let conn = open_oc(&root.join("opencode.db"))
+        let data = "{\"role\":\"assistant\",\"cost\":0.1234,\"tokens\":{\"input\":10,\"output\":5,\"cache\":{\"read\":0,\"write\":0}},\"modelID\":\"deepseek-v4-flash\",\"time\":{\"created\":1000}}"
+        let _changed = conn.execute(
+            "INSERT INTO message (id, session_id, time_created, time_updated, data) VALUES ('m1', 'ses_cost', 1000, 1000, ?1)",
+            &[sqlite::Value::Text(data.to_string())],
+        ).unwrap()
+    }
+    let source = OpenCodeSource { root }
+    let db = open_db()
+    assert_eq(source.scan(&db).unwrap().imported, 1)
+    let projects = db.list_projects().unwrap()
+    let sessions = db.list_sessions_for_project(projects[0].id, true, 10).unwrap()
+    let cents = reported_cents(&db, sessions[0].id)
+    assert_eq(cents, 12, "0.1234 USD rounds to 12 cents")
+}
+
+/// The session row itself has an out-of-range `time_created`, so `started_at`
+/// falls back to the db mtime rather than an unrepresentable date.
+#[test]
+fn corrupt_message_rows_are_skipped_and_started_falls_back_to_db_mtime() {
+    let tmp = fs::TempDir::new().unwrap()
+    let root = tmp.path().clone()
+    let conn = open_oc(&root.join("opencode.db"))
+    conn.exec(
+        "CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', time_created INTEGER NOT NULL); CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, time_created INTEGER, data TEXT, cost REAL);",
+    ).unwrap()
+    let good = "{\"role\":\"assistant\",\"cost\":0.25,\"tokens\":{\"input\":7,\"output\":3,\"cache\":{\"read\":0,\"write\":0}},\"modelID\":\"m\",\"time\":{\"created\":1000}}"
+    let _ = conn.execute(
+        "INSERT INTO session (id, directory, time_created) VALUES ('ses_bad', '/proj/p', 8210266876800000)",
+        &[],
+    ).unwrap()
+    let _ = conn.execute(
+        "INSERT INTO message (id, session_id, time_created, data, cost) VALUES ('m_null_data', 'ses_bad', 1000, NULL, 0.5)",
+        &[],
+    ).unwrap()
+    let _ = conn.execute(
+        "INSERT INTO message (id, session_id, time_created, data, cost) VALUES ('m_null_time', 'ses_bad', NULL, ?1, 0.5)",
+        &[sqlite::Value::Text(good.to_string())],
+    ).unwrap()
+    let _ = conn.execute(
+        "INSERT INTO message (id, session_id, time_created, data, cost) VALUES ('m_good', 'ses_bad', 1000, ?1, 0.25)",
+        &[sqlite::Value::Text(good.to_string())],
+    ).unwrap()
+    let db_stamp = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000)
+    fs::set_modified(root.join("opencode.db"), db_stamp).unwrap()
+    let source = OpenCodeSource { root }
+    let db = open_db()
+    assert_eq(source.scan(&db).unwrap().imported, 1, "corrupt rows must not sink the session")
+    let projects = db.list_projects().unwrap()
+    let sessions = db.list_sessions_for_project(projects[0].id, true, 10).unwrap()
+    assert_eq(sessions[0].usage().input, 7, "only the intact row counts")
+    assert_eq(reported_cents(&db, sessions[0].id), 25, "NULL rows contribute no cost")
+    // Exact fallback: started_at IS the db mtime (upper-bound millis +
+    // 1ms → out of range), not a clamp of a wrapped date to now.
+    assert(
+        sessions[0].started_at.unix_seconds() == 1_700_000_000,
+        &format(
+            "out-of-range time_created must fall back to the exact db mtime, got {}",
+            sessions[0].started_at.unix_seconds(),
+        ),
+    )
+}

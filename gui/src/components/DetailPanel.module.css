@@ -1,0 +1,898 @@
+/*
+ * DetailPanel styling.
+ *
+ * As in the Sidebar, hover is `:hover` / `:focus-within` rather than React
+ * state — this panel previously carried a `hoveredKey` string that every one
+ * of its ten interactive elements wrote to, so hovering any of them re-rendered
+ * all of them.
+ */
+
+.panel {
+  flex: 1;
+  padding: 20px;
+  color: var(--ui-text-muted);
+  font-size: var(--fs-12);
+  overflow-y: auto;
+  background: var(--chrome-bg-main);
+}
+
+.groupLabel {
+  color: var(--ui-text-muted);
+  font-size: var(--fs-10);
+  text-transform: uppercase;
+  margin-bottom: 8px;
+}
+
+.group {
+  border-top: 1px solid var(--chrome-border);
+  margin-top: 20px;
+  padding-top: 16px;
+}
+
+.hint {
+  color: var(--ui-text-dim);
+  font-size: var(--fs-9);
+  margin-top: 8px;
+  line-height: 1.6;
+}
+
+.hintCode {
+  color: var(--ui-text-muted);
+}
+
+/* --- Empty state ------------------------------------------------------- */
+
+.empty {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 40px 20px 20px;
+  overflow-y: auto;
+  color: var(--ui-text-dim);
+  gap: 16px;
+}
+
+.emptyLogo {
+  width: 120px;
+}
+
+.emptyKeys {
+  font-size: var(--fs-11);
+  color: var(--ui-text-dim);
+  line-height: 2;
+}
+
+.emptyHint {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 4px;
+  font-size: var(--fs-11);
+  color: var(--ui-text-dim);
+  background: var(--ui-control-surface);
+  border: 1px solid var(--chrome-border);
+  max-width: 360px;
+}
+
+.emptyHintText {
+  flex: 1;
+}
+
+.dismiss {
+  font-size: var(--fs-12);
+  line-height: 1;
+  padding: 1px 5px;
+  border: none;
+  border-radius: 3px;
+  background: none;
+  color: var(--ui-text-dim);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.dismiss:hover {
+  color: var(--ui-hover-text);
+  background: var(--ui-hover-bg);
+}
+
+/* --- Project header ---------------------------------------------------- */
+
+.projectName {
+  color: var(--ui-text-primary);
+  font-size: var(--fs-16);
+  font-weight: 600;
+  margin-bottom: 4px;
+}
+
+.projectPath {
+  color: var(--ui-text-dim);
+  font-size: var(--fs-11);
+  margin-bottom: 20px;
+}
+
+.newSessionRow {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 8px;
+  padding: 2px 4px;
+  border: none;
+  border-radius: 3px;
+  background: none;
+  cursor: pointer;
+}
+
+.newSessionRow:hover {
+  background: var(--ui-hover-bg);
+}
+
+.newSessionPlus {
+  color: var(--ui-accent-primary);
+  font-size: var(--fs-14);
+}
+
+.newSessionLabel {
+  color: var(--ui-text-muted);
+  font-size: var(--fs-11);
+}
+
+.newSessionRow:hover .newSessionPlus,
+.newSessionRow:hover .newSessionLabel {
+  color: var(--ui-hover-text);
+}
+
+.listLabel {
+  composes: groupLabel;
+}
+
+.listLabelSpaced {
+  composes: groupLabel;
+  margin-top: 16px;
+}
+
+/* --- Session rows ------------------------------------------------------ */
+
+.sessionRow {
+  display: flex;
+  align-items: flex-start;
+  gap: 4px;
+  padding: 2px 4px 8px;
+  border-radius: 3px;
+}
+
+.sessionRow:hover,
+.sessionRow:focus-within {
+  background: var(--ui-hover-bg);
+}
+
+.sessionBody {
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  border: none;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.sessionActiveDot[data-status='active'] {
+  color: var(--ui-accent-primary);
+}
+
+.sessionActiveDot[data-status='waiting'] {
+  color: var(--ui-status-waiting);
+}
+
+.sessionEndedLine {
+  color: var(--ui-text-muted);
+  font-size: var(--fs-11);
+}
+
+.sessionTitle {
+  color: var(--ui-text-secondary);
+  font-size: var(--fs-10);
+  padding-left: 16px;
+}
+
+.sessionTitleEnded {
+  composes: sessionTitle;
+  padding-left: 14px;
+  margin-top: 1px;
+}
+
+.sessionRow:hover .sessionLabel,
+.sessionRow:focus-within .sessionLabel,
+.sessionRow:hover .sessionEndedLine,
+.sessionRow:focus-within .sessionEndedLine,
+.sessionRow:hover .sessionTitle,
+.sessionRow:focus-within .sessionTitle {
+  color: var(--ui-hover-text);
+}
+
+/*
+ * Row affordances: revealed on hover or focus-within, and always in the tab
+ * order so focus can never land on something invisible.
+ */
+.rowAction {
+  font-size: var(--fs-14);
+  line-height: 1;
+  padding: 1px 5px;
+  flex-shrink: 0;
+  border: none;
+  background: none;
+  color: var(--ui-text-dim);
+  cursor: pointer;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.autoAcceptAction {
+  composes: rowAction;
+  font-size: var(--fs-12);
+  padding: 1px 4px;
+}
+
+.sessionRow:hover .rowAction,
+.sessionRow:focus-within .rowAction {
+  opacity: 1;
+  pointer-events: auto;
+  color: var(--ui-hover-text);
+}
+
+.sessionRow:hover .autoAcceptAction,
+.sessionRow:focus-within .autoAcceptAction {
+  color: var(--ui-status-warning);
+}
+
+/* Armed delete: always visible, since it is a pending confirmation. */
+.armedDelete {
+  background: var(--ui-status-error);
+  color: var(--ui-text-primary);
+  border: none;
+  border-radius: 50%;
+  width: 16px;
+  height: 16px;
+  line-height: 15px;
+  font-size: var(--fs-12);
+  font-weight: 600;
+  text-align: center;
+  flex-shrink: 0;
+  padding: 0;
+  cursor: pointer;
+}
+
+/* --- Auto Accept toggle ------------------------------------------------ */
+
+.settingRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  padding: 7px 9px;
+  border: none;
+  border-radius: 4px;
+  background: var(--ui-control-surface);
+  cursor: pointer;
+}
+
+.settingRow:hover {
+  background: var(--ui-hover-bg);
+}
+
+/* Same shape as `.settingRow`, but the row itself is not the control — the
+   segmented buttons inside it are, so it must not be hoverable or focusable. */
+.settingRowStatic {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 9px;
+  margin-top: 10px;
+  border-radius: 4px;
+  background: var(--ui-control-surface);
+}
+
+.segGroup {
+  display: flex;
+  flex-shrink: 0;
+  border: 1px solid var(--chrome-border);
+  border-radius: 4px;
+  overflow: hidden;
+}
+
+.segChoice {
+  border: none;
+  background: transparent;
+  color: var(--ui-text-dim);
+  font-size: var(--fs-9);
+  padding: 3px 8px;
+  cursor: pointer;
+}
+
+.segChoice:hover {
+  color: var(--ui-hover-text);
+  background: var(--ui-hover-bg);
+}
+
+.segChoice[aria-checked='true'] {
+  background: var(--ui-accent-primary);
+  color: var(--ui-accent-primary-contrast);
+}
+
+.settingLabel {
+  color: var(--ui-text-muted);
+  font-size: var(--fs-10);
+}
+
+.settingRow:hover .settingLabel {
+  color: var(--ui-hover-text);
+}
+
+.pill {
+  width: 30px;
+  height: 16px;
+  border-radius: 8px;
+  flex-shrink: 0;
+  position: relative;
+  background: var(--chrome-border);
+  transition: background 0.15s;
+}
+
+.settingRow[aria-checked='true'] .pill {
+  background: var(--ui-accent-primary);
+}
+
+.pillKnob {
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--ui-text-muted);
+  transition:
+    left 0.15s,
+    background 0.15s;
+}
+
+.settingRow[aria-checked='true'] .pillKnob {
+  left: 17px;
+  background: var(--ui-accent-primary-contrast);
+}
+
+.settingHint {
+  color: var(--ui-text-dim);
+  font-size: var(--fs-9);
+  margin-top: 5px;
+  padding-left: 2px;
+  line-height: 1.6;
+}
+
+.settingInput {
+  flex: 0 0 auto;
+  width: 8em;
+  padding: 3px 6px;
+  border: 1px solid var(--chrome-border);
+  border-radius: 4px;
+  background: var(--ui-input-bg, var(--ui-control-surface));
+  color: var(--ui-text);
+  font-size: var(--fs-9);
+  text-align: right;
+}
+
+.settingInput:focus {
+  outline: 1px solid var(--ui-accent-primary);
+  outline-offset: 0;
+}
+
+/* --- Terminal theme picker --------------------------------------------- */
+
+.themeGrid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 6px;
+}
+
+/* `outline` rather than `border` on hover so the preview colour stays intact
+   and the highlight does not shift the neighbouring swatches. */
+.themeSwatch {
+  border: 1px solid var(--chrome-border);
+  border-radius: 4px;
+  padding: 7px 9px;
+  cursor: pointer;
+  text-align: left;
+  font: inherit;
+}
+
+.themeSwatch:hover {
+  outline: var(--ui-hover-outline);
+}
+
+.themeSwatch[aria-checked='true'] {
+  border: 1.5px solid var(--ui-accent-primary);
+}
+
+.themeName {
+  font-size: var(--fs-11);
+  margin-bottom: 4px;
+}
+
+.themeSwatch[aria-checked='true'] .themeName {
+  font-weight: 600;
+}
+
+.themeColors {
+  display: flex;
+  gap: 3px;
+}
+
+.themeColor {
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+}
+
+.resetLink {
+  text-decoration: underline;
+  border: none;
+  border-radius: 3px;
+  padding: 1px 3px;
+  background: none;
+  color: var(--ui-text-muted);
+  font: inherit;
+  cursor: pointer;
+}
+
+.resetLink:hover {
+  color: var(--ui-hover-text);
+  background: var(--ui-hover-bg);
+}
+
+/* --- Danger zone ------------------------------------------------------- */
+
+.dangerActions {
+  display: flex;
+  gap: 6px;
+}
+
+.dangerButton {
+  background: var(--ui-danger-bg);
+  border: 1px solid var(--ui-danger-border);
+  border-radius: 4px;
+  color: var(--ui-danger-text);
+  cursor: pointer;
+  font-size: var(--fs-10);
+  padding: 6px 10px;
+  width: 100%;
+  text-align: left;
+}
+
+.dangerConfirm {
+  composes: dangerButton;
+  background: var(--ui-danger-strong-bg);
+  border-color: var(--ui-status-error);
+  flex: 1;
+  width: auto;
+  text-align: center;
+}
+
+.dangerCancel {
+  composes: dangerButton;
+  background: transparent;
+  border-color: var(--chrome-border);
+  color: var(--ui-text-muted);
+  width: auto;
+  text-align: center;
+}
+
+.dangerButton:hover,
+.dangerConfirm:hover,
+.dangerCancel:hover {
+  background: var(--ui-hover-bg);
+  color: var(--ui-hover-text);
+}
+
+/* --- Session detail ---------------------------------------------------- */
+
+.sessionPanel {
+  composes: panel;
+  overflow-y: visible;
+}
+
+.wideButton {
+  width: 100%;
+  background: var(--ui-control-surface);
+  border: 1px solid var(--chrome-border);
+  border-radius: 4px;
+  color: var(--ui-text-muted);
+  cursor: pointer;
+  font-size: var(--fs-11);
+  padding: 6px 10px;
+  text-align: left;
+}
+
+.wideButton:hover {
+  background: var(--ui-hover-bg);
+  color: var(--ui-hover-text);
+}
+
+.newSessionButton {
+  composes: wideButton;
+  margin-bottom: 16px;
+}
+
+.transcriptButton {
+  composes: wideButton;
+  margin-top: 16px;
+}
+
+.sessionTool {
+  color: var(--ui-text-primary);
+  font-size: var(--fs-14);
+  font-weight: 600;
+  margin-bottom: 4px;
+}
+
+.sessionProject {
+  color: var(--ui-text-dim);
+  margin-bottom: 4px;
+}
+
+.sessionCwd {
+  color: var(--ui-text-dim);
+  font-size: var(--fs-11);
+  margin-bottom: 16px;
+}
+
+.sessionSummary {
+  color: var(--ui-text-primary);
+  font-style: italic;
+  margin-bottom: 16px;
+}
+
+/* The summary, when it is also the rename affordance. Styled as text rather
+   than as a control on purpose — the name is the thing being read here, and a
+   button chrome around it would compete with the tool and project above it.
+   The hover/focus treatment is what says it is editable. */
+.sessionSummaryButton {
+  composes: sessionSummary;
+  display: block;
+  width: 100%;
+  padding: 2px 4px;
+  margin-left: -4px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: none;
+  font: inherit;
+  font-style: italic;
+  text-align: left;
+  cursor: text;
+}
+
+.sessionSummaryButton:hover,
+.sessionSummaryButton:focus-visible {
+  border-color: var(--ui-hover-outline);
+  background: var(--ui-hover-bg);
+}
+
+/* Placeholder text for a session the watcher has not named yet: the rename
+   affordance has to be reachable before there is a title to click on. */
+.sessionSummaryEmpty {
+  color: var(--ui-text-dim);
+}
+
+.sessionSummaryInput {
+  composes: sessionSummary;
+  display: block;
+  width: 100%;
+  padding: 2px 4px;
+  margin-left: -4px;
+  border: 1px solid var(--ui-accent-primary);
+  border-radius: 4px;
+  background: var(--ui-control-surface);
+  color: var(--ui-text-primary);
+  font: inherit;
+  font-style: italic;
+}
+
+/* The branch the session started on, sitting between the summary and the
+   start time — it is a fact about where the work happened, so it reads with
+   the cwd above it rather than with the metrics below. */
+.sessionBranch {
+  color: var(--ui-text-muted);
+  font-family: var(--ui-mono);
+  font-size: var(--fs-10);
+  margin-bottom: 8px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sessionStarted {
+  color: var(--ui-text-muted);
+  font-size: var(--fs-10);
+}
+
+.sessionKeys {
+  margin-top: 24px;
+  color: var(--ui-text-dim);
+  font-size: var(--fs-11);
+  line-height: 2;
+}
+
+/* --- Fork lineage -------------------------------------------------------- */
+
+.lineage {
+  margin-top: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.lineageRow {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.lineageLabel {
+  font-size: var(--fs-9);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--ui-text-dim);
+}
+
+.lineageLink {
+  align-self: flex-start;
+  border: none;
+  background: none;
+  padding: 1px 2px;
+  color: var(--ui-text-secondary);
+  font: inherit;
+  font-size: var(--fs-11);
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.lineageLink:hover:not(:disabled) {
+  color: var(--ui-hover-text);
+  background: var(--ui-hover-bg);
+}
+
+.lineageLink:disabled {
+  text-decoration: none;
+  color: var(--ui-text-primary);
+  font-weight: 600;
+  cursor: default;
+}
+
+.lineageChildren {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+/* The fan-out tree: an indented list off a spine, same shape as the timeline. */
+.lineageTree {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.lineageTreeItem {
+  padding: 2px 0 2px 10px;
+  border-left: 2px solid var(--ui-border);
+}
+
+.lineageTreeItem[data-current='true'] {
+  border-left-color: var(--ui-accent-primary);
+}
+
+/* --- Session timeline --------------------------------------------------- */
+
+/*
+ * A labelled sequence rather than a band chart. The useful question is "what
+ * was it doing, and for how long", which a list answers directly — and a chart
+ * would have to pick a time axis, on which a session that idles overnight and
+ * then works for ten minutes renders as one pixel of work.
+ */
+.timeline {
+  margin-top: 14px;
+}
+
+.timelineHeading {
+  font-size: var(--fs-11);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--ui-text-dim);
+  margin: 0 0 6px;
+}
+
+.timelineList {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  /* The list is capped in the backend, not here, but a long-running session
+     still produces enough rows to swamp the panel. Scrolling the section keeps
+     the git panel below it reachable. */
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.timelineRow {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 3px 0 3px 10px;
+  font-size: var(--fs-11);
+  /* The spine. A left border rather than per-row bullets so the sequence reads
+     as one run of time instead of a set of unrelated entries. */
+  border-left: 2px solid var(--ui-border);
+}
+
+/* Working and waiting are the two states a reader scans for, so they are the
+   two that get a colour; everything else stays neutral rather than competing. */
+.timelineRow[data-kind='active'] {
+  border-left-color: var(--ui-status-active);
+}
+
+.timelineRow[data-kind='waiting'] {
+  border-left-color: var(--ui-status-waiting);
+}
+
+.timelineLabel {
+  color: var(--ui-text);
+  white-space: nowrap;
+}
+
+.timelineDetail {
+  color: var(--ui-text-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1 1 auto;
+}
+
+/* Pushed to the trailing edge so the durations form a readable column even
+   when the details beside them vary wildly in length. */
+.timelineDuration {
+  color: var(--ui-text-dim);
+  margin-left: auto;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+/* The remote-host line. Accent-coloured rather than muted like the branch
+   beside it: "this is running somewhere else" is the single most consequential
+   fact about a session, and it changes how the panels below it read. */
+.sessionRemote {
+  color: var(--ui-status-info);
+  font-family: var(--ui-mono);
+  font-size: var(--fs-10);
+  margin-bottom: 8px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* The tutorial and its dismissal. Dismissing hides it from the empty state for
+   good; Help → ShibaTerm Tutorial and the palette are the way back. */
+.tutorialWrap {
+  width: 100%;
+  max-width: 480px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+}
+
+.tutorialDismiss {
+  background: transparent;
+  border: 1px solid var(--chrome-border);
+  border-radius: 3px;
+  color: var(--ui-text-dim);
+  font-size: var(--fs-8);
+  padding: 2px 6px;
+  cursor: pointer;
+  margin-bottom: -8px;
+}
+
+.tutorialDismiss:hover {
+  background: var(--ui-hover-bg);
+  color: var(--ui-hover-text);
+}
+
+/* --- Organise ----------------------------------------------------------- */
+
+.rowLabel {
+  color: var(--ui-text-muted);
+  font-size: var(--fs-10);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.textInput {
+  flex-shrink: 0;
+  width: 130px;
+  background: var(--ui-control-surface);
+  border: 1px solid var(--chrome-border);
+  border-radius: 3px;
+  color: var(--ui-text-primary);
+  font: inherit;
+  font-size: var(--fs-10);
+  padding: 2px 6px;
+}
+
+/* --- Session tags ------------------------------------------------------- */
+
+.tagRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  margin: 4px 0 2px;
+}
+
+.tagChip {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 1px 3px 1px 6px;
+  border: 1px solid var(--chrome-border);
+  border-radius: 99px;
+  background: var(--ui-control-surface);
+  color: var(--ui-text-muted);
+  font-size: var(--fs-10);
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.tagRemove {
+  border: none;
+  background: none;
+  padding: 0 3px;
+  color: var(--ui-text-dim);
+  font: inherit;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.tagRemove:hover {
+  color: var(--ui-danger-text);
+}
+
+.tagAdd {
+  border: 1px dashed var(--chrome-border);
+  border-radius: 99px;
+  background: none;
+  padding: 1px 8px;
+  color: var(--ui-text-dim);
+  font: inherit;
+  font-size: var(--fs-10);
+  cursor: pointer;
+}
+
+.tagAdd:hover:not(:disabled) {
+  color: var(--ui-hover-text);
+  background: var(--ui-hover-bg);
+}
+
+.tagAdd:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+
+.tagInput {
+  width: 110px;
+  background: var(--ui-control-surface);
+  border: 1px solid var(--ui-accent-primary);
+  border-radius: 99px;
+  color: var(--ui-text-primary);
+  font: inherit;
+  font-size: var(--fs-10);
+  padding: 1px 8px;
+}

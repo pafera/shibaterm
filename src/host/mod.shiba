@@ -1,0 +1,14 @@
+//! The host layer: IPC command handlers, their router, and the loopback GUI
+//! server core.
+//!
+//! `router` holds the single command table — one
+//! `CommandSpec{name,args,handler}`— and `dispatch` over
+//! `pkg::host::commands::<stem>` handlers. Prose only here — shiba
+//! auto-discovers `pkg::host::<stem>` children.
+//!
+//! The server core is `server` (loopback HTTP + the `/ipc` WS upgrade + the raw
+//! HTTP invoke route), `ws_conn` (one socket's serve loop), `emit` (broadcast),
+//! `static_files` (the built front end), `ctx` (`GuiCtx` + registries + seams)
+//! and `error` (the rejection shape).
+//!
+//! Layering: topmost — above `app`.

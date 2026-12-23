@@ -1,0 +1,68 @@
+use pkg::base::fmt::{format_duration, group_digits, human_bytes}
+
+#[test]
+fn digit_grouping_handles_every_length() {
+    assert_eq(group_digits(0), "0")
+    assert_eq(group_digits(7), "7")
+    assert_eq(group_digits(999), "999")
+    assert_eq(group_digits(1_000), "1,000")
+    assert_eq(group_digits(1_234_567), "1,234,567")
+}
+
+#[test]
+fn a_negative_count_keeps_its_sign_outside_the_grouping() {
+    assert_eq(group_digits(-1_234), "-1,234")
+    assert_eq(group_digits(-7), "-7")
+}
+
+#[test]
+fn the_most_negative_integer_formats_rather_than_panicking() {
+    // `abs()` panics on `i64::MIN` in debug builds; `unsigned_abs` avoids that.
+    assert_eq(group_digits(i64::MIN), "-9,223,372,036,854,775,808")
+}
+
+#[test]
+fn bytes_are_reported_in_the_largest_unit_that_keeps_the_number_readable() {
+    assert_eq(human_bytes(512), "512 bytes")
+    assert_eq(human_bytes(2 * 1024), "2.0 KB")
+    assert_eq(human_bytes(3 * 1024 * 1024 / 2), "1.5 MB")
+    assert_eq(human_bytes(5 * 1024 * 1024 * 1024), "5.0 GB")
+}
+
+#[test]
+fn a_duration_reads_in_the_coarsest_unit_that_fits() {
+    assert_eq(format_duration(0), "—")
+    assert_eq(format_duration(-5), "—")
+    assert_eq(format_duration(30), "1m")
+    assert_eq(format_duration(12 * 60), "12m")
+    assert_eq(format_duration(4 * 3600 + 12 * 60), "4h 12m")
+}
+
+#[test]
+fn fmt_vectors_match_the_oracle() {
+    let text = std::fs::read_to_string("tests/vectors/fmt.json").unwrap()
+    let root: std::json::Value = std::json::from_str(&text).unwrap()
+    let cases = root.get("cases").unwrap().as_array().unwrap()
+    assert(cases.len() > 0, "no fmt vectors loaded")
+    assert_eq(cases.len() as i64, root.get_i64("count").unwrap())
+    let mut mismatches = 0
+    for case in cases.iter() {
+        let name = case.get_str("name").unwrap()
+        let input = case.get_i64("input").unwrap()
+        let want = case.get_str("output").unwrap()
+        let got = if name.starts_with("group:") {
+            group_digits(input)
+        } else if name.starts_with("bytes:") {
+            human_bytes(u64::saturating_from(input))
+        } else {
+            format_duration(input)
+        }
+        if got != want {
+            mismatches += 1
+            if mismatches <= 5 {
+                println("{name}: got {got} want {want}")
+            }
+        }
+    }
+    assert(mismatches == 0, &format("fmt vectors: {mismatches} mismatches"))
+}

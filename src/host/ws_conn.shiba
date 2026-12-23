@@ -1,0 +1,498 @@
+//! Frame shapes:
+//!
+//! - request  `{"id":<u64>,"cmd":"<name>","args":{...}}`
+//! - reply    `{"id":<u64>,"ok":<value>}` or `{"id":<u64>,"err":<rejection>}`
+//! - event    `{"event":"<name>","payload":<value>}` (built by `emit`)
+//! - binary   byte 0 = 1, bytes 1-4 = channel id (u32 LE), rest = one channel
+//!            payload verbatim (see [`channel_frame`])
+//! - write    byte 0 = 2, bytes 1-8 = request id (u64 LE), bytes 9-16 =
+//!            session id (i64 LE), rest = PTY input; client to host, answered
+//!            with a JSON reply (see [`write_frame`])
+//!
+//! A request is answered on its own thread so a slow command does not block the
+//! socket (order-dependent ones share one thread, see [`is_ordered`]);
+//! `GUI_IN_FLIGHT_PER_SOCKET` bounds how many, past which the socket is answered
+//! `too many requests in flight`.
+//!
+//! Text invokes are JSON-framed, so the router sees `raw_is_json=true`: the
+//! raw-body commands (`write_pty`, `save_clipboard_image`) refuse that framing
+//! here by design — PTY input rides the write frame above, image bytes the HTTP
+//! invoke route in `server`.
+use std::collections::Map
+use std::json::Object
+use std::json::Value
+use std::sync::Arc
+use std::sync::atomic::AtomicUsize
+use std::sync::atomic::Ordering
+
+use http::ws::Message
+use http::ws::WebSocket
+use http::ws::WsWriter
+
+use pkg::base::limits::{GUI_IN_FLIGHT_PER_SOCKET, GUI_WS_IN_FLIGHT_BYTES_PER_SOCKET, GUI_WS_MAX_MESSAGE_BYTES}
+use pkg::base::lock_ext::MutexExt
+use pkg::host::commands::pty::write_pty
+use pkg::host::ctx::GuiCtx
+use pkg::host::emit::WsSink
+use pkg::host::error::{not_found, rejection_value}
+use pkg::host::router
+use pkg::host::router::{CommandRequest}
+use pkg::pty::routes::PtySink
+
+/// The tag byte of a server-to-client binary frame: only Channel payloads
+/// (PTY output) ride binary.
+const CHANNEL_FRAME_TAG: u8 = 1
+
+/// The tag byte of a client-to-host PTY write.
+const WRITE_FRAME_TAG: u8 = 2
+
+/// Commands where the last call must win. They share one thread per socket;
+/// a thread per request would let an earlier call land last.
+fn is_ordered(cmd: &str) -> bool {
+    match cmd {
+        "resize_pty" | "set_pty_subscriptions" | "set_focused_sessions" => true
+        _ => false
+    }
+}
+
+/// Run one PTY-write frame and build its reply; `None` when it is malformed.
+/// Runs on the socket's thread: `write_pty` only queues, and arrival order is
+/// keystroke order.
+fn write_frame(ctx: &GuiCtx, bytes: &[u8]) -> Option<String> {
+    if bytes.len() < 17 || bytes[0] != WRITE_FRAME_TAG {
+        return None
+    }
+    let mut id = [0u8; 8]
+    let mut session = [0u8; 8]
+    id.copy_from_slice(&bytes[1..9])
+    session.copy_from_slice(&bytes[9..17])
+    let result = match write_pty(ctx.state.as_ref(), i64::from_le_bytes(session), &bytes[17..]) {
+        Ok(()) => Ok(Value::Null)
+        Err(e) => Err(rejection_value(&e))
+    }
+    Some(reply(u64::from_le_bytes(id), result))
+}
+
+/// The writing half, as the emitter and the socket registry hold it.
+struct Sink { writer: WsWriter }
+
+impl WsSink for Sink {
+    fn send_text(&self, text: &str) -> bool {
+        self.writer.send_text(text).is_ok()
+    }
+    fn send_binary(&self, bytes: &[u8]) -> bool {
+        self.writer.send_binary(bytes).is_ok()
+    }
+}
+
+/// One request's arguments, defaulted to `{}` when the frame omits them.
+fn args_of(frame: &Value) -> Value {
+    match frame.get("args") {
+        Some(v) => v.clone()
+        None => json!({})
+    }
+}
+
+/// The reply frame for one request. `Err` carries the rejection value
+/// verbatim (a router `ShibatermError` JSON object, the not-found text, or
+/// a bare transport string).
+fn reply(id: u64, result: Result<Value, Value>) -> String {
+    let mut frame = Object::new()
+    let _ = frame.insert("id".to_string(), id.to_json())
+    match result {
+        Ok(value) => {
+            let _ = frame.insert("ok".to_string(), value)
+        }
+        Err(error) => {
+            let _ = frame.insert("err".to_string(), error)
+        }
+    }
+    std::json::to_string(&Value::Object(frame))
+}
+
+/// A server-to-client binary frame: the tag, the channel id little-endian,
+/// then the payload verbatim.
+pub fn channel_frame(channel_id: u32, payload: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(5 + payload.len())
+    out.push(CHANNEL_FRAME_TAG)
+    out.extend_from_slice(&channel_id.to_le_bytes())
+    out.extend_from_slice(payload)
+    out
+}
+
+/// The channel id a value names, if it is a shim channel marker
+/// (`{"__channel_id":<u32>}` and nothing else: a multi-key object that
+/// merely carries the key is application data, not a marker).
+fn marker_id(value: &Value) -> Option<u32> {
+    let object = value.as_object()?
+    let keys: Vec<String> = object.keys().map(fn(k) { k.clone() }).collect()
+    if keys.len() != 1 {
+        return None
+    }
+    match object.get("__channel_id") {
+        Some(raw) => raw.as_u64().and_then(fn(n) { u32::try_from(n).ok() })
+        None => None
+    }
+}
+
+/// Find the first channel marker in `args` (top level — `args` itself is
+/// the marker — then one nested level, the depths the shim substitutes at),
+/// replace it with `null`, and build the sink it names through the ctx
+/// factory. `None` when there is no marker.
+///
+/// `Object` has no `iter_mut` in the shiba std surface, so the nested scan
+/// runs on cloned keys and writes back through `get_mut` (the pattern
+/// `backup::mod` and `registry::claude_hooks` use).
+pub fn extract_channel(ctx: &GuiCtx, label: &str, args: &mut Value) -> Option<PtySink> {
+    if let Some(direct) = marker_id(args) {
+        return Some(ctx.make_pty_sink(label, direct))
+    }
+    let found: Option<(u32, String, Option<String>)> = {
+        let object = args.as_object()?
+        let outer_keys: Vec<String> = object.keys().map(fn(k) { k.clone() }).collect()
+        let mut hit: Option<(u32, String, Option<String>)> = None
+        for key in outer_keys.iter() {
+            let Some(value) = object.get(key) else {
+                continue
+            }
+            if let Some(id) = marker_id(value) {
+                hit = Some((id, key.clone(), None))
+                break
+            }
+            let Some(inner) = value.as_object() else {
+                continue
+            }
+            let inner_keys: Vec<String> = inner.keys().map(fn(k) { k.clone() }).collect()
+            for inner_key in inner_keys.iter() {
+                let hit_value = inner.get(inner_key)
+                if let Some(id) = hit_value.and_then(marker_id) {
+                    hit = Some((id, key.clone(), Some(inner_key.clone())))
+                    break
+                }
+            }
+            if hit.is_some() {
+                break
+            }
+        }
+        hit
+    }
+    let (id, key, inner_key) = found?
+    if let Some(object) = args.as_object_mut() {
+        match inner_key {
+            None => {
+                if let Some(slot) = object.get_mut(&key) {
+                    *slot = Value::Null
+                }
+            }
+            Some(inner) => {
+                if let Some(outer_slot) = object.get_mut(&key) {
+                    if let Some(inner_obj) = outer_slot.as_object_mut() {
+                        if let Some(slot) = inner_obj.get_mut(&inner) {
+                            *slot = Value::Null
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Some(ctx.make_pty_sink(label, id))
+}
+
+/// `args` as the router's map: an object's entries, or empty when the frame
+/// carried something else (the router then reports its own missing-arg
+/// errors).
+fn args_map(args: &Value) -> Map<String, Value> {
+    let mut out: Map<String, Value> = Map::new()
+    if let Some(object) = args.as_object() {
+        for (key, value) in object.iter() {
+            let _ = out.insert(key.clone(), value.clone())
+        }
+    }
+    out
+}
+
+/// The error crosses as its rejection value: router errors via their pinned
+/// JSON shape.
+pub fn execute(ctx: &GuiCtx, label: &str, cmd: &str, args: &mut Value) -> Result<Value, Value> {
+    execute_bound(ctx, label, cmd, args, None)
+}
+
+/// `execute` for a request dispatched by the socket registered at `generation`:
+/// a `set_pty_subscriptions` claim from a socket a reload has since replaced is
+/// refused instead of overwriting the fresh claim with the dead page's channel
+/// id. The generation check and the claim itself land under the ctx's claim
+/// lock. The `None` generation (internal/test callers of `execute`) skips the
+/// guard by design — no window-reachable path passes it.
+pub fn execute_bound(
+    ctx: &GuiCtx,
+    label: &str,
+    cmd: &str,
+    args: &mut Value,
+    generation: Option<u64>,
+) -> Result<Value, Value> {
+    if cmd == "set_pty_subscriptions" {
+        if let Some(gen) = generation {
+            let claim_lock = ctx.pty_claim_lock()
+            let _held = claim_lock.lock_ignore_poison()
+            if gen != ctx.socket_generation(label) {
+                return Err(Value::text("stale claim from a replaced socket"))
+            }
+            return execute_inner(ctx, label, cmd, args)
+        }
+    }
+    execute_inner(ctx, label, cmd, args)
+}
+
+fn execute_inner(ctx: &GuiCtx, label: &str, cmd: &str, args: &mut Value) -> Result<Value, Value> {
+    // Only the subscription claim carries a channel marker; extracting one
+    // from any other command would let application data named
+    // `__channel_id` silently become a PTY sink (and be stripped to null).
+    let pty_sink = if cmd == "set_pty_subscriptions" {
+        extract_channel(ctx, label, args)
+    } else {
+        None
+    }
+    let map = args_map(args)
+    if cmd.starts_with("plugin:") || cmd.starts_with("host:") {
+        return match ctx.plugin_dispatch() {
+            Some(dispatch) => dispatch(cmd, label, &map).map_err(fn(e) { rejection_value(&e) })
+            None => Err(rejection_value(&not_found(cmd)))
+        }
+    }
+    let req = CommandRequest {
+        state: ctx.state.as_ref(),
+        seams: ctx.seams_for(label, pty_sink),
+        args: map,
+        raw: Vec::new(),
+        raw_is_json: true,
+        headers: Map::new(),
+    }
+    router::dispatch(&req, cmd).map_err(fn(e) { rejection_value(&e) })
+}
+
+/// Detaches/unregisters a socket even when `serve` unwinds. Creation is
+/// after emitter attach and before registration, so a panic in either
+/// path cannot leave a dead sink advertised as live.
+struct SocketCleanup {
+    ctx: Arc<GuiCtx>
+    sink: Arc<dyn WsSink + Send + Sync>
+    label: String
+}
+
+impl Drop for SocketCleanup {
+    fn drop(&mut self) {
+        self.ctx.events.detach(&self.sink)
+        let _ = self.ctx.unregister_if(&self.sink_label(), &self.sink)
+    }
+}
+
+impl SocketCleanup {
+    fn sink_label(&self) -> String {
+        self.label.clone()
+    }
+}
+
+fn try_admit_in_flight(count: &AtomicUsize, bytes: &AtomicUsize, amount: usize) -> bool {
+    let mut current = count.load()
+    loop {
+        if current >= GUI_IN_FLIGHT_PER_SOCKET {
+            return false
+        }
+        let Err(actual) = count.compare_exchange(current, current + 1) else {
+            break
+        }
+        current = actual
+    }
+    let mut current_bytes = bytes.load()
+    loop {
+        if current_bytes.saturating_add(amount) > GUI_WS_IN_FLIGHT_BYTES_PER_SOCKET {
+            count.fetch_sub(1)
+            return false
+        }
+        let Err(actual) = bytes.compare_exchange(current_bytes, current_bytes + amount) else {
+            return true
+        }
+        current_bytes = actual
+    }
+}
+
+fn release_in_flight_bytes(counter: &AtomicUsize, amount: usize) {
+    let mut current = counter.load()
+    loop {
+        let next = current.saturating_sub(amount)
+        let Err(actual) = counter.compare_exchange(current, next) else {
+            break
+        }
+        current = actual
+    }
+}
+
+/// Serve one accepted socket until it closes. The emitter and the ctx socket
+/// registry both hold its sink for its whole life, so an event (or a PTY
+/// channel send) reaches this socket without the socket asking for it.
+/// On exit the registry entry is dropped — but only if it is still this
+/// socket's: a reload's fresh socket may already have replaced it.
+pub fn serve(ctx: Arc<GuiCtx>, mut socket: WebSocket, label: String) {
+    socket = socket.limits(
+        http::ws::Limits {
+            // Legit WS invokes carry full backup exports/imports (settings
+            // contents JSON), and an oversize frame silently drops the socket;
+            // the 8 MiB cap is the HTTP raw route's, where it belongs.
+            max_message_bytes: GUI_WS_MAX_MESSAGE_BYTES,
+            max_frame_bytes: GUI_WS_MAX_MESSAGE_BYTES,
+        },
+    )
+    let writer = socket.writer()
+    let sink: Arc<dyn WsSink + Send + Sync> = Arc::new(Sink { writer: writer.clone() })
+    ctx.events.attach(sink.clone())
+    let _cleanup = SocketCleanup { ctx: ctx.clone(), sink: sink.clone(), label: label.clone() }
+    let generation = ctx.register_socket(&label, sink.clone())
+    // Replay `host:ready` to a page that attached after the helper did.
+    if ctx.helper_ready() {
+        let mut payload = std::json::Object::new()
+        let _ = payload.insert("native".to_string(), Value::boolean(true))
+        let _ = ctx.events.emit_to(&sink, "host:ready", Value::object(payload))
+    }
+    let in_flight = Arc::new(AtomicUsize::new(0))
+    let in_flight_bytes = Arc::new(AtomicUsize::new(0))
+    // Ends when `serve` drops `ordered`.
+    let (ordered, jobs) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>()
+    let _ordered_worker = std::thread::spawn(
+        move fn() {
+            while let Ok(job) = jobs.recv() {
+                job()
+            }
+        },
+    )
+    loop {
+        let Ok(message) = socket.recv() else {
+            break
+        }
+        match message {
+            Message::Close(_) => {
+                let _ = writer.close_empty()
+                break
+            }
+            Message::Binary(bytes) => {
+                let Some(answer) = write_frame(ctx.as_ref(), &bytes) else {
+                    let _ = writer.close(1002, "unexpected binary frame")
+                    break
+                }
+                let _ = writer.send_text(&answer)
+            }
+            Message::Text(text) => {
+                let frame: Value = match std::json::from_str(text.as_str()) {
+                    Ok(v) => v
+                    Err(_) => {
+                        // A frame that is not JSON cannot be answered by id, so
+                        // the socket is closed rather than left half-served.
+                        let _ = writer.close(1002, "the frame is not JSON")
+                        break
+                    }
+                }
+                let Some(id) = frame.get_u64("id") else {
+                    let _ = writer.close(1002, "the frame has no id")
+                    break
+                }
+                let Some(s) = frame.get_str("cmd") else {
+                    let _ = writer.close(1002, "the frame has no cmd")
+                    break
+                }
+                let cmd = s.to_string()
+                let request_bytes = text.len()
+                if !try_admit_in_flight(&in_flight, &in_flight_bytes, request_bytes) {
+                    let busy = reply(id, Err(Value::text("too many requests in flight")))
+                    let _ = writer.send_text(&busy)
+                    continue
+                }
+                let mine = ctx.clone()
+                let out = writer.clone()
+                let counter = in_flight.clone()
+                let bytes_counter = in_flight_bytes.clone()
+                let counter_spawn = counter.clone()
+                let bytes_spawn = bytes_counter.clone()
+                let who = label.clone()
+                let gen = generation
+                let mut args = args_of(&frame)
+                let in_order = is_ordered(&cmd)
+                let queue = ordered.clone()
+                let spawned = std::panic::catch(
+                    move fn() {
+                        let job: Box<dyn FnOnce() + Send> = Box::new(
+                            move fn() {
+                                // The whole body sits inside one catch: a panic
+                                // in reply/send must still free the slots.
+                                let done = std::panic::catch(
+                                    move fn() {
+                                        let cmd2 = cmd.clone()
+                                        let caught = std::panic::catch(
+                                            move fn() {
+                                                execute_bound(
+                                                    mine.as_ref(),
+                                                    &who,
+                                                    &cmd2,
+                                                    &mut args,
+                                                    Some(gen),
+                                                )
+                                            },
+                                        )
+                                        match caught {
+                                            Ok(result) => {
+                                                let _ = out.send_text(&reply(id, result))
+                                            }
+                                            Err(e) => {
+                                                eprintln(
+                                                    "[gui] invoke {cmd} panicked: {}",
+                                                    e.message(),
+                                                )
+                                                let _ = out.send_text(
+                                                    &reply(id, Err(Value::text("internal error"))),
+                                                )
+                                            }
+                                        }
+                                    },
+                                )
+                                let _ = done
+                                counter_spawn.fetch_sub(1)
+                                release_in_flight_bytes(&bytes_spawn, request_bytes)
+                            },
+                        )
+                        if in_order {
+                            let _ = queue.send(job)
+                        } else {
+                            let _worker = std::thread::spawn(move fn() { job() })
+                        }
+                    },
+                )
+                if spawned.is_err() {
+                    counter.fetch_sub(1)
+                    release_in_flight_bytes(&bytes_counter, request_bytes)
+                }
+            }
+        }
+    }
+    // SocketCleanup's Drop detaches/unregisters (also on unwind).
+}
+
+/// The token a socket's query string carried, or `None`.
+pub fn token_of(query: &str) -> Option<String> {
+    for pair in query.split('&') {
+        if let Some(rest) = pair.strip_prefix("token=") {
+            return Some(rest.to_string())
+        }
+    }
+    None
+}
+
+/// The window label a socket's query string carried, or `None` (the caller
+/// defaults it to `"main"`).
+pub fn label_of(query: &str) -> Option<String> {
+    for pair in query.split('&') {
+        if let Some(rest) = pair.strip_prefix("label=") {
+            if !rest.is_empty() {
+                return Some(rest.to_string())
+            }
+        }
+    }
+    None
+}

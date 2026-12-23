@@ -1,0 +1,210 @@
+{
+  "family": "hooks",
+  "count": 26,
+  "cases": [
+    {
+      "name": "env-42",
+      "output": 42
+    },
+    {
+      "name": "env-spaces",
+      "output": 7
+    },
+    {
+      "name": "env-zero",
+      "output": null
+    },
+    {
+      "name": "env-neg",
+      "output": null
+    },
+    {
+      "name": "env-junk",
+      "output": null
+    },
+    {
+      "name": "env-none",
+      "output": null
+    },
+    {
+      "name": "hook-command",
+      "output": "'/opt/my bin/shibaterm-cli' hook"
+    },
+    {
+      "name": "is-ours:'/usr/local/bin/shibaterm-cli' hook",
+      "output": true
+    },
+    {
+      "name": "is-ours:'/x/shibaterm-cli-audit.sh' hook",
+      "output": false
+    },
+    {
+      "name": "is-ours:shibaterm-cli hook",
+      "output": true
+    },
+    {
+      "name": "is-ours:'/x/other' run",
+      "output": false
+    },
+    {
+      "name": "stop",
+      "output": {
+        "kind": "turn_ended",
+        "claude_session_id": "s1",
+        "message": null,
+        "tool": null,
+        "transcript_path": "/oracle/t.jsonl",
+        "transcript_len": null
+      }
+    },
+    {
+      "name": "approval",
+      "output": {
+        "kind": "approval",
+        "claude_session_id": "s2",
+        "message": "Claude needs your permission to use Bash",
+        "tool": null,
+        "transcript_path": null,
+        "transcript_len": null
+      }
+    },
+    {
+      "name": "idle",
+      "output": {
+        "kind": "idle",
+        "claude_session_id": "s3",
+        "message": "waiting for your input",
+        "tool": null,
+        "transcript_path": null,
+        "transcript_len": null
+      }
+    },
+    {
+      "name": "legacy-approval",
+      "output": {
+        "kind": "approval",
+        "claude_session_id": null,
+        "message": "needs your permission",
+        "tool": null,
+        "transcript_path": null,
+        "transcript_len": null
+      }
+    },
+    {
+      "name": "other-notif",
+      "output": null
+    },
+    {
+      "name": "unknown-event",
+      "output": null
+    },
+    {
+      "name": "measure",
+      "transcript_len": 104,
+      "tool": "Bash: ls",
+      "kind": "approval"
+    },
+    {
+      "name": "status-before",
+      "output": "not_installed"
+    },
+    {
+      "name": "install",
+      "result": "ok",
+      "status": "installed",
+      "settings": {
+        "theme": "dark",
+        "hooks": {
+          "PreToolUse": [
+            {
+              "hooks": [
+                {
+                  "type": "command",
+                  "command": "other"
+                }
+              ]
+            }
+          ],
+          "Notification": [
+            {
+              "matcher": "",
+              "hooks": [
+                {
+                  "type": "command",
+                  "command": "'/usr/local/bin/shibaterm-cli' hook",
+                  "timeout": 10
+                }
+              ]
+            }
+          ],
+          "Stop": [
+            {
+              "hooks": [
+                {
+                  "type": "command",
+                  "command": "'/usr/local/bin/shibaterm-cli' hook",
+                  "timeout": 10
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "install-bad-shape",
+      "output": {
+        "error": "settings.json has a \"hooks\" that is not an object"
+      }
+    },
+    {
+      "name": "uninstall",
+      "changed": true,
+      "status": "not_installed",
+      "settings": {
+        "theme": "dark",
+        "hooks": {
+          "PreToolUse": [
+            {
+              "hooks": [
+                {
+                  "type": "command",
+                  "command": "other"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "events",
+      "output": [
+        "Notification",
+        "Stop"
+      ],
+      "env": "SHIBATERM_SESSION_ID",
+      "subcommand": "hook",
+      "settings_path": "/oracle/home/.claude/settings.json"
+    },
+    {
+      "name": "read-write",
+      "read_back": {
+        "a": 1
+      },
+      "write": "ok",
+      "after": "{\n  \"b\": 2\n}\n",
+      "backup": "{\"a\":1}"
+    },
+    {
+      "name": "read-missing",
+      "output": {}
+    },
+    {
+      "name": "read-bad",
+      "output": {
+        "error": "/oracle/bad.json is not valid JSON (expected ident at line 1 column 2); fix it first"
+      }
+    }
+  ]
+}

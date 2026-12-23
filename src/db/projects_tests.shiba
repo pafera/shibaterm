@@ -1,0 +1,376 @@
+//! Tests for `projects.shiba`.
+use pkg::db::schema::Database
+
+fn open() -> Database {
+    Database::open_in_memory().unwrap()
+}
+
+fn count(db: &Database, sql: &str) -> i64 {
+    let conn = db.conn().unwrap()
+    let n = conn.query_row(sql, &[], fn(r) { Ok(r.i64(0)) }).unwrap()
+    db.pool.put(conn)
+    n
+}
+
+fn insert_bench_session(db: &Database, project_id: i64, external_id: &str) {
+    let conn = db.conn().unwrap()
+    conn.execute(
+        "INSERT INTO sessions (project_id, tool, cwd, status, external_id) VALUES (?1, 'codex', '/code/bench/run-1/workspace', 'ended', ?2)",
+        &[sqlite::Value::Integer(project_id), sqlite::Value::Text(external_id.to_string())],
+    ).unwrap()
+    db.pool.put(conn)
+}
+
+#[test]
+fn deleting_a_project_blocklists_its_sessions_external_ids() {
+    let db = open()
+    let project = db.upsert_project("gone", "/code/gone", None, true).unwrap()
+    let conn = db.conn().unwrap()
+    conn.execute(
+        "INSERT INTO sessions (project_id, tool, cwd, status, external_id)
+         VALUES (?1, 'claude-code', '/code/gone', 'ended', 'claude-code::-code-gone::abcd')",
+        &[sqlite::Value::Integer(project)],
+    ).unwrap()
+    db.pool.put(conn)
+    db.delete_project(project).unwrap()
+    // The rescan offers the very same session again.
+    assert_eq(
+        count(
+            &db,
+            "SELECT COUNT(*) FROM deleted_external_ids WHERE external_id = 'claude-code::-code-gone::abcd'",
+        ),
+        1,
+    )
+    assert(
+        db.list_projects().unwrap().is_empty(),
+        "assertion failed: db.list_projects().unwrap().is_empty()",
+    )
+}
+
+#[test]
+fn test_upsert_and_list_projects() {
+    let db = open()
+    let id1 = db.upsert_project("myproject", "/home/user/myproject", None, true).unwrap()
+    assert(id1 > 0, "assertion failed: id1 > 0")
+    let projects = db.list_projects().unwrap()
+    assert_eq(projects.len(), 1)
+    assert_eq(projects[0].name, "myproject")
+    assert_eq(projects[0].path, "/home/user/myproject")
+    assert(projects[0].discovered, "assertion failed: projects[0].discovered")
+    assert(projects[0].bg_color.is_none(), "assertion failed: projects[0].bg_color.is_none()")
+    let id2 = db.upsert_project(
+        "myproject-renamed",
+        "/home/user/myproject",
+        Some("#ff0000"),
+        false,
+    ).unwrap()
+    assert_eq(id1, id2)
+    let projects = db.list_projects().unwrap()
+    assert_eq(projects.len(), 1)
+    assert_eq(projects[0].name, "myproject-renamed")
+    assert_eq(projects[0].bg_color, Some("#ff0000".to_string()))
+    assert(!projects[0].discovered, "assertion failed: !projects[0].discovered")
+}
+
+#[test]
+fn test_get_project_by_path() {
+    let db = open()
+    db.upsert_project("proj", "/code/proj", Some("#aabbcc"), true).unwrap()
+    let p = db.get_project_by_path("/code/proj").unwrap()
+    assert(p.is_some(), "assertion failed: p.is_some()")
+    let p = p.unwrap()
+    assert_eq(p.name, "proj")
+    let missing = db.get_project_by_path("/nonexistent").unwrap()
+    assert(missing.is_none(), "assertion failed: missing.is_none()")
+}
+
+#[test]
+fn test_update_project_color() {
+    let db = open()
+    let id = db.upsert_project("proj", "/code/proj", None, true).unwrap()
+    db.update_project_color(id, Some("#123456")).unwrap()
+    let p = db.get_project_by_path("/code/proj").unwrap().unwrap()
+    assert_eq(p.bg_color, Some("#123456".to_string()))
+    db.update_project_color(id, None).unwrap()
+    let p = db.get_project_by_path("/code/proj").unwrap().unwrap()
+    assert(p.bg_color.is_none(), "assertion failed: p.bg_color.is_none()")
+}
+
+#[test]
+fn test_get_project_by_id() {
+    let db = open()
+    let id = db.upsert_project("myproj", "/code/myproj", None, true).unwrap()
+    let found = db.get_project_by_id(id).unwrap()
+    assert(found.is_some(), "assertion failed: found.is_some()")
+    assert_eq(found.unwrap().path, "/code/myproj")
+    let missing = db.get_project_by_id(999).unwrap()
+    assert(missing.is_none(), "assertion failed: missing.is_none()")
+}
+
+#[test]
+fn test_project_auto_accept_defaults_false() {
+    let db = open()
+    let id = db.upsert_project("proj", "/p", None, true).unwrap()
+    let p = db.get_project_by_id(id).unwrap().unwrap()
+    assert(!p.auto_accept, &format("new project auto_accept should default to false"))
+}
+
+#[test]
+fn test_set_project_auto_accept() {
+    let db = open()
+    let id = db.upsert_project("proj", "/p", None, true).unwrap()
+    db.set_project_auto_accept(id, true).unwrap()
+    let p = db.get_project_by_id(id).unwrap().unwrap()
+    assert(p.auto_accept, &format("auto_accept should be true after enabling"))
+    db.set_project_auto_accept(id, false).unwrap()
+    let p = db.get_project_by_id(id).unwrap().unwrap()
+    assert(!p.auto_accept, &format("auto_accept should be false after disabling"))
+}
+
+#[test]
+fn test_list_projects_orders_case_insensitively() {
+    let db = open()
+    db.upsert_project("banana", "/p/banana", None, true).unwrap()
+    db.upsert_project("Apple", "/p/apple", None, true).unwrap()
+    db.upsert_project("cherry", "/p/cherry", None, true).unwrap()
+    db.upsert_project("Date", "/p/date", None, true).unwrap()
+    let names: Vec<String> = db.list_projects().unwrap().iter().map(
+        fn(p) { p.name.clone() },
+    ).collect()
+    assert_eq(
+        names,
+        vec!["Apple".to_string(), "banana".to_string(), "cherry".to_string(), "Date".to_string()],
+    )
+}
+
+#[test]
+fn test_list_projects_breaks_name_ties_by_parent_dir() {
+    let db = open()
+    // Same name, different parents; inserted out of parent-dir order.
+    db.upsert_project("app", "/work/app", None, true).unwrap()
+    db.upsert_project("app", "/home/app", None, true).unwrap()
+    db.upsert_project("app", "/srv/app", None, true).unwrap()
+    // A differently-named project must still sort by name first.
+    db.upsert_project("zebra", "/aaa/zebra", None, true).unwrap()
+    let paths: Vec<String> = db.list_projects().unwrap().iter().map(
+        fn(p) { p.path.clone() },
+    ).collect()
+    assert_eq(
+        paths,
+        vec![
+            "/home/app".to_string(),
+            "/srv/app".to_string(),
+            "/work/app".to_string(),
+            "/aaa/zebra".to_string(),
+        ],
+    )
+}
+
+#[test]
+fn test_parent_dir_tiebreak_is_case_insensitive_and_handles_nesting() {
+    // Parent comparison folds case like the name sort does, and a shorter
+    // parent that is a prefix of a deeper one sorts first ("/a" < "/a/b").
+    assert_eq(pkg::db::projects::parent_dir("/Work/app"), "/Work")
+    assert(
+        pkg::db::projects::parent_dir("/a/app").to_lowercase() < pkg::db::projects::parent_dir(
+            "/a/b/app",
+        ).to_lowercase(),
+        &format("shallower parent should order before a deeper one"),
+    )
+}
+
+#[test]
+fn test_list_projects_includes_auto_accept() {
+    let db = open()
+    let id = db.upsert_project("proj", "/p", None, true).unwrap()
+    db.set_project_auto_accept(id, true).unwrap()
+    let projects = db.list_projects().unwrap()
+    assert_eq(projects.len(), 1)
+    assert(projects[0].auto_accept, "assertion failed: projects[0].auto_accept")
+}
+
+#[test]
+fn test_set_and_clear_project_terminal_theme() {
+    let db = open()
+    let id = db.upsert_project("proj", "/p", None, true).unwrap()
+    let p = db.get_project_by_id(id).unwrap().unwrap()
+    assert(p.terminal_theme.is_none(), &format("new project should have no terminal_theme"))
+    db.set_project_terminal_theme(id, Some("Ocean")).unwrap()
+    let p = db.get_project_by_id(id).unwrap().unwrap()
+    assert_eq(p.terminal_theme, Some("Ocean".to_string()))
+    // Upsert on the same path must not clobber a user-chosen theme.
+    db.upsert_project("proj-renamed", "/p", Some("#112233"), true).unwrap()
+    let p = db.get_project_by_id(id).unwrap().unwrap()
+    assert_eq(p.terminal_theme, Some("Ocean".to_string()), "upsert must preserve terminal_theme")
+    db.set_project_terminal_theme(id, None).unwrap()
+    let p = db.get_project_by_id(id).unwrap().unwrap()
+    assert(p.terminal_theme.is_none(), "assertion failed: p.terminal_theme.is_none()")
+}
+
+#[test]
+fn test_delete_project_cascades() {
+    let db = open()
+    let project_id = db.upsert_project("proj", "/p", None, true).unwrap()
+    {
+        let conn = db.conn().unwrap()
+        conn.execute(
+            "INSERT INTO sessions (project_id, tool, cwd, status) VALUES (?1, 'claude', '/p', 'ended')",
+            &[sqlite::Value::Integer(project_id)],
+        ).unwrap()
+        let session_id = conn.last_insert_rowid()
+        conn.execute(
+            "INSERT INTO supporting_terminals (session_id, tmux_window, label) VALUES (?1, 'w1', 'terminal 1')",
+            &[sqlite::Value::Integer(session_id)],
+        ).unwrap()
+        conn.execute(
+            "INSERT INTO active_panes (pane_id, project_id, cwd) VALUES (42, ?1, '/p')",
+            &[sqlite::Value::Integer(project_id)],
+        ).unwrap()
+        conn.execute(
+            "INSERT INTO project_favorites (project_id) VALUES (?1)",
+            &[sqlite::Value::Integer(project_id)],
+        ).unwrap()
+        db.pool.put(conn)
+    }
+    db.delete_project(project_id).unwrap()
+    assert(db.list_projects().unwrap().is_empty(), &format("project should be deleted"))
+    assert_eq(count(&db, "SELECT COUNT(*) FROM sessions"), 0, "sessions should be deleted")
+    assert_eq(
+        count(&db, "SELECT COUNT(*) FROM supporting_terminals"),
+        0,
+        "supporting_terminals should be deleted",
+    )
+    assert_eq(count(&db, "SELECT COUNT(*) FROM active_panes"), 0, "active_panes should be deleted")
+    assert_eq(
+        count(&db, "SELECT COUNT(*) FROM project_favorites"),
+        0,
+        "project_favorites should be deleted",
+    )
+}
+
+#[test]
+fn test_upsert_project_returning_id_first_insert_is_new() {
+    let db = open()
+    let (id, was_new) = db.upsert_project_returning_id("foo", "/code/foo").unwrap()
+    assert(id > 0, "assertion failed: id > 0")
+    assert(was_new, &format("first call for a fresh path must report was_new=true"))
+    let (id2, was_new2) = db.upsert_project_returning_id("foo", "/code/foo").unwrap()
+    assert_eq(id, id2)
+    assert(!was_new2, &format("second call must report was_new=false"))
+}
+
+#[test]
+fn test_upsert_project_returning_id_second_call_preserves_settings() {
+    let db = open()
+    let (id1, _) = db.upsert_project_returning_id("name1", "/code/p").unwrap()
+    // User-visible settings a session-start must never clobber.
+    db.update_project_color(id1, Some("#ff0000")).unwrap()
+    db.set_project_terminal_theme(id1, Some("Ocean")).unwrap()
+    db.set_project_auto_accept(id1, true).unwrap()
+    {
+        let conn = db.conn().unwrap()
+        conn.execute(
+            "UPDATE projects SET discovered = 1 WHERE id = ?1",
+            &[sqlite::Value::Integer(id1)],
+        ).unwrap()
+        db.pool.put(conn)
+    }
+    let (id2, was_new) = db.upsert_project_returning_id("different-name", "/code/p").unwrap()
+    assert_eq(id1, id2, "same path must return the same id")
+    assert(!was_new, &format("second call must report was_new=false"))
+    let p = db.get_project_by_id(id2).unwrap().unwrap()
+    // Critical: none of the user-visible settings were clobbered.
+    assert_eq(p.name, "name1", "existing name must be preserved")
+    assert_eq(p.bg_color, Some("#ff0000".to_string()), "bg_color must be preserved")
+    assert_eq(p.terminal_theme, Some("Ocean".to_string()), "terminal_theme must be preserved")
+    assert(p.auto_accept, &format("auto_accept must be preserved"))
+    assert(p.discovered, &format("discovered flag must be preserved"))
+}
+
+#[test]
+fn test_purge_bench_projects_removes_without_blocklisting() {
+    let db = open()
+    let real_id = db.upsert_project("real", "/code/real", None, true).unwrap()
+    // Leftover benchmark project with an externally-discovered session.
+    let bench_id = db.upsert_project(
+        "workspace",
+        "/code/bench/run-1/workspace",
+        None,
+        false,
+    ).unwrap()
+    insert_bench_session(&db, bench_id, "codex::bench-1")
+    let purged = db.purge_bench_projects().unwrap()
+    assert_eq(
+        purged,
+        Some(vec!["/code/bench/run-1/workspace".to_string()]),
+        "the sweep should report exactly the path it removed",
+    )
+    let paths: Vec<String> = db.list_projects().unwrap().iter().map(
+        fn(p) { p.path.clone() },
+    ).collect()
+    assert_eq(paths, vec!["/code/real".to_string()], "only the real project remains")
+    assert(
+        db.get_project_by_id(real_id).unwrap().is_some(),
+        "assertion failed: db.get_project_by_id(real_id).unwrap().is_some()",
+    )
+    assert(
+        db.get_project_by_id(bench_id).unwrap().is_none(),
+        "assertion failed: db.get_project_by_id(bench_id).unwrap().is_none()",
+    )
+    assert_eq(
+        count(
+            &db,
+            "SELECT COUNT(*) FROM deleted_external_ids WHERE external_id = 'codex::bench-1'",
+        ),
+        0,
+        "the purge must not blocklist external_ids",
+    )
+}
+
+#[test]
+fn test_purge_bench_projects_runs_only_once() {
+    let db = open()
+    let first = db.upsert_project("workspace", "/code/bench/run-1/workspace", None, false).unwrap()
+    insert_bench_session(&db, first, "codex::bench-1")
+    assert_eq(
+        db.purge_bench_projects().unwrap(),
+        Some(vec!["/code/bench/run-1/workspace".to_string()]),
+    )
+    // A bench-shaped project added *after* the sweep must survive: the
+    // persisted marker makes this one-shot, not permanent behaviour.
+    let later = db.upsert_project("mytool", "/home/u/work/bench/mytool", None, false).unwrap()
+    assert_eq(
+        db.purge_bench_projects().unwrap(),
+        None,
+        "a second sweep must report that it did not run",
+    )
+    assert(
+        db.get_project_by_id(later).unwrap().is_some(),
+        &format("a project created after the one-shot sweep must not be deleted"),
+    )
+}
+
+#[test]
+fn test_purge_bench_projects_marks_clean_db_as_done() {
+    let db = open()
+    db.upsert_project("real", "/code/real", None, true).unwrap()
+    assert_eq(
+        db.purge_bench_projects().unwrap(),
+        Some(Vec::new()),
+        "first run on a clean DB removes nothing",
+    )
+    assert_eq(
+        db.purge_bench_projects().unwrap(),
+        None,
+        "…and still burns the one-shot marker, so it never runs again",
+    )
+}
+
+#[test]
+fn test_delete_project_idempotent() {
+    let db = open()
+    let project_id = db.upsert_project("proj", "/p", None, true).unwrap()
+    db.delete_project(project_id).unwrap()
+    // Second call on a nonexistent project should not panic or error
+    db.delete_project(project_id).unwrap()
+}

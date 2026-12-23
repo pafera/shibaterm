@@ -1,0 +1,227 @@
+//! Tests for `mod.shiba`.
+use std::env
+use std::fs
+use std::time::{Duration, Instant}
+
+use pkg::shell::{append_well_known_bin_dirs, no_shell_found, probe_shell_path, resolve_shell, shell_location_is_allowed, shell_path_is_allowlisted}
+
+#[test]
+fn no_shell_found_names_every_candidate_probed() {
+    // The failure message is the whole point of making this fallible —
+    // it's what the startup dialog shows a user whose app won't open.
+    // Assert it names every path probed, not just "no shell found".
+    let candidates = ["/bin/zsh", "/bin/bash"]
+    let msg = no_shell_found(&candidates)
+    for candidate in candidates {
+        assert(msg.contains(candidate), &format("error message must name {candidate}, got: {msg}"))
+    }
+}
+
+#[test]
+fn resolve_shell_returns_an_existing_path_unix() {
+    // On macOS `resolve_shell` returns an absolute filesystem path that
+    // must exist — every call site treats it as the literal program to
+    // spawn.
+    let shell = resolve_shell().unwrap()
+    assert(
+        std::path::PathBuf::from(&shell).exists(),
+        &format("resolve_shell returned non-existent path: {shell}"),
+    )
+}
+
+#[test]
+fn resolve_shell_returns_an_executable_unix() {
+    // Additionally check the file has *some* execute bit — a
+    // non-executable shell would fail at spawn time with an opaque OS
+    // error.
+    let shell = resolve_shell().unwrap()
+    let meta = fs::metadata(&shell).unwrap()
+    let mode = meta.mode()
+    assert((mode & 0o111) != 0, &format("resolve_shell returned non-executable path {shell}"))
+}
+
+#[test]
+fn resolve_shell_returns_a_usable_shell_windows() {
+    // See the header note.
+    let shell = resolve_shell().unwrap()
+    assert(!shell.is_empty(), &format("resolve_shell returned an empty string"))
+    // If the result is a literal absolute path, it must exist. The bare
+    // `cmd.exe` fallback isn't an absolute path and is exempt.
+    let p = std::path::PathBuf::from(&shell)
+    if p.is_absolute() {
+        assert(p.exists(), &format("resolve_shell returned non-existent path: {shell}"))
+    }
+}
+
+#[test]
+fn shell_path_allowlist_accepts_standard_locations() {
+    // `/bin/sh` exists on every macOS system shipping a POSIX shell.
+    // Canonicalized inside the helper, so symlinks like /bin -> /usr/bin
+    // still resolve since /usr/bin/ is also listed.
+    assert(
+        shell_path_is_allowlisted("/bin/sh"),
+        "assertion failed: shell_path_is_allowlisted(\\\"/bin/sh\\\")",
+    )
+}
+
+#[test]
+fn shell_location_accepts_homebrew_cellar_symlink() {
+    // Homebrew's actual layout: $SHELL names the symlink in the brew
+    // `bin` dir, canonicalize resolves it into the versioned Cellar. Both
+    // AND arms must pass, or a brew-installed fish/nushell user silently
+    // falls back to /bin/zsh. Asserted through the pure helper since a
+    // test machine isn't guaranteed to have brew installed.
+    assert(
+        shell_location_is_allowed(
+            "/opt/homebrew/bin/fish",
+            "/opt/homebrew/Cellar/fish/4.0.2/bin/fish",
+        ),
+        "assertion failed: shell_location_is_allowed(\n        \\\"/opt/homebrew/bin/fish\\\",\n        \\\"/opt/homebrew/Cellar/fish/4.0.2/bin/fish\\\",\n    )",
+    )
+    assert(
+        shell_location_is_allowed("/usr/local/bin/nu", "/usr/local/Cellar/nushell/0.101.0/bin/nu"),
+        "assertion failed: shell_location_is_allowed(\n        \\\"/usr/local/bin/nu\\\",\n        \\\"/usr/local/Cellar/nushell/0.101.0/bin/nu\\\",\n    )",
+    )
+    assert(
+        shell_location_is_allowed(
+            "/home/linuxbrew/.linuxbrew/bin/fish",
+            "/home/linuxbrew/.linuxbrew/Cellar/fish/4.0.2/bin/fish",
+        ),
+        "assertion failed: shell_location_is_allowed(\n        \\\"/home/linuxbrew/.linuxbrew/bin/fish\\\",\n        \\\"/home/linuxbrew/.linuxbrew/Cellar/fish/4.0.2/bin/fish\\\",\n    )",
+    )
+}
+
+#[test]
+fn shell_location_rejects_targets_outside_the_allowlist() {
+    // The property the AND preserves: an allow-listed *name* whose real
+    // file lives somewhere we can't vouch for is still rejected.
+    assert(
+        !shell_location_is_allowed("/usr/local/bin/myshell", "/tmp/evil"),
+        "assertion failed: !shell_location_is_allowed(\\\"/usr/local/bin/myshell\\\", \\\"/tmp/evil\\\")",
+    )
+    // A literal path outside the allow-list fails on the textual arm even
+    // when it resolves to itself.
+    assert(
+        !shell_location_is_allowed("/tmp/evil", "/tmp/evil"),
+        "assertion failed: !shell_location_is_allowed(\\\"/tmp/evil\\\", \\\"/tmp/evil\\\")",
+    )
+    // "Cellar" is only trusted inside a brew prefix, not a magic path
+    // component that launders an arbitrary location.
+    assert(
+        !shell_location_is_allowed(
+            "/opt/homebrew/bin/fish",
+            "/Users/attacker/Cellar/fish/4.0.2/bin/fish",
+        ),
+        "assertion failed: !shell_location_is_allowed(\n        \\\"/opt/homebrew/bin/fish\\\",\n        \\\"/Users/attacker/Cellar/fish/4.0.2/bin/fish\\\",\n    )",
+    )
+}
+
+#[test]
+fn shell_path_allowlist_rejects_path_traversal() {
+    // $SHELL=/bin/../tmp/<file> must NOT be honored even if the resolved
+    // file exists — `..` segments are rejected outright before any
+    // prefix check fires, closing the textual-prefix bypass.
+    let dir = env::temp_dir()
+    let evil = dir.join("shibaterm_test_evil_shell")
+    fs::write(&evil, b"#!/bin/sh\necho pwned\n").unwrap()
+    let evil_text = evil.to_string_lossy()
+    let stripped = evil_text.strip_prefix('/').unwrap_or(evil_text.as_str())
+    let traversal = format("/bin/../{stripped}")
+    let rejected = !shell_path_is_allowlisted(&traversal)
+    // Clean up before asserting so a fail doesn't leak the file.
+    let _ = fs::remove_file(&evil)
+    assert(rejected, &format("path-traversal {traversal} must not be allowlisted"))
+}
+
+#[test]
+fn shell_path_allowlist_rejects_missing_and_garbage() {
+    // canonicalize fails on these: empty, bare name, clearly missing.
+    assert(!shell_path_is_allowlisted(""), "assertion failed: !shell_path_is_allowlisted(\\\"\\\")")
+    assert(
+        !shell_path_is_allowlisted("zsh"),
+        "assertion failed: !shell_path_is_allowlisted(\\\"zsh\\\")",
+    )
+    assert(
+        !shell_path_is_allowlisted("/this/path/definitely/does/not/exist/zsh"),
+        "assertion failed: !shell_path_is_allowlisted(\\\"/this/path/definitely/does/not/exist/zsh\\\")",
+    )
+}
+
+#[test]
+fn append_is_idempotent_when_dirs_already_present() {
+    // A PATH that already contains every well-known candidate dir must come
+    // back unchanged — the fallback must never introduce duplicates. Temp HOME:
+    // `already present` is checked before `is_dir`, so the result is unchanged
+    // whether or not the dirs exist.
+    let tmp = fs::TempDir::new().unwrap()
+    let home = tmp.path().to_string_lossy()
+    let _guard = env::scoped_var("HOME", home.as_str())
+    let input = format("/usr/bin:{home}/.local/bin:/opt/homebrew/bin:/usr/local/bin")
+    assert_eq(append_well_known_bin_dirs(&input), input)
+}
+
+#[test]
+fn append_treats_trailing_slash_entry_as_present() {
+    // Trailing-slash entries count as "already present" — PATH lookup
+    // treats them identically, so appending the bare form would
+    // duplicate.
+    let tmp = fs::TempDir::new().unwrap()
+    let home = tmp.path().to_string_lossy()
+    let _guard = env::scoped_var("HOME", home.as_str())
+    let input = format("{home}/.local/bin/:/opt/homebrew/bin/:/usr/local/bin/")
+    assert_eq(append_well_known_bin_dirs(&input), input)
+}
+
+#[test]
+fn append_preserves_original_path_prefix() {
+    // Only dirs that exist on disk get appended.
+    let tmp = fs::TempDir::new().unwrap()
+    let home = tmp.path().to_string_lossy()
+    let _guard = env::scoped_var("HOME", home.as_str())
+    let out = append_well_known_bin_dirs("/usr/bin:/bin")
+    assert(
+        out.starts_with("/usr/bin:/bin"),
+        "assertion failed: out.starts_with(\\\"/usr/bin:/bin\\\")",
+    )
+    for extra in out.trim_start_matches("/usr/bin:/bin").split(':') {
+        if !extra.is_empty() {
+            assert(std::path::PathBuf::from(extra).is_dir(), &format("appended {extra}"))
+        }
+    }
+}
+
+#[test]
+fn probe_captures_path_from_sh() {
+    // `/bin/sh -c` exists everywhere this module compiles and exits fast:
+    // the probe must capture a non-empty PATH from it.
+    let path = probe_shell_path("/bin/sh", &[]).unwrap()
+    assert(!path.is_empty(), "assertion failed: !path.is_empty()")
+}
+
+#[test]
+fn probe_missing_shell_returns_none() {
+    // A shell binary that doesn't exist must yield None, not a hang or
+    // panic — the stage-1 failure the fallback chain handles.
+    assert(
+        probe_shell_path("/nonexistent/shibaterm-shell", &[]).is_none(),
+        "assertion failed: probe_shell_path(\\\"/nonexistent/shibaterm-shell\\\", &[]).is_none()",
+    )
+}
+
+#[test]
+fn a_backgrounded_job_in_an_rc_file_does_not_stall_the_probe() {
+    // An rc file that backgrounds a job (`(daemon) &`) makes that job inherit
+    // the probe's stdout pipe, so a read that waited for EOF would block until
+    // the job exits — before any window exists. The probe must return as soon
+    // as the closing marker arrives, well inside the deadline. HANG GUARD: this
+    // test must complete via the marker/deadline.
+    let dir = fs::TempDir::new().unwrap()
+    let fake = dir.path().join("fake-shell")
+    fs::write(&fake, "#!/bin/sh\n(sleep 8) &\nexec /bin/sh \"$@\"\n").unwrap()
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap()
+    let start = Instant::now()
+    let path = probe_shell_path(&fake.to_string_lossy(), &[]).unwrap()
+    let elapsed = start.elapsed()
+    assert(!path.is_empty(), "assertion failed: !path.is_empty()")
+    assert(elapsed < Duration::from_secs(5), &format("probe stalled on the backgrounded job"))
+}

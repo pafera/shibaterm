@@ -1,0 +1,502 @@
+//! Codex JSONL parser + `StateSource`.
+//!
+//! Rollout location converges on the canonical modules: `cutoff_for` from
+//! `conversation`, `find_codex_file{,_by_id}` (30 s cache + meta memo) from
+//! `title_watcher`. them at the canonical modules when they land.
+use std::env
+use std::fs
+use std::io::{Read, Seek, SeekFrom}
+use std::json
+use std::path::PathBuf
+use std::time::{Duration, SystemTime}
+
+use pkg::base::limits::MAX_POLL_BYTES
+use pkg::base::types::{TokenTotals, Tool}
+use pkg::monitor::conversation::cutoff_for
+use pkg::monitor::jsonl_tail::JsonlTailFollower
+use pkg::monitor::rate_limits::{CodexRateLimits, codex_rate_limits}
+use pkg::monitor::state::BackoffState
+use pkg::monitor::state_watcher::{Activity, ActivityKind, CwdProbeGate, StateSource, ToolState, open_cwd_probe_gate, summarise_detail}
+use pkg::monitor::title_watcher::{find_codex_file, find_codex_file_by_id}
+use pkg::monitor::usage::{CumulativeUsageTracker, UsageSample, codex_usage}
+
+/// Does this rendered screen show Codex asking the user to approve an action?
+///
+/// Codex writes nothing to the rollout while its approval dialog is up, so the
+/// screen is the only witness — the same reason, and the same two-half rule,
+/// as `claude_code::approval_prompt_question`: the question alone is prose an
+/// assistant can print, and a `Yes` row alone is any menu.
+///
+/// Matched by prefix rather than equality: Codex's TUI pads and reflows these
+/// lines inside a box, so trailing text and padding vary.
+pub fn approval_prompt_question(screen: &str) -> Option<String> {
+    let mut lines: Vec<String> = Vec::new()
+    for l in screen.lines() {
+        lines.push(
+            l.trim_matches(fn(c: char) { c.is_whitespace() || c == '│' || c == '|' }).to_string(),
+        )
+    }
+    let mut question: Option<usize> = None
+    let mut i = lines.len()
+    while i > 0 {
+        i -= 1
+        let l = &lines[i]
+        if l.starts_with("Allow command?") ||
+            l.starts_with("Would you like to run the following command?") ||
+            l.starts_with("Allow Codex to apply") {
+            question = Some(i)
+            break
+        }
+    }
+    let q = question?
+    for j in q + 1..lines.len() {
+        let t = lines[j].trim_start_matches(
+            fn(c: char) { c.is_whitespace() || c == '▌' || c == '❯' || c == '>' },
+        )
+        if t.starts_with("Yes") {
+            return Some(lines[q].clone())
+        }
+    }
+    None
+}
+
+/// Bytes scanned from the end of a rollout file to seed the usage baseline
+/// before the first tail poll. The same 4 MiB ceiling as a poll.
+const BASELINE_SCAN_LIMIT: u64 = MAX_POLL_BYTES
+
+/// Read the last `BASELINE_SCAN_LIMIT` of `path` and return the highest
+/// `total_token_usage` found together with the last model named, so a tail
+/// that seeks to EOF doesn't credit the total again as new on the first line
+/// read after attach — and a `token_count` line just after attach is still
+/// attributed to the model the rollout last named.
+fn seed_usage_baseline(path: &PathBuf) -> (TokenTotals, Option<String>) {
+    let mut totals = TokenTotals::default()
+    let mut model: Option<String> = None
+    let Ok(mut file) = fs::File::open(path) else {
+        return (totals, model)
+    }
+    let len = match file.metadata() {
+        Ok(m) => m.len()
+        Err(_) => 0
+    }
+    let start = len.saturating_sub(BASELINE_SCAN_LIMIT)
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return (totals, model)
+    }
+    // Bounded read, like JsonlTailFollower's poll (no `Take` adapter in shiba).
+    let to_read = len - start
+    let mut buf: Vec<u8> = Vec::new()
+    let mut remaining = to_read
+    while remaining > 0 {
+        let chunk_len = remaining.min(65536) as usize
+        let mut chunk: Vec<u8> = vec![0u8; chunk_len]
+        match file.read(&mut chunk) {
+            Ok(0) => break
+            Ok(n) => {
+                chunk.truncate(n)
+                buf.extend_from_slice(&chunk)
+                remaining -= n as u64
+            }
+            Err(_) => return (totals, model)
+        }
+    }
+    let mut start_idx: usize = 0
+    let mut idx: usize = 0
+    while idx <= buf.len() {
+        if idx == buf.len() || buf[idx] == b'\n' {
+            let line_bytes = &buf[start_idx..idx]
+            if let Some(s) = String::from_utf8_lossy_ref(line_bytes) {
+                if let Some(sample) = codex_usage(s) {
+                    // Only a line that carries tokens advances the
+                    // baseline; a model-only `turn_context` line must
+                    // not reset it to zero.
+                    if !sample.tokens.is_empty() {
+                        totals = sample.tokens
+                    }
+                    if let Some(m) = sample.model {
+                        model = Some(m)
+                    }
+                }
+            }
+            start_idx = idx + 1
+        }
+        idx += 1
+    }
+    (totals, model)
+}
+
+/// Classify a single Codex JSONL line. Returns None for lines that don't
+/// contribute a state signal (meta lines, malformed JSON, unknown roles).
+///
+/// `ResponseItem(Message)` lines carry `payload.role`; gpt-5/o-series sessions
+/// also carry `payload.phase` (`"commentary"` mid-turn vs `"final_answer"` at
+/// turn end). A message with no phase is narration from a provider that never
+/// writes one: it stays Active, because a turn is only over when
+/// `task_complete` says so. Other `ResponseItem` variants (`function_call`,
+/// `reasoning`, etc.) have no `role` and fall through to None so mid-turn tool
+/// activity doesn't flip Waiting. The authoritative end-of-turn signal is
+/// `EventMsg(TurnComplete)`, wire form
+/// `{"type":"event_msg","payload":{"type":"task_complete",...}}` (alias
+/// `"turn_complete"`).
+pub fn classify_codex_line(line: &str) -> Option<ToolState> {
+    let val: json::Value = match json::from_str(line) {
+        Ok(v) => v
+        Err(_) => return None
+    }
+    if val.get("type").and_then(fn(v) { v.as_str() }) == Some("event_msg") {
+        let inner = val.pointer("/payload/type").and_then(fn(v) { v.as_str() })
+        // An aborted turn is over too: the prompt is back.
+        if inner == Some("task_complete") || inner == Some("turn_complete") ||
+            inner == Some("turn_aborted") {
+            return Some(ToolState::Waiting)
+        }
+        return None
+    }
+    let role = match val.get("role").and_then(fn(v) { v.as_str() }) {
+        Some(r) => Some(r)
+        None => val.pointer("/payload/role").and_then(fn(v) { v.as_str() })
+    }
+    match role {
+        Some("user") => Some(ToolState::Active)
+        Some("assistant") => {
+            let phase = match val.get("phase").and_then(fn(v) { v.as_str() }) {
+                Some(p) => Some(p)
+                None => val.pointer("/payload/phase").and_then(fn(v) { v.as_str() })
+            }
+            match phase {
+                Some("commentary") => Some(ToolState::Active)
+                Some("final_answer") => Some(ToolState::Waiting)
+                // No phase is mid-turn narration, not the end of a turn.
+                None => Some(ToolState::Active)
+                Some(_) => None
+            }
+        }
+        _ => None
+    }
+}
+
+/// What one Codex JSONL line says the tool is doing, if anything.
+///
+/// Reads the same records `classify_codex_line` classifies, for content
+/// rather than shape — assistant text is what the user is being asked, a
+/// `function_call` names the tool run. A hint on top of the state, not a
+/// second source of truth for it.
+pub fn classify_codex_activity(line: &str) -> Option<Activity> {
+    let val: json::Value = match json::from_str(line) {
+        Ok(v) => v
+        Err(_) => return None
+    }
+    if val.get("type").and_then(fn(v) { v.as_str() }) == Some("event_msg") {
+        let inner = val.pointer("/payload/type").and_then(fn(v) { v.as_str() })
+        if inner == Some("task_complete") || inner == Some("turn_complete") ||
+            inner == Some("turn_aborted") {
+            return Some(
+                Activity {
+                    kind: ActivityKind::AwaitingInput,
+                    // No text here — the preceding final_answer message
+                    // already supplied it.
+                    detail: None,
+                },
+            )
+        }
+        return None
+    }
+    // Tool calls have no `role` (why the state classifier ignores them) but
+    // are the most useful line for activity.
+    let top_type = val.get("type").and_then(fn(v) { v.as_str() })
+    let payload_type = match top_type {
+        Some("event_msg") => None
+        Some(_) => val.pointer("/payload/type").and_then(fn(v) { v.as_str() })
+        None => None
+    }
+    if payload_type == Some("function_call") || payload_type == Some("custom_tool_call") {
+        let name = val.pointer("/payload/name").and_then(fn(v) { v.as_str() })?
+        return Some(Activity { kind: ActivityKind::RunningTool, detail: summarise_detail(name) })
+    }
+    let role = match val.get("role").and_then(fn(v) { v.as_str() }) {
+        Some(r) => Some(r)
+        None => val.pointer("/payload/role").and_then(fn(v) { v.as_str() })
+    }
+    match role {
+        Some("user") => {
+            Some(Activity { kind: ActivityKind::Thinking, detail: None })
+        }
+        Some("assistant") => {
+            let phase = match val.get("phase").and_then(fn(v) { v.as_str() }) {
+                Some(p) => Some(p)
+                None => val.pointer("/payload/phase").and_then(fn(v) { v.as_str() })
+            }
+            let kind = match phase {
+                Some("commentary") => ActivityKind::Thinking
+                Some("final_answer") => ActivityKind::AwaitingInput
+                None => ActivityKind::Thinking
+                Some(_) => return None
+            }
+            Some(Activity { kind, detail: message_text(&val) })
+        }
+        _ => None
+    }
+}
+
+/// The text of a Codex message, whether `content` is a bare string or the
+/// array of typed blocks the newer rollout format uses.
+fn message_text(val: &json::Value) -> Option<String> {
+    let content = match val.get("content") {
+        Some(v) => v.clone()
+        None => val.pointer("/payload/content")?.clone()
+    }
+    match content.as_str() {
+        Some(text) => summarise_detail(text)
+        None => match content.as_array() {
+            Some(blocks) => {
+                let mut i = blocks.len()
+                let mut joined: Option<String> = None
+                while i > 0 {
+                    i -= 1
+                    if let Some(t) = blocks[i].get("text").and_then(fn(v) { v.as_str() }) {
+                        joined = Some(t.to_string())
+                        break
+                    }
+                }
+                match joined {
+                    Some(j) => summarise_detail(&j)
+                    None => None
+                }
+            }
+            None => None
+        }
+    }
+}
+
+pub struct CodexSource {
+    pub tool: Tool
+    pub cwd: String
+    pub path: Option<PathBuf>
+    /// External id the row claims (`codex::<uuid>`), prefix stripped. When
+    /// set, `try_find` picks the rollout whose session_meta names this id.
+    pub external_id: Option<String>
+    pub backoff: BackoffState
+    pub poll_count: u64
+    /// Shared JSONL tail-follower. Re-armed on `path` rotation.
+    pub tail: JsonlTailFollower
+    /// Codex reports cumulative counters — delta via differencing, not
+    /// summing. Re-armed alongside `tail` since a new rollout restarts at zero.
+    pub usage: CumulativeUsageTracker
+    /// The model the rollout last named.
+    pub current_model: Option<String>
+    /// Whether `usage` has been seeded from this attach's pre-existing file
+    /// content yet. Cleared alongside `tail`/`usage` on rebind.
+    pub usage_baseline_seeded: bool
+    pub pending_usage: Option<UsageSample>
+    /// The plan rate-limit windows the rollout last reported, drained by
+    /// `take_rate_limits`.
+    pub pending_rate_limits: Option<CodexRateLimits>
+    /// Last activity from the last `poll_state`'s lines, drained by
+    /// `take_activity`.
+    pub pending_activity: Option<Activity>
+    /// Whether the cwd probe may answer. See `CwdProbeGate`.
+    pub cwd_probe: CwdProbeGate
+    /// When this session was first seen. A rollout last written more than
+    /// `MTIME_SLACK` before it belongs to an earlier conversation.
+    pub not_before: Option<SystemTime>
+}
+
+impl CodexSource {
+    pub fn new(tool: Tool, cwd: String, external_id: Option<String>) -> Self {
+        CodexSource {
+            tool,
+            cwd,
+            path: None,
+            external_id: match external_id {
+                Some(id) => match id.strip_prefix("codex::") {
+                    Some(rest) => Some(rest.to_string())
+                    None => None
+                }
+                None => None
+            },
+            backoff: BackoffState::new(),
+            poll_count: 0,
+            tail: JsonlTailFollower::new(),
+            usage: CumulativeUsageTracker::default(),
+            current_model: None,
+            usage_baseline_seeded: false,
+            pending_usage: None,
+            pending_rate_limits: None,
+            pending_activity: None,
+            cwd_probe: open_cwd_probe_gate(),
+            not_before: None,
+        }
+    }
+    fn cwd_probe_allowed(&self) -> bool {
+        self.cwd_probe.load()
+    }
+    /// Test constructor.
+    pub fn new_with_path(tool: Tool, cwd: String, path: PathBuf) -> Self {
+        let mut s = CodexSource::new(tool, cwd, None)
+        s.path = Some(path)
+        s
+    }
+}
+
+impl StateSource for CodexSource {
+    fn set_cwd_probe_gate(&mut self, gate: CwdProbeGate) {
+        self.cwd_probe = gate
+    }
+    fn set_external_id(&mut self, external_id: &str) {
+        let Some(id) = external_id.strip_prefix("codex::") else {
+            return
+        }
+        if let Some(cur) = &self.external_id {
+            if cur.as_str() == id {
+                return
+            }
+        }
+        self.external_id = Some(id.to_string())
+        self.path = None
+        self.tail.rearm()
+        self.usage.rearm()
+        self.current_model = None
+        self.usage_baseline_seeded = false
+        self.pending_rate_limits = None
+        self.backoff.reset()
+    }
+    fn set_session_start(&mut self, first_seen: Option<SystemTime>) {
+        if self.not_before == first_seen {
+            return
+        }
+        self.not_before = first_seen
+        // A path resolved before the cutoff was known may predate this
+        // session, so drop it and let the next `try_find` re-resolve. A bound
+        // session keeps its path.
+        if self.external_id.is_none() {
+            self.path = None
+            self.tail.rearm()
+            self.usage.rearm()
+            self.backoff.reset()
+        }
+    }
+    fn diagnosis(&self) -> &'static str {
+        if self.path.is_some() {
+            "following its rollout"
+        } else if self.external_id.is_some() {
+            "the rollout this row names is not on disk yet"
+        } else if !self.cwd_probe_allowed() {
+            "cwd probe paused: another live session shares this directory"
+        } else {
+            "waiting for its rollout to appear"
+        }
+    }
+    fn try_find(&mut self) -> bool {
+        if self.path.is_some() {
+            return true
+        }
+        if !self.backoff.should_attempt() {
+            return false
+        }
+        // Closed while a sibling session shares this cwd. Not a
+        // `record_miss` — nothing was attempted.
+        if self.external_id.is_none() && !self.cwd_probe_allowed() {
+            return false
+        }
+        let found = match &self.external_id {
+            Some(id) => find_codex_file_by_id(id)
+            None => find_codex_file(&self.cwd, self.not_before)
+        }
+        match found {
+            Some(p) => {
+                self.path = Some(p)
+                self.backoff.reset()
+                true
+            }
+            None => {
+                self.backoff.record_miss()
+                false
+            }
+        }
+    }
+    fn poll_state(&mut self) -> Option<ToolState> {
+        self.poll_count = self.poll_count.wrapping_add(1)
+        if self.poll_count % 30 == 0 && self.external_id.is_none() && self.cwd_probe_allowed() {
+            // Unbound sessions still fall back to the cwd probe; a bound
+            // session's transcript never rotates under it.
+            if let Some(p) = find_codex_file(&self.cwd, self.not_before) {
+                let same = match &self.path {
+                    Some(cur) => *cur == p
+                    None => false
+                }
+                if !same {
+                    self.path = Some(p)
+                    self.tail.rearm()
+                    self.usage.rearm()
+                    self.current_model = None
+                    self.usage_baseline_seeded = false
+                    self.pending_rate_limits = None
+                }
+            }
+        }
+        let path = self.path.clone()?
+        if !self.usage_baseline_seeded {
+            let (totals, model) = seed_usage_baseline(&path)
+            self.usage.seed(totals)
+            if let Some(m) = model {
+                self.current_model = Some(m)
+            }
+            self.usage_baseline_seeded = true
+        }
+        let mut last_state: Option<ToolState> = None
+        let lines = self.tail.poll(&path)
+        for line in lines.iter() {
+            if let Some(s) = classify_codex_line(line) {
+                last_state = Some(s)
+            }
+            if let Some(mut sample) = codex_usage(line) {
+                // A model-only line names the model for the turns that
+                // follow. It spends nothing, so it is not itself banked.
+                if sample.tokens.is_empty() {
+                    if let Some(m) = sample.model.clone() {
+                        self.current_model = Some(m)
+                    }
+                    // Activity/rate-limits below are skipped for a model-only
+                    // line.
+                    continue
+                }
+                if sample.model.is_none() {
+                    sample.model = self.current_model.clone()
+                }
+                if let Some(delta) = self.usage.advance(sample) {
+                    match self.pending_usage {
+                        Some(_) => {
+                            let mut u = self.pending_usage.take().unwrap()
+                            u.merge(delta)
+                            self.pending_usage = Some(u)
+                        }
+                        None => {
+                            let mut u = UsageSample::default()
+                            u.merge(delta)
+                            self.pending_usage = Some(u)
+                        }
+                    }
+                }
+            }
+            if let Some(activity) = classify_codex_activity(line) {
+                self.pending_activity = Some(activity)
+            }
+            // The plan's rate-limit windows ride the `token_count` event, the
+            // same line the tokens do — parsed independently so a line that
+            // carries one and not the other still contributes what it has.
+            if let Some(limits) = codex_rate_limits(line) {
+                self.pending_rate_limits = Some(limits)
+            }
+        }
+        last_state
+    }
+    fn take_rate_limits(&mut self) -> Option<CodexRateLimits> {
+        self.pending_rate_limits.take()
+    }
+    fn take_usage(&mut self) -> Option<UsageSample> {
+        self.pending_usage.take()
+    }
+    fn take_activity(&mut self) -> Option<Activity> {
+        self.pending_activity.take()
+    }
+}

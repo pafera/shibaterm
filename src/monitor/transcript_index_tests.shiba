@@ -1,0 +1,139 @@
+//! Tests for `transcript_index.shiba`.
+use std::collections::Set
+use std::fs
+
+use pkg::monitor::transcript_index::{TranscriptIndex, is_indexable}
+
+fn index() -> TranscriptIndex {
+    TranscriptIndex::open_in_memory().expect("fts5 must be available in the bundled sqlite")
+}
+
+fn ids(set: &Set<i64>) -> Vec<i64> {
+    let mut v: Vec<i64> = set.iter().copied().collect()
+    v.sort_unstable()
+    v
+}
+
+#[test]
+fn a_query_finds_the_session_whose_transcript_contains_it() {
+    let idx = index()
+    idx.index(1, "fixed the WAL pragma today", 10).unwrap()
+    idx.index(2, "unrelated output", 10).unwrap()
+    assert_eq(ids(&idx.matching("wal pragma").unwrap()), vec![1])
+}
+
+/// The reason for the trigram tokenizer: a word tokenizer would index
+/// `wal` and `pragma` separately and miss this, silently narrowing search.
+#[test]
+fn a_needle_that_starts_mid_word_still_matches() {
+    let idx = index()
+    idx.index(1, "fixed the WAL pragma today", 10).unwrap()
+    assert_eq(ids(&idx.matching("al prag").unwrap()), vec![1])
+}
+
+/// Case folding has to be the same fold `match_in_text` applies, or the
+/// index tells the scanner not to look at a session that does match.
+#[test]
+fn matching_folds_case_the_way_the_scanner_does() {
+    let idx = index()
+    idx.index(1, "Caf\u{e9} \u{dc}bergr\u{f6}\u{df}en", 10).unwrap()
+    // The needle is its lowercase. (An earlier draft spelled the body with a
+    // combining acute, whose lowercase is not the precomposed needle.) The
+    // needle is its lowercase.
+    assert_eq(ids(&idx.matching("caf\u{e9} \u{fc}bergr\u{f6}\u{df}en").unwrap()), vec![1])
+}
+
+#[test]
+fn a_query_containing_fts_syntax_is_matched_literally() {
+    let idx = index()
+    idx.index(1, "he said \"or\" and left", 10).unwrap()
+    idx.index(2, "or nothing at all", 10).unwrap()
+    // Bare `OR` is an FTS5 operator and `"` ends a phrase; both must
+    // survive as literal text.
+    assert_eq(ids(&idx.matching("\"or\"").unwrap()), vec![1])
+}
+
+#[test]
+fn reindexing_a_session_replaces_its_previous_body() {
+    let idx = index()
+    idx.index(1, "first body", 10).unwrap()
+    idx.index(1, "second body", 20).unwrap()
+    assert(
+        idx.matching("first body").unwrap().is_empty(),
+        "assertion failed: idx.matching(\\\"first body\\\").unwrap().is_empty()",
+    )
+    assert_eq(ids(&idx.matching("second body").unwrap()), vec![1])
+    assert(idx.is_current(1, 20).unwrap(), "assertion failed: idx.is_current(1, 20).unwrap()")
+}
+
+#[test]
+fn forget_removes_the_session_from_both_tables() {
+    let idx = index()
+    idx.index(1, "needle here", 10).unwrap()
+    idx.forget(1).unwrap()
+    assert(
+        idx.matching("needle here").unwrap().is_empty(),
+        "assertion failed: idx.matching(\\\"needle here\\\").unwrap().is_empty()",
+    )
+    assert(idx.known().unwrap().is_empty(), "assertion failed: idx.known().unwrap().is_empty()")
+}
+
+#[test]
+fn retain_drops_everything_outside_the_keep_set() {
+    let idx = index()
+    for id in 1..=3 {
+        idx.index(id, "shared phrase", 10).unwrap()
+    }
+    let mut keep: Set<i64> = Set::new()
+    keep.insert(2)
+    idx.retain(&keep).unwrap()
+    assert_eq(ids(&idx.known().unwrap()), vec![2])
+    assert_eq(ids(&idx.matching("shared phrase").unwrap()), vec![2])
+}
+
+#[test]
+fn clear_empties_the_index() {
+    let idx = index()
+    idx.index(1, "shared phrase", 10).unwrap()
+    idx.clear().unwrap()
+    assert(idx.known().unwrap().is_empty(), "assertion failed: idx.known().unwrap().is_empty()")
+    assert(
+        idx.matching("shared phrase").unwrap().is_empty(),
+        "assertion failed: idx.matching(\\\"shared phrase\\\").unwrap().is_empty()",
+    )
+}
+
+/// `is_current` lets a backfill skip work; a session written by a run that
+/// died between the rename and the index write has an entry, but not one
+/// derived from the file that's there now.
+#[test]
+fn a_stale_entry_does_not_report_as_current() {
+    let idx = index()
+    idx.index(1, "body", 100).unwrap()
+    assert(idx.is_current(1, 100).unwrap(), "assertion failed: idx.is_current(1, 100).unwrap()")
+    assert(!idx.is_current(1, 101).unwrap(), "assertion failed: !idx.is_current(1, 101).unwrap()")
+    assert(!idx.is_current(2, 100).unwrap(), "assertion failed: !idx.is_current(2, 100).unwrap()")
+}
+
+#[test]
+fn short_needles_are_not_indexable() {
+    assert(!is_indexable(""), "assertion failed: !is_indexable(\\\"\\\")")
+    assert(!is_indexable("ab"), "assertion failed: !is_indexable(\\\"ab\\\")")
+    assert(is_indexable("abc"), "assertion failed: is_indexable(\\\"abc\\\")")
+    assert(
+        is_indexable("\u{e9}\u{7684}x"),
+        "assertion failed: is_indexable(\\\"\\\\u{e9}\\\\u{7684}x\\\")",
+    )
+}
+
+/// A file that is not a database at all must not leave search permanently
+/// broken — the index is derived, so the recovery is to rebuild it.
+#[test]
+fn a_corrupt_index_file_is_rebuilt_rather_than_fatal() {
+    let tmp = fs::TempDir::new().unwrap()
+    let path = tmp.path().join("index.db")
+    fs::write(&path, "this is not a sqlite database").unwrap()
+    let idx = TranscriptIndex::open(&path).expect("a corrupt index rebuilds")
+    idx.index(1, "recovered", 10).unwrap()
+    assert_eq(ids(&idx.matching("recovered").unwrap()), vec![1])
+}

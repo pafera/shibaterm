@@ -1,0 +1,43 @@
+//! There is no second error type at the transport. The socket layer serializes
+//! it verbatim with `std::json::to_value` — the frontend displays whatever
+//! `err` carries.
+//!
+//! The one shape the transport itself owns is the not-found refusal, which
+//! crosses as a bare rejection string via `rejection_value` (see
+//! below) — `Command <name> not found` for plugin/host unknowns and
+//! `unknown command: <name>` for plain router unknowns. Every other error
+//! keeps the pinned router object.
+use std::json::Value
+
+use pkg::base::error::ShibatermError
+
+/// What a command answers: a value, or a `ShibatermError` rejection.
+pub type CmdResult = Result<Value, ShibatermError>
+
+/// The reserved-namespace refusal: the `Command {cmd} not found` text,
+/// carried as an `Other`.
+pub fn not_found(cmd: &str) -> ShibatermError {
+    ShibatermError::Other { message: format("Command {cmd} not found") }
+}
+
+/// The rejection as it crosses the wire: the router error's own JSON.
+pub fn err_value(err: &ShibatermError) -> Value {
+    std::json::to_value(err)
+}
+
+/// The rejection as the WS socket answers it: the not-found refusals (`Command
+/// <name> not found`, the router's `unknown command: <name>`) cross as the
+/// bare rejection string; every other error keeps its pinned router JSON shape.
+pub fn rejection_value(err: &ShibatermError) -> Value {
+    match err {
+        ShibatermError::Other { message } if is_not_found_text(message) => {
+            Value::text(message)
+        }
+        _ => err_value(err)
+    }
+}
+
+fn is_not_found_text(message: &str) -> bool {
+    (message.starts_with("Command ") && message.ends_with(" not found")) ||
+        message.starts_with("unknown command:")
+}

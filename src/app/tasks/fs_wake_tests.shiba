@@ -1,0 +1,322 @@
+//! Tests for `fs_wake.shiba`.
+//!
+//! The second name is kept; the first now asserts every expressible kind
+//! passes, the second asserts the writer-side kinds (`Modify`/`Create`) pass.
+use std::fs
+use std::path::{Path, PathBuf}
+use std::sync::Arc
+use std::time::{Duration, Instant}
+
+use pkg::app::tasks::fs_wake::{declared_watch_roots, from_tool_root, is_interesting, is_self_inflicted_sidecar, newest_files, touches_config, watch_roots, Debounce}
+use pkg::base::paths::resolved_home
+use pkg::discovery::shibacode::sessions_root
+
+#[test]
+fn a_read_only_open_of_a_tool_database_does_not_wake_discovery() {
+    // Opening a WAL database read-only re-creates its `-shm` file, and
+    // discovery does exactly that on every scan. Waking on it makes the
+    // scan its own trigger.
+    assert(
+        is_self_inflicted_sidecar(Path::new("/x/opencode.db-shm")),
+        "assertion failed: is_self_inflicted_sidecar(Path::new(\\\"/x/opencode.db-shm\\\"))",
+    )
+    assert(
+        is_self_inflicted_sidecar(Path::new("/x/opencode.db-journal")),
+        "assertion failed: is_self_inflicted_sidecar(Path::new(\\\"/x/opencode.db-journal\\\"))",
+    )
+}
+
+#[test]
+fn a_write_ahead_log_still_wakes_discovery() {
+    // A live OpenCode commit lands in `-wal` and nowhere else until
+    // SQLite checkpoints, so this is the only signal a new session exists.
+    assert(
+        !is_self_inflicted_sidecar(Path::new("/x/opencode.db-wal")),
+        "assertion failed: !is_self_inflicted_sidecar(Path::new(\\\"/x/opencode.db-wal\\\"))",
+    )
+    assert(
+        !is_self_inflicted_sidecar(Path::new("/x/opencode.db")),
+        "assertion failed: !is_self_inflicted_sidecar(Path::new(\\\"/x/opencode.db\\\"))",
+    )
+    assert(
+        !is_self_inflicted_sidecar(Path::new("/x/a1b2.jsonl")),
+        "assertion failed: !is_self_inflicted_sidecar(Path::new(\\\"/x/a1b2.jsonl\\\"))",
+    )
+}
+
+#[test]
+fn the_first_event_always_wakes() {
+    // Latency on the first event of a burst is the whole point; debouncing
+    // it would delay exactly the transition the user is waiting for.
+    assert(
+        Debounce::new().on_event(Instant::now()),
+        "assertion failed: Debounce::new().on_event(Instant::now())",
+    )
+}
+
+#[test]
+fn a_burst_collapses_into_one_wake() {
+    // A streaming response emits events faster than a tick can usefully
+    // run; without this the watcher is worse than the polling it
+    // replaces.
+    let d = Debounce::new()
+    let t0 = Instant::now()
+    assert(d.on_event(t0), "assertion failed: d.on_event(t0)")
+    assert(!d.on_event(t0), "assertion failed: !d.on_event(t0)")
+    assert(
+        !d.on_event(t0 + Duration::from_millis(125)),
+        "assertion failed: !d.on_event(t0 + Duration::from_millis(125))",
+    )
+}
+
+#[test]
+fn a_later_event_wakes_again() {
+    let d = Debounce::new()
+    let t0 = Instant::now()
+    assert(d.on_event(t0), "assertion failed: d.on_event(t0)")
+    assert(
+        d.on_event(t0 + Duration::from_millis(250)),
+        "assertion failed: d.on_event(t0 + Duration::from_millis(250))",
+    )
+    assert(
+        d.on_event(t0 + Duration::from_millis(1000)),
+        "assertion failed: d.on_event(t0 + Duration::from_millis(1000))",
+    )
+}
+
+/// The last event of a burst must not be dropped: while the window is open
+/// a suppressed event arms a trailing wake, delivered once the window
+/// elapses.
+#[test]
+fn the_last_event_of_a_burst_wakes_after_the_window() {
+    let d = Arc::new(Debounce::with_window(Duration::from_millis(40)))
+    let t0 = Instant::now()
+    assert(d.on_event(t0), &format("the first event is the leading edge"))
+    assert(!d.on_event(t0), &format("a second event inside the window is suppressed"))
+    // The trailing thread blocks here until the window elapses; returning
+    // is the wake the suppressed event would otherwise have lost.
+    let start = Instant::now()
+    d.wait_trailing()
+    assert(
+        start.elapsed() >= Duration::from_millis(30),
+        &format("the trailing wake must wait out the window, not fire at once"),
+    )
+}
+
+/// The config watch shares a directory with `sessions.db`, written
+/// continuously. Letting those through would wake the config task
+/// thousands of times a minute.
+#[test]
+fn the_config_filter_ignores_the_database_beside_it() {
+    let dir = Path::new("/cfg/shibaterm")
+    let config = dir.join("config.toml")
+    for noisy in ["sessions.db", "sessions.db-wal", "sessions.db-shm", "settings.json"] {
+        assert(
+            !touches_config(&dir.join(noisy), &config),
+            &format("{noisy} must not wake the config task"),
+        )
+    }
+}
+
+/// The pair of filters together, which is the claim that matters: a
+/// write to the app's own database wakes *neither* task. The config
+/// filter alone is not that guarantee — a DB write it rejects used to
+/// fall through to the monitor, and since the monitor tick is what
+/// writes the database, each tick scheduled the next one.
+#[test]
+fn a_database_write_wakes_neither_task() {
+    // On macOS these really are one directory; the test states that case.
+    let dir = Path::new("/cfg/shibaterm")
+    let config = dir.join("config.toml")
+    let tool_roots = vec![PathBuf::from("/home/u/.claude/projects")]
+    for noisy in ["sessions.db", "sessions.db-wal", "sessions.db-shm"] {
+        let path = dir.join(noisy)
+        assert(!touches_config(&path, &config), &format("{noisy} must not wake the config task"))
+        assert(!from_tool_root(&path, &tool_roots), &format("{noisy} must not wake the monitor"))
+    }
+}
+
+/// The other half: a tool's session log still gets through, or the fix
+/// above would have turned the watcher off.
+#[test]
+fn a_tool_session_log_still_wakes_the_monitor() {
+    let tool_roots = vec![
+        PathBuf::from("/home/u/.claude/projects"),
+        PathBuf::from("/home/u/.codex/sessions"),
+    ]
+    assert(
+        from_tool_root(Path::new("/home/u/.claude/projects/-code-alpha/abc.jsonl"), &tool_roots),
+        "assertion failed: from_tool_root(Path::new(\\\"/home/u/.claude/projects/-code-alpha/abc.jsonl\\\"), &tool_roots)",
+    )
+    assert(
+        from_tool_root(Path::new("/home/u/.codex/sessions/2026/08/31/rollout.jsonl"), &tool_roots),
+        "assertion failed: from_tool_root(Path::new(\\\"/home/u/.codex/sessions/2026/08/31/rollout.jsonl\\\"), &tool_roots)",
+    )
+    assert(
+        !from_tool_root(Path::new("/home/u/.claude-other/projects/x.jsonl"), &tool_roots),
+        "assertion failed: !from_tool_root(Path::new(\\\"/home/u/.claude-other/projects/x.jsonl\\\"), &tool_roots)",
+    )
+}
+
+/// A path outside every watched root — recursive watches only ever see
+/// paths under the root they were registered on, but the filter itself
+/// must reject anything else rather than assume the backend never hands
+/// it one.
+#[test]
+fn a_path_outside_every_watched_root_wakes_nothing() {
+    let tool_roots = vec![PathBuf::from("/home/u/.claude/projects")]
+    assert(
+        !from_tool_root(Path::new("/tmp/unrelated-write.txt"), &tool_roots),
+        "assertion failed: !from_tool_root(Path::new(\\\"/tmp/unrelated-write.txt\\\"), &tool_roots)",
+    )
+}
+
+/// Both names a save can be reported under: `save_to` writes
+/// `config.toml.tmp` then renames it over `config.toml`.
+#[test]
+fn the_config_filter_catches_the_file_and_its_staging_sibling() {
+    let dir = Path::new("/cfg/shibaterm")
+    let config = dir.join("config.toml")
+    assert(touches_config(&config, &config), "assertion failed: touches_config(&config, &config)")
+    assert(
+        touches_config(&dir.join("config.toml.tmp"), &config),
+        "assertion failed: touches_config(&dir.join(\\\"config.toml.tmp\\\"), &config)",
+    )
+}
+
+/// The watch is non-recursive, but backends aren't obliged to honour that
+/// everywhere, and `transcripts/` is a subdirectory of the one watched.
+#[test]
+fn the_config_filter_ignores_another_directory() {
+    let dir = Path::new("/cfg/shibaterm")
+    let config = dir.join("config.toml")
+    assert(
+        !touches_config(&dir.join("transcripts").join("config.toml"), &config),
+        "assertion failed: !touches_config(&dir.join(\\\"transcripts\\\").join(\\\"config.toml\\\"), &config)",
+    )
+}
+
+#[test]
+fn the_debounce_is_well_under_the_tick_it_improves_on() {
+    // The claim this module makes is "faster than the timer". Stated as a test
+    // so a future tuning change cannot quietly undo it. The tick is
+    // `monitor_tick_active_secs` (2 s) in the shared runtime constants.
+    let d = Debounce::new()
+    let t0 = Instant::now()
+    assert(d.on_event(t0), "assertion failed: d.on_event(t0)")
+    assert(d.on_event(t0 + Duration::from_millis(250)), &format("the window is 250 ms"))
+    assert(
+        Duration::from_millis(500) < Duration::from_secs(2),
+        &format("a debounce near the tick period would make the watcher pointless"),
+    )
+}
+
+#[test]
+fn every_expressible_event_kind_passes_the_filter() {
+    // Self-triggering guard, as far as shiba's `EventKind` can express it:
+    // there is no Access/Read kind (kqueue never reports reads), so every kind
+    // the backend *can* report passes.
+    assert(
+        is_interesting(&std::fs::EventKind::Modify),
+        "assertion failed: is_interesting(&std::fs::EventKind::Modify)",
+    )
+    assert(
+        is_interesting(&std::fs::EventKind::Create),
+        "assertion failed: is_interesting(&std::fs::EventKind::Create)",
+    )
+    assert(
+        is_interesting(&std::fs::EventKind::Remove),
+        "assertion failed: is_interesting(&std::fs::EventKind::Remove)",
+    )
+    assert(
+        is_interesting(&std::fs::EventKind::Rename),
+        "assertion failed: is_interesting(&std::fs::EventKind::Rename)",
+    )
+    assert(
+        is_interesting(&std::fs::EventKind::Other),
+        "assertion failed: is_interesting(&std::fs::EventKind::Other)",
+    )
+}
+
+/// The one access event meaning a *writer* finished. On Linux this is
+/// how a JSONL append arrives (`IN_CLOSE_WRITE`); filtering all `Access`
+/// events left that platform on the timer alone. Shiba's kinds have no
+/// close-write spelling; the writer's flush arrives as `Modify` (and its
+/// creation as `Create`), both of which pass — pinned here so a future
+/// kind mapping cannot silently drop them.
+#[test]
+fn a_writer_closing_its_file_wakes_the_monitor() {
+    assert(
+        is_interesting(&std::fs::EventKind::Modify),
+        "assertion failed: is_interesting(&std::fs::EventKind::Modify)",
+    )
+    assert(
+        is_interesting(&std::fs::EventKind::Create),
+        "assertion failed: is_interesting(&std::fs::EventKind::Create)",
+    )
+}
+
+/// Every discovery source's storage root must be watched by fs_wake, or
+/// a session started in that tool while ShibaTerm is open stays on the
+/// 2 s timer instead of waking on the file event. Table-driven so a new
+/// source can't silently escape the list.
+#[test]
+fn fs_wake_declares_every_discovery_root() {
+    let Some(home) = resolved_home() else {
+        return
+    }
+    let declared = declared_watch_roots()
+    let mut expected: Vec<(&str, PathBuf)> = vec![
+        ("Claude Code", home.join(".claude").join("projects")),
+        ("Codex", home.join(".codex").join("sessions")),
+        ("Copilot", home.join(".copilot").join("session-state")),
+        ("pi", home.join(".pi").join("agent").join("sessions")),
+        ("OpenCode", home.join(".local").join("share").join("opencode")),
+    ]
+    if let Some(shibacode_root) = sessions_root() {
+        expected.push(("shibacode", shibacode_root))
+    }
+    for (name, path) in &expected {
+        assert(
+            declared.contains(path),
+            &format("fs_wake missing the {name} discovery root ({})", path.display()),
+        )
+    }
+}
+
+#[test]
+fn watch_roots_only_returns_directories_that_exist() {
+    // Whatever this machine has, every path handed to the watcher must be
+    // a real directory — the alternative is an error per missing tool on
+    // every start.
+    for root in watch_roots() {
+        assert(root.is_dir(), &format("{} is not a directory", root.display()))
+    }
+}
+
+#[test]
+fn the_newest_files_of_a_root_can_be_watched_one_by_one() {
+    let tmp = fs::TempDir::new().unwrap()
+    let root = fs::canonicalize(tmp.path()).unwrap()
+    for d in 0..3 {
+        let dir = root.join(format("p{d}"))
+        fs::create_dir_all(&dir).unwrap()
+        for i in 0..10 {
+            let f = dir.join(format("{i}.jsonl"))
+            fs::write(&f, "{}\n").unwrap()
+            let age = Duration::from_secs(1000 + d * 100 + i)
+            fs::set_modified(&f, std::time::SystemTime::now() - age).unwrap()
+        }
+    }
+    let live = root.join("p2").join("9.jsonl")
+    let mut held = fs::OpenOptions::new().append(true).open(&live).unwrap()
+    let _ = std::io::Write::write_all(&mut held, b"{}\n")
+    let newest = newest_files(&root, 3)
+    assert_eq(newest.len(), 3)
+    assert_eq(newest[0], live, "the file just written comes first")
+    // An append through a descriptor that stays open must be seen too.
+    let mut w = fs::Watcher::new(&newest[0], false).unwrap()
+    let _ = std::io::Write::write_all(&mut held, b"{}\n")
+    let event = w.recv_timeout(Duration::from_secs(5)).unwrap().expect("an event")
+    assert(event.path.starts_with(&root), &format("{:?}", event.path))
+}

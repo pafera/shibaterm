@@ -1,0 +1,202 @@
+/*
+ * The two transient banners — the undo affordance and the in-app notification.
+ * One stylesheet because they are the same object in two positions: a floating
+ * card with an accent edge, a body, and a dismiss.
+ */
+
+.card {
+  position: fixed;
+  left: 50%;
+  transform: translateX(-50%);
+  background: var(--chrome-bg-surface);
+  border: 1px solid var(--chrome-border);
+  border-radius: 8px;
+  box-shadow: 0 12px 32px #00000055;
+  z-index: 200;
+}
+
+/* --- Undo ------------------------------------------------------------- */
+
+.undo {
+  composes: card;
+  bottom: 16px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  border-left: 3px solid var(--ui-status-warning);
+  padding: 10px 14px;
+  font-size: var(--fs-11);
+  color: var(--ui-text-secondary);
+}
+
+.undoCountdown {
+  color: var(--ui-text-dim);
+  margin-left: 6px;
+}
+
+.undoButton {
+  background: var(--ui-accent-primary);
+  color: var(--ui-accent-primary-contrast);
+  border: none;
+  border-radius: 3px;
+  padding: 5px 12px;
+  font-size: var(--fs-11);
+  cursor: pointer;
+}
+
+.undoButton:disabled {
+  cursor: wait;
+  opacity: 0.6;
+}
+
+.dismiss {
+  background: none;
+  border: none;
+  color: var(--ui-text-dim);
+  font-size: var(--fs-14);
+  line-height: 1;
+  cursor: pointer;
+  padding: 0 2px;
+}
+
+.dismiss:hover {
+  color: var(--ui-hover-text);
+}
+
+/* --- Notification ------------------------------------------------------ */
+
+.notification {
+  composes: card;
+  top: 12px;
+  width: min(520px, calc(100vw - 32px));
+  padding: 10px 12px;
+  /* `border-top` carries the kind accent; its colour is the one genuinely
+     computed value and stays inline. */
+  border-top-width: 3px;
+  border-top-style: solid;
+}
+
+.notificationInteractive {
+  cursor: pointer;
+}
+
+.notificationRow {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.notificationIcon {
+  font-size: var(--fs-16);
+  line-height: 1;
+  margin-top: 2px;
+  flex-shrink: 0;
+}
+
+.notificationText {
+  min-width: 0;
+  flex: 1;
+}
+
+.notificationKind {
+  font-size: var(--fs-9);
+  letter-spacing: 0.08em;
+  margin-bottom: 4px;
+}
+
+.notificationTitle {
+  color: var(--ui-text-primary);
+  font-size: var(--fs-12);
+  font-weight: 600;
+  margin-bottom: 3px;
+}
+
+.notificationBody {
+  color: var(--ui-text-secondary);
+  font-size: var(--fs-10);
+  line-height: 1.5;
+  white-space: pre-line;
+}
+
+/* The remedy button. Outlined in the kind accent (set inline, since the accent
+   is per-kind) so it reads as the one thing to press, without competing with
+   the terminal behind it the way a filled button would. */
+.notificationAction {
+  align-self: center;
+  flex-shrink: 0;
+  padding: 4px 10px;
+  border: 1px solid;
+  border-radius: 4px;
+  background: transparent;
+  font-family: inherit;
+  font-size: var(--fs-10);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.notificationAction:hover:not(:disabled) {
+  background: var(--ui-hover-bg);
+}
+
+.notificationAction:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
+.notificationDismiss {
+  composes: dismiss;
+  font-size: var(--fs-16);
+  padding: 0;
+  flex-shrink: 0;
+}
+
+.notificationMute {
+  composes: dismiss;
+  font-size: var(--fs-12);
+  padding: 0;
+  flex-shrink: 0;
+}
+
+/* --- Stack ------------------------------------------------------------- */
+
+/*
+ * Holds the banner stack. The cards inside are flex children, not their own
+ * fixed layers (see the override below), so several banners stack downward
+ * instead of piling on top of one another.
+ */
+.stack {
+  position: fixed;
+  top: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(520px, calc(100vw - 32px));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  z-index: 200;
+}
+
+.stack .notification {
+  position: static;
+  left: auto;
+  transform: none;
+  width: 100%;
+}
+
+/* The "+N" chip: the banners the stack could not show. A button, because it
+   opens the notification centre where they are all listed. */
+.more {
+  align-self: center;
+  background: var(--chrome-bg-surface);
+  border: 1px solid var(--chrome-border);
+  border-radius: 999px;
+  color: var(--ui-text-secondary);
+  font-size: var(--fs-10);
+  padding: 3px 12px;
+  cursor: pointer;
+}
+
+.more:hover {
+  background: var(--ui-hover-bg);
+  color: var(--ui-hover-text);
+}

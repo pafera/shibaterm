@@ -1,0 +1,977 @@
+//! The state-watcher phase of the monitor tick: what is each session's tool
+//! actually doing?
+//!
+//! Two halves: probing is a *read* over the watcher map and the filesystem and
+//! holds no `&mut self`; applying is a write over session status,
+//! notifications and the activity map. Keeping them apart lets the probe run
+//! without the per-session locks the apply needs — why `state_watchers` is a
+//! map of per-session locks rather than one lock over the work.
+//!
+//! `TransitionCtx` is folded into this file's phase parameters (the project map
+//! + sink come from `TickContext`; the emitter and the tick's `now` are
+//! explicit parameters).
+use std::collections::{Map, Set}
+use std::fs
+use std::path::PathBuf
+use std::time::{Duration, Instant}
+
+use pkg::app::pane_tracker::core::{PARALLEL_PROBE_MAX_THREADS, PARALLEL_PROBE_MIN_SESSIONS, PaneTracker, ProjectNotifyInfo, SharedStateWatcher, StateProbe, StatusEmitter, TickContext, notify_subject, probe_one, sessions_without_a_usable_cwd_probe, shared_state_watcher, status_of, unix_ms_now}
+use pkg::base::lock_ext::MutexExt
+use pkg::base::types::{Session, TokenTotals, Tool}
+use pkg::db::metrics::ResponseEntry as DbResponseEntry
+use pkg::monitor::state::claude_code::approval_prompt_question as claude_approval_question
+use pkg::monitor::state::codex::approval_prompt_question as codex_approval_question
+use pkg::monitor::state_watcher::ToolState
+use pkg::monitor::usage::{ResponseEntry, UsageSample}
+use pkg::registry::claude_hooks::{HookKind, HookReport}
+
+/// Screen rows read for a spinner or background status line.
+const SCREEN_ROWS: usize = 8
+
+/// Screen rows read for an approval dialog, which is taller than a spinner.
+const APPROVAL_PROMPT_ROWS: usize = 24
+
+/// Transcript silence after a tool call before the screen is asked whether
+/// it is an approval dialog. A tick or so: the screen check is what decides.
+const APPROVAL_PROMPT_SILENCE: Duration = Duration::from_secs(3)
+
+/// Whether a hook report can be about `session`: a Claude Code tab whose
+/// transcript, when known, is the conversation the hook ran in.
+pub fn hook_speaks_for(session: &Session, report: &HookReport) -> bool {
+    if session.tool != Tool::ClaudeCode {
+        return false
+    }
+    let stem: Option<String> = match &session.external_id {
+        Some(id) => match id.rfind("::") {
+            Some(idx) => Some(id[idx + 2..].to_string())
+            None => Some(id.clone())
+        }
+        None => None
+    }
+    match (&stem, &report.claude_session_id) {
+        (Some(s), Some(id)) => s == id
+        _ => true
+    }
+}
+
+/// Has the transcript grown since the hook measured it? Then the moment the
+/// report describes has passed. An unmeasured report is taken as current.
+pub fn transcript_moved_on(report: &HookReport) -> bool {
+    let Some(p) = &report.transcript_path else {
+        return false
+    }
+    let path = p.clone()
+    let Some(len) = report.transcript_len else {
+        return false
+    }
+    match fs::metadata(PathBuf::from(&path)) {
+        Ok(m) => m.len() > len
+        Err(_) => false
+    }
+}
+
+/// Fold ledger-returned deltas back into the sample shape the DB writer takes,
+/// attributing each response's delta to its model and naming the subagent share.
+///
+/// The deltas sum to the response totals the ledger had not banked before, so
+/// `tokens` and `by_model` stay consistent — the invariant
+/// `the_ledger_sums_to_the_flat_totals` pins.
+pub fn banked_sample(responses: &[ResponseEntry], deltas: &[TokenTotals]) -> UsageSample {
+    let mut sample = UsageSample::default()
+    let n = if responses.len() < deltas.len() {
+        responses.len()
+    } else {
+        deltas.len()
+    }
+    for i in 0..n {
+        let entry = &responses[i]
+        let delta = deltas[i]
+        sample.tokens.add(delta)
+        if entry.subagent {
+            sample.subagent.add(delta)
+        }
+        if let Some(model) = &entry.model {
+            match sample.by_model.get_mut(model) {
+                Some(existing) => existing.add(delta)
+                None => {
+                    let _ = sample.by_model.insert(model.clone(), delta)
+                }
+            }
+            sample.model = Some(model.clone())
+        }
+    }
+    sample
+}
+
+impl PaneTracker {
+    /// Probe every session's watcher and return one [`StateProbe`] per session,
+    /// in `active_sessions` order.
+    ///
+    /// Concurrent above [`PARALLEL_PROBE_MIN_SESSIONS`], serial below it: the
+    /// common case is one or two sessions, where spawning threads costs more
+    /// than the probes do.
+    ///
+    /// Order is preserved by index, not completion: the apply phase pairs each
+    /// result with its session positionally.
+    pub fn probe_state_watchers(&self, active_sessions: &[Session]) -> Vec<StateProbe> {
+        // Sessions that cannot tell their own transcript from a sibling's are
+        // told not to probe, before any of them does. See
+        // `sessions_without_a_usable_cwd_probe`.
+        let no_probe = sessions_without_a_usable_cwd_probe(active_sessions)
+        // Resolved on this thread: taking the map lock from N threads at once
+        // would reintroduce the contention `SharedStateWatcher` exists to avoid.
+        let mut handles: Vec<SharedStateWatcher> = Vec::new()
+        for session in active_sessions.iter() {
+            let handle = shared_state_watcher(
+                &self.state_watchers,
+                session.id,
+                &session.tool,
+                &session.cwd,
+                session.external_id.as_deref(),
+            )
+            {
+                let mut watcher = handle.lock_ignore_poison()
+                watcher.set_cwd_probe_allowed(!no_probe.contains(&session.id))
+                // Told before the probe runs, not after: a cwd probe that
+                // answers first binds the previous conversation, and the
+                // cutoff is what makes the answer this session's. `None` for
+                // a session the tick has not stamped yet (a watcher created by
+                // a command handler between ticks) — no cutoff, as before.
+                let started = match self.session_first_seen.get(&session.id) {
+                    Some(t) => Some(*t)
+                    None => None
+                }
+                watcher.set_session_start(started)
+            }
+            handles.push(handle)
+        }
+        // `probe_one` recovers from poison: `state_watchers` is shared with
+        // command handlers, and an external panic must not wedge monitoring.
+        if handles.len() < PARALLEL_PROBE_MIN_SESSIONS {
+            let mut out: Vec<StateProbe> = Vec::new()
+            for h in handles.iter() {
+                out.push(probe_one(h))
+            }
+            return out
+        }
+        // Chunked fan-out over `thread::scope`. A panicked chunk contributes
+        // exactly as many placeholders as it covered: the apply phase zips
+        // positionally, so one placeholder for a chunk of four shifts every
+        // later session's result onto the wrong row.
+        let chunk_size = (handles.len() + PARALLEL_PROBE_MAX_THREADS - 1) /
+            PARALLEL_PROBE_MAX_THREADS
+        let chunk_size = if chunk_size == 0 {
+            1
+        } else {
+            chunk_size
+        }
+        let mut chunks: Vec<Vec<SharedStateWatcher>> = Vec::new()
+        let mut idx = 0
+        while idx < handles.len() {
+            let mut chunk: Vec<SharedStateWatcher> = Vec::new()
+            let mut taken = 0
+            for h in handles.iter().skip(idx) {
+                if taken >= chunk_size {
+                    break
+                }
+                chunk.push(h.clone())
+                taken += 1
+            }
+            idx += chunk_size
+            chunks.push(chunk)
+        }
+        let mut out: Vec<StateProbe> = Vec::new()
+        // Spawn every chunk inside one scope, then join in chunk order. Joining
+        // per chunk would serialize the probes — and deadlock a pass whose
+        // sources rendezvous with each other (the barrier test in
+        // `core_tests`).
+        let mut joined: Vec<Vec<StateProbe>> = Vec::new()
+        let mut panicked_chunks: Vec<bool> = Vec::new()
+        std::thread::scope(
+            fn(scope) {
+                let mut handles = Vec::new()
+                for chunk in chunks.iter() {
+                    let chunk_handles = chunk.clone()
+                    handles.push(
+                        scope.spawn(
+                            move fn() {
+                                let mut got: Vec<StateProbe> = Vec::new()
+                                for h in chunk_handles.iter() {
+                                    got.push(probe_one(h))
+                                }
+                                got
+                            },
+                        ),
+                    )
+                }
+                for handle in handles {
+                    match handle.join() {
+                        Ok(got) => {
+                            joined.push(got)
+                            panicked_chunks.push(false)
+                        }
+                        Err(_) => {
+                            joined.push(Vec::new())
+                            panicked_chunks.push(true)
+                        }
+                    }
+                }
+            },
+        )
+        for (ci, item) in joined.iter().enumerate() {
+            if panicked_chunks[ci] {
+                eprintln(
+                    "[pane_tracker] a state-watcher probe panicked; treating its {} session(s) as silent this tick",
+                    chunks[ci].len(),
+                )
+                for _ in 0..chunks[ci].len() {
+                    out.push(StateProbe::default())
+                }
+            } else {
+                for probe in item.iter() {
+                    out.push(probe.clone())
+                }
+            }
+        }
+        out
+    }
+    /// Poll each session's authoritative `StateWatcher`,
+    /// persist transitions, emit `session_status_changed`, and route
+    /// Active/Waiting transitions to the notification manager.
+    ///
+    /// Returns the ids of sessions whose state source answered on this tick.
+    /// `run_heuristic_backstop` skips those — see its doc-comment.
+    pub fn poll_state_watchers(
+        &mut self,
+        active_sessions: &[Session],
+        project_names: &Map<i64, ProjectNotifyInfo>,
+        ctx: &TickContext,
+        status_emitter: &dyn StatusEmitter,
+    ) -> Set<i64> {
+        let mut covered: Set<i64> = Set::new()
+        // One reading for the whole tick: a candidate nominated and aged within
+        // the same tick is judged against the clock the tick started with.
+        let now = Instant::now()
+        // Resolved once per tick, only when a ceiling is set: the `is_active`
+        // gate keeps this free for anyone with no budget configured.
+        let (budgets_opt, pricing) = {
+            let cfg = self.config.read_ignore_poison()
+            let budgets = if cfg.budgets.is_active() {
+                Some(cfg.budgets.clone())
+            } else {
+                None
+            }
+            // Always cloned: a family's prompt-length tier is applied to
+            // each response whether or not a dollar budget is set.
+            (budgets, cfg.pricing.clone())
+        }
+        let _ = &ctx
+        // ── Phase 1: probe every watcher, concurrently ───────────────────
+        //
+        // The expensive, per-session-independent half: `try_find` walks the
+        // filesystem (Codex's `~/.codex/sessions` is four levels deep) and
+        // `poll_state` reads a JSONL. The per-watcher `Mutex` that makes this
+        // safe already exists (`SharedStateWatcher`); this is the parallelism
+        // it enabled. Everything downstream stays on this thread: the apply
+        // phase is order-sensitive and not a bottleneck.
+        let probes = self.probe_state_watchers(active_sessions)
+        // ── Phase 2: apply, in `active_sessions` order, on this thread ────
+        for (pi, session) in active_sessions.iter().enumerate() {
+            let probe = &probes[pi]
+            if probe.answered {
+                covered.insert(session.id)
+            }
+            // Kept for the timeline row further down (emitted only on a
+            // *transition*); `activity` itself is consumed just below.
+            let activity_detail: Option<String> = match &probe.activity {
+                Some(a) => a.detail.clone()
+                None => None
+            }
+            // Published before the transition filter: a session that stays
+            // Active while running twelve commands produces one transition and
+            // twelve activities, and the twelve are the point of the feature.
+            if let Some(activity) = &probe.activity {
+                let changed = {
+                    let mut published = self.session_activity.lock_ignore_poison()
+                    match published.get(&session.id) {
+                        Some(previous) if previous == activity => false
+                        _ => {
+                            let _ = published.insert(session.id, activity.clone())
+                            true
+                        }
+                    }
+                }
+                if changed {
+                    status_emitter.emit_activity(session.id, activity)
+                }
+            }
+            if let Some(tokens) = probe.context_tokens {
+                // The newest main-agent response names the model; the row can lag a tick.
+                let mut model = session.model.clone()
+                for r in probe.responses.iter() {
+                    if !r.subagent && r.model.is_some() {
+                        model = r.model.clone()
+                    }
+                }
+                let window = match &model {
+                    Some(m) => pricing.context_window_for(m)
+                    None => None
+                }
+                status_emitter.emit_context(session.id, tokens, window)
+            }
+            // The plan meter rides the same `token_count` event the tokens do,
+            // so it is published alongside them — not gated on a status
+            // transition, which a quiet-but-spending session never produces.
+            if let Some(limits) = &probe.rate_limits {
+                status_emitter.emit_rate_limits(session.id, limits)
+            }
+            // Banked on the same rule as the tokens, and separately from
+            // them: a tool that names its own price is stating a fact the
+            // rate table cannot improve on, so this never passes through
+            // `config::pricing`.
+            if let Some(cents) = probe.reported_cost_cents {
+                if cents != 0 {
+                    if let Err(e) = self.db.add_session_reported_cost_cents(session.id, cents) {
+                        eprintln(
+                            "[pane_tracker] add_session_reported_cost_cents failed for {}: {e}",
+                            session.id,
+                        )
+                    }
+                }
+            }
+            // Banked before the transition filter: several branches that
+            // follow `continue` are about what the *status* should be, but the
+            // tokens were spent either way.
+            //
+            // Per-response usage goes through the ledger first: an id it has
+            // already banked — in an earlier poll, another file, a fork or a
+            // previous run — yields no delta, so a response repeated anywhere
+            // is counted once. See `Database::bank_responses`.
+            let mut usage: Option<UsageSample> = probe.usage.clone()
+            if !probe.responses.is_empty() {
+                // Tagged before banking: the ledger row is the only place a
+                // response's own prompt length survives, so a family that
+                // bills more above a boundary has to be decided here. A
+                // session's summed totals cannot answer it — one request may
+                // have crossed the line while the next did not.
+                let mut tagged: Vec<ResponseEntry> = Vec::new()
+                for entry in probe.responses.iter() {
+                    let mut e = entry.clone()
+                    if let Some(model) = &e.model {
+                        e.model = Some(pricing.tag_long_prompt(model, e.totals))
+                    }
+                    tagged.push(e)
+                }
+                // The ledger takes the DB's own `ResponseEntry` (`at` as unix
+                // seconds), while the probe carries the monitor's (a
+                // `DateTime`): map across, as `state::claude_code_tests` does.
+                let mut db_entries: Vec<DbResponseEntry> = Vec::new()
+                for entry in tagged.iter() {
+                    let at: Option<i64> = match &entry.at {
+                        Some(d) => Some(d.unix_seconds())
+                        None => None
+                    }
+                    db_entries.push(
+                        DbResponseEntry {
+                            id: entry.id.clone(),
+                            totals: entry.totals,
+                            model: entry.model.clone(),
+                            at,
+                            subagent: entry.subagent,
+                        },
+                    )
+                }
+                match self.db.bank_responses(session.id, &db_entries) {
+                    Ok(deltas) => {
+                        let banked: UsageSample = banked_sample(&tagged, deltas.as_slice())
+                        match &mut usage {
+                            Some(u) => u.merge(banked)
+                            None => usage = Some(banked)
+                        }
+                    }
+                    Err(e) => {
+                        eprintln("[pane_tracker] bank_responses failed for {}: {e}", session.id)
+                    }
+                }
+            }
+            if let Some(sample) = &usage {
+                if !sample.tokens.is_empty() || sample.model.is_some() {
+                    if let Err(e) = self.db.add_session_usage_by_model(
+                        session.id,
+                        sample.tokens,
+                        sample.model.as_deref(),
+                        sample.subagent.total(),
+                        &sample.by_model,
+                    ) {
+                        eprintln("[pane_tracker] add_session_usage failed for {}: {e}", session.id)
+                    }
+                    // Immediately after the write that moved the counters: a
+                    // budget can only be crossed by spending, so every other
+                    // tick has nothing to check.
+                    if let Some(budgets) = &budgets_opt {
+                        if let Some(project) = project_names.get(&session.project_id) {
+                            let surface = ctx.surface(self.is_frontmost())
+                            self.check_budgets(
+                                session,
+                                sample.clone(),
+                                project,
+                                budgets,
+                                &pricing,
+                                surface,
+                            )
+                        }
+                    }
+                }
+            }
+            let Some(polled) = probe.polled else {
+                continue
+            }
+            let new_state = polled.0
+            let was_first_emission = polled.1
+            // Claude Code writes `stop_reason == "end_turn"` even while the
+            // tool is still working — either background sub-agents held the
+            // turn open ("Waiting for N background agent(s) to finish…"), or
+            // the *next* turn has started streaming (the "Pollinating…"
+            // spinner) but no new assistant message has been appended yet.
+            // Both are the tool working, not the user being waited on, so the
+            // Waiting is held back and re-judged every tick by
+            // `recheck_suppressed_waiting` until the screen clears.
+            let screen_tail = if new_state == ToolState::Waiting {
+                self.screen_tail(session.id, SCREEN_ROWS)
+            } else {
+                String::new()
+            }
+            if new_state == ToolState::Waiting && self.screen_shows_work(session.id, &screen_tail) {
+                // Recorded, not just skipped: the `waiting_since` pass reads
+                // the watcher's standing state, which stays Waiting, and would
+                // hand the reaper a working agent to kill; `poll_progress_lines`
+                // also reads this set so the spinner isn't cleared under itself.
+                let _ = self.background_waiting.insert(session.id, was_first_emission)
+                continue
+            }
+            // Any transition that gets this far is the tool answering for
+            // itself again, so the working-despite-Waiting suppression is spent.
+            self.background_waiting.remove(&session.id)
+            self.apply_transition(
+                session,
+                new_state,
+                was_first_emission,
+                activity_detail.as_deref(),
+                &screen_tail,
+                project_names,
+                ctx,
+                status_emitter,
+                now,
+            )
+        }
+        self.recheck_suppressed_waiting(active_sessions, project_names, ctx, status_emitter, now)
+        self.detect_approval_prompts(active_sessions, project_names, ctx, status_emitter, now)
+        // After the probes, so the transcript has been read up to now.
+        self.apply_hook_signals(active_sessions, project_names, ctx, status_emitter, now)
+        self.update_stuck(active_sessions, project_names, ctx, status_emitter, now)
+        // Three per-session jobs off the same reading of authoritative state,
+        // for every live session, not just the ones that transitioned:
+        //
+        // (1) Reset the heuristic output-stability timer while the source says
+        //     Active — prevents it firing on a stable "Waiting for N background
+        //     agent(s)..." terminal while the JSONL is still being written. If
+        //     the JSONL stops updating, the timer accumulates as a backstop.
+        // (2) Age any pending waiting-notification candidate: nothing else can,
+        //     since a session still Waiting produces no further transitions.
+        // (3) Maintain `waiting_since`, the age the idle reaper reads. Stamped
+        //     from observed state, not the transition, so a session already
+        //     waiting when its watcher was created still acquires one.
+        let is_frontmost = self.is_frontmost()
+        for session in active_sessions.iter() {
+            let last_known = self.last_known_state(session.id)
+            match last_known {
+                // A `Waiting` suppressed as background sub-agent work is the
+                // tool running, not the user being waited on.
+                Some(ToolState::Waiting) => {
+                    if !self.background_waiting.contains_key(&session.id) {
+                        if !self.waiting_since.contains_key(&session.id) {
+                            let _ = self.waiting_since.insert(session.id, now)
+                        }
+                    } else {
+                        self.waiting_since.remove(&session.id)
+                    }
+                }
+                // `None` lands here too: silence is not evidence of waiting.
+                _ => {
+                    self.waiting_since.remove(&session.id)
+                }
+            }
+            let info = match project_names.get(&session.project_id) {
+                Some(i) => i.clone()
+                None => ProjectNotifyInfo::default()
+            }
+            let last_input = match self.pty.as_ref() {
+                Some(p) => p.last_input_at(session.id)
+                None => None
+            }
+            if let Some(nm) = self.notification_manager.as_mut() {
+                if last_known == Some(ToolState::Active) {
+                    nm.reset_heuristic_timer(session.id)
+                }
+                nm.drop_held_if_seen(session.id, last_input)
+                let subject = notify_subject(session, &info)
+                nm.tick_dwell(subject, last_known, now, ctx.surface(is_frontmost))
+            }
+        }
+        covered
+    }
+    /// Complete each held-back Waiting whose screen no longer shows work.
+    ///
+    /// The watcher reports only transitions, and its standing state is already
+    /// Waiting, so no later poll will carry this one again: without a recheck
+    /// the session stays Active, unnotified and unreapable.
+    pub fn recheck_suppressed_waiting(
+        &mut self,
+        active_sessions: &[Session],
+        project_names: &Map<i64, ProjectNotifyInfo>,
+        ctx: &TickContext,
+        status_emitter: &dyn StatusEmitter,
+        now: Instant,
+    ) {
+        for session in active_sessions.iter() {
+            let Some(w) = self.background_waiting.get(&session.id) else {
+                continue
+            }
+            let was_first = *w
+            if self.last_known_state(session.id) != Some(ToolState::Waiting) {
+                continue
+            }
+            let screen = self.screen_tail(session.id, SCREEN_ROWS)
+            if self.screen_shows_work(session.id, &screen) {
+                continue
+            }
+            self.background_waiting.remove(&session.id)
+            self.apply_transition(
+                session,
+                ToolState::Waiting,
+                was_first,
+                None,
+                &screen,
+                project_names,
+                ctx,
+                status_emitter,
+                now,
+            )
+        }
+    }
+    /// Surface an approval dialog as Waiting, for the tools whose dialogs the
+    /// screen is the only witness to.
+    ///
+    /// The transcript's last word is the tool call being asked about and
+    /// nothing more is written until the user answers, so the watcher alone
+    /// would read the session as Active for as long as the dialog stays up.
+    /// Claude Code records the dialog's question in its transcript; Codex
+    /// writes nothing at all until the answer, which is why this reads the
+    /// screen for both.
+    pub fn detect_approval_prompts(
+        &mut self,
+        active_sessions: &[Session],
+        project_names: &Map<i64, ProjectNotifyInfo>,
+        ctx: &TickContext,
+        status_emitter: &dyn StatusEmitter,
+        now: Instant,
+    ) {
+        for session in active_sessions.iter() {
+            // Copilot is deliberately absent: its dialog has no fixture, and a
+            // wrong match notifies on ordinary output. Same reasoning as the
+            // Copilot arm of `find_conversation_file`.
+            let question_of: fn(&str) -> Option<String> = match session.tool {
+                Tool::ClaudeCode => claude_approval_question
+                Tool::Codex => codex_approval_question
+                _ => continue
+            }
+            let handle: SharedStateWatcher = {
+                let guard = self.state_watchers.lock_ignore_poison()
+                let Some(h) = guard.get(&session.id) else {
+                    continue
+                }
+                h.clone()
+            }
+            if !handle.lock_ignore_poison().silent_on_a_tool_call(now, APPROVAL_PROMPT_SILENCE) {
+                continue
+            }
+            let screen = self.screen_tail(session.id, APPROVAL_PROMPT_ROWS)
+            let Some(question) = question_of(&screen) else {
+                continue
+            }
+            handle.lock_ignore_poison().adopt_waiting()
+            // The silence gate means the newest activity is this tool call,
+            // which names what is being approved better than the question.
+            let detail: Option<String> = {
+                let published = self.session_activity.lock_ignore_poison()
+                match published.get(&session.id) {
+                    Some(a) => a.detail.clone()
+                    None => None
+                }
+            }
+            let pending = match detail {
+                Some(d) => d
+                None => question.clone()
+            }
+            self.apply_approval(session, &pending, &pending, project_names, ctx, status_emitter)
+        }
+    }
+    /// Apply the Claude Code hook reports filed since the last tick.
+    ///
+    /// A report is dropped when its session is not a live Claude Code tab,
+    /// when it names a different Claude session than the row's transcript (a
+    /// nested `claude` inherits the env), or when the transcript has grown
+    /// since the hook ran — the moment it describes is over.
+    pub fn apply_hook_signals(
+        &mut self,
+        active_sessions: &[Session],
+        project_names: &Map<i64, ProjectNotifyInfo>,
+        ctx: &TickContext,
+        status_emitter: &dyn StatusEmitter,
+        now: Instant,
+    ) {
+        let signals: Vec<pkg::app::pane_tracker::core::HookSignal> = {
+            let mut q = self.hook_signals.lock_ignore_poison()
+            std::mem::take(&mut *q)
+        }
+        for signal in signals.iter() {
+            let mut session_found: Option<Session> = None
+            for s in active_sessions.iter() {
+                if s.id == signal.session_id {
+                    session_found = Some(s.clone())
+                }
+            }
+            let Some(session) = session_found else {
+                continue
+            }
+            let report = &signal.report
+            if !hook_speaks_for(&session, report) || transcript_moved_on(report) {
+                continue
+            }
+            let handle = shared_state_watcher(
+                &self.state_watchers,
+                session.id,
+                &session.tool,
+                &session.cwd,
+                session.external_id.as_deref(),
+            )
+            match report.kind {
+                HookKind::Approval => {
+                    handle.lock_ignore_poison().adopt_waiting()
+                    self.background_waiting.remove(&session.id)
+                    let pending = match (&report.tool, &report.message) {
+                        (Some(t), _) => t.clone()
+                        (None, Some(m)) => m.clone()
+                        (None, None) => "a tool call".to_string()
+                    }
+                    let body = match (&report.message, &report.tool) {
+                        (Some(m), Some(t)) => format("{m}\n{t}")
+                        _ => pending.clone()
+                    }
+                    self.apply_approval(
+                        &session,
+                        &pending,
+                        &body,
+                        project_names,
+                        ctx,
+                        status_emitter,
+                    )
+                }
+                HookKind::TurnEnded | HookKind::Idle => {
+                    // Never downgrades an approval: Claude announces idleness
+                    // while its permission dialog is still up.
+                    if handle.lock_ignore_poison().last_known_state() == Some(ToolState::Waiting) {
+                        continue
+                    }
+                    handle.lock_ignore_poison().adopt_waiting()
+                    let screen = self.screen_tail(session.id, SCREEN_ROWS)
+                    if self.screen_shows_work(session.id, &screen) {
+                        let _ = self.background_waiting.insert(session.id, false)
+                        continue
+                    }
+                    self.background_waiting.remove(&session.id)
+                    self.apply_transition(
+                        &session,
+                        ToolState::Waiting,
+                        false,
+                        None,
+                        &screen,
+                        project_names,
+                        ctx,
+                        status_emitter,
+                        now,
+                    )
+                }
+            }
+        }
+    }
+    /// Persist, emit and notify a Waiting on approval of `pending`.
+    ///
+    /// Notifies only on entry: a second source (screen, then hook) naming the
+    /// same dialog refines the stored text without a second notification.
+    pub fn apply_approval(
+        &mut self,
+        session: &Session,
+        pending: &str,
+        body: &str,
+        project_names: &Map<i64, ProjectNotifyInfo>,
+        ctx: &TickContext,
+        status_emitter: &dyn StatusEmitter,
+    ) {
+        let previous: Option<String> = match self.pending_approvals.get(&session.id) {
+            Some(p) => Some(p.clone())
+            None => None
+        }
+        if previous.as_deref() == Some(pending) {
+            return
+        }
+        if let Err(e) = self.db.record_approval(session.id, pending) {
+            eprintln("[pane_tracker] record_approval failed for {}: {e}", session.id)
+        }
+        status_emitter.emit_approval(session.id, pending)
+        let _ = self.pending_approvals.insert(session.id, pending.to_string())
+        if previous.is_some() {
+            if let Some(nm) = self.notification_manager.as_mut() {
+                nm.refine_held_approval(session.id, body)
+            }
+            return
+        }
+        let info = match project_names.get(&session.project_id) {
+            Some(i) => i.clone()
+            None => ProjectNotifyInfo::default()
+        }
+        let is_frontmost = self.is_frontmost()
+        if let Some(nm) = self.notification_manager.as_mut() {
+            let subject = notify_subject(session, &info)
+            nm.on_approval(subject, body, ctx.surface(is_frontmost))
+        }
+    }
+    /// Mark or clear each session's stuck flag: Active, with a transcript
+    /// that has not moved for `stuck_after_mins`.
+    pub fn update_stuck(
+        &mut self,
+        active_sessions: &[Session],
+        project_names: &Map<i64, ProjectNotifyInfo>,
+        ctx: &TickContext,
+        status_emitter: &dyn StatusEmitter,
+        now: Instant,
+    ) {
+        let threshold_mins: u64 = {
+            let cfg = self.config.read_ignore_poison()
+            cfg.notifications.stuck_after_mins
+        }
+        let threshold = Duration::from_secs(threshold_mins.saturating_mul(60))
+        let now_ms = unix_ms_now()
+        let is_frontmost = self.is_frontmost()
+        for session in active_sessions.iter() {
+            let silent: Option<Duration> = if threshold.is_zero() {
+                None
+            } else {
+                let shared: Option<SharedStateWatcher> = {
+                    let guard = self.state_watchers.lock_ignore_poison()
+                    match guard.get(&session.id) {
+                        Some(h) => Some(h.clone())
+                        None => None
+                    }
+                }
+                match shared {
+                    Some(w) => {
+                        let d = w.lock_ignore_poison().silent_while_active(now)
+                        match d {
+                            Some(dur) => {
+                                if dur >= threshold {
+                                    Some(dur)
+                                } else {
+                                    None
+                                }
+                            }
+                            None => None
+                        }
+                    }
+                    None => None
+                }
+            }
+            let was_stuck = self.stuck.lock_ignore_poison().contains_key(&session.id)
+            match silent {
+                Some(silence) if !was_stuck => {
+                    let since = now_ms.saturating_sub(i64::saturating_from(silence.as_millis()))
+                    {
+                        let mut stuck = self.stuck.lock_ignore_poison()
+                        let _ = stuck.insert(session.id, since)
+                    }
+                    status_emitter.emit_stuck(session.id, Some(since))
+                    let info = match project_names.get(&session.project_id) {
+                        Some(i) => i.clone()
+                        None => ProjectNotifyInfo::default()
+                    }
+                    if let Some(nm) = self.notification_manager.as_mut() {
+                        let subject = notify_subject(session, &info)
+                        nm.on_stuck(subject, silence, ctx.surface(is_frontmost))
+                    }
+                }
+                None => {
+                    if was_stuck {
+                        {
+                            let mut stuck = self.stuck.lock_ignore_poison()
+                            stuck.remove(&session.id)
+                        }
+                        // A live loop episode owns the badge too: `detect_loop_stuck`
+                        // emits on entry only, so clearing here would leave the
+                        // session stuck with nothing shown.
+                        if !self.loop_episodes.contains(&session.id) {
+                            status_emitter.emit_stuck(session.id, None)
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    /// Persist, emit and notify one state transition.
+    ///
+    /// `was_first` suppresses the notification: a watcher's first state may
+    /// describe the previous session's content in the transcript.
+    pub fn apply_transition(
+        &mut self,
+        session: &Session,
+        new_state: ToolState,
+        was_first: bool,
+        activity_detail: Option<&str>,
+        screen_tail: &str,
+        project_names: &Map<i64, ProjectNotifyInfo>,
+        ctx: &TickContext,
+        status_emitter: &dyn StatusEmitter,
+        now: Instant,
+    ) {
+        let status = status_of(new_state)
+        // The write below clears the stored question, so the mirror goes too.
+        self.pending_approvals.remove(&session.id)
+        // The status and its timeline row go in together: they describe one
+        // transition. A failed write is logged and dropped — a record *about*
+        // work must never fail the work. The emit happens either way: it
+        // reports what was observed, not what the database accepted.
+        if let Err(e) = self.db.record_status_transition(session.id, &status, activity_detail) {
+            eprintln("[pane_tracker] record_status_transition failed for {}: {e}", session.id)
+        }
+        status_emitter.emit_status(session.id, status.as_str())
+        let is_frontmost = self.is_frontmost()
+        if self.notification_manager.is_none() {
+            return
+        }
+        let info = match project_names.get(&session.project_id) {
+            Some(i) => i.clone()
+            None => ProjectNotifyInfo::default()
+        }
+        if let Some(nm) = self.notification_manager.as_mut() {
+            match new_state {
+                ToolState::Waiting => {
+                    if !was_first {
+                        let subject = notify_subject(session, &info)
+                        nm.on_authoritative_waiting(
+                            subject,
+                            screen_tail,
+                            now,
+                            ctx.surface(is_frontmost),
+                        )
+                    }
+                }
+                ToolState::Active => nm.clear_waiting(session.id)
+            }
+        }
+    }
+    /// Screen-stable heuristic backstop.
+    ///
+    /// Runs only for sessions the authoritative state-watcher did *not*
+    /// answer for this tick (`covered`): tools with no state source, sessions
+    /// whose JSONL hasn't been found yet, and — the case that matters most — a
+    /// hung tool that stopped writing, which drops out of `covered` next tick.
+    ///
+    /// Gating here, not downstream, makes duplicate fires structurally
+    /// impossible rather than merely unlikely — previously correctness rested
+    /// entirely on `NotificationManager`'s membership check, which still
+    /// stands as defence in depth but is no longer the only thing standing.
+    pub fn run_heuristic_backstop(
+        &mut self,
+        active_sessions: &[Session],
+        project_names: &Map<i64, ProjectNotifyInfo>,
+        ctx: &TickContext,
+        covered: &Set<i64>,
+    ) {
+        let Some(cap_arc) = self.output_capture.clone() else {
+            return
+        }
+        let is_frontmost = self.is_frontmost()
+        for session in active_sessions.iter() {
+            // Also avoids the 4 KiB copy + ANSI strip + hash below for every covered tool.
+            if covered.contains(&session.id) {
+                continue
+            }
+            let tail = cap_arc.buffer_tail_raw(session.id, 4096).unwrap_or_default()
+            if tail.is_empty() {
+                continue
+            }
+            let info = match project_names.get(&session.project_id) {
+                Some(i) => i.clone()
+                None => ProjectNotifyInfo::default()
+            }
+            if let Some(nm) = self.notification_manager.as_mut() {
+                let subject = notify_subject(session, &info)
+                nm.on_pane_output(subject, &tail, ctx.surface(is_frontmost))
+            }
+        }
+    }
+    /// Drop state_watchers and title_watchers for sessions
+    /// that are no longer active. Includes sessions ended this very tick by
+    /// the process-exit pass, so watchers are dropped on the same tick the
+    /// process exits rather than surviving one extra tick.
+    pub fn prune_watchers(&mut self, active_sessions: &[Session], ended_this_tick: &Set<i64>) {
+        let mut active_ids: Set<i64> = Set::new()
+        for s in active_sessions.iter() {
+            if !ended_this_tick.contains(&s.id) {
+                active_ids.insert(s.id)
+            }
+        }
+        {
+            // Recover from poison: state_watchers is cross-thread-shared, so
+            // recovery keeps the monitor alive after an unrelated panic.
+            let mut guard = self.state_watchers.lock_ignore_poison()
+            guard.retain(fn(id, _w) { active_ids.contains(id) })
+        }
+        self.title_watchers.retain(fn(id, _w) { active_ids.contains(id) })
+        self.last_progress.retain(fn(id, _w) { active_ids.contains(id) })
+        // A new session (new id) must never inherit a stale start_time.
+        self.session_pid_start_time.retain(fn(id, _w) { active_ids.contains(id) })
+        self.reaped_exit_codes.retain(fn(id, _w) { active_ids.contains(id) })
+        // A new session must not adopt a transcript written before its own
+        // process existed.
+        self.session_first_seen.retain(fn(id, _w) { active_ids.contains(id) })
+        // Keeping an activity for an ended session would leave the sidebar
+        // saying a finished session is still running `cargo build`.
+        self.session_activity.lock_ignore_poison().retain(fn(id, _w) { active_ids.contains(id) })
+        // A new session reusing the id must not inherit an age it never had.
+        self.waiting_since.retain(fn(id, _w) { active_ids.contains(id) })
+        self.background_waiting.retain(fn(id, _w) { active_ids.contains(id) })
+        self.pending_approvals.retain(fn(id, _w) { active_ids.contains(id) })
+        self.stuck.lock_ignore_poison().retain(fn(id, _w) { active_ids.contains(id) })
+        // Same reason as `waiting_since`: an ended session's dormancy clock
+        // must not leak. It was the one per-session map this pass forgot,
+        // which grew for the process lifetime.
+        self.unattended_since.retain(fn(id, _w) { active_ids.contains(id) })
+        // The notification manager's per-session maps sweep here too. Its own
+        // `on_pane_removed` is reachable only from the idle-reap path, so a
+        // session that just ended used to leave its cooldown, output-hash and
+        // budget-alert entries behind for the life of the process.
+        //
+        // One tick wider than the watchers above: the finish notification for
+        // a session is sent *during* the tick that detects its exit, so
+        // dropping its cooldown stamp in that same tick would erase the
+        // record of the notification just sent. Next tick it is gone.
+        if let Some(nm) = self.notification_manager.as_mut() {
+            let mut notifiable = active_ids.clone()
+            for id in ended_this_tick.iter() {
+                notifiable.insert(*id)
+            }
+            nm.retain_sessions(&notifiable)
+        }
+    }
+}

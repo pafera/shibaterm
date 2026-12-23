@@ -1,0 +1,4 @@
+//! `bin/shibaterm-webview.shiba` is the only file that touches `webview`;
+//! everything here runs with no window server and no AppKit, so the gate covers
+//! the navigation allow-list, the argument parser, the saved frames and the
+//! JSON line protocol.

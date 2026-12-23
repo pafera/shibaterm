@@ -1,0 +1,87 @@
+//! Tests for `integrations.shiba`.
+use std::fs
+
+use pkg::host::commands::integrations::{change_hooks_at, hooks_status_at, locate}
+use pkg::registry::claude_hooks::HookStatus
+
+#[test]
+fn prefers_the_binary_beside_the_running_executable() {
+    let beside = fs::TempDir::new().unwrap()
+    let on_path = fs::TempDir::new().unwrap()
+    fs::write(beside.path().join("shibaterm-mcp"), b"").unwrap()
+    fs::write(on_path.path().join("shibaterm-mcp"), b"").unwrap()
+    let found = locate(
+        "shibaterm-mcp",
+        Some(&on_path.path().display().to_string()),
+        Some(beside.path()),
+    )
+    assert_eq(found, Some(beside.path().join("shibaterm-mcp").display().to_string()))
+}
+
+#[test]
+fn falls_back_to_path() {
+    let on_path = fs::TempDir::new().unwrap()
+    fs::write(on_path.path().join("shibaterm-cli"), b"").unwrap()
+    let found = locate("shibaterm-cli", Some(&on_path.path().display().to_string()), None)
+    assert_eq(found, Some(on_path.path().join("shibaterm-cli").display().to_string()))
+}
+
+#[test]
+fn reports_absence_rather_than_a_guess() {
+    // Naming a nonexistent file fails inside the *other* tool's config, opaquely.
+    let empty = fs::TempDir::new().unwrap()
+    assert_eq(
+        locate("shibaterm-mcp", Some(&empty.path().display().to_string()), Some(empty.path())),
+        None,
+    )
+}
+
+#[test]
+fn hooks_install_and_uninstall_round_trip_a_users_settings_file() {
+    let dir = fs::TempDir::new().unwrap()
+    let path = dir.path().join("settings.json")
+    fs::write(&path, "{\"model\":\"opus\"}").unwrap()
+    let cli = "/Applications/ShibaTerm.app/Contents/MacOS/shibaterm-cli"
+    assert_eq(hooks_status_at(&path, Some(cli)).status, Some(HookStatus::NotInstalled))
+    let installed = change_hooks_at(&path, Some(cli), true).unwrap()
+    assert_eq(installed.status, Some(HookStatus::Installed))
+    let removed = change_hooks_at(&path, Some(cli), false).unwrap()
+    assert_eq(removed.status, Some(HookStatus::NotInstalled))
+    let text = fs::read_to_string(&path).unwrap()
+    let value = std::json::from_str::<std::json::Value>(&text).unwrap()
+    let mut expected = std::json::Object::new()
+    expected.insert("model".to_string(), std::json::Value::text("opus"))
+    assert_eq(value, std::json::Value::object(expected))
+}
+
+#[test]
+fn hooks_are_not_installed_without_a_cli_or_over_a_broken_file() {
+    let dir = fs::TempDir::new().unwrap()
+    let path = dir.path().join("settings.json")
+    assert(
+        change_hooks_at(&path, None, true).is_err(),
+        "assertion failed: change_hooks_at(&path, None, true).is_err()",
+    )
+    assert(!path.exists(), &format("nothing written"))
+    fs::write(&path, "{ broken").unwrap()
+    assert(
+        change_hooks_at(&path, Some("/x/shibaterm-cli"), true).is_err(),
+        "assertion failed: change_hooks_at(&path, Some(\\\"/x/shibaterm-cli\\\"), true).is_err()",
+    )
+    assert_eq(fs::read_to_string(&path).unwrap(), "{ broken")
+    let status = hooks_status_at(&path, Some("/x/shibaterm-cli"))
+    assert_eq(status.status, None)
+    assert(status.error.is_some(), "assertion failed: status.error.is_some()")
+}
+
+#[test]
+fn an_unset_path_is_not_an_error() {
+    assert_eq(locate("shibaterm-mcp", None, None), None)
+}
+
+#[test]
+fn a_directory_named_like_the_binary_is_not_it() {
+    let dir = fs::TempDir::new().unwrap()
+    fs::create_dir(dir.path().join("shibaterm-mcp")).unwrap()
+    assert_eq(locate("shibaterm-mcp", None, Some(dir.path())), None)
+}

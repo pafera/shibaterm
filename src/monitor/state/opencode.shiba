@@ -1,0 +1,503 @@
+//! OpenCode SQLite-backed parser + `StateSource`.
+//!
+//! The read-only connection uses the landed sqlite shape `Connection::open(
+//! path, Flags::read_only().or(Flags::no_mutex()))`.
+use std::json
+use std::path::PathBuf
+
+use pkg::base::paths::resolved_home
+use pkg::monitor::state::BackoffState
+use pkg::monitor::state_watcher::{open_cwd_probe_gate, CwdProbeGate, StateSource, ToolState}
+use pkg::monitor::usage::{opencode_usage, CumulativeUsageTracker, UsageSample}
+
+fn strip_opencode_prefix(external_id: &str) -> Option<String> {
+    if external_id.starts_with("opencode::") {
+        Some(external_id[10..].to_string())
+    } else {
+        None
+    }
+}
+
+pub fn classify_opencode_message_data(data: &str) -> Option<ToolState> {
+    let val: json::Value = match json::from_str(data) {
+        Ok(v) => v
+        Err(_) => return None
+    }
+    match val.get("role").and_then(fn(v) { v.as_str() })? {
+        "user" => Some(ToolState::Active)
+        "assistant" => {
+            // An errored message (an abort included) ends the turn whether
+            // or not `finish` was written.
+            let has_error = match val.get("error") {
+                Some(e) => !e.is_null()
+                None => false
+            }
+            if has_error {
+                return Some(ToolState::Waiting)
+            }
+            match val.get("finish") {
+                None => Some(ToolState::Active)
+                Some(v) => {
+                    if v.is_null() {
+                        Some(ToolState::Active)
+                    } else if v.as_str() == Some("tool-calls") {
+                        // The model stopped to run tools; the turn continues.
+                        Some(ToolState::Active)
+                    } else {
+                        Some(ToolState::Waiting)
+                    }
+                }
+            }
+        }
+        _ => None
+    }
+}
+
+pub struct OpencodeSource {
+    cwd: String
+    /// External id the row claims (`opencode::<id>`), stripped to the raw
+    /// OpenCode id. Preferred over the cwd match in `lookup_session_id`; the
+    /// cwd query is the fallback for unbound sessions.
+    bound_id: Option<String>
+    db_path: PathBuf
+    session_id: Option<String>
+    /// Watermark: the highest `time_created` already fetched. Each poll
+    /// queries `time_created >= last_counted_created`, so the
+    /// still-growing newest message is re-read (its `time_created`
+    /// doesn't move) while every message is otherwise fetched once.
+    last_counted_created: Option<i64>
+    /// `time_updated` of the last row classified. Distinct from
+    /// `last_counted_created`: that watermark is re-fetched every poll on
+    /// purpose (to catch a still-streaming message's growing usage), but
+    /// re-classifying it when nothing about it actually changed would
+    /// re-emit a state no one asked for.
+    last_classified_time_updated: Option<i64>
+    backoff: BackoffState
+    poll_count: u32
+    /// First-poll suppression: seeds the watermark without classifying,
+    /// so a fresh session doesn't inherit the previous session's
+    /// terminal "finish" state.
+    initialised: bool
+    /// Cached read-only connection, opened lazily and reused across polls.
+    /// Single-threaded monitor tick, so no Mutex needed. Dropped on a failing
+    /// query so the next poll lazily reopens rather than erroring permanently.
+    /// `pub` for the sibling test module's cache assertion.
+    pub conn: Option<sqlite::Connection>
+    /// Row `time_created` of the newest assistant message already banked,
+    /// paired with a tracker over its growing counts. Prevents
+    /// double-counting: the row is re-read on every `time_updated`
+    /// change while streaming, and OpenCode's token block is
+    /// per-message, not cumulative. The row key is stable for the
+    /// message's life; `time_updated` is not.
+    counted_message: Option<(i64, CumulativeUsageTracker)>
+    pending_usage: Option<UsageSample>
+    /// Whether the `session` table carries `parent_id` — the column that
+    /// marks a subagent's session as a child of the one it was spawned
+    /// from. Read once when the connection opens. `None` until then; a
+    /// database that predates the column has every row top-level.
+    has_parent: Option<bool>
+    /// Whether `lookup_session_id` may match on `directory`. Closed while
+    /// another live session shares this cwd. See `CwdProbeGate`.
+    cwd_probe: CwdProbeGate
+}
+
+impl OpencodeSource {
+    pub fn new(cwd: String, external_id: Option<String>) -> Self {
+        let db_path = match resolved_home() {
+            Some(home) => home.join(".local").join("share").join("opencode").join("opencode.db")
+            None => PathBuf::from("~").join(".local").join("share").join("opencode").join(
+                "opencode.db",
+            )
+        }
+        OpencodeSource::new_with_db_internal(
+            cwd,
+            external_id.and_then(fn(id) { strip_opencode_prefix(&id) }),
+            db_path,
+        )
+    }
+    pub fn new_with_db(cwd: String, db_path: PathBuf) -> Self {
+        OpencodeSource::new_with_db_internal(cwd, None, db_path)
+    }
+    fn new_with_db_internal(cwd: String, bound_id: Option<String>, db_path: PathBuf) -> Self {
+        OpencodeSource {
+            cwd,
+            bound_id,
+            db_path,
+            session_id: None,
+            last_counted_created: None,
+            last_classified_time_updated: None,
+            backoff: BackoffState::new(),
+            poll_count: 0,
+            initialised: false,
+            conn: None,
+            counted_message: None,
+            pending_usage: None,
+            has_parent: None,
+            cwd_probe: open_cwd_probe_gate(),
+        }
+    }
+    /// Lazily open (and cache) a read-only connection to the OpenCode DB,
+    /// reusing it across polls. Returns `false` if the file can't be opened.
+    fn ensure_conn(&mut self) -> bool {
+        if self.conn.is_none() {
+            let path = self.db_path.to_string_lossy()
+            let opened = sqlite::Connection::open(
+                &path,
+                sqlite::Flags::read_only().or(sqlite::Flags::no_mutex()),
+            )
+            let Ok(conn) = opened else {
+                return false
+            }
+            // Probe the schema once: whether `parent_id` exists
+            // decides how a session's messages are scoped below.
+            let has_parent = conn.prepare("SELECT parent_id FROM session LIMIT 0").is_ok()
+            self.has_parent = Some(has_parent)
+            self.conn = Some(conn)
+        }
+        true
+    }
+    fn has_parent_flag(&self) -> bool {
+        match self.has_parent {
+            Some(b) => b
+            None => false
+        }
+    }
+    /// The `message`-row predicate scoping a session to itself plus its
+    /// child sessions.
+    ///
+    /// An OpenCode subagent runs as its own `session` row with
+    /// `parent_id` set and its tokens are the parent's spend, so the live
+    /// source reads them under the parent — the same rule the discovery
+    /// import applies when it folds a child into the parent's import. A
+    /// database that predates `parent_id` has no children to fold, so the
+    /// plain predicate stands in.
+    fn message_scope(&self) -> &'static str {
+        if self.has_parent_flag() {
+            "session_id = ?1 OR session_id IN (SELECT id FROM session WHERE parent_id = ?1)"
+        } else {
+            "session_id = ?1"
+        }
+    }
+    fn lookup_session_id(&mut self) -> Option<String> {
+        let cwd = self.cwd.clone()
+        let bound = self.bound_id.clone()
+        // Dropping the `directory` arm rather than filtering afterwards:
+        // with a sibling session on the same cwd, the newest row there is
+        // as likely to be theirs, and an id-only match yields nothing for
+        // an unbound session — which is the honest answer. See `CwdProbeGate`.
+        let by_cwd = self.cwd_probe.load()
+        if !self.ensure_conn() {
+            return None
+        }
+        // A task subagent runs as its own session row, in the same
+        // directory and newer than its parent, so a directory match must
+        // not adopt one: it would follow the child's conversation and
+        // never see the parent's later messages, state or usage.
+        let top_level = if self.has_parent_flag() {
+            " AND parent_id IS NULL"
+        } else {
+            ""
+        }
+        let bound_ref: String = match &bound {
+            Some(b) => b.clone()
+            None => String::new()
+        }
+        let Some(conn) = &self.conn else {
+            return None
+        }
+        // Prefer the id the row already names; the cwd match is the fallback
+        // for unbound sessions. `ORDER BY id = ? DESC` puts the id-match row
+        // first when it exists, and falls through to the newest cwd row
+        // otherwise.
+        if !by_cwd {
+            let found: Result<String, sqlite::Error> = conn.query_row(
+                "SELECT id FROM session WHERE id = ?1 LIMIT 1",
+                &[sqlite::Value::Text(bound_ref)],
+                fn(row) -> Result<String, sqlite::Error> { row.text(0) },
+            )
+            return found.ok()
+        }
+        let mut sql = String::new()
+        sql.push_str("SELECT id FROM session WHERE id = ?1 OR (directory = ?2")
+        sql.push_str(top_level)
+        sql.push_str(") ORDER BY (id = ?1) DESC, time_created DESC LIMIT 1")
+        let found: Result<String, sqlite::Error> = conn.query_row(
+            &sql,
+            &[sqlite::Value::Text(bound_ref), sqlite::Value::Text(cwd)],
+            fn(row) -> Result<String, sqlite::Error> { row.text(0) },
+        )
+        found.ok()
+    }
+    /// Bank whatever is new in the message blob just read.
+    ///
+    /// A streaming message is re-read with larger counts each poll, so each
+    /// message keeps its own monotonic tracker and only the delta is banked.
+    /// Keyed by the row's `time_created`, not the JSON `time.created`
+    /// `opencode_usage` returns.
+    fn accumulate_usage(&mut self, data: &str, row_created: i64) {
+        let Some((_, sample)) = opencode_usage(data) else {
+            return
+        }
+        let created = row_created
+        let need_new = match &self.counted_message {
+            Some((seen, _)) => *seen != created
+            None => true
+        }
+        if need_new {
+            self.counted_message = Some((created, CumulativeUsageTracker::default()))
+        }
+        let delta: Option<UsageSample> = match &mut self.counted_message {
+            Some((_, tracker)) => tracker.advance(sample)
+            None => None
+        }
+        if let Some(delta) = delta {
+            if self.pending_usage.is_none() {
+                self.pending_usage = Some(UsageSample::default())
+            }
+            if let Some(u) = &mut self.pending_usage {
+                u.merge(delta)
+            }
+        }
+    }
+}
+
+impl StateSource for OpencodeSource {
+    fn set_cwd_probe_gate(&mut self, gate: CwdProbeGate) {
+        self.cwd_probe = gate
+    }
+    fn set_external_id(&mut self, external_id: &str) {
+        let Some(id) = strip_opencode_prefix(external_id) else {
+            return
+        }
+        if self.bound_id.as_deref() == Some(id.as_str()) {
+            return
+        }
+        self.bound_id = Some(id)
+        self.session_id = None
+        self.initialised = false
+        self.last_counted_created = None
+        self.last_classified_time_updated = None
+        self.counted_message = None
+        self.backoff.reset()
+    }
+    fn diagnosis(&self) -> &'static str {
+        if self.session_id.is_some() {
+            "following its row in OpenCode's database"
+        } else if self.bound_id.is_some() {
+            "the session this row names is not in OpenCode's database"
+        } else if !self.cwd_probe.load() {
+            "cwd probe paused: another live session shares this directory"
+        } else {
+            "waiting for its row to appear in OpenCode's database"
+        }
+    }
+    fn try_find(&mut self) -> bool {
+        if !self.db_path.exists() {
+            // DB missing — backoff so we don't stat every tick when
+            // opencode isn't installed.
+            if !self.backoff.should_attempt() {
+                return false
+            }
+            self.backoff.record_miss()
+            return false
+        }
+        if self.session_id.is_some() {
+            return true
+        }
+        // An unbound session has only the `directory` match to go on, and
+        // a sibling on the same cwd makes it a guess. Not a `record_miss`
+        // — nothing was attempted. See `CwdProbeGate`.
+        if self.bound_id.is_none() && !self.cwd_probe.load() {
+            return false
+        }
+        if !self.backoff.should_attempt() {
+            return false
+        }
+        if let Some(id) = self.lookup_session_id() {
+            self.session_id = Some(id)
+            self.backoff.reset()
+            return true
+        }
+        self.backoff.record_miss()
+        false
+    }
+    fn poll_state(&mut self) -> Option<ToolState> {
+        self.poll_count = self.poll_count.wrapping_add(1)
+        // Every 30 polls, re-check which session the id/cwd match
+        // resolves to. Only a genuine session-id change re-seeds the
+        // baseline below — otherwise a still-live session would have its
+        // watermark discarded every 30 polls, along with any usage not
+        // yet re-fetched.
+        if self.poll_count % 30 == 0 {
+            let previous = self.session_id.take()
+            self.backoff.reset()
+            let _ = self.try_find()
+            if self.session_id != previous {
+                self.initialised = false
+                self.last_counted_created = None
+                self.last_classified_time_updated = None
+                self.counted_message = None
+            }
+        }
+        let session_id = self.session_id.clone()?
+        // First poll: seed the watermark from the single newest existing
+        // message without classifying or billing it — a fresh session
+        // may briefly point at the previous session's row (same cwd),
+        // and its whole prior conversation must not be retro-billed.
+        if !self.initialised {
+            self.initialised = true
+            // Open the connection first so `has_parent` is known before
+            // the scope predicate is built.
+            let _ = self.ensure_conn()
+            let scope = self.message_scope()
+            let mut sql = String::new()
+            sql.push_str("SELECT data, time_created, time_updated FROM message WHERE ")
+            sql.push_str(scope)
+            sql.push_str(" ORDER BY time_created DESC LIMIT 1")
+            let row: Result<(String, i64, i64), sqlite::Error> = match &self.conn {
+                Some(conn) => conn.query_row(
+                    &sql,
+                    &[sqlite::Value::Text(session_id.clone())],
+                    fn(row) -> Result<(String, i64, i64), sqlite::Error> {
+                        // `text`, not `text_lossy`: a NULL `data` must error so
+                        // the caller's Err path runs instead of silently
+                        // seeding/classifying "" and advancing the watermark
+                        // past the row.
+                        Ok((row.text(0)?, row.i64(1), row.i64(2)))
+                    },
+                )
+                None => return None
+            }
+            if let Ok((data, created, time_updated)) = row {
+                self.last_counted_created = Some(created)
+                self.last_classified_time_updated = Some(time_updated)
+                // Bank the pre-existing message's counts as already-seen —
+                // charging them to this session would be the usage equivalent
+                // of the stale-Waiting bug the suppression above prevents.
+                // Keyed by the row's `time_created`, not the JSON
+                // `time.created` `opencode_usage` returns: the latter defaults
+                // to 0 when absent, and a 0-keyed tracker would never match the
+                // streaming row's real key, re-billing it on every poll.
+                if let Some((_, sample)) = opencode_usage(&data) {
+                    let mut tracker = CumulativeUsageTracker::default()
+                    let _ = tracker.advance(sample)
+                    self.counted_message = Some((created, tracker))
+                }
+            }
+            return None
+        }
+        // `>=`, not `>`: re-fetches the still-growing newest message (its
+        // `time_created` doesn't move while `time_updated` does)
+        // alongside every message created since — every row queried and
+        // summed exactly once, rather than only ever the single newest.
+        let watermark: i64 = match self.last_counted_created {
+            Some(w) => w
+            None => i64::MIN
+        }
+        // Ensure `has_parent` is known before the scope predicate is built.
+        let _ = self.ensure_conn()
+        let scope = self.message_scope()
+        let mut sql = String::new()
+        sql.push_str("SELECT data, time_created, time_updated, session_id FROM message WHERE (")
+        sql.push_str(scope)
+        sql.push_str(") AND time_created >= ?2 ORDER BY time_created ASC")
+        // Step by hand: shiba's `query_map` aborts the whole poll on the first
+        // bad row (e.g. NULL `data`), leaving the watermark behind the corrupt
+        // row so every later poll re-reads and re-fails on it — the session
+        // wedges forever. Bad rows are skipped here; a prepare/`step()` error
+        // drops the connection so the next poll reopens, as before. Rows are
+        // collected first (bounded by the watermark window) because the
+        // statement borrows the connection.
+        let mut rows: Vec<(String, i64, i64, String)> = Vec::new()
+        let mut failed = false
+        let mut no_conn = false
+        {
+            match &self.conn {
+                None => {
+                    no_conn = true
+                }
+                Some(conn) => {
+                    match conn.prepare(&sql) {
+                        Err(_) => {
+                            failed = true
+                        }
+                        Ok(mut stmt) => {
+                            if stmt.bind_text(1, &session_id).is_err() ||
+                                stmt.bind_i64(2, watermark).is_err() {
+                                failed = true
+                            }
+                            loop {
+                                if failed {
+                                    break
+                                }
+                                match stmt.step() {
+                                    Ok(true) => {}
+                                    Ok(false) => break
+                                    Err(_) => {
+                                        failed = true
+                                        break
+                                    }
+                                }
+                                // `filter_map(Result::ok)` skips the row. Shiba
+                                // coerces numerics/text, so gate on the exact
+                                // stored types.
+                                if stmt.column_type(0) != sqlite::ColumnType::Text ||
+                                    stmt.column_type(1) != sqlite::ColumnType::Integer ||
+                                    stmt.column_type(2) != sqlite::ColumnType::Integer ||
+                                    stmt.column_type(3) != sqlite::ColumnType::Text {
+                                    continue
+                                }
+                                let Ok(data) = stmt.column_text(0) else {
+                                    continue
+                                }
+                                let Ok(sid) = stmt.column_text(3) else {
+                                    continue
+                                }
+                                rows.push((data, stmt.column_i64(1), stmt.column_i64(2), sid))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if no_conn {
+            return None
+        }
+        if failed {
+            // Query prepare/exec failed — drop the connection so the
+            // next poll reopens rather than wedging.
+            self.conn = None
+            return None
+        }
+        if rows.is_empty() {
+            return None
+        }
+        // Classify only the newest row that belongs to the parent itself.
+        // A child session's messages are folded in so their tokens are
+        // billed, but a finished child is not the parent: with parallel
+        // subagents, one child's `stop` is the newest row while the
+        // parent is still blocked on the others.
+        let mut parent_last: Option<usize> = None
+        for (idx, item) in rows.iter().enumerate() {
+            if item.3 == session_id {
+                parent_last = Some(idx)
+            }
+        }
+        let mut last_state: Option<ToolState> = None
+        for (i, item) in rows.iter().enumerate() {
+            let data = item.0.clone()
+            let created = item.1
+            let time_updated = item.2
+            self.accumulate_usage(&data, created)
+            self.last_counted_created = Some(created)
+            if parent_last == Some(i) && self.last_classified_time_updated != Some(time_updated) {
+                self.last_classified_time_updated = Some(time_updated)
+                last_state = classify_opencode_message_data(&data)
+            }
+        }
+        last_state
+    }
+    fn take_usage(&mut self) -> Option<UsageSample> {
+        self.pending_usage.take()
+    }
+}

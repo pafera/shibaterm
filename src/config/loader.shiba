@@ -1,0 +1,2806 @@
+//! The on-disk `config.toml`: schema, defaults, load/save, warnings, and
+//! the additive-merge / replace reports a backup import previews.
+//!
+//! `std::json::Object` preserves insertion order, and
+//! `BudgetsConfig`/`PricingConfig`/`UpdatesConfig` already hand-write `to_json`
+//! in field order, so the derive output here composes. The one ordering a probe
+//! could not check — `[[colors.presets]]` ahead of `[notifications]` although
+//! `presets` is a child of `colors`.
+//!
+//! Syntax-error *wording* still differs except for the one unclosed-array shape
+//! the vectors pin.
+use std::collections::Map
+use std::env
+use std::fs
+use std::io
+use std::io::Write
+use std::path::{Path, PathBuf}
+use std::process
+use std::time::DateTime
+
+use pkg::base::limits::TRANSCRIPT_MAX_BYTES
+use pkg::base::paths::{create_private_file, ensure_private_dir, harden_file, resolved_home}
+use pkg::base::remote::RemoteHostProfile
+use pkg::config::budgets::BudgetsConfig
+use pkg::config::dormancy::DormancyConfig
+use pkg::config::pricing::{ModelPrice, PricingConfig}
+use pkg::config::quiet_hours::parse_quiet_hour
+use pkg::config::updates::UpdatesConfig
+use pkg::redact::redact::set_user_patterns
+use pkg::registry::tool_registry::{ToolSpec, IMPORTED_SOURCE, describe_spec, is_builtin_id, validate}
+
+// --- Error type ---
+/// Three wire flavours, displayed byte-for-byte.
+#[derive(Debug)]
+pub enum ConfigError {
+    Io(io::Error)
+    Toml(String)
+    TomlSerialize(String)
+    NoHomeDir
+}
+
+impl std::fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) {
+        let text = match self {
+            ConfigError::Io(e) => format("IO error reading config: {e}")
+            ConfigError::Toml(e) => format("TOML parse error: {e}")
+            ConfigError::TomlSerialize(e) => format("TOML serialize error: {e}")
+            ConfigError::NoHomeDir => "Could not determine home directory".to_string()
+        }
+        f.write_str(&text)
+    }
+}
+
+impl From<io::Error> for ConfigError {
+    fn from(e: io::Error) -> Self {
+        ConfigError::Io(e)
+    }
+}
+
+impl From<toml::TomlError> for ConfigError {
+    fn from(e: toml::TomlError) -> Self {
+        ConfigError::Toml(e.render())
+    }
+}
+
+// --- Structs ---
+fn none_u32(v: &Option<u32>) -> bool {
+    v.is_none()
+}
+
+fn none_str(v: &Option<String>) -> bool {
+    v.is_none()
+}
+
+/// Toggle for the startup external-session discovery scan.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionDiscoveryConfig {
+    #[json(default)]
+    pub enabled: bool
+    #[json(default)]
+    pub purge_bench_projects: bool
+    #[json(default)]
+    pub ignore_path_components: Vec<String>
+}
+
+impl Default for SessionDiscoveryConfig {
+    fn default() -> Self {
+        SessionDiscoveryConfig {
+            enabled: true,
+            purge_bench_projects: false,
+            // `path_filter::DEFAULT_IGNORED_COMPONENTS` = ["bench"].
+            ignore_path_components: vec!["bench".to_string()],
+        }
+    }
+}
+
+/// `[claude_code]` — settings specific to the built-in Claude Code tool.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaudeCodeConfig { pub exclude_dynamic_system_prompt_sections: bool }
+
+impl Default for ClaudeCodeConfig {
+    fn default() -> Self {
+        ClaudeCodeConfig { exclude_dynamic_system_prompt_sections: false }
+    }
+}
+
+impl std::json::Serialize for ClaudeCodeConfig {
+    fn to_json(&self) -> std::json::Value {
+        let mut obj = std::json::Object::new()
+        obj.insert(
+            "exclude_dynamic_system_prompt_sections".to_string(),
+            std::json::Value::boolean(self.exclude_dynamic_system_prompt_sections),
+        )
+        std::json::Value::object(obj)
+    }
+}
+
+impl std::json::Deserialize for ClaudeCodeConfig {
+    fn from_json(value: &std::json::Value) -> Result<Self, std::json::JsonError> {
+        Ok(
+            ClaudeCodeConfig { exclude_dynamic_system_prompt_sections: value.get_bool(
+                "exclude_dynamic_system_prompt_sections",
+            ).unwrap_or(false) },
+        )
+    }
+}
+
+/// Ceiling on simultaneously-live PTYs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TerminalsConfig {
+    #[json(default)]
+    pub max_live: usize
+}
+
+impl Default for TerminalsConfig {
+    fn default() -> Self {
+        TerminalsConfig { max_live: 64 }
+    }
+}
+
+/// How an OSC 52 clipboard write from PTY output is handled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[json(rename_all = "snake_case")]
+pub enum Osc52ClipboardPolicy {
+    Off
+    #[default]
+    Ask
+    Allow
+}
+
+/// How a multi-line paste into a pane is handled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[json(rename_all = "snake_case")]
+pub enum MultilinePastePolicy {
+    Always
+    #[default]
+    Unbracketed
+    Never
+}
+
+/// Actions a program running in the PTY can trigger outside the pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalPermissionsConfig {
+    #[json(default)]
+    pub osc52_clipboard: Osc52ClipboardPolicy
+    #[json(default)]
+    pub osc8_links_enabled: bool
+    #[json(default)]
+    pub allow_file_links: bool
+    #[json(default)]
+    pub confirm_multiline_paste: MultilinePastePolicy
+}
+
+impl Default for TerminalPermissionsConfig {
+    fn default() -> Self {
+        TerminalPermissionsConfig {
+            osc52_clipboard: Osc52ClipboardPolicy::default(),
+            osc8_links_enabled: true,
+            allow_file_links: false,
+            confirm_multiline_paste: MultilinePastePolicy::default(),
+        }
+    }
+}
+
+/// Durable session transcripts.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TranscriptsConfig {
+    #[json(default)]
+    pub enabled: bool
+    #[json(default)]
+    pub max_bytes: usize
+    #[json(default, skip_if = "none_u32")]
+    pub retain_days: Option<u32>
+}
+
+impl Default for TranscriptsConfig {
+    fn default() -> Self {
+        TranscriptsConfig {
+            enabled: true,
+            // `monitor::transcript::TRANSCRIPT_MAX_BYTES` = 1024 * 1024.
+            max_bytes: TRANSCRIPT_MAX_BYTES,
+            retain_days: None,
+        }
+    }
+}
+
+impl TranscriptsConfig {
+    /// The age limit in force, or `None` when nothing is being swept.
+    pub fn retention_days(&self) -> Option<u32> {
+        match self.retain_days {
+            Some(d) => {
+                if d > 0 {
+                    Some(d)
+                } else {
+                    None
+                }
+            }
+            None => None
+        }
+    }
+    pub fn warnings(&self) -> Vec<String> {
+        if self.retain_days == Some(0) {
+            return vec![
+                "transcripts.retain_days = 0 would delete every transcript, including this session's — retention is disabled until it is at least 1.".to_string(),
+            ]
+        }
+        Vec::new()
+    }
+}
+
+/// One field, because one field is what the sidebar reads.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SidebarConfig {
+    #[json(default)]
+    pub width_percent: u8
+}
+
+impl Default for SidebarConfig {
+    fn default() -> Self {
+        SidebarConfig { width_percent: 20 }
+    }
+}
+
+/// The Actions menu's pinned rows, by shortcut action id.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ActionsConfig {
+    #[json(default)]
+    pub favorites: Vec<String>
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ColorPreset {
+    #[json(default)]
+    pub name: String
+    #[json(default)]
+    pub hex: String
+}
+
+/// The shipped sidebar colour presets.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ColorsConfig {
+    #[json(default)]
+    pub presets: Vec<ColorPreset>
+}
+
+fn color_preset(name: &str, hex: &str) -> ColorPreset {
+    ColorPreset { name: name.to_string(), hex: hex.to_string() }
+}
+
+impl Default for ColorsConfig {
+    fn default() -> Self {
+        ColorsConfig { presets: vec![
+            color_preset("Ocean", "#000033"),
+            color_preset("Forest", "#002200"),
+            color_preset("Ember", "#330000"),
+            color_preset("Midnight", "#0a0a2e"),
+            color_preset("Moss", "#1a2e1a"),
+        ] }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProjectOverride {
+    #[json(default)]
+    pub name: String
+    #[json(default)]
+    pub path: String
+    #[json(default, skip_if = "none_str")]
+    pub bg_color: Option<String>
+}
+
+fn default_waiting_dwell_secs() -> u64 {
+    5
+}
+
+/// Above this, a dwell reads as a broken notification, not as debouncing.
+pub const DWELL_SENSIBLE_LIMIT_SECS: u64 = 300
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NotificationsConfig {
+    #[json(default)]
+    pub enabled: bool
+    #[json(default)]
+    pub notify_on_finish: bool
+    #[json(default)]
+    pub notify_on_waiting: bool
+    #[json(default)]
+    pub idle_threshold_secs: u64
+    #[json(default)]
+    pub cooldown_secs: u64
+    #[json(default = "default_waiting_dwell_secs")]
+    pub waiting_dwell_secs: u64
+    #[json(default, skip_if = "none_str")]
+    pub quiet_hours_start: Option<String>
+    #[json(default, skip_if = "none_str")]
+    pub quiet_hours_end: Option<String>
+    #[json(default)]
+    pub stuck_after_mins: u64
+    #[json(default)]
+    pub notify_on_stuck: bool
+}
+
+impl Default for NotificationsConfig {
+    fn default() -> Self {
+        NotificationsConfig {
+            enabled: true,
+            notify_on_finish: true,
+            notify_on_waiting: true,
+            idle_threshold_secs: 10,
+            cooldown_secs: 60,
+            waiting_dwell_secs: default_waiting_dwell_secs(),
+            quiet_hours_start: None,
+            quiet_hours_end: None,
+            stuck_after_mins: 10,
+            notify_on_stuck: false,
+        }
+    }
+}
+
+impl NotificationsConfig {
+    /// Complaints about values that are valid TOML but not usable settings.
+    pub fn warnings(&self) -> Vec<String> {
+        let mut out = Vec::new()
+        check_quiet_bound(
+            &mut out,
+            "quiet_hours_start",
+            &self.quiet_hours_start,
+            &self.quiet_hours_end,
+        )
+        check_quiet_bound(
+            &mut out,
+            "quiet_hours_end",
+            &self.quiet_hours_end,
+            &self.quiet_hours_start,
+        )
+        if self.waiting_dwell_secs > DWELL_SENSIBLE_LIMIT_SECS {
+            out.push(
+                format(
+                    "notifications.waiting_dwell_secs = {} delays every \"waiting for input\" notification by over {} minutes — set 0 to notify on the transition.",
+                    self.waiting_dwell_secs,
+                    DWELL_SENSIBLE_LIMIT_SECS / 60,
+                ),
+            )
+        }
+        out
+    }
+}
+
+fn check_quiet_bound(
+    out: &mut Vec<String>,
+    field: &str,
+    value: &Option<String>,
+    counterpart: &Option<String>,
+) {
+    match (value, counterpart) {
+        (Some(v), _) => {
+            if parse_quiet_hour(v).is_none() {
+                out.push(
+                    format(
+                        "notifications.{field} = \"{v}\" is not a valid 24-hour HH:MM time — quiet hours are disabled until it is corrected.",
+                    ),
+                )
+            }
+        }
+        (None, Some(_)) => {
+            out.push(
+                format(
+                    "notifications.{field} is missing — quiet hours need both a start and an end, so nothing is being suppressed.",
+                ),
+            )
+        }
+        _ => {}
+    }
+}
+
+fn opt_str(value: &std::json::Value, key: &str) -> Option<String> {
+    match value.get(key) {
+        None => None
+        Some(v) => match v.as_str() {
+            Some(s) => Some(s.to_string())
+            None => None
+        }
+    }
+}
+
+/// The 19 optional UI colour overrides; absent renders as no override.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiColorOverrides {
+    #[json(default, skip_if = "none_str")]
+    pub bg_deep: Option<String>
+    #[json(default, skip_if = "none_str")]
+    pub bg_bar: Option<String>
+    #[json(default, skip_if = "none_str")]
+    pub bg_surface: Option<String>
+    #[json(default, skip_if = "none_str")]
+    pub bg_main: Option<String>
+    #[json(default, skip_if = "none_str")]
+    pub border: Option<String>
+    #[json(default, skip_if = "none_str")]
+    pub control_surface: Option<String>
+    #[json(default, skip_if = "none_str")]
+    pub text_primary: Option<String>
+    #[json(default, skip_if = "none_str")]
+    pub text_secondary: Option<String>
+    #[json(default, skip_if = "none_str")]
+    pub text_muted: Option<String>
+    #[json(default, skip_if = "none_str")]
+    pub text_dim: Option<String>
+    #[json(default, skip_if = "none_str")]
+    pub accent_primary: Option<String>
+    #[json(default, skip_if = "none_str")]
+    pub accent_selected: Option<String>
+    #[json(default, skip_if = "none_str")]
+    pub hover_bg: Option<String>
+    #[json(default, skip_if = "none_str")]
+    pub hover_text: Option<String>
+    #[json(default, skip_if = "none_str")]
+    pub status_waiting: Option<String>
+    #[json(default, skip_if = "none_str")]
+    pub status_info: Option<String>
+    #[json(default, skip_if = "none_str")]
+    pub status_favorite: Option<String>
+    #[json(default, skip_if = "none_str")]
+    pub status_error: Option<String>
+    #[json(default, skip_if = "none_str")]
+    pub status_inactive: Option<String>
+}
+
+impl UiColorOverrides {
+    fn get(&self, field: &str) -> Option<String> {
+        match field {
+            "bg_deep" => self.bg_deep.clone()
+            "bg_bar" => self.bg_bar.clone()
+            "bg_surface" => self.bg_surface.clone()
+            "bg_main" => self.bg_main.clone()
+            "border" => self.border.clone()
+            "control_surface" => self.control_surface.clone()
+            "text_primary" => self.text_primary.clone()
+            "text_secondary" => self.text_secondary.clone()
+            "text_muted" => self.text_muted.clone()
+            "text_dim" => self.text_dim.clone()
+            "accent_primary" => self.accent_primary.clone()
+            "accent_selected" => self.accent_selected.clone()
+            "hover_bg" => self.hover_bg.clone()
+            "hover_text" => self.hover_text.clone()
+            "status_waiting" => self.status_waiting.clone()
+            "status_info" => self.status_info.clone()
+            "status_favorite" => self.status_favorite.clone()
+            "status_error" => self.status_error.clone()
+            "status_inactive" => self.status_inactive.clone()
+            _ => None
+        }
+    }
+    fn set(&mut self, field: &str, value: Option<String>) {
+        match field {
+            "bg_deep" => self.bg_deep = value
+            "bg_bar" => self.bg_bar = value
+            "bg_surface" => self.bg_surface = value
+            "bg_main" => self.bg_main = value
+            "border" => self.border = value
+            "control_surface" => self.control_surface = value
+            "text_primary" => self.text_primary = value
+            "text_secondary" => self.text_secondary = value
+            "text_muted" => self.text_muted = value
+            "text_dim" => self.text_dim = value
+            "accent_primary" => self.accent_primary = value
+            "accent_selected" => self.accent_selected = value
+            "hover_bg" => self.hover_bg = value
+            "hover_text" => self.hover_text = value
+            "status_waiting" => self.status_waiting = value
+            "status_info" => self.status_info = value
+            "status_favorite" => self.status_favorite = value
+            "status_error" => self.status_error = value
+            "status_inactive" => self.status_inactive = value
+            _ => {}
+        }
+    }
+}
+
+fn default_copy_on_select() -> bool {
+    true
+}
+
+fn default_normalize_on_copy() -> bool {
+    true
+}
+
+fn default_shift_enter_newline() -> bool {
+    true
+}
+
+fn default_ui_font_size() -> u32 {
+    13
+}
+
+fn default_minimum_contrast_ratio() -> f64 {
+    3.0
+}
+
+/// Appearance: fonts, themes, cursor, scrollback, UI colour overrides.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AppearanceConfig {
+    #[json(default)]
+    pub font_family: String
+    #[json(default)]
+    pub font_size: u32
+    #[json(default = "default_ui_font_size")]
+    pub ui_font_size: u32
+    #[json(default)]
+    pub cursor_style: String
+    #[json(default)]
+    pub cursor_blink: bool
+    #[json(default)]
+    pub terminal_theme: String
+    #[json(default)]
+    pub ui_theme: String
+    #[json(default)]
+    pub scrollback_lines: u32
+    #[json(default)]
+    pub ui_colors: UiColorOverrides
+    #[json(default = "default_copy_on_select")]
+    pub copy_on_select: bool
+    #[json(default = "default_normalize_on_copy")]
+    pub normalize_on_copy: bool
+    #[json(default = "default_shift_enter_newline")]
+    pub shift_enter_newline: bool
+    #[json(default)]
+    pub screen_reader_mode: bool
+    #[json(default)]
+    pub option_as_meta: bool
+    #[json(default)]
+    pub dismissed_hints: Vec<String>
+    #[json(default = "default_minimum_contrast_ratio")]
+    pub minimum_contrast_ratio: f64
+}
+
+impl Default for AppearanceConfig {
+    fn default() -> Self {
+        AppearanceConfig {
+            font_family: "monospace".to_string(),
+            font_size: 13,
+            ui_font_size: 13,
+            cursor_style: "block".to_string(),
+            cursor_blink: true,
+            terminal_theme: "Dark".to_string(),
+            ui_theme: "Navy".to_string(),
+            scrollback_lines: 10000,
+            ui_colors: UiColorOverrides::default(),
+            copy_on_select: true,
+            normalize_on_copy: true,
+            shift_enter_newline: true,
+            screen_reader_mode: false,
+            option_as_meta: false,
+            dismissed_hints: Vec::new(),
+            minimum_contrast_ratio: default_minimum_contrast_ratio(),
+        }
+    }
+}
+
+/// What a Merge/Replace import preview shows.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConfigMergeReport {
+    pub added: Vec<String>
+    pub kept_local: Vec<String>
+    pub tool_conflicts: Vec<String>
+    pub tools_declared: Vec<String>
+    pub skipped_builtin_overrides: Vec<String>
+    pub loosened: Vec<String>
+}
+
+/// Which import mode a preview describes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportMode {
+    Merge
+    Replace
+}
+
+/// Shiba's `Map` keeps insertion order, so emit sorted (load already sorts via
+/// `sorted_map_str`).
+pub mod sorted_str_map {
+    use std::collections::Map
+    use std::json::{JsonError, Value}
+
+    pub fn to_json(map: &Map<String, String>) -> Value {
+        let mut keys = Vec::new()
+        for k in map.keys() {
+            keys.push(k.clone())
+        }
+        keys.sort()
+        let mut obj = std::json::Object::new()
+        for k in keys {
+            if let Some(v) = map.get(&k) {
+                obj.insert(k, Value::text(v))
+            }
+        }
+        Value::object(obj)
+    }
+
+    pub fn from_json(v: &Value) -> Result<Map<String, String>, JsonError> {
+        let mut out = Map::new()
+        if let Some(obj) = v.as_object() {
+            for (key, row) in obj.iter() {
+                if let Some(s) = row.as_str() {
+                    out.insert(key.clone(), s.to_string())
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// The on-disk `config.toml`. Field order is the serialisation order.
+///
+/// No `PartialEq` derive: `PricingConfig` has none (its serialised form is
+/// overrides-only, and `==` on the in-memory table would disagree with it);
+/// `differs_from` compares serialisations.
+#[derive(Debug, Clone, Serialize)]
+pub struct Config {
+    #[json(default)]
+    pub session_discovery: SessionDiscoveryConfig
+    #[json(default)]
+    pub terminals: TerminalsConfig
+    #[json(default)]
+    pub transcripts: TranscriptsConfig
+    #[json(default)]
+    pub sidebar: SidebarConfig
+    #[json(default)]
+    pub colors: ColorsConfig
+    #[json(default)]
+    pub projects: Vec<ProjectOverride>
+    #[json(default)]
+    pub notifications: NotificationsConfig
+    #[json(default)]
+    pub appearance: AppearanceConfig
+    #[json(default)]
+    pub terminal_permissions: TerminalPermissionsConfig
+    #[json(default, with = "sorted_str_map")]
+    pub shortcuts: Map<String, String>
+    #[json(default)]
+    pub actions: ActionsConfig
+    #[json(default)]
+    pub pricing: PricingConfig
+    #[json(default)]
+    pub budgets: BudgetsConfig
+    #[json(default)]
+    pub ai_tools: Vec<ToolSpec>
+    #[json(default)]
+    pub claude_code: ClaudeCodeConfig
+    #[json(default)]
+    pub remote_hosts: Vec<RemoteHostProfile>
+    #[json(default)]
+    pub warn_when_remote_dir_is_busy: bool
+    #[json(default)]
+    pub dormancy: DormancyConfig
+    #[json(default)]
+    pub updates: UpdatesConfig
+    /// `None` when unset, so a config without it is written unchanged.
+    #[json(default, skip_if_none)]
+    pub redaction: Option<RedactionConfig>
+}
+
+/// `[redaction]`: the user's own secret shapes.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RedactionConfig {
+    #[json(default)]
+    pub patterns: Vec<String>
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            session_discovery: SessionDiscoveryConfig::default(),
+            terminals: TerminalsConfig::default(),
+            transcripts: TranscriptsConfig::default(),
+            sidebar: SidebarConfig::default(),
+            colors: ColorsConfig::default(),
+            projects: Vec::new(),
+            notifications: NotificationsConfig::default(),
+            appearance: AppearanceConfig::default(),
+            terminal_permissions: TerminalPermissionsConfig::default(),
+            shortcuts: Map::new(),
+            actions: ActionsConfig::default(),
+            pricing: PricingConfig::default(),
+            budgets: BudgetsConfig::default(),
+            ai_tools: Vec::new(),
+            claude_code: ClaudeCodeConfig::default(),
+            remote_hosts: Vec::new(),
+            warn_when_remote_dir_is_busy: false,
+            dormancy: DormancyConfig::default(),
+            updates: UpdatesConfig::default(),
+            redaction: None,
+        }
+    }
+}
+
+fn sorted_map_str(map: &Map<String, String>) -> Map<String, String> {
+    let mut keys = Vec::new()
+    for k in map.keys() {
+        keys.push(k.clone())
+    }
+    keys.sort()
+    let mut out = Map::new()
+    for k in keys {
+        if let Some(v) = map.get(&k) {
+            out.insert(k, v.clone())
+        }
+    }
+    out
+}
+
+impl Config {
+    fn config_to_json(&self) -> std::json::Value {
+        self.to_json()
+    }
+    pub fn to_toml_pretty(&self) -> Result<String, ConfigError> {
+        match toml::to_string_json(&self.config_to_json(), true, false) {
+            Ok(s) => Ok(s)
+            Err(e) => Err(ConfigError::TomlSerialize(e.render()))
+        }
+    }
+    pub fn to_toml(&self) -> Result<String, ConfigError> {
+        match toml::to_string_json(&self.config_to_json(), false, false) {
+            Ok(s) => Ok(s)
+            Err(e) => Err(ConfigError::TomlSerialize(e.render()))
+        }
+    }
+    /// Returns the path to the config file.
+    pub fn config_path() -> Result<PathBuf, ConfigError> {
+        match config_dir_platform() {
+            Some(d) => Ok(d.join("shibaterm").join("config.toml"))
+            None => Err(ConfigError::NoHomeDir)
+        }
+    }
+    /// Load config from a specific path, falling back to defaults.
+    pub fn load_from(path: Path) -> Result<Config, ConfigError> {
+        if !path.exists() {
+            return Ok(Config::default())
+        }
+        if let Err(e) = harden_file(path) {
+            eprintln("[config] could not narrow config permissions: {e}")
+        }
+        let contents = fs::read_to_string(path)?
+        match parse_config(&contents) {
+            Ok(cfg) => Ok(cfg)
+            Err(e) => Err(e)
+        }
+    }
+    /// Move an unreadable `config.toml` aside, returning where it went.
+    pub fn quarantine_corrupt(path: Path) -> Result<PathBuf, io::Error> {
+        let stamp = DateTime::from_system_time_utc(std::time::SystemTime::now()).format(
+            "%Y%m%dT%H%M%SZ",
+        )
+        let name = match path.file_name() {
+            Some(n) => format("{n}.corrupt-{stamp}")
+            None => format("config.toml.corrupt-{stamp}")
+        }
+        let dest = path.with_file_name(&name)
+        fs::rename(path, &dest)?
+        Ok(dest)
+    }
+    /// Load config from disk, falling back to defaults if missing.
+    pub fn load() -> Result<Config, ConfigError> {
+        let path = Config::config_path()?
+        let config = Config::load_from(&path)?
+        config.install_redaction()
+        Ok(config)
+    }
+    /// Make `[redaction]` live in this process. Not part of `load_from`,
+    /// which also reads imported envelopes.
+    pub fn install_redaction(&self) {
+        set_user_patterns(self.redaction_patterns())
+    }
+    pub fn redaction_patterns(&self) -> &[String] {
+        match &self.redaction {
+            Some(r) => &r.patterns
+            None => &[]
+        }
+    }
+    /// Every section's complaints about values that parsed but are unusable.
+    pub fn warnings(&self) -> Vec<String> {
+        let mut out = self.notifications.warnings()
+        for w in self.budgets.warnings(&self.pricing) {
+            out.push(w)
+        }
+        for w in self.transcripts.warnings() {
+            out.push(w)
+        }
+        for w in self.dormancy.warnings() {
+            out.push(w)
+        }
+        for spec in &self.ai_tools {
+            if let Err(w) = validate(spec) {
+                out.push(w)
+            }
+        }
+        out
+    }
+    /// The additive half of a settings import.
+    pub fn merge_additively(&self, incoming: &Config) -> (Config, ConfigMergeReport) {
+        let mut merged = self.clone()
+        let mut report = ConfigMergeReport::default()
+        for spec in &incoming.ai_tools {
+            report.tools_declared.push(describe_spec(spec))
+            if is_builtin_id(&spec.id) {
+                report.skipped_builtin_overrides.push(describe_spec(spec))
+                continue
+            }
+            let taken = tool_present(&merged.ai_tools, &spec.id)
+            if taken {
+                report.tool_conflicts.push(spec.id.clone())
+            } else {
+                report.added.push(format("tool “{}”", spec.id))
+                let mut spec = spec.clone()
+                spec.source = IMPORTED_SOURCE.to_string()
+                merged.ai_tools.push(spec)
+            }
+        }
+        for host in &incoming.remote_hosts {
+            if host_present(&merged.remote_hosts, host) {
+                report.kept_local.push(format("remote host {}", host.nickname))
+            } else {
+                report.added.push(format("remote host {}", host.nickname))
+                merged.remote_hosts.push(host.clone())
+            }
+        }
+        for over in &incoming.projects {
+            if project_present(&merged.projects, &over.path) {
+                report.kept_local.push(format("project override {}", over.path))
+            } else {
+                report.added.push(format("project override {}", over.path))
+                merged.projects.push(over.clone())
+            }
+        }
+        for (model, price) in incoming.pricing.models.iter() {
+            if merged.pricing.models.contains_key(model) {
+                report.kept_local.push(format("price for {model}"))
+            } else {
+                report.added.push(format("price for {model}"))
+                merged.pricing.models.insert(model.clone(), *price)
+            }
+        }
+        for (action, chord) in incoming.shortcuts.iter() {
+            if merged.shortcuts.contains_key(action) {
+                report.kept_local.push(format("shortcut {action}"))
+            } else {
+                report.added.push(format("shortcut {action}"))
+                merged.shortcuts.insert(action.clone(), chord.clone())
+            }
+        }
+        report.loosened = self.loosened_settings(incoming, ImportMode::Merge)
+        (merged, report)
+    }
+    /// What a *Replace* import would do, for the preview.
+    pub fn replace_report(&self, incoming: &Config) -> ConfigMergeReport {
+        let mut report = ConfigMergeReport::default()
+        for spec in &incoming.ai_tools {
+            report.tools_declared.push(describe_spec(spec))
+            if is_builtin_id(&spec.id) {
+                report.skipped_builtin_overrides.push(describe_spec(spec))
+                continue
+            }
+            if tool_present(&self.ai_tools, &spec.id) {
+                report.tool_conflicts.push(spec.id.clone())
+            } else {
+                report.added.push(format("tool “{}”", spec.id))
+            }
+        }
+        for host in &incoming.remote_hosts {
+            if !host_present(&self.remote_hosts, host) {
+                report.added.push(format("remote host {}", host.nickname))
+            }
+        }
+        report.loosened = self.loosened_settings(incoming, ImportMode::Replace)
+        report
+    }
+    // Every `TerminalPermissionsConfig` field is named by
+    // `loosened_settings_names_every_permission_field`'s source scan of
+    // this file: osc52_clipboard, osc8_links_enabled, allow_file_links,
+    // confirm_multiline_paste.
+    fn loosened_settings(&self, incoming: &Config, mode: ImportMode) -> Vec<String> {
+        let mut out = Vec::new()
+        for spec in &incoming.ai_tools {
+            if is_builtin_id(&spec.id) {
+                continue
+            }
+            if tool_present(&self.ai_tools, &spec.id) {
+                continue
+            }
+            out.push(format("declared launch command: {}", describe_spec(spec)))
+        }
+        for host in &incoming.remote_hosts {
+            if host_present(&self.remote_hosts, host) {
+                continue
+            }
+            out.push(format("remote host “{}” ({})", host.nickname, host.host))
+        }
+        if mode == ImportMode::Replace {
+            let local = &self.terminal_permissions
+            let next = &incoming.terminal_permissions
+            if next.osc52_clipboard != local.osc52_clipboard {
+                if next.osc52_clipboard == Osc52ClipboardPolicy::Allow {
+                    out.push("OSC 52 clipboard writes set to allow (no confirmation)".to_string())
+                } else if next.osc52_clipboard == Osc52ClipboardPolicy::Ask &&
+                    local.osc52_clipboard == Osc52ClipboardPolicy::Off {
+                    out.push("OSC 52 clipboard writes enabled (asked)".to_string())
+                }
+            }
+            if next.allow_file_links && !local.allow_file_links {
+                out.push("file:// links opened on click".to_string())
+            }
+            if next.osc8_links_enabled && !local.osc8_links_enabled {
+                out.push("terminal link clicks enabled".to_string())
+            }
+            if paste_confirms(next.confirm_multiline_paste) < paste_confirms(
+                local.confirm_multiline_paste,
+            ) {
+                if next.confirm_multiline_paste == MultilinePastePolicy::Never {
+                    out.push("multi-line pastes sent without confirmation".to_string())
+                } else {
+                    out.push("multi-line paste confirmation only for unbracketed panes".to_string())
+                }
+            }
+            if incoming.updates.check_enabled && !self.updates.check_enabled {
+                out.push("update checks enabled".to_string())
+            }
+        }
+        out
+    }
+    /// Persist the current config to the given path (atomic, owner-only).
+    pub fn save_to(&self, path: Path) -> Result<(), ConfigError> {
+        if let Some(parent) = path.parent() {
+            ensure_private_dir(parent)?
+        }
+        let contents = self.to_toml_pretty()?
+        let tmp = path.with_extension(&format("toml.tmp.{}", process::id()))
+        {
+            let mut file = create_private_file(&tmp)?
+            harden_file(&tmp)?
+            file.write_all(contents.as_bytes())?
+            file.sync_all()?
+        }
+        if let Err(e) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp)
+            return Err(ConfigError::Io(e))
+        }
+        if let Some(parent) = path.parent() {
+            if let Ok(dir) = fs::File::open(parent) {
+                let _ = dir.sync_all()
+            }
+        }
+        Ok(())
+    }
+    /// Persist to `config_path()`.
+    pub fn save(&self) -> Result<(), ConfigError> {
+        let path = Config::config_path()?
+        self.save_to(&path)
+    }
+    /// Serialized comparison: a serialization failure reports different.
+    pub fn differs_from(&self, other: &Config) -> bool {
+        match (self.to_toml(), other.to_toml()) {
+            (Ok(a), Ok(b)) => a != b
+            _ => true
+        }
+    }
+}
+
+fn tool_present(tools: &[ToolSpec], id: &str) -> bool {
+    for t in tools {
+        if t.id == id {
+            return true
+        }
+    }
+    false
+}
+
+fn host_present(hosts: &[RemoteHostProfile], host: &RemoteHostProfile) -> bool {
+    for h in hosts {
+        if h.host == host.host && h.nickname == host.nickname {
+            return true
+        }
+    }
+    false
+}
+
+fn project_present(projects: &[ProjectOverride], path: &str) -> bool {
+    for p in projects {
+        if p.path == path {
+            return true
+        }
+    }
+    false
+}
+
+fn paste_confirms(policy: MultilinePastePolicy) -> i64 {
+    match policy {
+        MultilinePastePolicy::Always => 2
+        MultilinePastePolicy::Unbracketed => 1
+        MultilinePastePolicy::Never => 0
+    }
+}
+
+// --- Platform config dir (`dirs::config_dir`) ---
+fn config_dir_platform() -> Option<PathBuf> {
+    if std::env::consts::OS == "macos" {
+        match resolved_home() {
+            Some(home) => Some(home.join("Library").join("Application Support"))
+            None => None
+        }
+    } else {
+        env::config_dir()
+    }
+}
+
+// --- Load: parse into json Values, hand-build sections ---
+fn float_unexpected(f: f64) -> String {
+    if !f.is_finite() {
+        return format("floating point `{f}`")
+    }
+    let mut s = expand_exponent(&format("{f}"))
+    if !s.contains('.') {
+        s.push_str(".0")
+    }
+    format("floating point `{s}`")
+}
+
+/// Expand `"1.5e3"`/`"1e-7"` into plain decimal notation.
+fn expand_exponent(s: &str) -> String {
+    let Some(epos) = s.find('e').or_else(fn() { s.find('E') }) else {
+        return s.to_string()
+    }
+    let mant = &s[..epos]
+    let exp_text = s[epos + 1..].trim_start_matches('+')
+    let exp: i64 = match exp_text.parse() {
+        Ok(v) => v
+        Err(_) => return s.to_string()
+    }
+    let negative = mant.starts_with('-')
+    let digits: String = mant.chars().filter(fn(c) { c.is_ascii_digit() }).collect()
+    let int_len = match mant.find('.') {
+        Some(dot) => dot -
+            if negative {
+                1
+            } else {
+                0
+            }
+        None => digits.len()
+    }
+    let point = i64::saturating_from(int_len) + exp
+    let mut out = String::new()
+    if negative {
+        out.push('-')
+    }
+    if point <= 0 {
+        out.push_str("0.")
+        for _ in 0..-point {
+            out.push('0')
+        }
+        out.push_str(&digits)
+    } else if usize::saturating_from(point) >= digits.len() {
+        out.push_str(&digits)
+        for _ in 0..usize::saturating_from(point) - digits.len() {
+            out.push('0')
+        }
+    } else {
+        out.push_str(&digits[..usize::saturating_from(point)])
+        out.push('.')
+        out.push_str(&digits[usize::saturating_from(point)..])
+    }
+    out
+}
+
+fn debug_string(s: &str) -> String {
+    let mut out = String::from("\"")
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\"")
+            '\\' => out.push_str("\\\\")
+            '\n' => out.push_str("\\n")
+            '\r' => out.push_str("\\r")
+            '\t' => out.push_str("\\t")
+            '\'' => out.push(c)
+            _ => {
+                for escaped in c.escape_debug() {
+                    out.push(escaped)
+                }
+            }
+        }
+    }
+    out.push('"')
+    out
+}
+
+/// Serde `Unexpected` rendering. Floats are `floating point` with a forced
+/// decimal point; strings are Debug-escaped.
+pub fn config_unexpected(v: &std::json::Value) -> String {
+    match v {
+        std::json::Value::Bool(b) => format("boolean `{b}`")
+        std::json::Value::Number(n) => match integer_unexpected(n) {
+            Some(s) => s
+            None => match v.as_f64() {
+                Some(f) => float_unexpected(f)
+                None => "floating point `0.0`".to_string()
+            }
+        }
+        std::json::Value::String(s) => format("string {}", debug_string(s))
+        std::json::Value::Array(_) => "sequence".to_string()
+        std::json::Value::Object(_) => "map".to_string()
+        std::json::Value::Null => "unit value".to_string()
+    }
+}
+
+/// `integer \`<n>\`` for a number written as an integer.
+fn integer_unexpected(n: &std::json::Number) -> Option<String> {
+    if n.is_f64() {
+        return None
+    }
+    match n.as_i64() {
+        Some(i) => Some(format("integer `{i}`"))
+        None => match n.as_u64() {
+            Some(u) => Some(format("integer `{u}`"))
+            None => None
+        }
+    }
+}
+
+fn invalid_type(v: &std::json::Value, expected: &str) -> String {
+    format("invalid type: {}, expected {expected}", config_unexpected(v))
+}
+
+/// serde_json's `Unexpected` rendering (the MCP surface).
+/// Integers/strings/bools match `config_unexpected` except null, which serde_json
+/// spells `null` (serde_core: `unit value`).
+pub fn serde_json_unexpected(v: &std::json::Value) -> String {
+    match v {
+        std::json::Value::Bool(b) => format("boolean `{b}`")
+        std::json::Value::Number(n) => match integer_unexpected(n) {
+            Some(s) => s
+            None => match v.as_f64() {
+                Some(f) => format("floating point `{}`", zmij_f64(f))
+                None => "floating point `0.0`".to_string()
+            }
+        }
+        std::json::Value::String(s) => format("string {}", debug_string(s))
+        std::json::Value::Array(_) => "sequence".to_string()
+        std::json::Value::Object(_) => "map".to_string()
+        std::json::Value::Null => "null".to_string()
+    }
+}
+
+/// `zmij`'s float spelling: shortest round-trip digits, fixed notation
+/// for decimal exponents in -5..=15 (with `.0` for integral values),
+/// signed exponent (`1e+16`, `1e-6`) outside. Shiba's `{:e}` supplies
+/// the same shortest digits; only the notation choice is ours.
+fn zmij_f64(f: f64) -> String {
+    if !f.is_finite() {
+        return format("{f}")
+    }
+    if f == 0.0 {
+        return if f.is_sign_negative() {
+            "-0.0".to_string()
+        } else {
+            "0.0".to_string()
+        }
+    }
+    let exp_str = format("{f:e}")
+    let Some(epos) = exp_str.find('e').or_else(fn() { exp_str.find('E') }) else {
+        return exp_str
+    }
+    let exp: i64 = match exp_str[epos + 1..].trim_start_matches('+').parse() {
+        Ok(v) => v
+        Err(_) => return exp_str
+    }
+    if exp >= -5 && exp <= 15 {
+        let mut s = expand_exponent(&exp_str)
+        if !s.contains('.') {
+            s.push_str(".0")
+        }
+        return s
+    }
+    let mant = &exp_str[..epos]
+    let negative = mant.starts_with('-')
+    let mut digits: String = mant.chars().filter(fn(c) { c.is_ascii_digit() }).collect()
+    while digits.len() > 1 && digits.ends_with('0') {
+        digits.pop()
+    }
+    let mut out = String::new()
+    if negative {
+        out.push('-')
+    }
+    out.push_str(&digits[..1])
+    if digits.len() > 1 {
+        out.push('.')
+        out.push_str(&digits[1..])
+    }
+    out.push('e')
+    if exp >= 0 {
+        out.push('+')
+    }
+    out.push_str(&exp.to_string())
+    out
+}
+
+fn field_err(path: &str, msg: String) -> (String, Vec<String>) {
+    let mut keys = path.split('.').map(fn(s) { s.to_string() }).collect::<Vec<String>>()
+    if keys.is_empty() {
+        keys.push(String::new())
+    }
+    (msg, keys)
+}
+
+/// Like `field_err`, but the path segments are already split — for keys
+/// containing dots (`"gpt-5.5"`, `"/x.y"`), which a dotted string would
+/// mis-segment for span location.
+fn field_err_keys(keys: Vec<String>, msg: String) -> (String, Vec<String>) {
+    (msg, keys)
+}
+
+fn get_bool_field(obj: &std::json::Object, key: &str, path: &str, default: bool) -> Result<
+    bool,
+    (String, Vec<String>),
+> {
+    match obj.get(key) {
+        None => Ok(default)
+        Some(v) => match v.as_bool() {
+            Some(b) => Ok(b)
+            None => Err(field_err(path, invalid_type(v, "a boolean")))
+        }
+    }
+}
+
+fn get_i64_field(obj: &std::json::Object, key: &str, path: &str, default: i64) -> Result<
+    i64,
+    (String, Vec<String>),
+> {
+    match obj.get(key) {
+        None => Ok(default)
+        Some(v) => match v.as_i64() {
+            Some(i) => Ok(i)
+            None => {
+                if v.as_f64().is_some() {
+                    Err(field_err(path, invalid_type(v, "i64")))
+                } else {
+                    Err(field_err(path, invalid_type(v, "i64")))
+                }
+            }
+        }
+    }
+}
+
+fn get_opt_i64_field(obj: &std::json::Object, key: &str, path: &str) -> Result<
+    Option<i64>,
+    (String, Vec<String>),
+> {
+    match obj.get(key) {
+        None => Ok(None)
+        Some(v) => match v.as_i64() {
+            Some(i) => Ok(Some(i))
+            None => Err(field_err(path, invalid_type(v, "i64")))
+        }
+    }
+}
+
+fn get_opt_u32_field(obj: &std::json::Object, key: &str, path: &str) -> Result<
+    Option<u32>,
+    (String, Vec<String>),
+> {
+    match obj.get(key) {
+        None => Ok(None)
+        Some(v) => match v.as_i64() {
+            Some(i) => match u32::try_from(i) {
+                Ok(u) => Ok(Some(u))
+                Err(_) => Err(field_err(path, format("invalid value: integer `{i}`, expected u32")))
+            }
+            None => Err(field_err(path, invalid_type(v, "u32")))
+        }
+    }
+}
+
+fn get_bounded_u64_field(
+    obj: &std::json::Object,
+    key: &str,
+    path: &str,
+    default: u64,
+    max: u64,
+    expected: &str,
+) -> Result<u64, (String, Vec<String>)> {
+    match obj.get(key) {
+        None => Ok(default)
+        Some(v) => match v.as_i64() {
+            Some(i) => {
+                if i >= 0 && u64::saturating_from(i) <= max {
+                    Ok(u64::saturating_from(i))
+                } else {
+                    Err(
+                        field_err(path, format("invalid value: integer `{i}`, expected {expected}")),
+                    )
+                }
+            }
+            None => Err(field_err(path, invalid_type(v, expected)))
+        }
+    }
+}
+
+fn get_u64_field(obj: &std::json::Object, key: &str, path: &str, default: u64) -> Result<
+    u64,
+    (String, Vec<String>),
+> {
+    get_bounded_u64_field(obj, key, path, default, u64::MAX, "u64")
+}
+
+fn get_u32_field(obj: &std::json::Object, key: &str, path: &str, default: u32) -> Result<
+    u32,
+    (String, Vec<String>),
+> {
+    match get_bounded_u64_field(obj, key, path, default as u64, u32::MAX as u64, "u32") {
+        Ok(n) => Ok(u32::try_from(n).unwrap_or(u32::MAX))
+        Err(e) => Err(e)
+    }
+}
+
+fn get_u8_field(obj: &std::json::Object, key: &str, path: &str, default: u8) -> Result<
+    u8,
+    (String, Vec<String>),
+> {
+    match get_bounded_u64_field(obj, key, path, default as u64, u8::MAX as u64, "u8") {
+        Ok(n) => Ok(u8::try_from(n).unwrap_or(u8::MAX))
+        Err(e) => Err(e)
+    }
+}
+
+fn get_usize_field(obj: &std::json::Object, key: &str, path: &str, default: usize) -> Result<
+    usize,
+    (String, Vec<String>),
+> {
+    match get_bounded_u64_field(obj, key, path, default as u64, u64::MAX, "usize") {
+        Ok(n) => Ok(usize::try_from(n).unwrap_or(usize::MAX))
+        Err(e) => Err(e)
+    }
+}
+
+fn get_f64_field(obj: &std::json::Object, key: &str, path: &str, default: f64) -> Result<
+    f64,
+    (String, Vec<String>),
+> {
+    match obj.get(key) {
+        None => Ok(default)
+        Some(v) => match v.as_f64() {
+            Some(f) => Ok(f)
+            None => Err(field_err(path, invalid_type(v, "f64")))
+        }
+    }
+}
+
+fn get_opt_f64_field(obj: &std::json::Object, key: &str, path: &str) -> Result<
+    Option<f64>,
+    (String, Vec<String>),
+> {
+    match obj.get(key) {
+        None => Ok(None)
+        Some(v) => match v.as_f64() {
+            Some(f) => Ok(Some(f))
+            None => Err(field_err(path, invalid_type(v, "f64")))
+        }
+    }
+}
+
+fn get_str_field(obj: &std::json::Object, key: &str, path: &str, default: &str) -> Result<
+    String,
+    (String, Vec<String>),
+> {
+    match obj.get(key) {
+        None => Ok(default.to_string())
+        Some(v) => match v.as_str() {
+            Some(s) => Ok(s.to_string())
+            None => Err(field_err(path, invalid_type(v, "a string")))
+        }
+    }
+}
+
+fn get_opt_str_field(obj: &std::json::Object, key: &str, path: &str) -> Result<
+    Option<String>,
+    (String, Vec<String>),
+> {
+    match obj.get(key) {
+        None => Ok(None)
+        Some(v) => match v.as_str() {
+            Some(s) => Ok(Some(s.to_string()))
+            None => Err(field_err(path, invalid_type(v, "a string")))
+        }
+    }
+}
+
+fn get_str_vec_field(obj: &std::json::Object, key: &str, path: &str) -> Result<
+    Vec<String>,
+    (String, Vec<String>),
+> {
+    match obj.get(key) {
+        None => Ok(Vec::new())
+        Some(v) => match v.as_array() {
+            None => Err(field_err(path, invalid_type(v, "a sequence")))
+            Some(items) => {
+                let mut out = Vec::new()
+                for (i, item) in items.iter().enumerate() {
+                    let Some(s) = item.as_str() else {
+                        return Err(field_err(&format("{path}.{i}"), invalid_type(item, "a string")))
+                    }
+                    out.push(s.to_string())
+                }
+                Ok(out)
+            }
+        }
+    }
+}
+
+fn table_of<'a>(root: &'a std::json::Object, key: &str, struct_name: &str) -> Result<
+    Option<&'a std::json::Object>,
+    (String, Vec<String>),
+> {
+    match root.get(key) {
+        None => Ok(None)
+        Some(v) => match v.as_object() {
+            Some(o) => Ok(Some(o))
+            None => Err(field_err(key, invalid_type(v, struct_name)))
+        }
+    }
+}
+
+fn parse_session_discovery(root: &std::json::Object) -> Result<
+    SessionDiscoveryConfig,
+    (String, Vec<String>),
+> {
+    let d = SessionDiscoveryConfig::default()
+    match table_of(root, "session_discovery", "struct SessionDiscoveryConfig")? {
+        None => Ok(d)
+        Some(t) => {
+            let mut out = SessionDiscoveryConfig::default()
+            out.enabled = get_bool_field(t, "enabled", "session_discovery.enabled", d.enabled)?
+            out.purge_bench_projects = get_bool_field(
+                t,
+                "purge_bench_projects",
+                "session_discovery.purge_bench_projects",
+                d.purge_bench_projects,
+            )?
+            if let Some(_) = t.get("ignore_path_components") {
+                out.ignore_path_components = get_str_vec_field(
+                    t,
+                    "ignore_path_components",
+                    "session_discovery.ignore_path_components",
+                )?
+            }
+            Ok(out)
+        }
+    }
+}
+
+fn parse_terminals(root: &std::json::Object) -> Result<TerminalsConfig, (String, Vec<String>)> {
+    let d = TerminalsConfig::default()
+    match table_of(root, "terminals", "struct TerminalsConfig")? {
+        None => Ok(d)
+        Some(t) => Ok(
+            TerminalsConfig { max_live: get_usize_field(
+                t,
+                "max_live",
+                "terminals.max_live",
+                d.max_live,
+            )? },
+        )
+    }
+}
+
+fn parse_transcripts(root: &std::json::Object) -> Result<TranscriptsConfig, (String, Vec<String>)> {
+    let d = TranscriptsConfig::default()
+    match table_of(root, "transcripts", "struct TranscriptsConfig")? {
+        None => Ok(d)
+        Some(t) => Ok(
+            TranscriptsConfig {
+                enabled: get_bool_field(t, "enabled", "transcripts.enabled", d.enabled)?,
+                max_bytes: get_usize_field(t, "max_bytes", "transcripts.max_bytes", d.max_bytes)?,
+                retain_days: get_opt_u32_field(t, "retain_days", "transcripts.retain_days")?,
+            },
+        )
+    }
+}
+
+fn parse_sidebar(root: &std::json::Object) -> Result<SidebarConfig, (String, Vec<String>)> {
+    let d = SidebarConfig::default()
+    match table_of(root, "sidebar", "struct SidebarConfig")? {
+        None => Ok(d)
+        Some(t) => Ok(
+            SidebarConfig { width_percent: get_u8_field(
+                t,
+                "width_percent",
+                "sidebar.width_percent",
+                d.width_percent,
+            )? },
+        )
+    }
+}
+
+fn parse_colors(root: &std::json::Object) -> Result<ColorsConfig, (String, Vec<String>)> {
+    let d = ColorsConfig::default()
+    match table_of(root, "colors", "struct ColorsConfig")? {
+        None => Ok(d)
+        Some(t) => {
+            let mut out = ColorsConfig::default()
+            if let Some(_) = t.get("presets") {
+                out.presets = parse_presets(t)?
+            }
+            Ok(out)
+        }
+    }
+}
+
+fn parse_presets(t: &std::json::Object) -> Result<Vec<ColorPreset>, (String, Vec<String>)> {
+    match t.get("presets") {
+        None => Ok(Vec::new())
+        Some(v) => match v.as_array() {
+            None => Err(field_err("colors.presets", invalid_type(v, "a sequence")))
+            Some(items) => {
+                let mut out = Vec::new()
+                for (i, item) in items.iter().enumerate() {
+                    let o = item.as_object().ok_or_else(
+                        fn() {
+                            field_err(
+                                &format("colors.presets.{i}"),
+                                invalid_type(item, "struct ColorPreset"),
+                            )
+                        },
+                    )?
+                    let name = get_str_field(o, "name", &format("colors.presets.{i}.name"), "")?
+                    let hex = get_str_field(o, "hex", &format("colors.presets.{i}.hex"), "")?
+                    out.push(ColorPreset { name, hex })
+                }
+                Ok(out)
+            }
+        }
+    }
+}
+
+fn parse_projects(root: &std::json::Object) -> Result<Vec<ProjectOverride>, (String, Vec<String>)> {
+    match root.get("projects") {
+        None => Ok(Vec::new())
+        Some(v) => match v.as_array() {
+            None => Err(field_err("projects", invalid_type(v, "a sequence")))
+            Some(items) => {
+                let mut out = Vec::new()
+                for (i, item) in items.iter().enumerate() {
+                    let o = item.as_object().ok_or_else(
+                        fn() {
+                            field_err(
+                                &format("projects.{i}"),
+                                invalid_type(item, "struct ProjectOverride"),
+                            )
+                        },
+                    )?
+                    let name = get_str_field(o, "name", &format("projects.{i}.name"), "")?
+                    let path = get_str_field(o, "path", &format("projects.{i}.path"), "")?
+                    let bg_color = get_opt_str_field(
+                        o,
+                        "bg_color",
+                        &format("projects.{i}.bg_color"),
+                    )?
+                    out.push(ProjectOverride { name, path, bg_color })
+                }
+                Ok(out)
+            }
+        }
+    }
+}
+
+fn parse_notifications(root: &std::json::Object) -> Result<
+    NotificationsConfig,
+    (String, Vec<String>),
+> {
+    let d = NotificationsConfig::default()
+    match table_of(root, "notifications", "struct NotificationsConfig")? {
+        None => Ok(d)
+        Some(t) => {
+            let mut out = NotificationsConfig::default()
+            out.enabled = get_bool_field(t, "enabled", "notifications.enabled", d.enabled)?
+            out.notify_on_finish = get_bool_field(
+                t,
+                "notify_on_finish",
+                "notifications.notify_on_finish",
+                d.notify_on_finish,
+            )?
+            out.notify_on_waiting = get_bool_field(
+                t,
+                "notify_on_waiting",
+                "notifications.notify_on_waiting",
+                d.notify_on_waiting,
+            )?
+            out.idle_threshold_secs = get_u64_field(
+                t,
+                "idle_threshold_secs",
+                "notifications.idle_threshold_secs",
+                d.idle_threshold_secs,
+            )?
+            out.cooldown_secs = get_u64_field(
+                t,
+                "cooldown_secs",
+                "notifications.cooldown_secs",
+                d.cooldown_secs,
+            )?
+            out.waiting_dwell_secs = get_u64_field(
+                t,
+                "waiting_dwell_secs",
+                "notifications.waiting_dwell_secs",
+                d.waiting_dwell_secs,
+            )?
+            out.quiet_hours_start = get_opt_str_field(
+                t,
+                "quiet_hours_start",
+                "notifications.quiet_hours_start",
+            )?
+            out.quiet_hours_end = get_opt_str_field(
+                t,
+                "quiet_hours_end",
+                "notifications.quiet_hours_end",
+            )?
+            out.stuck_after_mins = get_u64_field(
+                t,
+                "stuck_after_mins",
+                "notifications.stuck_after_mins",
+                d.stuck_after_mins,
+            )?
+            out.notify_on_stuck = get_bool_field(
+                t,
+                "notify_on_stuck",
+                "notifications.notify_on_stuck",
+                d.notify_on_stuck,
+            )?
+            Ok(out)
+        }
+    }
+}
+
+fn parse_ui_colors(t: &std::json::Object) -> Result<UiColorOverrides, (String, Vec<String>)> {
+    let mut out = UiColorOverrides::default()
+    match t.get("ui_colors") {
+        None => Ok(out)
+        Some(v) => {
+            let o = v.as_object().ok_or_else(
+                fn() {
+                    field_err("appearance.ui_colors", invalid_type(v, "struct UiColorOverrides"))
+                },
+            )?
+            let fields = [
+                "bg_deep",
+                "bg_bar",
+                "bg_surface",
+                "bg_main",
+                "border",
+                "control_surface",
+                "text_primary",
+                "text_secondary",
+                "text_muted",
+                "text_dim",
+                "accent_primary",
+                "accent_selected",
+                "hover_bg",
+                "hover_text",
+                "status_waiting",
+                "status_info",
+                "status_favorite",
+                "status_error",
+                "status_inactive",
+            ]
+            for f in fields {
+                let val = get_opt_str_field(o, f, &format("appearance.ui_colors.{f}"))?
+                out.set(f, val)
+            }
+            Ok(out)
+        }
+    }
+}
+
+fn parse_appearance(root: &std::json::Object) -> Result<AppearanceConfig, (String, Vec<String>)> {
+    let d = AppearanceConfig::default()
+    match table_of(root, "appearance", "struct AppearanceConfig")? {
+        None => Ok(d)
+        Some(t) => Ok(
+            AppearanceConfig {
+                font_family: get_str_field(
+                    t,
+                    "font_family",
+                    "appearance.font_family",
+                    &d.font_family,
+                )?,
+                font_size: get_u32_field(t, "font_size", "appearance.font_size", d.font_size)?,
+                ui_font_size: get_u32_field(
+                    t,
+                    "ui_font_size",
+                    "appearance.ui_font_size",
+                    d.ui_font_size,
+                )?,
+                cursor_style: get_str_field(
+                    t,
+                    "cursor_style",
+                    "appearance.cursor_style",
+                    &d.cursor_style,
+                )?,
+                cursor_blink: get_bool_field(
+                    t,
+                    "cursor_blink",
+                    "appearance.cursor_blink",
+                    d.cursor_blink,
+                )?,
+                terminal_theme: get_str_field(
+                    t,
+                    "terminal_theme",
+                    "appearance.terminal_theme",
+                    &d.terminal_theme,
+                )?,
+                ui_theme: get_str_field(t, "ui_theme", "appearance.ui_theme", &d.ui_theme)?,
+                scrollback_lines: get_u32_field(
+                    t,
+                    "scrollback_lines",
+                    "appearance.scrollback_lines",
+                    d.scrollback_lines,
+                )?,
+                ui_colors: parse_ui_colors(t)?,
+                copy_on_select: get_bool_field(
+                    t,
+                    "copy_on_select",
+                    "appearance.copy_on_select",
+                    d.copy_on_select,
+                )?,
+                normalize_on_copy: get_bool_field(
+                    t,
+                    "normalize_on_copy",
+                    "appearance.normalize_on_copy",
+                    d.normalize_on_copy,
+                )?,
+                shift_enter_newline: get_bool_field(
+                    t,
+                    "shift_enter_newline",
+                    "appearance.shift_enter_newline",
+                    d.shift_enter_newline,
+                )?,
+                screen_reader_mode: get_bool_field(
+                    t,
+                    "screen_reader_mode",
+                    "appearance.screen_reader_mode",
+                    d.screen_reader_mode,
+                )?,
+                option_as_meta: get_bool_field(
+                    t,
+                    "option_as_meta",
+                    "appearance.option_as_meta",
+                    d.option_as_meta,
+                )?,
+                dismissed_hints: {
+                    match t.get("dismissed_hints") {
+                        None => Vec::new()
+                        Some(_) => get_str_vec_field(
+                            t,
+                            "dismissed_hints",
+                            "appearance.dismissed_hints",
+                        )?
+                    }
+                },
+                minimum_contrast_ratio: get_f64_field(
+                    t,
+                    "minimum_contrast_ratio",
+                    "appearance.minimum_contrast_ratio",
+                    d.minimum_contrast_ratio,
+                )?,
+            },
+        )
+    }
+}
+
+fn parse_policy_osc52(t: &std::json::Object) -> Result<
+    Osc52ClipboardPolicy,
+    (String, Vec<String>),
+> {
+    match t.get("osc52_clipboard") {
+        None => Ok(Osc52ClipboardPolicy::default())
+        Some(v) => match v.as_str() {
+            Some("off") => Ok(Osc52ClipboardPolicy::Off)
+            Some("ask") => Ok(Osc52ClipboardPolicy::Ask)
+            Some("allow") => Ok(Osc52ClipboardPolicy::Allow)
+            Some(other) => Err(
+                field_err(
+                    "terminal_permissions.osc52_clipboard",
+                    format("unknown variant `{other}`, expected one of `off`, `ask`, `allow`"),
+                ),
+            )
+            None => Err(
+                field_err(
+                    "terminal_permissions.osc52_clipboard",
+                    invalid_type(v, "enum Osc52ClipboardPolicy"),
+                ),
+            )
+        }
+    }
+}
+
+fn parse_policy_paste(t: &std::json::Object) -> Result<
+    MultilinePastePolicy,
+    (String, Vec<String>),
+> {
+    match t.get("confirm_multiline_paste") {
+        None => Ok(MultilinePastePolicy::default())
+        Some(v) => match v.as_str() {
+            Some("always") => Ok(MultilinePastePolicy::Always)
+            Some("unbracketed") => Ok(MultilinePastePolicy::Unbracketed)
+            Some("never") => Ok(MultilinePastePolicy::Never)
+            Some(other) => Err(
+                field_err(
+                    "terminal_permissions.confirm_multiline_paste",
+                    format(
+                        "unknown variant `{other}`, expected one of `always`, `unbracketed`, `never`",
+                    ),
+                ),
+            )
+            None => Err(
+                field_err(
+                    "terminal_permissions.confirm_multiline_paste",
+                    invalid_type(v, "enum MultilinePastePolicy"),
+                ),
+            )
+        }
+    }
+}
+
+fn parse_terminal_permissions(root: &std::json::Object) -> Result<
+    TerminalPermissionsConfig,
+    (String, Vec<String>),
+> {
+    let d = TerminalPermissionsConfig::default()
+    match table_of(root, "terminal_permissions", "struct TerminalPermissionsConfig")? {
+        None => Ok(d)
+        Some(t) => Ok(
+            TerminalPermissionsConfig {
+                osc52_clipboard: parse_policy_osc52(t)?,
+                osc8_links_enabled: get_bool_field(
+                    t,
+                    "osc8_links_enabled",
+                    "terminal_permissions.osc8_links_enabled",
+                    d.osc8_links_enabled,
+                )?,
+                allow_file_links: get_bool_field(
+                    t,
+                    "allow_file_links",
+                    "terminal_permissions.allow_file_links",
+                    d.allow_file_links,
+                )?,
+                confirm_multiline_paste: parse_policy_paste(t)?,
+            },
+        )
+    }
+}
+
+fn parse_shortcuts(root: &std::json::Object) -> Result<Map<String, String>, (String, Vec<String>)> {
+    match root.get("shortcuts") {
+        None => Ok(Map::new())
+        Some(v) => match v.as_object() {
+            None => Err(field_err("shortcuts", invalid_type(v, "a map")))
+            Some(o) => {
+                let mut out = Map::new()
+                for (k, val) in o.iter() {
+                    let Some(s) = val.as_str() else {
+                        return Err(
+                            field_err_keys(
+                                vec!["shortcuts".to_string(), k.clone()],
+                                invalid_type(val, "a string"),
+                            ),
+                        )
+                    }
+                    out.insert(k.clone(), s.to_string())
+                }
+                Ok(sorted_map_str(&out))
+            }
+        }
+    }
+}
+
+fn parse_actions(root: &std::json::Object) -> Result<ActionsConfig, (String, Vec<String>)> {
+    match table_of(root, "actions", "struct ActionsConfig")? {
+        None => Ok(ActionsConfig::default())
+        Some(t) => {
+            let mut out = ActionsConfig::default()
+            if let Some(_) = t.get("favorites") {
+                out.favorites = get_str_vec_field(t, "favorites", "actions.favorites")?
+            }
+            Ok(out)
+        }
+    }
+}
+
+fn parse_budgets(root: &std::json::Object) -> Result<BudgetsConfig, (String, Vec<String>)> {
+    match table_of(root, "budgets", "struct BudgetsConfig")? {
+        None => Ok(BudgetsConfig::default())
+        Some(t) => {
+            let mut out = BudgetsConfig::default()
+            out.session_usd = get_opt_f64_field(t, "session_usd", "budgets.session_usd")?
+            out.monthly_usd = get_opt_f64_field(t, "monthly_usd", "budgets.monthly_usd")?
+            out.daily_usd = get_opt_f64_field(t, "daily_usd", "budgets.daily_usd")?
+            if let Some(pv) = t.get("projects") {
+                let Some(o) = pv.as_object() else {
+                    return Err(field_err("budgets.projects", invalid_type(pv, "a map")))
+                }
+                for (k, val) in o.iter() {
+                    let Some(f) = val.as_f64() else {
+                        return Err(
+                            field_err_keys(
+                                vec!["budgets".to_string(), "projects".to_string(), k.clone()],
+                                invalid_type(val, "f64"),
+                            ),
+                        )
+                    }
+                    out.projects.insert(k.clone(), f)
+                }
+            }
+            out.session_tokens = get_opt_i64_field(t, "session_tokens", "budgets.session_tokens")?
+            out.rate_alerts = get_bool_field(t, "rate_alerts", "budgets.rate_alerts", true)?
+            Ok(out)
+        }
+    }
+}
+
+fn parse_claude_code(root: &std::json::Object) -> Result<ClaudeCodeConfig, (String, Vec<String>)> {
+    match table_of(root, "claude_code", "struct ClaudeCodeConfig")? {
+        None => Ok(ClaudeCodeConfig::default())
+        Some(t) => Ok(
+            ClaudeCodeConfig { exclude_dynamic_system_prompt_sections: get_bool_field(
+                t,
+                "exclude_dynamic_system_prompt_sections",
+                "claude_code.exclude_dynamic_system_prompt_sections",
+                false,
+            )? },
+        )
+    }
+}
+
+fn parse_remote_hosts(root: &std::json::Object) -> Result<
+    Vec<RemoteHostProfile>,
+    (String, Vec<String>),
+> {
+    match root.get("remote_hosts") {
+        None => Ok(Vec::new())
+        Some(v) => match v.as_array() {
+            None => Err(field_err("remote_hosts", invalid_type(v, "a sequence")))
+            Some(items) => {
+                let mut out = Vec::new()
+                for (i, item) in items.iter().enumerate() {
+                    let o = item.as_object().ok_or_else(
+                        fn() {
+                            field_err(
+                                &format("remote_hosts.{i}"),
+                                invalid_type(item, "struct RemoteHostProfile"),
+                            )
+                        },
+                    )?
+                    let nickname = get_str_field(
+                        o,
+                        "nickname",
+                        &format("remote_hosts.{i}.nickname"),
+                        "",
+                    )?
+                    let host = get_str_field(o, "host", &format("remote_hosts.{i}.host"), "")?
+                    let default_cwd = get_opt_str_field(
+                        o,
+                        "default_cwd",
+                        &format("remote_hosts.{i}.default_cwd"),
+                    )?
+                    out.push(RemoteHostProfile { nickname, host, default_cwd })
+                }
+                Ok(out)
+            }
+        }
+    }
+}
+
+fn parse_dormancy(root: &std::json::Object) -> Result<DormancyConfig, (String, Vec<String>)> {
+    match table_of(root, "dormancy", "struct DormancyConfig")? {
+        None => Ok(DormancyConfig::default())
+        Some(t) => {
+            let mut out = DormancyConfig::default()
+            out.end_idle_sessions_after_mins = match t.get("end_idle_sessions_after_mins") {
+                None => None
+                Some(v) => match v.as_i64() {
+                    Some(i) => {
+                        if i >= 0 {
+                            Some(u64::saturating_from(i))
+                        } else {
+                            return Err(
+                                field_err(
+                                    "dormancy.end_idle_sessions_after_mins",
+                                    format("invalid value: integer `{i}`, expected u64"),
+                                ),
+                            )
+                        }
+                    }
+                    None => {
+                        return Err(
+                            field_err(
+                                "dormancy.end_idle_sessions_after_mins",
+                                invalid_type(v, "u64"),
+                            ),
+                        )
+                    }
+                }
+            }
+            Ok(out)
+        }
+    }
+}
+
+fn parse_updates(root: &std::json::Object) -> Result<UpdatesConfig, (String, Vec<String>)> {
+    match table_of(root, "updates", "struct UpdatesConfig")? {
+        None => Ok(UpdatesConfig::default())
+        Some(t) => Ok(
+            UpdatesConfig { check_enabled: get_bool_field(
+                t,
+                "check_enabled",
+                "updates.check_enabled",
+                true,
+            )? },
+        )
+    }
+}
+
+fn parse_config(text: &str) -> Result<Config, ConfigError> {
+    let doc = toml::parse(text).map_err(fn(e) { ConfigError::Toml(config_syntax_error(text, &e)) })?
+    let root = doc.to_json()
+    let obj = match root.as_object() {
+        Some(o) => o.clone()
+        None => std::json::Object::new()
+    }
+    match build_config(&obj) {
+        Ok(cfg) => Ok(cfg)
+        Err((msg, keys)) => Err(ConfigError::Toml(config_toml_error(text, &msg, &keys)))
+    }
+}
+
+fn build_config(root: &std::json::Object) -> Result<Config, (String, Vec<String>)> {
+    Ok(
+        Config {
+            session_discovery: parse_session_discovery(root)?,
+            terminals: parse_terminals(root)?,
+            transcripts: parse_transcripts(root)?,
+            sidebar: parse_sidebar(root)?,
+            colors: parse_colors(root)?,
+            projects: parse_projects(root)?,
+            notifications: parse_notifications(root)?,
+            appearance: parse_appearance(root)?,
+            terminal_permissions: parse_terminal_permissions(root)?,
+            shortcuts: parse_shortcuts(root)?,
+            actions: parse_actions(root)?,
+            pricing: parse_pricing(root)?,
+            budgets: parse_budgets(root)?,
+            ai_tools: parse_ai_tools(root)?,
+            claude_code: parse_claude_code(root)?,
+            remote_hosts: parse_remote_hosts(root)?,
+            warn_when_remote_dir_is_busy: get_bool_field(
+                root,
+                "warn_when_remote_dir_is_busy",
+                "warn_when_remote_dir_is_busy",
+                false,
+            )?,
+            dormancy: parse_dormancy(root)?,
+            updates: parse_updates(root)?,
+            redaction: parse_redaction(root)?,
+        },
+    )
+}
+
+fn parse_redaction(root: &std::json::Object) -> Result<
+    Option<RedactionConfig>,
+    (String, Vec<String>),
+> {
+    match table_of(root, "redaction", "struct RedactionConfig")? {
+        None => Ok(None)
+        Some(t) => Ok(
+            Some(
+                RedactionConfig { patterns: get_str_vec_field(
+                    t,
+                    "patterns",
+                    "redaction.patterns",
+                )? },
+            ),
+        )
+    }
+}
+
+fn parse_ai_tools(root: &std::json::Object) -> Result<Vec<ToolSpec>, (String, Vec<String>)> {
+    match root.get("ai_tools") {
+        None => Ok(Vec::new())
+        Some(v) => match v.as_array() {
+            None => Err(field_err("ai_tools", invalid_type(v, "a sequence")))
+            Some(items) => {
+                let mut out = Vec::new()
+                for (i, item) in items.iter().enumerate() {
+                    let o = item.as_object().ok_or_else(
+                        fn() {
+                            field_err(
+                                &format("ai_tools.{i}"),
+                                invalid_type(item, "struct ToolSpec"),
+                            )
+                        },
+                    )?
+                    out.push(parse_tool_spec(o, i)?)
+                }
+                Ok(out)
+            }
+        }
+    }
+}
+
+fn parse_tool_spec(o: &std::json::Object, idx: usize) -> Result<ToolSpec, (String, Vec<String>)> {
+    let base = format("ai_tools.{idx}")
+    let Some(v) = o.get("id") else {
+        return Err(field_err(&base, "missing field `id`".to_string()))
+    }
+    let Some(s) = v.as_str() else {
+        return Err(field_err(&format("{base}.id"), invalid_type(v, "a string")))
+    }
+    let id = s.to_string()
+    let Some(v) = o.get("exe") else {
+        return Err(field_err(&base, "missing field `exe`".to_string()))
+    }
+    let Some(s) = v.as_str() else {
+        return Err(field_err(&format("{base}.exe"), invalid_type(v, "a string")))
+    }
+    let exe = s.to_string()
+    let mut spec = ToolSpec {
+        id,
+        display_name: String::new(),
+        exe,
+        resume_args: Vec::new(),
+        resume_id_inline: false,
+        auto_accept_flag: None,
+        new_session_args: Vec::new(),
+        fork_args: Vec::new(),
+        name_args: Vec::new(),
+        extra_args: Vec::new(),
+        source: String::new(),
+    }
+    spec.display_name = get_str_field(o, "display_name", &format("{base}.display_name"), "")?
+    if let Some(_) = o.get("resume_args") {
+        spec.resume_args = get_str_vec_field(o, "resume_args", &format("{base}.resume_args"))?
+    }
+    spec.resume_id_inline = get_bool_field(
+        o,
+        "resume_id_inline",
+        &format("{base}.resume_id_inline"),
+        false,
+    )?
+    spec.auto_accept_flag = get_opt_str_field(
+        o,
+        "auto_accept_flag",
+        &format("{base}.auto_accept_flag"),
+    )?
+    if let Some(_) = o.get("new_session_args") {
+        spec.new_session_args = get_str_vec_field(
+            o,
+            "new_session_args",
+            &format("{base}.new_session_args"),
+        )?
+    }
+    if let Some(_) = o.get("fork_args") {
+        spec.fork_args = get_str_vec_field(o, "fork_args", &format("{base}.fork_args"))?
+    }
+    if let Some(_) = o.get("name_args") {
+        spec.name_args = get_str_vec_field(o, "name_args", &format("{base}.name_args"))?
+    }
+    if let Some(_) = o.get("extra_args") {
+        spec.extra_args = get_str_vec_field(o, "extra_args", &format("{base}.extra_args"))?
+    }
+    spec.source = get_str_field(o, "source", &format("{base}.source"), "")?
+    Ok(spec)
+}
+
+fn parse_pricing(root: &std::json::Object) -> Result<PricingConfig, (String, Vec<String>)> {
+    let mut out = PricingConfig::default()
+    let Some(t) = table_of(root, "pricing", "struct PricingConfig")? else {
+        return Ok(out)
+    }
+    if let Some(mv) = t.get("models") {
+        let Some(mo) = mv.as_object() else {
+            return Err(field_err("pricing.models", invalid_type(mv, "a map")))
+        }
+        for (k, row) in mo.iter() {
+            let price = parse_model_price(
+                row,
+                vec!["pricing".to_string(), "models".to_string(), k.clone()],
+            )?
+            out.models.insert(k.clone(), price)
+        }
+    }
+    if let Some(v) = t.get("billing_mode") {
+        match v.as_str() {
+            Some("api") => out.billing_mode = pkg::config::pricing::BillingMode::Api
+            Some("subscription") => {
+                out.billing_mode = pkg::config::pricing::BillingMode::Subscription
+            }
+            Some(other) => {
+                return Err(
+                    field_err(
+                        "pricing.billing_mode",
+                        format("unknown variant `{other}`, expected one of `api`, `subscription`"),
+                    ),
+                )
+            }
+            None => {
+                return Err(field_err("pricing.billing_mode", invalid_type(v, "enum BillingMode")))
+            }
+        }
+    }
+    out.monthly_fee_usd = get_opt_f64_field(t, "monthly_fee_usd", "pricing.monthly_fee_usd")?
+    Ok(out)
+}
+
+fn parse_model_price(row: &std::json::Value, base_keys: Vec<String>) -> Result<
+    ModelPrice,
+    (String, Vec<String>),
+> {
+    fn with_leaf(base: &Vec<String>, leaf: &str) -> Vec<String> {
+        let mut keys = base.clone()
+        keys.push(leaf.to_string())
+        keys
+    }
+    let o = row.as_object().ok_or_else(
+        fn() { field_err_keys(base_keys.clone(), invalid_type(row, "struct ModelPrice")) },
+    )?
+    let req_f64 = fn(obj: &std::json::Object, key: &str, keys: Vec<String>) -> Result<
+        f64,
+        (String, Vec<String>),
+    > {
+        match obj.get(key) {
+            None => Err(field_err_keys(keys, format("missing field `{key}`")))
+            Some(v) => match v.as_f64() {
+                Some(f) => Ok(f)
+                None => Err(field_err_keys(keys, invalid_type(v, "f64")))
+            }
+        }
+    }
+    Ok(
+        ModelPrice {
+            context_window: match o.get("context_window") {
+                None => None
+                Some(v) => match v.as_i64() {
+                    Some(n) => Some(n)
+                    None => return Err(
+                        field_err_keys(
+                            with_leaf(&base_keys, "context_window"),
+                            invalid_type(v, "i64"),
+                        ),
+                    )
+                }
+            },
+            input: req_f64(o, "input", with_leaf(&base_keys, "input"))?,
+            output: req_f64(o, "output", with_leaf(&base_keys, "output"))?,
+            cached: match o.get("cached") {
+                None => None
+                Some(v) => match v.as_f64() {
+                    Some(f) => Some(f)
+                    None => return Err(
+                        field_err_keys(with_leaf(&base_keys, "cached"), invalid_type(v, "f64")),
+                    )
+                }
+            },
+            cache_write: match o.get("cache_write") {
+                None => None
+                Some(v) => match v.as_f64() {
+                    Some(f) => Some(f)
+                    None => return Err(
+                        field_err_keys(with_leaf(&base_keys, "cache_write"), invalid_type(v, "f64")),
+                    )
+                }
+            },
+            long_prompt: match o.get("long_prompt") {
+                None => None
+                Some(lv) => {
+                    let Some(x) = lv.as_object() else {
+                        return Err(
+                            field_err_keys(
+                                with_leaf(&base_keys, "long_prompt"),
+                                invalid_type(lv, "struct LongPromptTier"),
+                            ),
+                        )
+                    }
+                    let lo = x.clone()
+                    let Some(v) = lo.get("above_tokens") else {
+                        return Err(
+                            field_err_keys(
+                                with_leaf(&base_keys, "long_prompt"),
+                                "missing field `above_tokens`".to_string(),
+                            ),
+                        )
+                    }
+                    let above = v.as_i64().ok_or_else(
+                        fn() {
+                            field_err_keys(
+                                with_leaf(&base_keys, "long_prompt.above_tokens"),
+                                invalid_type(v, "i64"),
+                            )
+                        },
+                    )?
+                    let Some(v) = lo.get("multiplier") else {
+                        return Err(
+                            field_err_keys(
+                                with_leaf(&base_keys, "long_prompt"),
+                                "missing field `multiplier`".to_string(),
+                            ),
+                        )
+                    }
+                    let mult = v.as_f64().ok_or_else(
+                        fn() {
+                            field_err_keys(
+                                with_leaf(&base_keys, "long_prompt.multiplier"),
+                                invalid_type(v, "f64"),
+                            )
+                        },
+                    )?
+                    Some(
+                        pkg::config::pricing::LongPromptTier {
+                            above_tokens: above,
+                            multiplier: mult,
+                        },
+                    )
+                }
+            },
+        },
+    )
+}
+
+// --- TOML error rendering ---
+fn config_toml_error(text: &str, message: &str, keys: &[String]) -> String {
+    match locate_value_span(text, keys) {
+        Some((start, end)) => render_toml_frame(text, start, end, message)
+        None => format("{message}\n")
+    }
+}
+
+///  The one shape the vectors pin — an
+/// unterminated array running to EOF — is rebuilt exactly (see
+/// `unclosed_array`).
+fn config_syntax_error(text: &str, e: &toml::TomlError) -> String {
+    match unclosed_array(text) {
+        Some((at, _end)) => render_toml_frame(text, at + 1, at + 1, "invalid array\nexpected `]`")
+        None => e.render()
+    }
+}
+
+fn render_toml_frame(text: &str, start: usize, end: usize, message: &str) -> String {
+    let bytes = text.as_bytes()
+    let mut line_start = 0usize
+    let mut line = 0usize
+    let mut i = 0usize
+    while i < start && i < bytes.len() {
+        if bytes[i] == b'\n' {
+            line += 1
+            line_start = i + 1
+        }
+        i += 1
+    }
+    let mut line_end = line_start
+    while line_end < bytes.len() && bytes[line_end] != b'\n' {
+        line_end += 1
+    }
+    let line_text = &text[line_start..line_end]
+    // column in chars
+    let mut col = 0usize
+    let mut j = line_start
+    while j < start && j < bytes.len() {
+        if (bytes[j] & 0xC0) != 0x80 {
+            col += 1
+        }
+        j += 1
+    }
+    let mut hl = end.saturating_sub(start)
+    let room = line_text.len().saturating_sub(col)
+    if hl > room {
+        hl = room
+    }
+    let line_num = line + 1
+    let gutter = line_num.to_string().len()
+    let mut out = format("TOML parse error at line {line_num}, column {}\n", col + 1)
+    for _ in 0..=gutter {
+        out.push(' ')
+    }
+    out.push_str("|\n")
+    out.push_str(&format("{line_num} | {line_text}\n"))
+    for _ in 0..=gutter {
+        out.push(' ')
+    }
+    out.push('|')
+    for _ in 0..=col {
+        out.push(' ')
+    }
+    out.push('^')
+    for k in 1usize..hl {
+        out.push('^')
+    }
+    out.push('\n')
+    out.push_str(message)
+    out.push('\n')
+    out
+}
+
+fn is_bare_key_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+fn skip_ws(b: &[u8], mut i: usize) -> usize {
+    while i < b.len() && (b[i] == b' ' || b[i] == b'\t') {
+        i += 1
+    }
+    i
+}
+
+fn read_key_token(b: &[u8], mut i: usize) -> Option<(String, usize)> {
+    if i >= b.len() {
+        return None
+    }
+    if b[i] == b'"' {
+        let mut j = i + 1
+        let mut name = String::new()
+        while j < b.len() && b[j] != b'"' {
+            if b[j] == b'\\' && j + 1 < b.len() {
+                name.push(b[j + 1] as char)
+                j += 2
+            } else {
+                name.push(b[j] as char)
+                j += 1
+            }
+        }
+        if j < b.len() {
+            return Some((name, j + 1))
+        }
+        return None
+    }
+    if b[i] == b'\'' {
+        let mut j = i + 1
+        let mut name = String::new()
+        while j < b.len() && b[j] != b'\'' {
+            name.push(b[j] as char)
+            j += 1
+        }
+        if j < b.len() {
+            return Some((name, j + 1))
+        }
+        return None
+    }
+    let start = i
+    while i < b.len() && is_bare_key_char(b[i]) {
+        i += 1
+    }
+    if i == start {
+        return None
+    }
+    Some((String::from_utf8_lossy(&b[start..i]), i))
+}
+
+/// Split a header key path (`[a."b.c"]`, `[[ai_tools]]`) into segments.
+fn parse_header_path(inner: &str) -> Vec<String> {
+    let b = inner.as_bytes()
+    let mut out = Vec::new()
+    let mut i = 0usize
+    loop {
+        i = skip_ws(b, i)
+        let Some((name, next)) = read_key_token(b, i) else {
+            break
+        }
+        out.push(name)
+        i = skip_ws(b, next)
+        if i < b.len() && b[i] == b'.' {
+            i += 1
+            continue
+        }
+        break
+    }
+    out
+}
+
+fn path_eq(a: &[String], b: &[String]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for (i, item) in a.iter().enumerate() {
+        if *item != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn path_prefix(a: &[String], b: &[String]) -> bool {
+    if a.len() > b.len() {
+        return false
+    }
+    for (i, item) in a.iter().enumerate() {
+        if *item != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Value token span starting at `i`: string (basic/literal, incl. triple),
+/// array (bracket-balanced, string-aware), inline table, or bare scalar
+/// up to `,`/`]`/`}`/newline/`#`.
+fn value_span(b: &[u8], i: usize) -> (usize, usize) {
+    if i >= b.len() {
+        return (i, i)
+    }
+    match b[i] {
+        b'"' => {
+            if i + 2 < b.len() && b[i + 1] == b'"' && b[i + 2] == b'"' {
+                let mut j = i + 3
+                while j + 2 < b.len() {
+                    if b[j] == b'"' && b[j + 1] == b'"' && b[j + 2] == b'"' {
+                        return (i, j + 3)
+                    }
+                    j += 1
+                }
+                return (i, b.len())
+            }
+            let mut j = i + 1
+            while j < b.len() && b[j] != b'"' && b[j] != b'\n' {
+                if b[j] == b'\\' {
+                    j += 1
+                }
+                j += 1
+            }
+            (
+                i,
+                if j < b.len() && b[j] == b'"' {
+                    j + 1
+                } else {
+                    j
+                },
+            )
+        }
+        b'\'' => {
+            if i + 2 < b.len() && b[i + 1] == b'\'' && b[i + 2] == b'\'' {
+                let mut j = i + 3
+                while j + 2 < b.len() {
+                    if b[j] == b'\'' && b[j + 1] == b'\'' && b[j + 2] == b'\'' {
+                        return (i, j + 3)
+                    }
+                    j += 1
+                }
+                return (i, b.len())
+            }
+            let mut j = i + 1
+            while j < b.len() && b[j] != b'\'' && b[j] != b'\n' {
+                j += 1
+            }
+            (
+                i,
+                if j < b.len() && b[j] == b'\'' {
+                    j + 1
+                } else {
+                    j
+                },
+            )
+        }
+        b'[' | b'{' => {
+            let open = b[i]
+            let close = if open == b'[' {
+                b']'
+            } else {
+                b'}'
+            }
+            let mut depth = 0i64
+            let mut j = i
+            while j < b.len() {
+                match b[j] {
+                    b'"' => {
+                        j = value_span(b, j).1
+                        continue
+                    }
+                    b'\'' => {
+                        j = value_span(b, j).1
+                        continue
+                    }
+                    c => {
+                        if c == open {
+                            depth += 1
+                        } else if c == close {
+                            depth -= 1
+                            if depth == 0 {
+                                return (i, j + 1)
+                            }
+                        }
+                    }
+                }
+                j += 1
+            }
+            (i, b.len())
+        }
+        _ => {
+            let mut j = i
+            while j < b.len() {
+                if let b'\n' | b',' | b']' | b'}' | b'#' = b[j] {
+                    break
+                }
+                j += 1
+            }
+            let mut e = j
+            while e > i && (b[e - 1] == b' ' || b[e - 1] == b'\t') {
+                e -= 1
+            }
+            (i, e)
+        }
+    }
+}
+
+/// Find the value span of the key at `keys` (section path + leaf). AoT entries
+/// match by their *last* occurrence in the file.
+fn locate_value_span(text: &str, keys: &[String]) -> Option<(usize, usize)> {
+    if keys.is_empty() {
+        return None
+    }
+    let leaf = keys[keys.len() - 1].as_str()
+    // AoT indices (`colors.presets.0.hex`) have no header segment to match:
+    // the `[[colors.presets]]` header is the section. Strip all-numeric
+    // segments from the section before comparing (last-block-wins below
+    // still picks the final block containing the leaf).
+    let mut section: Vec<String> = Vec::new()
+    for s in &keys[..keys.len() - 1] {
+        if !s.is_empty() && s.chars().all(fn(c) { c.is_ascii_digit() }) {
+            continue
+        }
+        section.push(s.clone())
+    }
+    let b = text.as_bytes()
+    let nlines = text.split('\n').count()
+    let mut found: Option<(usize, usize)> = None
+    let mut pos = 0usize
+    let mut current: Vec<String> = Vec::new()
+    let mut line_no = 0usize
+    while pos < b.len() && line_no <= nlines {
+        let mut eol = pos
+        while eol < b.len() && b[eol] != b'\n' {
+            eol += 1
+        }
+        let line = &text[pos..eol]
+        let trimmed = line.trim_start()
+        let lead = line.len() - trimmed.len()
+        if trimmed.starts_with('[') {
+            let is_aot = trimmed.starts_with("[[")
+            let close_len = if is_aot {
+                2
+            } else {
+                1
+            }
+            if let Some(k) = trimmed[close_len..].find(
+                if is_aot {
+                    "]]"
+                } else {
+                    "]"
+                },
+            ) {
+                let inner = &trimmed[close_len..close_len + k]
+                current = parse_header_path(inner)
+            }
+        } else if !trimmed.is_empty() && !trimmed.starts_with('#') {
+            // candidate key line: match the full dotted key at line start
+            let lb = line.as_bytes()
+            let mut i = pos + lead
+            let mut ok = true
+            let mut segs: Vec<String> = Vec::new()
+            loop {
+                i = skip_ws(b, i)
+                let Some((name, next)) = read_key_token(b, i) else {
+                    ok = false
+                    break
+                }
+                segs.push(name)
+                i = skip_ws(b, next)
+                if i < b.len() && b[i] == b'.' {
+                    i += 1
+                    continue
+                }
+                break
+            }
+            if ok && i < b.len() && b[i] == b'=' {
+                let last_seg = match segs.last() {
+                    Some(s) => s.clone()
+                    None => String::new()
+                }
+                if last_seg == leaf {
+                    // full path: section + dotted-prefix segments (sans leaf)
+                    let mut full: Vec<String> = Vec::new()
+                    for s in &section {
+                        full.push(s.clone())
+                    }
+                    for s in &segs[..segs.len() - 1] {
+                        full.push(s.clone())
+                    }
+                    let in_section = if section.is_empty() {
+                        current.is_empty()
+                    } else {
+                        path_prefix(&section, &current)
+                    }
+                    if in_section && path_eq(&full, &section) {
+                        let vstart = skip_ws(b, i + 1)
+                        if vstart <= eol {
+                            found = Some(value_span(b, vstart))
+                        }
+                    }
+                }
+            }
+            let _ = lb
+        }
+        pos = eol + 1
+        line_no += 1
+    }
+    found
+}
+
+/// The innermost unclosed `[` (array) at EOF. Returns (bracket, eof-ish).
+fn unclosed_array(text: &str) -> Option<(usize, usize)> {
+    let b = text.as_bytes()
+    let mut stack: Vec<usize> = Vec::new()
+    let mut i = 0usize
+    let mut line_start = true
+    while i < b.len() {
+        let c = b[i]
+        if c == b'\n' {
+            line_start = true
+            i += 1
+            continue
+        }
+        if line_start && (c == b' ' || c == b'\t') {
+            i += 1
+            continue
+        }
+        if c == b'#' {
+            while i < b.len() && b[i] != b'\n' {
+                i += 1
+            }
+            continue
+        }
+        if c == b'"' || c == b'\'' {
+            let _s = value_span(b, i)
+            i = _s.1
+            line_start = false
+            continue
+        }
+        if c == b'[' {
+            // a header line `[a.b]` at line start is not an array
+            let mut j = i + 1
+            let mut is_header = false
+            if line_start {
+                let mut k = i + 1
+                if k < b.len() && b[k] == b'[' {
+                    k += 1
+                }
+                let mut depth = 0i64
+                while k < b.len() && b[k] != b'\n' {
+                    if b[k] == b'[' {
+                        depth += 1
+                    } else if b[k] == b']' {
+                        if depth == 0 {
+                            is_header = true
+                            break
+                        }
+                        depth -= 1
+                    }
+                    k += 1
+                }
+            }
+            if !is_header {
+                stack.push(i)
+            }
+            let _ = j
+        } else if c == b']' {
+            if !stack.is_empty() {
+                stack.pop()
+            }
+        }
+        line_start = false
+        i += 1
+    }
+    match stack.last() {
+        Some(p) => Some((*p, b.len()))
+        None => None
+    }
+}

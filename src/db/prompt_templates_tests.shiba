@@ -1,0 +1,117 @@
+//! Tests for `prompt_templates.shiba`.
+use pkg::db::prompt_templates::{NewPromptTemplate, PROMPT_TEMPLATE_LIMIT, TEMPLATE_BODY_LEN_LIMIT}
+use pkg::db::schema::Database
+
+fn test_db() -> Database {
+    Database::open_in_memory().unwrap()
+}
+
+fn tmpl(name: &str, body: &str) -> NewPromptTemplate {
+    NewPromptTemplate {
+        name: name.to_string(),
+        body: body.to_string(),
+    }
+}
+
+#[test]
+fn creates_and_lists_most_recently_updated_first() {
+    let db = test_db()
+    db.create_prompt_template(&tmpl("a", "do {{x}}")).unwrap()
+    let b = db.create_prompt_template(&tmpl("b", "do {{y}}")).unwrap()
+    let listed = db.list_prompt_templates().unwrap()
+    assert_eq(listed.len(), 2)
+    assert_eq(listed[0].id, b.id)
+}
+
+#[test]
+fn refuses_a_duplicate_name() {
+    let db = test_db()
+    db.create_prompt_template(&tmpl("a", "one")).unwrap()
+    assert(
+        db.create_prompt_template(&tmpl("a", "two")).is_err(),
+        "assertion failed: db.create_prompt_template(&tmpl(\\\"a\\\", \\\"two\\\")).is_err()",
+    )
+}
+
+#[test]
+fn refuses_an_empty_name_or_body() {
+    let db = test_db()
+    assert(
+        db.create_prompt_template(&tmpl("", "body")).is_err(),
+        "assertion failed: db.create_prompt_template(&tmpl(\\\"\\\", \\\"body\\\")).is_err()",
+    )
+    assert(
+        db.create_prompt_template(&tmpl("name", "  ")).is_err(),
+        "assertion failed: db.create_prompt_template(&tmpl(\\\"name\\\", \\\"  \\\")).is_err()",
+    )
+}
+
+#[test]
+fn update_rewrites_name_and_body_and_moves_updated_at() {
+    let db = test_db()
+    let created = db.create_prompt_template(&tmpl("a", "one")).unwrap()
+    let updated = db.update_prompt_template(created.id, &tmpl("a2", "two")).unwrap()
+    assert_eq(updated.name, "a2")
+    assert_eq(updated.body, "two")
+    assert_eq(updated.created_at, created.created_at)
+}
+
+#[test]
+fn update_may_reuse_its_own_name() {
+    let db = test_db()
+    let created = db.create_prompt_template(&tmpl("a", "one")).unwrap()
+    assert(
+        db.update_prompt_template(created.id, &tmpl("a", "two")).is_ok(),
+        "assertion failed: db.update_prompt_template(created.id, &tmpl(\\\"a\\\", \\\"two\\\")).is_ok()",
+    )
+}
+
+#[test]
+fn update_refuses_another_templates_name() {
+    let db = test_db()
+    db.create_prompt_template(&tmpl("a", "one")).unwrap()
+    let b = db.create_prompt_template(&tmpl("b", "two")).unwrap()
+    assert(
+        db.update_prompt_template(b.id, &tmpl("a", "two")).is_err(),
+        "assertion failed: db.update_prompt_template(b.id, &tmpl(\\\"a\\\", \\\"two\\\")).is_err()",
+    )
+}
+
+#[test]
+fn deletes_one() {
+    let db = test_db()
+    let created = db.create_prompt_template(&tmpl("a", "one")).unwrap()
+    assert(
+        db.delete_prompt_template(created.id).unwrap(),
+        "assertion failed: db.delete_prompt_template(created.id).unwrap()",
+    )
+    assert(
+        !db.delete_prompt_template(created.id).unwrap(),
+        "assertion failed: !db.delete_prompt_template(created.id).unwrap()",
+    )
+    assert(
+        db.list_prompt_templates().unwrap().is_empty(),
+        "assertion failed: db.list_prompt_templates().unwrap().is_empty()",
+    )
+}
+
+#[test]
+fn caps_the_store() {
+    let db = test_db()
+    for i in 0..PROMPT_TEMPLATE_LIMIT {
+        db.create_prompt_template(&tmpl(&format("t{i}"), "body")).unwrap()
+    }
+    assert(
+        db.create_prompt_template(&tmpl("overflow", "body")).is_err(),
+        "assertion failed: db.create_prompt_template(&tmpl(\\\"overflow\\\", \\\"body\\\")).is_err()",
+    )
+}
+
+#[test]
+fn clamps_an_oversized_body() {
+    let db = test_db()
+    let created = db.create_prompt_template(
+        &tmpl("a", &"x".repeat(TEMPLATE_BODY_LEN_LIMIT * 2)),
+    ).unwrap()
+    assert_eq(created.body.len(), TEMPLATE_BODY_LEN_LIMIT)
+}

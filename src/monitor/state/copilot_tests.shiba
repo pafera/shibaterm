@@ -1,0 +1,234 @@
+//! Tests for `copilot.shiba`.
+use std::fs
+use std::io::Write
+use std::path::{Path, PathBuf}
+use std::time::{Duration, SystemTime}
+
+use pkg::monitor::state::copilot::{classify_copilot_line, copilot_usage, CopilotSource}
+use pkg::monitor::state_watcher::{open_cwd_probe_gate, StateSource, ToolState}
+
+fn bump_mtime_forward(path: &PathBuf, secs: u64) {
+    let t = SystemTime::now().checked_add(Duration::from_secs(secs)).unwrap()
+    fs::set_modified(path, t).unwrap()
+}
+
+fn append_line(path: &PathBuf, line: &str) {
+    let mut f = fs::OpenOptions::new().append(true).open(path).unwrap()
+    f.write_all(line.as_bytes()).unwrap()
+    f.write_all(b"\n").unwrap()
+}
+
+fn make_copilot_dir(root: Path, uuid: &str, cwd: &str, events_body: &str) -> PathBuf {
+    let dir = root.join(uuid)
+    fs::create_dir_all(&dir).unwrap()
+    fs::write(dir.join("workspace.yaml"), format("id: {uuid}\ncwd: {cwd}\n")).unwrap()
+    let events_path = dir.join("events.jsonl")
+    fs::write(&events_path, events_body).unwrap()
+    events_path
+}
+
+#[test]
+fn copilot_turn_end_is_waiting() {
+    let line = r#"{"type":"assistant.turn_end","data":{"turnId":"0"}}"#
+    assert_eq(classify_copilot_line(line), Some(ToolState::Waiting))
+}
+
+#[test]
+fn copilot_tool_execution_complete_is_active() {
+    let line = r#"{"type":"tool.execution_complete","data":{}}"#
+    assert_eq(classify_copilot_line(line), Some(ToolState::Active))
+}
+
+#[test]
+fn copilot_session_shutdown_is_skipped() {
+    let line = r#"{"type":"session.shutdown","data":{}}"#
+    assert_eq(classify_copilot_line(line), None)
+}
+
+#[test]
+fn copilot_unknown_event_type_is_active() {
+    let line = r#"{"type":"something.weird","data":{}}"#
+    assert_eq(classify_copilot_line(line), Some(ToolState::Active))
+}
+
+#[test]
+fn copilot_malformed_is_skipped() {
+    assert_eq(classify_copilot_line("oops"), None)
+}
+
+/// Copilot has no per-session id, so the cwd match is its only locator —
+/// which means two Copilot sessions in one directory would both adopt the
+/// same `events.jsonl` and report each other's state. The gate is what
+/// keeps them apart, and closed it must find nothing at all.
+#[test]
+fn a_closed_gate_stops_the_cwd_match_even_with_a_matching_dir() {
+    let tmp = fs::TempDir::new().unwrap()
+    make_copilot_dir(
+        tmp.path(),
+        "uuid-1",
+        "/my/cwd",
+        "{\"type\":\"assistant.turn_end\",\"data\":{\"turnId\":\"0\"}}\n",
+    )
+    let mut src = CopilotSource::new_with_root("/my/cwd".to_string(), tmp.path().clone())
+    let gate = open_cwd_probe_gate()
+    let gate2 = gate.clone()
+    src.set_cwd_probe_gate(gate)
+    gate2.store(false)
+    assert(!src.try_find(), &format("a closed gate must not adopt the dir"))
+    gate2.store(true)
+    assert(src.try_find(), &format("reopening the gate restores discovery"))
+}
+
+#[test]
+fn copilot_source_discovers_matching_live_dir_and_classifies_waiting() {
+    let tmp = fs::TempDir::new().unwrap()
+    let events = make_copilot_dir(
+        tmp.path(),
+        "uuid-1",
+        "/my/cwd",
+        "{\"type\":\"assistant.turn_end\",\"data\":{\"turnId\":\"0\"}}\n",
+    )
+    let mut src = CopilotSource::new_with_root("/my/cwd".to_string(), tmp.path().clone())
+    assert(src.try_find(), &format("should find the matching live UUID dir"))
+    // First poll: seek-to-end; appended line should classify.
+    assert_eq(src.poll_state(), None)
+    bump_mtime_forward(&events, 2)
+    append_line(&events, r#"{"type":"assistant.turn_end","data":{"turnId":"1"}}"#)
+    assert_eq(src.poll_state(), Some(ToolState::Waiting))
+}
+
+#[test]
+fn copilot_source_first_poll_ignores_pre_existing_turn_end() {
+    // Regression: reused events.jsonl must not flip to Waiting on tick 1.
+    let tmp = fs::TempDir::new().unwrap()
+    let events = make_copilot_dir(
+        tmp.path(),
+        "uuid-1",
+        "/my/cwd",
+        "{\"type\":\"assistant.turn_end\",\"data\":{\"turnId\":\"0\"}}\n",
+    )
+    let mut src = CopilotSource::new_with_root("/my/cwd".to_string(), tmp.path().clone())
+    assert(src.try_find(), &format("try_find"))
+    assert_eq(src.poll_state(), None)
+    bump_mtime_forward(&events, 2)
+    append_line(&events, r#"{"type":"tool.execution_complete","data":{}}"#)
+    assert_eq(src.poll_state(), Some(ToolState::Active))
+}
+
+#[test]
+fn copilot_source_ignores_stale_dirs() {
+    let tmp = fs::TempDir::new().unwrap()
+    let events = make_copilot_dir(
+        tmp.path(),
+        "uuid-stale",
+        "/my/cwd",
+        "{\"type\":\"assistant.turn_end\",\"data\":{\"turnId\":\"0\"}}\n",
+    )
+    let old = SystemTime::now().checked_sub(Duration::from_secs(600)).unwrap()
+    fs::set_modified(&events, old).unwrap()
+    let mut src = CopilotSource::new_with_root("/my/cwd".to_string(), tmp.path().clone())
+    // Stale dir rejected on first attempt (backoff still applies later).
+    assert(!src.try_find(), &format("stale UUID dir must not be picked on first attempt"))
+}
+
+#[test]
+fn copilot_usage_assistant_message_output_tokens_labeled_with_current_model() {
+    let line = r#"{"type":"assistant.message","data":{"messageId":"m","outputTokens":872}}"#
+    let s = copilot_usage(line, Some("gpt-5-mini")).unwrap()
+    assert_eq(s.tokens.output, 872)
+    assert_eq(s.tokens.input, 0)
+    assert_eq(s.model.as_deref(), Some("gpt-5-mini"))
+}
+
+#[test]
+fn copilot_usage_shutdown_folds_model_metrics_and_drops_output() {
+    // outputTokens comes from the streaming assistant.message; the shutdown
+    // provides input+cache which don't appear elsewhere. Output is dropped
+    // here to avoid double-counting.
+    let line = r#"{"type":"session.shutdown","data":{"modelMetrics":{"claude-haiku-4.5":{"requests":{"count":2},"usage":{"inputTokens":58119,"outputTokens":1061,"cacheReadTokens":39106,"cacheWriteTokens":0}}}}}"#
+    let s = copilot_usage(line, None).unwrap()
+    assert_eq(s.tokens.input, 58119)
+    assert_eq(s.tokens.output, 0)
+    assert_eq(s.tokens.cached, 39106)
+    assert_eq(s.tokens.cache_write, 0)
+    assert_eq(s.model.as_deref(), Some("claude-haiku-4.5"))
+}
+
+#[test]
+fn copilot_usage_shutdown_with_two_models_attributes_both() {
+    // Two models in one shutdown dump: each must land in `by_model`
+    // under its own name, not just the last one processed.
+    let line = r#"{"type":"session.shutdown","data":{"modelMetrics":{
+        "gpt-5-mini":{"usage":{"inputTokens":100,"cacheReadTokens":0,"cacheWriteTokens":0}},
+        "claude-haiku-4.5":{"usage":{"inputTokens":200,"cacheReadTokens":0,"cacheWriteTokens":0}}
+    }}}"#
+    let s = copilot_usage(line, None).unwrap()
+    assert_eq(s.tokens.input, 300)
+    assert_eq(s.by_model.get("gpt-5-mini").map(fn(t) { t.input }), Some(100))
+    assert_eq(s.by_model.get("claude-haiku-4.5").map(fn(t) { t.input }), Some(200))
+}
+
+#[test]
+fn copilot_usage_lines_without_tokens_contribute_nothing() {
+    assert_eq(copilot_usage(r#"{"type":"user.message","data":{"content":"hi"}}"#, None), None)
+    assert_eq(copilot_usage(r#"{"type":"assistant.turn_end","data":{}}"#, None), None)
+    assert_eq(copilot_usage("not json", None), None)
+}
+
+#[test]
+fn copilot_source_over_a_real_shape_bank_state_and_usage() {
+    let tmp = fs::TempDir::new().unwrap()
+    let events = make_copilot_dir(
+        tmp.path(),
+        "uuid-1",
+        "/my/cwd",
+        "{\"type\":\"session.start\",\"data\":{}}\n",
+    )
+    let mut src = CopilotSource::new_with_root("/my/cwd".to_string(), tmp.path().clone())
+    assert(src.try_find(), &format("try_find"))
+    assert_eq(src.poll_state(), None)
+    bump_mtime_forward(&events, 2)
+    append_line(
+        &events,
+        r#"{"type":"session.model_change","data":{"newModel":"claude-haiku-4.5"}}"#,
+    )
+    append_line(&events, r#"{"type":"assistant.message","data":{"outputTokens":100}}"#)
+    append_line(&events, r#"{"type":"assistant.turn_end","data":{"turnId":"0"}}"#)
+    append_line(
+        &events,
+        r#"{"type":"session.shutdown","data":{"modelMetrics":{"claude-haiku-4.5":{"usage":{"inputTokens":2000,"outputTokens":100,"cacheReadTokens":500,"cacheWriteTokens":0}}}}}"#,
+    )
+    assert_eq(src.poll_state(), Some(ToolState::Waiting))
+    let sample = src.take_usage().unwrap()
+    assert_eq(sample.tokens.output, 100)
+    assert_eq(sample.tokens.input, 2000)
+    assert_eq(sample.tokens.cached, 500)
+    assert_eq(sample.model.as_deref(), Some("claude-haiku-4.5"))
+}
+
+#[test]
+fn copilot_source_picks_cwd_matching_dir_ignores_others() {
+    let tmp = fs::TempDir::new().unwrap()
+    make_copilot_dir(tmp.path(), "uuid-other", "/other/cwd", "{\"type\":\"assistant.turn_end\"}\n")
+    let events = make_copilot_dir(
+        tmp.path(),
+        "uuid-ours",
+        "/my/cwd",
+        "{\"type\":\"assistant.turn_end\"}\n",
+    )
+    let mut src = CopilotSource::new_with_root("/my/cwd".to_string(), tmp.path().clone())
+    assert(src.try_find(), &format("try_find"))
+    // First poll: seek-to-end.
+    assert_eq(src.poll_state(), None)
+    bump_mtime_forward(&events, 2)
+    append_line(&events, r#"{"type":"assistant.turn_end"}"#)
+    assert_eq(src.poll_state(), Some(ToolState::Waiting))
+}
+
+#[test]
+fn a_mixed_quote_workspace_cwd_does_not_match() {
+    let tmp = fs::TempDir::new().unwrap()
+    make_copilot_dir(tmp.path(), "uuid-mixed", "'\"/my/cwd", "{\"type\":\"assistant.turn_end\"}\n")
+    let mut src = CopilotSource::new_with_root("/my/cwd".to_string(), tmp.path().clone())
+    assert(!src.try_find(), &format("a mixed-quote cwd must not be adopted as a match"))
+}

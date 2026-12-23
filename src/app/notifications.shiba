@@ -1,0 +1,872 @@
+//! The notify/no-notify policy: who may be told what, and how often.
+//!
+//! The decisions live in `NotificationManager`.
+//!
+//! * `NotificationSink` is the webview event channel
+//!   (`emit("app_notification", …)`, `emit("notification_clicked", …)`), the
+//!   desktop-notification fallback, and bringing the main
+//!   window forward. With `NotifySurface::sink` `None` — what every test passes
+//!   — `emit_notification` returns immediately. The host implements the trait.
+//! * The macOS UNUserNotificationCenter delivery is `pkg::app::notify_mac`,
+//!   driving the `usernotify` package (bundled processes);
+//!   in an unbundled process it reports "not delivered" and callers take
+//!   the sink fallback.
+use std::collections::{Map, Set}
+use std::hash::{DefaultHasher, Hasher}
+use std::json
+use std::sync::{Arc, OnceLock}
+use std::thread
+use std::time::{DateTime, Duration, Instant, SystemTime}
+
+use pkg::app::notify_mac
+use pkg::base::notifications::StuckKind
+use pkg::base::types::{NotificationMode, Session, Tool}
+use pkg::config::loader::NotificationsConfig
+use pkg::config::quiet_hours::{in_quiet_window, parse_quiet_hour}
+use pkg::monitor::ansi::strip_ansi
+use pkg::monitor::state_watcher::ToolState
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
+#[json(rename_all = "lowercase")]
+pub enum NotificationKind {
+    Waiting
+    Finished
+    /// A soft spending ceiling was crossed. See `pkg::config::budgets`.
+    Budget
+    /// The tool is blocked on the user approving an action. Its own kind, so
+    /// a "waiting" ping moments earlier cannot swallow it through the cooldown.
+    Approval
+    /// An Active session's transcript has stopped moving.
+    Stuck
+}
+
+impl NotificationKind {
+    /// Stable lowercase name, matching the `#[json(rename_all = "lowercase")]`
+    /// wire format. Used for the macOS notification-identifier payload.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NotificationKind::Waiting => "waiting"
+            NotificationKind::Finished => "finished"
+            NotificationKind::Budget => "budget"
+            NotificationKind::Approval => "approval"
+            NotificationKind::Stuck => "stuck"
+        }
+    }
+}
+
+/// Which crossing a budget alert has already been sent for. Dedup key, in
+/// memory only — a restart re-arms every key, the safe direction for an alert
+/// meant to make someone look.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum BudgetAlertKey {
+    /// One session crossed the per-session ceiling. Fires once per session.
+    Session(i64)
+    /// One session crossed 50% of its per-session ceiling.
+    SessionWarn50(i64)
+    /// One session crossed 80% of its per-session ceiling.
+    SessionWarn80(i64)
+    /// A project crossed its ceiling for the named `YYYY-MM`.
+    ProjectMonth(i64, String)
+    /// Spend across every project crossed the daily ceiling on the named
+    /// `YYYY-MM-DD` (user's local date — re-arms by itself at their midnight).
+    Day(String)
+    /// 80% of the daily ceiling, same date key.
+    DayWarn80(String)
+    /// 80% of a project's monthly ceiling, same month key.
+    ProjectMonthWarn80(i64, String)
+    /// A budget is configured but cannot be enforced for the named model: the
+    /// price table has no entry for it.
+    UnpricedModel(String)
+    /// A budget is priced, but from a row whose generation is older than the
+    /// model id names.
+    StaleGenerationModel(String)
+    /// One session's token rate spiked far above its own recent baseline.
+    SessionRateSpike(i64)
+    /// One session crossed the per-session **token** ceiling.
+    SessionTokens(i64)
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct AppNotification {
+    pub kind: NotificationKind
+    pub title: String
+    pub body: String
+    pub session_id: i64
+    pub pane_id: Option<u32>
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct NotificationClickedPayload {
+    session_id: i64
+    kind: String
+}
+
+/// The event names this module passes (`"app_notification"`,
+/// `"notification_clicked"`) are wire shapes, so the sink only carries them.
+pub trait NotificationSink: Send + Sync {
+    /// The webview event channel.
+    fn emit(&self, event: &str, payload: json::Value) -> Result<(), String>
+    /// Unminimize, show, focus `main`.
+    fn bring_main_window_to_front(&self)
+    /// Tried only after `notify_mac::send` answers false.
+    fn notify_desktop(
+        &self,
+        summary: &str,
+        body: &str,
+        session_id: i64,
+        kind: NotificationKind,
+    ) -> Result<(), String>
+    /// An owning handle to this sink, for the desktop-delivery thread.
+    fn handle(&self) -> Arc<dyn NotificationSink>
+}
+
+/// Tell the frontend a desktop notification was clicked so it can route to
+/// the originating session's tab. Raising the window happens separately via
+/// bring_main_window_to_front — this event only carries the routing payload.
+pub fn emit_notification_clicked(app: &dyn NotificationSink, session_id: i64, kind: &str) {
+    let payload = NotificationClickedPayload { session_id, kind: kind.to_string() }
+    if let Err(e) = app.emit("notification_clicked", payload.to_json()) {
+        eprintln("[notifications] emit notification_clicked failed: {e}")
+    }
+}
+
+/// How a notification action's keystrokes reach the session they answer.
+///
+/// Supplied by the composition root rather than looked up through
+/// `commands::AppState`. `OnceLock` rather than a per-platform field: the
+/// macOS delegate is process-global and installed once at startup, so the sink
+/// shares its lifetime.
+pub type SessionInput = Box<dyn Fn(i64, &[u8]) + Send + Sync>
+
+static SESSION_INPUT: OnceLock<SessionInput> = OnceLock::new()
+
+/// Install the sink. Call once, from the setup hook, on every platform.
+pub fn set_session_input(sink: SessionInput) {
+    let _ = SESSION_INPUT.set(sink)
+}
+
+/// Deliver notification-action input to the session's live PTY.
+///
+/// Best-effort by design: a session with no PTY here (imported, or since
+/// exited) has the write fail and log, and the user sees nothing happen.
+pub fn write_to_session_pty(session_id: i64, bytes: &[u8]) {
+    match SESSION_INPUT.get() {
+        Some(sink) => sink(session_id, bytes)
+        None => eprintln(
+            "[notifications] no session-input sink; dropping action for session {session_id}",
+        )
+    }
+}
+
+/// Strip a notification reply down to what is safe to feed a terminal, then
+/// commit it with a Return.
+///
+/// A C0 control byte is a command in a PTY, not a character: an embedded ESC
+/// could start an escape sequence, an embedded newline would submit a partial
+/// line. Dropping C0 (and DEL) leaves the reply as literal text with the
+/// trailing `\r` as the only submission in the payload. Empty result yields
+/// `None`: a bare Return would submit an empty prompt.
+pub fn reply_bytes(text: &str) -> Option<Vec<u8>> {
+    let mut cleaned = String::new()
+    for c in text.chars() {
+        if !c.is_control() && c != '\u{7f}' {
+            cleaned.push(c)
+        }
+    }
+    let trimmed = cleaned.trim()
+    if trimmed.is_empty() {
+        return None
+    }
+    let mut bytes = trimmed.as_bytes().to_vec()
+    bytes.push(b'\r')
+    Some(bytes)
+}
+
+pub enum NotificationSurface<'a> {
+    Desktop(&'a dyn NotificationSink)
+    Banner(&'a dyn NotificationSink)
+}
+
+/// Tracks notification state to prevent spam and detect idle sessions.
+pub struct NotificationManager {
+    pub config: NotificationsConfig
+    /// Last notification time per (session, kind) — a Finished after a
+    /// Waiting must not inherit the Waiting cooldown.
+    pub last_notified: Map<(i64, NotificationKind), Instant>
+    /// (time-of-last-change, hash-of-last-snapshot) per session.
+    pub last_output_change: Map<i64, (Instant, u64)>
+    /// Sessions currently in "waiting for input" state.
+    pub waiting_sessions: Set<i64>
+    /// Sessions seen entering Waiting, each stamped with when.
+    pub waiting_candidates: Map<i64, Instant>
+    /// Approvals inside the cooldown: when held, and what to say. Sent by `tick_dwell`.
+    pub held_approvals: Map<i64, (Instant, String)>
+    /// Budget crossings already announced. See `BudgetAlertKey`.
+    pub budget_alerts: Set<BudgetAlertKey>
+}
+
+impl NotificationManager {
+    /// Extend every cooldown/dwell/output-change stamp by `gap` so a laptop
+    /// closed overnight doesn't fire a burst of notifications on wake. Pure
+    /// timestamp shift — no notification is fired here.
+    ///
+    /// A stamp that cannot take the shift is left as it was.
+    pub fn apply_sleep_wake_gap(&mut self, gap: Duration) {
+        if gap.is_zero() {
+            return
+        }
+        for v in self.last_notified.values_mut() {
+            if let Some(shifted) = v.checked_add(gap) {
+                *v = shifted
+            }
+        }
+        for entry in self.last_output_change.values_mut() {
+            if let Some(shifted) = entry.0.checked_add(gap) {
+                entry.0 = shifted
+            }
+        }
+        for v in self.waiting_candidates.values_mut() {
+            if let Some(shifted) = v.checked_add(gap) {
+                *v = shifted
+            }
+        }
+    }
+}
+
+/// Who a notification is about: the session, its display name, and the
+/// project's override of the global notification policy.
+#[derive(Clone)]
+pub struct NotifySubject {
+    pub session: Session
+    pub project_name: String
+    /// The project's `notifications_mode`, or `None` to inherit the global one.
+    pub project_mode: Option<NotificationMode>
+}
+
+/// Where a notification lands. `is_banner` picks in-app vs desktop; `sink` of
+/// `None` means no window to notify through — what every test passes.
+#[derive(Clone, Copy)]
+pub struct NotifySurface<'a> {
+    pub sink: Option<&'a dyn NotificationSink>
+    pub is_banner: bool
+}
+
+/// A crossed spending ceiling, ready to announce. `Clone` not `Copy`, unlike
+/// its two siblings: `BudgetAlertKey` owns a string.
+#[derive(Clone)]
+pub struct BudgetAlert {
+    /// Identifies the crossing, so it is announced at most once.
+    pub key: BudgetAlertKey
+    pub session_id: i64
+    pub pane_id: Option<u32>
+    pub summary: String
+    pub body: String
+}
+
+/// One notification's text and category, on its way to a surface.
+#[derive(Clone)]
+struct Message {
+    kind: NotificationKind
+    summary: String
+    body: String
+}
+
+impl NotificationManager {
+    pub fn new(config: NotificationsConfig) -> Self {
+        NotificationManager {
+            config,
+            last_notified: Map::new(),
+            last_output_change: Map::new(),
+            waiting_sessions: Set::new(),
+            waiting_candidates: Map::new(),
+            held_approvals: Map::new(),
+            budget_alerts: Set::new(),
+        }
+    }
+    pub fn update_config(&mut self, config: NotificationsConfig) {
+        self.config = config
+    }
+    /// Whether a notification of `kind` may fire for a project whose override
+    /// is `project`. An explicit project mode wins over the per-kind toggles;
+    /// `enabled` is never overridable.
+    pub fn allows(&self, kind: NotificationKind, project: Option<NotificationMode>) -> bool {
+        if !self.config.enabled {
+            return false
+        }
+        // Listed first so it isn't swallowed by the project-mode arms below:
+        // silencing a chatty project must not silence the one alert tied to
+        // money. `on_budget_exceeded` applies its own gates.
+        if kind == NotificationKind::Budget {
+            return true
+        }
+        // Opt-in everywhere: a long build trips it too.
+        if kind == NotificationKind::Stuck && !self.config.notify_on_stuck {
+            return false
+        }
+        match project {
+            Some(NotificationMode::Mute) => false
+            Some(NotificationMode::FinishOnly) => kind == NotificationKind::Finished
+            Some(NotificationMode::All) => true
+            None => match kind {
+                NotificationKind::Finished => self.config.notify_on_finish
+                // An approval is a kind of waiting, and follows its toggle.
+                NotificationKind::Waiting => self.config.notify_on_waiting
+                NotificationKind::Approval => self.config.notify_on_waiting
+                NotificationKind::Stuck => true
+                NotificationKind::Budget => true
+            }
+        }
+    }
+    /// Called when an AI session ends. Sends a "session finished" notification.
+    pub fn on_session_ended(&mut self, subject: NotifySubject, surface: NotifySurface) {
+        if !self.allows(NotificationKind::Finished, subject.project_mode) {
+            return
+        }
+        if self.is_in_quiet_hours() {
+            return
+        }
+        let end = match subject.session.ended_at {
+            Some(e) => e
+            None => DateTime::from_system_time_utc(SystemTime::now())
+        }
+        // chrono's `(end - started_at).num_minutes()`: whole minutes, truncated
+        // toward zero. Nanosecond precision matters — `unix_seconds()` floors
+        // both ends, and flooring both can round a 1m59.6s session up to 2m.
+        // Signed 128-bit: no date in chrono's ±292y range can overflow, and a
+        // pre-1970 stamp is not clamped to 0.
+        let end_ns: i128 = i128::saturating_from(end.unix_seconds()) * 1_000_000_000 +
+            i128::saturating_from(end.nanosecond())
+        let start_ns: i128 = i128::saturating_from(subject.session.started_at.unix_seconds()) *
+            1_000_000_000 +
+            i128::saturating_from(subject.session.started_at.nanosecond())
+        let mins: i64 = i64::saturating_from((end_ns - start_ns) / 60_000_000_000)
+        let duration = if mins < 60 {
+            format("{}m", mins.max(1))
+        } else {
+            format("{}h {}m", mins / 60, mins % 60)
+        }
+        let summary = format("ShibaTerm: {} finished", subject.session.tool.as_str())
+        let body = format(
+            "Project: {}\nDuration: {}",
+            subject.project_name.as_str(),
+            duration.as_str(),
+        )
+        self.send_notification(
+            subject.session.id,
+            subject.session.pane_id,
+            Message { kind: NotificationKind::Finished, summary, body },
+            surface,
+        )
+    }
+    /// Called on each capture tick with the latest terminal content for a pane.
+    /// Detects "waiting for input" by hashing the ANSI-stripped buffer tail and
+    /// firing once it hasn't changed for `idle_threshold_secs`.
+    pub fn on_pane_output(&mut self, subject: NotifySubject, text: &str, surface: NotifySurface) {
+        // A shell tab has no "waiting for input" state — a shell prompt just
+        // sitting idle is normal, not the tool pausing for the user.
+        if subject.session.tool == Tool::Shell {
+            return
+        }
+        if !self.allows(NotificationKind::Waiting, subject.project_mode) {
+            return
+        }
+        let stripped = strip_ansi(text)
+        let trimmed = stripped.trim()
+        if trimmed.is_empty() {
+            // Nothing to compare against yet — wait for the first real frame.
+            return
+        }
+        let snapshot_hash = hash_str(trimmed)
+        let now = Instant::now()
+        let mut entry_time = now
+        match self.last_output_change.get(&subject.session.id) {
+            Some(entry) => {
+                if entry.1 != snapshot_hash {
+                    // Screen changed — reset the timer and clear waiting state
+                    // so the next stable window can re-arm the notification.
+                    self.last_output_change.insert(subject.session.id, (now, snapshot_hash))
+                    self.clear_waiting(subject.session.id)
+                    return
+                }
+                entry_time = entry.0
+            }
+            None => {
+                self.last_output_change.insert(subject.session.id, (now, snapshot_hash))
+            }
+        }
+        let elapsed = now.duration_since(entry_time)
+        let threshold = Duration::from_secs(self.config.idle_threshold_secs)
+        if elapsed < threshold {
+            return
+        }
+        // Screen can go stable while blocked on a sub-agent ("Waiting for N
+        // background agent(s)…") — that's the tool working, not idle, so
+        // don't fire. Timer stays accumulated.
+        if waiting_on_background(trimmed) {
+            return
+        }
+        // Screen stable for `idle_threshold_secs` — treat as waiting-for-input.
+        if self.waiting_sessions.contains(&subject.session.id) {
+            return
+        }
+        if self.is_in_quiet_hours() {
+            return
+        }
+        if !self.should_notify(subject.session.id, NotificationKind::Waiting) {
+            return
+        }
+        self.waiting_sessions.insert(subject.session.id)
+        let summary = format("ShibaTerm: {} waiting for input", subject.session.tool.as_str())
+        let body = format("Project: {}", subject.project_name.as_str())
+        self.send_notification(
+            subject.session.id,
+            subject.session.pane_id,
+            Message { kind: NotificationKind::Waiting, summary, body },
+            surface,
+        )
+    }
+    /// Called when an authoritative signal (conversation-file parse) reports a
+    /// session transitioning to Waiting. Applies cooldown and quiet-hours
+    /// gates, then routes to the desktop or in-app banner. Bypasses the
+    /// output-stability heuristic.
+    ///
+    /// With `waiting_dwell_secs > 0` this only nominates the session; the
+    /// notification fires from `tick_dwell` once it has stayed in Waiting that
+    /// long. `now` is shared with `tick_dwell` rather than read here.
+    pub fn on_authoritative_waiting(
+        &mut self,
+        subject: NotifySubject,
+        terminal_tail: &str,
+        now: Instant,
+        surface: NotifySurface,
+    ) {
+        if !self.allows(NotificationKind::Waiting, subject.project_mode) {
+            return
+        }
+        if waiting_on_background(terminal_tail) {
+            return
+        }
+        if self.waiting_sessions.contains(&subject.session.id) {
+            return
+        }
+        if self.config.waiting_dwell_secs > 0 {
+            self.waiting_candidates.insert(subject.session.id, now)
+            return
+        }
+        if !self.should_notify(subject.session.id, NotificationKind::Waiting) {
+            self.waiting_candidates.insert(subject.session.id, now)
+            return
+        }
+        self.fire_waiting(subject, surface)
+    }
+    /// Drop what the cooldown held back once the user has typed into the
+    /// session since: they have seen it, and a late ping would be stale.
+    pub fn drop_held_if_seen(&mut self, session_id: i64, last_input: Option<Instant>) {
+        let Some(input) = last_input else {
+            return
+        }
+        if let Some(held) = self.held_approvals.get(&session_id) {
+            if input > held.0 {
+                self.held_approvals.remove(&session_id)
+            }
+        }
+        let dwell = Duration::from_secs(self.config.waiting_dwell_secs)
+        if let Some(since) = self.waiting_candidates.get(&session_id) {
+            if input.saturating_duration_since(*since) > dwell {
+                self.waiting_candidates.remove(&session_id)
+            }
+        }
+    }
+    /// A second report about the approval being held names it better.
+    pub fn refine_held_approval(&mut self, session_id: i64, detail: &str) {
+        if let Some(held) = self.held_approvals.get_mut(&session_id) {
+            held.1 = detail.to_string()
+        }
+    }
+    /// Fire the deferred "waiting for input" notification once `session` has
+    /// held Waiting for `waiting_dwell_secs`, or drop its candidacy if it left
+    /// first. `now` is passed in so tests own the clock.
+    pub fn tick_dwell(
+        &mut self,
+        subject: NotifySubject,
+        last_known: Option<ToolState>,
+        now: Instant,
+        surface: NotifySurface,
+    ) {
+        let session_id = subject.session.id
+        match last_known {
+            Some(ToolState::Waiting) => {}
+            _ => {
+                self.waiting_candidates.remove(&session_id)
+                self.held_approvals.remove(&session_id)
+                return
+            }
+        }
+        if let Some(held) = self.held_approvals.get(&session_id).cloned() {
+            if self.should_notify(session_id, NotificationKind::Approval) {
+                self.on_approval(subject, &held.1, surface)
+            }
+            return
+        }
+        // Already announced by the screen heuristic while this one was held.
+        if self.waiting_sessions.contains(&session_id) {
+            self.waiting_candidates.remove(&session_id)
+            return
+        }
+        let dwell = Duration::from_secs(self.config.waiting_dwell_secs)
+        let mut ripe = false
+        if let Some(since) = self.waiting_candidates.get(&session_id) {
+            ripe = now.duration_since(*since) >= dwell
+        }
+        // Inside the cooldown the candidate is kept, so it fires when that ends.
+        if !ripe || !self.should_notify(session_id, NotificationKind::Waiting) {
+            return
+        }
+        self.waiting_candidates.remove(&session_id)
+        // Re-checked here rather than at candidacy: the project's mode can be
+        // changed while a candidate is pending.
+        if !self.allows(NotificationKind::Waiting, subject.project_mode) {
+            return
+        }
+        self.fire_waiting(subject, surface)
+    }
+    /// The tail both waiting paths share: the gates that depend on *when* the
+    /// notification lands, then the send.
+    fn fire_waiting(&mut self, subject: NotifySubject, surface: NotifySurface) {
+        if self.is_in_quiet_hours() {
+            return
+        }
+        if !self.should_notify(subject.session.id, NotificationKind::Waiting) {
+            return
+        }
+        self.waiting_sessions.insert(subject.session.id)
+        let summary = format("ShibaTerm: {} waiting for input", subject.session.tool.as_str())
+        let body = format("Project: {}", subject.project_name.as_str())
+        self.send_notification(
+            subject.session.id,
+            subject.session.pane_id,
+            Message { kind: NotificationKind::Waiting, summary, body },
+            surface,
+        )
+    }
+    /// The tool is blocked on approving an action; `detail` says which.
+    ///
+    /// Fires on entry, without the dwell: an approval dialog does not flicker
+    /// in and out the way an end of turn can. Marks the session waiting, so a
+    /// dwell or heuristic "waiting for input" does not follow it.
+    pub fn on_approval(&mut self, subject: NotifySubject, detail: &str, surface: NotifySurface) {
+        self.waiting_candidates.remove(&subject.session.id)
+        self.held_approvals.remove(&subject.session.id)
+        self.waiting_sessions.insert(subject.session.id)
+        if !self.allows(NotificationKind::Approval, subject.project_mode) ||
+            self.is_in_quiet_hours() {
+            return
+        }
+        if !self.should_notify(subject.session.id, NotificationKind::Approval) {
+            let _ = self.held_approvals.insert(
+                subject.session.id,
+                (Instant::now(), detail.to_string()),
+            )
+            return
+        }
+        let summary = format("ShibaTerm: {} needs approval", subject.session.tool.as_str())
+        let body = format("Project: {}\n{detail}", subject.project_name.as_str())
+        self.send_notification(
+            subject.session.id,
+            subject.session.pane_id,
+            Message { kind: NotificationKind::Approval, summary, body },
+            surface,
+        )
+    }
+    /// An Active session's transcript has not moved for `silence`.
+    pub fn on_stuck(&mut self, subject: NotifySubject, silence: Duration, surface: NotifySurface) {
+        if !self.allows(NotificationKind::Stuck, subject.project_mode) || self.is_in_quiet_hours() {
+            return
+        }
+        let summary = format("ShibaTerm: {} may be stuck", subject.session.tool.as_str())
+        let body = format(
+            "Project: {}\nNo transcript activity for {} min",
+            subject.project_name.as_str(),
+            silence.as_secs() / 60,
+        )
+        self.send_notification(
+            subject.session.id,
+            subject.session.pane_id,
+            Message { kind: NotificationKind::Stuck, summary, body },
+            surface,
+        )
+    }
+    /// The transcript tail shows a loop — the same tool call retried, or
+    /// errors widening with each retry — rather than a transcript that merely
+    /// stopped moving.
+    pub fn on_stuck_loop(
+        &mut self,
+        subject: NotifySubject,
+        kind: StuckKind,
+        surface: NotifySurface,
+    ) {
+        if !self.allows(NotificationKind::Stuck, subject.project_mode) || self.is_in_quiet_hours() {
+            return
+        }
+        let summary = format("ShibaTerm: {} may be stuck", subject.session.tool.as_str())
+        let body = match kind {
+            StuckKind::RepeatedToolCall => format(
+                "Project: {}\nThe same tool call is repeating with no progress.",
+                subject.project_name.as_str(),
+            )
+            StuckKind::RisingErrorTokens => format(
+                "Project: {}\nErrors are repeating with a rising token count.",
+                subject.project_name.as_str(),
+            )
+        }
+        self.send_notification(
+            subject.session.id,
+            subject.session.pane_id,
+            Message { kind: NotificationKind::Stuck, summary, body },
+            surface,
+        )
+    }
+    /// Check if a session is currently in waiting-for-input state.
+    pub fn is_waiting(&self, session_id: i64) -> bool {
+        self.waiting_sessions.contains(&session_id)
+    }
+    /// Has this exact crossing already been announced? Checked before pricing
+    /// a project's month to date, since that costs a query and this costs a
+    /// hash lookup.
+    pub fn budget_already_alerted(&self, key: &BudgetAlertKey) -> bool {
+        self.budget_alerts.contains(key)
+    }
+    /// Announce a crossed spending ceiling, at most once per `key`. Bypasses
+    /// `send_notification` and the per-session cooldown deliberately: a budget
+    /// alert fires once per crossing already. Still respects `enabled` and
+    /// quiet hours.
+    pub fn on_budget_exceeded(&mut self, alert: BudgetAlert, surface: NotifySurface) -> bool {
+        if !self.config.enabled {
+            return false
+        }
+        if self.is_in_quiet_hours() {
+            // Deliberately *not* marked as alerted: the crossing has not been
+            // announced, so the next tick after quiet hours end still can.
+            return false
+        }
+        if !self.budget_alerts.insert(alert.key.clone()) {
+            return false
+        }
+        self.emit_notification(
+            alert.session_id,
+            alert.pane_id,
+            Message {
+                kind: NotificationKind::Budget,
+                summary: alert.summary.clone(),
+                body: alert.body.clone(),
+            },
+            surface,
+        )
+        true
+    }
+    /// Clear waiting state for a session (when it becomes active again).
+    pub fn clear_waiting(&mut self, session_id: i64) {
+        self.waiting_sessions.remove(&session_id)
+        self.waiting_candidates.remove(&session_id)
+        self.held_approvals.remove(&session_id)
+    }
+    /// Called when a session ends to clean up per-session tracking state.
+    pub fn on_pane_removed(&mut self, session_id: i64) {
+        self.last_output_change.remove(&session_id)
+        self.waiting_candidates.remove(&session_id)
+    }
+    /// Drop every per-session entry whose session is no longer active.
+    ///
+    /// The budget keys that are *not* per-session — `ProjectMonth`, `Day`,
+    /// `UnpricedModel`, `StaleGenerationModel` — are deliberately kept: they
+    /// exist to fire once per month/day/model, and dropping them would
+    /// re-announce a ceiling the user has already been told about.
+    pub fn retain_sessions(&mut self, active_ids: &Set<i64>) {
+        self.last_notified.retain(fn(key, _v) { active_ids.contains(&key.0) })
+        self.last_output_change.retain(fn(id, _v) { active_ids.contains(id) })
+        self.waiting_sessions.retain(fn(id) { active_ids.contains(id) })
+        self.waiting_candidates.retain(fn(id, _v) { active_ids.contains(id) })
+        self.held_approvals.retain(fn(id, _v) { active_ids.contains(id) })
+        self.budget_alerts.retain(
+            fn(key) {
+                match key {
+                    BudgetAlertKey::Session(id) => active_ids.contains(id)
+                    BudgetAlertKey::SessionTokens(id) => active_ids.contains(id)
+                    BudgetAlertKey::SessionWarn50(id) => active_ids.contains(id)
+                    BudgetAlertKey::SessionWarn80(id) => active_ids.contains(id)
+                    BudgetAlertKey::SessionRateSpike(id) => active_ids.contains(id)
+                    BudgetAlertKey::ProjectMonth(..) => true
+                    BudgetAlertKey::Day(_) => true
+                    BudgetAlertKey::DayWarn80(_) => true
+                    BudgetAlertKey::ProjectMonthWarn80(..) => true
+                    BudgetAlertKey::UnpricedModel(_) => true
+                    BudgetAlertKey::StaleGenerationModel(_) => true
+                }
+            },
+        )
+    }
+    /// Reset the heuristic output-stability timer for `session_id`. The next
+    /// `on_pane_output` call for this session will start counting from zero.
+    pub fn reset_heuristic_timer(&mut self, session_id: i64) {
+        self.last_output_change.remove(&session_id)
+    }
+    fn send_notification(
+        &mut self,
+        session_id: i64,
+        pane_id: Option<u32>,
+        message: Message,
+        surface: NotifySurface,
+    ) {
+        if !self.should_notify(session_id, message.kind) {
+            return
+        }
+        self.last_notified.insert((session_id, message.kind), Instant::now())
+        self.emit_notification(session_id, pane_id, message, surface)
+    }
+    /// Put one notification on a surface: in-app banner when frontmost,
+    /// desktop otherwise. Split out of `send_notification` so
+    /// `on_budget_exceeded` can reach the surfaces without inheriting the
+    /// per-session cooldown. Everything here is routing; policy decisions
+    /// happen above it.
+    fn emit_notification(
+        &self,
+        session_id: i64,
+        pane_id: Option<u32>,
+        message: Message,
+        surface: NotifySurface,
+    ) {
+        let Some(sink) = surface.sink else {
+            return
+        }
+        let kind = message.kind
+        let summary = message.summary
+        let body = message.body
+        if surface.is_banner {
+            let payload = AppNotification {
+                kind,
+                title: summary,
+                body,
+                session_id,
+                pane_id,
+            }
+            if let Err(e) = sink.emit("app_notification", payload.to_json()) {
+                eprintln("[notifications] emit app_notification failed: {e}")
+            }
+        } else {
+            let spawned = sink.handle()
+            let _ = thread::spawn(
+                move fn() { spawn_desktop_notification(spawned, summary, body, session_id, kind) },
+            )
+        }
+    }
+    /// Whether the local clock is inside the configured quiet hours.
+    pub fn is_in_quiet_hours(&self) -> bool {
+        let (Some(s), Some(e)) = (
+            &self.config.quiet_hours_start,
+            &self.config.quiet_hours_end,
+        ) else {
+            return false
+        }
+        let (start_str, end_str) = (s, e)
+        let now = DateTime::from_system_time_local(SystemTime::now())
+        let current_mins = now.hour() as u32 * 60 + now.minute() as u32
+        match (parse_quiet_hour(start_str), parse_quiet_hour(end_str)) {
+            (Some(start), Some(end)) => in_quiet_window(current_mins, start, end)
+            // An unusable bound suppresses nothing (reported separately at
+            // config-load time via `NotificationsConfig::warnings`).
+            _ => false
+        }
+    }
+    pub fn should_notify(&self, session_id: i64, kind: NotificationKind) -> bool {
+        match self.last_notified.get(&(session_id, kind)) {
+            Some(last) => last.elapsed() >= Duration::from_secs(self.config.cooldown_secs)
+            None => true
+        }
+    }
+    pub fn was_notified(&self, session_id: i64) -> bool {
+        for key in self.last_notified.keys() {
+            if key.0 == session_id {
+                return true
+            }
+        }
+        false
+    }
+}
+
+/// True when the terminal tail shows the AI agent is still working in the
+/// background rather than waiting on the user, so a "waiting" notification
+/// should be suppressed. Matches token pairs within a line (not a fixed
+/// phrase) so it tolerates wording changes; case-insensitive.
+///
+/// **The phrase must appear on a line that is a status line, not on one the
+/// assistant wrote.** Failing this test errs toward notifying.
+pub fn waiting_on_background(text: &str) -> bool {
+    let lowered = text.to_ascii_lowercase()
+    for line in lowered.lines() {
+        let phrase = (line.contains("waiting") && line.contains("background")) ||
+            (line.contains("shell") && line.contains("still running")) ||
+            line.contains("running in the background")
+        if phrase && is_status_line(line) {
+            return true
+        }
+    }
+    false
+}
+
+/// Does this line look like a tool's own redrawn status line? Two markers,
+/// either of which is enough: the interrupt hint, or a leading spinner glyph
+/// in its own cell.
+fn is_status_line(line: &str) -> bool {
+    if line.contains("to interrupt") || line.contains("ctrl+c to") {
+        return true
+    }
+    let mut chars = line.trim_start().chars()
+    let Some(first) = chars.next() else {
+        return false
+    }
+    // The spinner occupies its own cell, so a glyph immediately followed by
+    // more text is a word, not a status marker.
+    let followed_by_space = match chars.next() {
+        Some(c) => c.is_whitespace()
+        None => false
+    }
+    followed_by_space && is_spinner_glyph(first)
+}
+
+/// Symbols the covered tools use for the animated cell of a status line: a
+/// range test over the five Unicode blocks they draw from — arrows
+/// (2190–21FF), geometric shapes (25A0–25FF), misc symbols and dingbats
+/// (2600–27BF), braille (2800–28FF) and emoji (1F300–1FAFF).
+fn is_spinner_glyph(c: char) -> bool {
+    (c >= '\u{2190}' && c <= '\u{21FF}') || (c >= '\u{25A0}' && c <= '\u{25FF}') ||
+        (c >= '\u{2600}' && c <= '\u{27BF}') ||
+        (c >= '\u{2800}' && c <= '\u{28FF}') ||
+        (c >= '\u{1F300}' && c <= '\u{1FAFF}')
+}
+
+fn hash_str(s: &str) -> u64 {
+    let mut h = DefaultHasher::new()
+    h.write_str(s)
+    h.finish()
+}
+
+/// Desktop delivery: macOS UNUserNotificationCenter first, then the sink's
+/// platform fallback.
+fn spawn_desktop_notification(
+    sink: Arc<dyn NotificationSink>,
+    summary: String,
+    body: String,
+    session_id: i64,
+    kind: NotificationKind,
+) {
+    if notify_mac::send(&summary, &body, session_id, kind) {
+        return
+    }
+    if let Err(e) = sink.notify_desktop(&summary, &body, session_id, kind) {
+        eprintln("Notification failed: {e}")
+    }
+}
+
+pub fn bring_main_window_to_front(app: &dyn NotificationSink) {
+    app.bring_main_window_to_front()
+}

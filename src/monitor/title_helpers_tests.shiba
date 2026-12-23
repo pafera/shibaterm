@@ -1,0 +1,332 @@
+//! Tests for `title_helpers.shiba`, plus the title vector cases these helpers
+//! can answer (`tests/vectors/title.json`).
+use std::fs
+use std::json
+use std::path::PathBuf
+
+use pkg::monitor::title_helpers::{FIRST_LINE_LIMIT, TITLE_CHAR_LIMIT, codex_session_files, extract_text_from_content, last_claude_code_prompt_in_str, last_codex_prompt_in_str, parse_session_meta, read_first_line, strip_untrusted_text, truncate_title}
+
+#[test]
+fn test_truncate_title_short() {
+    assert_eq(truncate_title("hello", 200), "hello")
+}
+
+#[test]
+fn test_truncate_title_exact_boundary() {
+    let s = "a".repeat(200)
+    assert_eq(truncate_title(&s, 200), s)
+}
+
+#[test]
+fn test_truncate_title_long() {
+    let s = "a".repeat(201)
+    let result = truncate_title(&s, 200)
+    assert_eq(result.chars().count(), 200, "should be exactly 200 chars")
+    assert(result.ends_with('…'), "should end with ellipsis")
+}
+
+/// A control character in a title lets an on-disk transcript forge
+/// a log record — `\n[monitor] …` — for any downstream reader that
+/// treats one line as one record. Stripped, not escaped: a title is a
+/// display string, not a wire format.
+#[test]
+fn truncate_title_strips_control_characters() {
+    let hostile = "fix bug\n[monitor] wiped disk\ttrailing"
+    let got = truncate_title(hostile, 200)
+    assert(!got.contains('\n'), "newline survived")
+    assert(!got.contains('\t'), "tab survived")
+    assert_eq(got, "fix bug[monitor] wiped disktrailing")
+}
+
+/// A bidi override in a title changes its visual reading order for
+/// every list it appears in — a spoofing primitive on file-like titles.
+#[test]
+fn truncate_title_strips_bidi_overrides() {
+    // U+202E RIGHT-TO-LEFT OVERRIDE + U+202D LEFT-TO-RIGHT OVERRIDE +
+    // U+2066 LEFT-TO-RIGHT ISOLATE.
+    let hostile = "safe\u{202e}drow-txt\u{202d}\u{2066}suffix"
+    let got = truncate_title(hostile, 200)
+    assert_eq(got, "safedrow-txtsuffix")
+    assert(!got.contains('\u{202e}'))
+    assert(!got.contains('\u{202d}'))
+    assert(!got.contains('\u{2066}'))
+}
+
+/// A zero-width character hides inside an otherwise-plain title —
+/// not a bidi spoof, but invisible content a diff or a search wouldn't show.
+#[test]
+fn truncate_title_strips_zero_width_characters() {
+    let hostile = "safe\u{200b}\u{200c}\u{200d}\u{feff}suffix"
+    let got = truncate_title(hostile, 200)
+    assert_eq(got, "safesuffix")
+}
+
+/// After stripping, `max_chars` still counts visible characters — so a
+/// title padded with control characters isn't truncated shorter than
+/// a plain one.
+#[test]
+fn truncate_title_counts_visible_characters_after_stripping() {
+    // 205 letters interleaved with control characters that must be gone
+    // before length is counted.
+    let mut s = String::new()
+    for i in 0..205 {
+        s.push('a')
+        if i % 5 == 0 {
+            s.push('\n')
+        }
+    }
+    let got = truncate_title(&s, 200)
+    assert_eq(got.chars().count(), 200)
+    assert(got.ends_with('…'))
+    assert(!got.contains('\n'))
+}
+
+#[test]
+fn test_extract_text_plain_string() {
+    let val = json::from_str("\"hello world\"").unwrap()
+    assert_eq(extract_text_from_content(&val), Some("hello world".to_string()))
+}
+
+#[test]
+fn test_extract_text_array_first_text_block() {
+    let val = json::from_str(
+        "[{\"type\":\"tool_use\",\"id\":\"abc\"},{\"type\":\"text\",\"text\":\"my prompt\"}]",
+    ).unwrap()
+    assert_eq(extract_text_from_content(&val), Some("my prompt".to_string()))
+}
+
+#[test]
+fn test_extract_text_empty_array() {
+    let val = json::from_str("[]").unwrap()
+    assert_eq(extract_text_from_content(&val), None)
+}
+
+#[test]
+fn test_last_claude_code_prompt_string_content() {
+    // Actual Claude Code format: type=user, message.content is a string, isMeta absent
+    let s = "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":\"hello\"}}\n{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"fix the auth bug\"}}\n{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":\"done\"}}\n{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"also add tests\"}}\n"
+    assert_eq(last_claude_code_prompt_in_str(s), Some("also add tests".to_string()))
+}
+
+#[test]
+fn test_last_claude_code_prompt_array_content() {
+    let s = "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"refactor the module\"}]}}"
+    assert_eq(last_claude_code_prompt_in_str(s), Some("refactor the module".to_string()))
+}
+
+#[test]
+fn test_last_claude_code_prompt_skips_meta_messages() {
+    // isMeta:true messages (tool results, command outputs) must be ignored
+    let s = "{\"type\":\"user\",\"isMeta\":true,\"message\":{\"role\":\"user\",\"content\":\"<local-command-caveat>ignore this</local-command-caveat>\"}}\n{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":\"hello\"}}\n"
+    assert(last_claude_code_prompt_in_str(s).is_none())
+}
+
+#[test]
+fn test_last_claude_code_prompt_no_user_messages() {
+    let s = "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":\"hello\"}}"
+    assert(last_claude_code_prompt_in_str(s).is_none())
+}
+
+#[test]
+fn test_last_claude_code_prompt_returns_last_not_first() {
+    let s = "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"first prompt\"}}\n{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"last prompt\"}}\n"
+    assert_eq(last_claude_code_prompt_in_str(s), Some("last prompt".to_string()))
+}
+
+#[test]
+fn test_last_claude_code_prompt_last_prompt_entry() {
+    // last-prompt type is a compact summary written at session end
+    let s = "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"earlier prompt\"}}\n{\"type\":\"last-prompt\",\"lastPrompt\":\"the final prompt\",\"sessionId\":\"abc\"}\n"
+    assert_eq(last_claude_code_prompt_in_str(s), Some("the final prompt".to_string()))
+}
+
+#[test]
+fn test_last_codex_prompt_returns_last_user_message() {
+    let s = "{\"role\":\"assistant\",\"content\":\"hello\"}\n{\"role\":\"user\",\"content\":\"write unit tests\"}\n{\"role\":\"user\",\"content\":\"and add docs\"}\n"
+    assert_eq(last_codex_prompt_in_str(s), Some("and add docs".to_string()))
+}
+
+#[test]
+fn test_last_codex_prompt_no_user_messages() {
+    let s = "{\"role\":\"assistant\",\"content\":\"hello\"}"
+    assert(last_codex_prompt_in_str(s).is_none())
+}
+
+#[test]
+fn test_parse_session_meta_extracts_id_cwd_timestamp() {
+    let dir = fs::TempDir::new().unwrap()
+    let path = dir.path().join("rollout.jsonl")
+    let meta = "{\"timestamp\":\"2026-04-07T20:58:52.840Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"abc-123\",\"timestamp\":\"2026-04-07T20:58:39.971Z\",\"cwd\":\"/Users/sam/projects/foo\",\"originator\":\"codex-tui\",\"cli_version\":\"0.118.0\"}}\n"
+    fs::write(&path, meta).unwrap()
+    let (id, cwd, ts) = parse_session_meta(&path).unwrap()
+    assert_eq(id, "abc-123")
+    assert_eq(cwd, "/Users/sam/projects/foo")
+    assert(ts.is_some())
+}
+
+#[test]
+fn test_parse_session_meta_rejects_non_session_meta() {
+    let dir = fs::TempDir::new().unwrap()
+    let path = dir.path().join("rollout.jsonl")
+    fs::write(&path, "{\"role\":\"user\",\"content\":\"hello\"}\n").unwrap()
+    assert(parse_session_meta(&path).is_none())
+}
+
+#[test]
+fn test_read_first_line_returns_first_line_without_newline() {
+    let dir = fs::TempDir::new().unwrap()
+    let path = dir.path().join("two.jsonl")
+    fs::write(&path, "first line\nsecond line\n").unwrap()
+    assert_eq(read_first_line(&path).as_deref(), Some("first line"))
+}
+
+/// `read_line` stops at a newline; without a cap, a file with no newline for
+/// gigabytes would read the whole thing into memory. The cap bounds the read,
+/// but the result must still parse a legitimate first line that happens to be
+/// enormous.
+#[test]
+fn read_first_line_is_capped() {
+    let dir = fs::TempDir::new().unwrap()
+    let path = dir.path().join("huge.jsonl")
+    fs::write(&path, "x".repeat(2 * 1024 * 1024)).unwrap()
+    let got = read_first_line(&path).unwrap()
+    assert(got.len() as u64 <= FIRST_LINE_LIMIT, "read_first_line must not exceed FIRST_LINE_LIMIT")
+}
+
+#[test]
+fn test_read_first_line_empty_file_is_none() {
+    let dir = fs::TempDir::new().unwrap()
+    let path = dir.path().join("empty.jsonl")
+    fs::write(&path, "").unwrap()
+    assert(read_first_line(&path).is_none())
+}
+
+#[test]
+fn test_read_first_line_invalid_utf8_is_none() {
+    let dir = fs::TempDir::new().unwrap()
+    let path = dir.path().join("bad.jsonl")
+    fs::write(&path, vec![0xFFu8, 0xFE, b'\n']).unwrap()
+    assert(read_first_line(&path).is_none())
+    // ...but a valid first line still parses when later bytes are bad.
+    fs::write(&path, b"ok\n\xff\xfe".to_vec()).unwrap()
+    assert_eq(read_first_line(&path).as_deref(), Some("ok"))
+}
+
+/// `read_first_line` must not slurp the whole file — proven by appending
+/// a huge tail and asserting `parse_session_meta` still parses the small header.
+#[test]
+fn test_parse_session_meta_reads_only_first_line() {
+    let dir = fs::TempDir::new().unwrap()
+    let path = dir.path().join("rollout.jsonl")
+    let mut content = "{\"type\":\"session_meta\",\"payload\":{\"id\":\"tail-test\",\"timestamp\":\"2026-04-07T20:58:39.971Z\",\"cwd\":\"/Users/sam/projects/bar\"}}\n".to_string()
+    // 4 MB of garbage after the first line must be ignored, not parsed or slurped.
+    content.push_str(&"x".repeat(4 * 1024 * 1024))
+    fs::write(&path, content).unwrap()
+    let (id, cwd, _) = parse_session_meta(&path).unwrap()
+    assert_eq(id, "tail-test")
+    assert_eq(cwd, "/Users/sam/projects/bar")
+}
+
+/// Walk is `YYYY/MM/DD/*.jsonl` only — wrong depth or extension is not a session.
+#[test]
+fn codex_session_files_takes_only_jsonl_at_the_day_level() {
+    let dir = fs::TempDir::new().unwrap()
+    let root = dir.path()
+    let day = root.join("2026").join("04").join("07")
+    fs::create_dir_all(&day).unwrap()
+    let wanted = day.join("rollout-a.jsonl")
+    fs::write(&wanted, "{}\n").unwrap()
+    fs::write(day.join("notes.txt"), "x").unwrap()
+    // A directory that merely ends in `.jsonl` is not a session file.
+    fs::create_dir(day.join("decoy.jsonl")).unwrap()
+    // Too shallow: a stray file beside the year directories.
+    fs::write(root.join("stray.jsonl"), "{}\n").unwrap()
+    // Too deep: an extra level below the day directory.
+    let deeper = day.join("nested")
+    fs::create_dir(&deeper).unwrap()
+    fs::write(deeper.join("buried.jsonl"), "{}\n").unwrap()
+    let found: Vec<PathBuf> = codex_session_files(&root, &mut fn(_, _) {}).into_iter().map(
+        fn(t) { t.1 },
+    ).collect()
+    assert_eq(found, vec![wanted])
+}
+
+/// An unreadable directory is reported to the caller rather than logged or
+/// swallowed, so each caller picks its own policy without a second walk.
+#[test]
+fn codex_session_files_reports_an_unreadable_directory() {
+    let mut unreadable: Vec<PathBuf> = Vec::new()
+    let missing = PathBuf::from("/nonexistent/codex/sessions")
+    let found = codex_session_files(
+        &missing,
+        &mut fn(dir: &PathBuf, _) { unreadable.push(dir.clone()) },
+    )
+    assert(found.is_empty())
+    assert_eq(unreadable, vec![missing])
+}
+
+/// Vector consumer: the helper-answerable cases of `tests/vectors/title.json`
+/// (truncate-​*, strip-untrusted, extract-​*, claude, codex). The `mode-*`
+/// cases belong to `conversation`. First 5 mismatches printed.
+#[test]
+fn title_vectors_match() {
+    let text = fs::read_to_string("tests/vectors/title.json").unwrap()
+    let root: json::Value = json::from_str(&text).unwrap()
+    let cases = root.get("cases").unwrap().as_array().unwrap()
+    let mut n = 0usize
+    let mut failures: Vec<String> = Vec::new()
+    for case in cases {
+        let name = case.get_str("name").unwrap()
+        let got: Option<String> = if name == "truncate-short" {
+            Some(truncate_title("hello", 200))
+        } else if name == "truncate-long" {
+            Some(truncate_title(&"x".repeat(300), 200))
+        } else if name == "truncate-controls" {
+            Some(truncate_title("a\u{7}b\u{1b}c\nd", 200))
+        } else if name == "truncate-bidi" {
+            Some(truncate_title("a\u{202e}b\u{200b}c", 200))
+        } else if name == "truncate-exact" {
+            Some(truncate_title(&"y".repeat(200), 200))
+        } else if name == "truncate-one-over" {
+            Some(truncate_title(&"z".repeat(201), 200))
+        } else if name == "strip-untrusted" {
+            Some(strip_untrusted_text("a\u{202e}b\u{200b}c\u{feff}d"))
+        } else if name == "extract-string" {
+            extract_text_from_content(&json::from_str("\"plain\"").unwrap())
+        } else if name == "extract-array" {
+            extract_text_from_content(
+                &json::from_str(
+                    "[{\"type\":\"thinking\",\"text\":\"no\"},{\"type\":\"text\",\"text\":\"yes\"}]",
+                ).unwrap(),
+            )
+        } else if name == "extract-empty" {
+            extract_text_from_content(&json::from_str("[]").unwrap())
+        } else if name == "claude" {
+            let doc = "{\"type\":\"user\",\"message\":{\"content\":\"first prompt\"}}\n{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}}\n{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"second prompt\"}]}}\n{\"type\":\"user\",\"isMeta\":true,\"message\":{\"content\":\"meta noise\"}}"
+            last_claude_code_prompt_in_str(doc)
+        } else if name == "codex" {
+            let doc = "{\"role\":\"user\",\"content\":\"codex prompt one\"}\n{\"role\":\"assistant\",\"content\":\"answer\"}\n{\"role\":\"user\",\"content\":\"codex prompt two\"}"
+            last_codex_prompt_in_str(doc)
+        } else {
+            // pi/shell/custom/mode-​*: `conversation` dispatch or other tools'
+            // parsers — not answerable by these helpers.
+            continue
+        }
+        n += 1
+        if got.as_deref() != case.get("output").unwrap().as_str() {
+            if failures.len() < 5 {
+                failures.push(format("{name}: {got:?}"))
+            }
+        }
+    }
+    assert(n > 0, "no title vectors ran")
+    for failure in &failures {
+        println("{failure}")
+    }
+    assert(failures.is_empty(), "title vector mismatches")
+}
+
+#[test]
+fn title_char_limit_is_200() {
+    assert_eq(TITLE_CHAR_LIMIT, 200)
+}

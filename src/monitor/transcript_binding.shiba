@@ -1,0 +1,142 @@
+//! Keeps a live session's `external_id` on the transcript its process is
+//! actually writing. `/clear` and in-TUI `/resume` start a new transcript, and
+//! nothing in one identifies the process that wrote it (no pid, file closed
+//! between appends), so this is a planner over observable facts — which
+//! transcript each session claims, when each process was first seen, which
+//! files grew since the last pass — rather than a lookup. It plans at most one
+//! rebind per project directory per pass and stays silent whenever the
+//! directory holds more than one live session: a wrong rebind hands one tab
+//! another tab's conversation.
+use std::collections::Map
+use std::time::{DateTime, SystemTime}
+
+/// One live session, as the planner sees it.
+pub struct Bound {
+    pub session_id: i64
+    /// The transcript stem the row currently claims. `None` for a session that
+    /// has never been bound to one.
+    pub stem: Option<String>
+    /// When this session's process was launched, as first observed by the
+    /// monitor. A conversation begun before this is not one this process wrote.
+    pub bound_at: SystemTime
+}
+
+/// One transcript file in a project directory.
+pub struct Transcript {
+    pub stem: String
+    /// Size in bytes, compared against the previous pass to tell which files
+    /// are being written to.
+    pub len: u64
+    /// Timestamp of the file's first dated record, when it carries one.
+    ///
+    /// Says when the file's conversation began, which is what separates a
+    /// fresh `/clear` file from a resume or fork that copies old history in.
+    pub first_message: Option<DateTime>
+}
+
+/// Each transcript's length at the previous pass over a directory, by stem.
+pub type Lengths = Map<String, u64>
+
+/// The lengths to hand the next pass over the same directory.
+pub fn lengths_of(files: &[Transcript]) -> Lengths {
+    let mut out: Map<String, u64> = Map::new()
+    for f in files {
+        out.insert(f.stem.clone(), f.len)
+    }
+    out
+}
+
+fn grew(previous: &Lengths, f: &Transcript) -> bool {
+    match previous.get(&f.stem) {
+        Some(len) => f.len > *len
+        None => true
+    }
+}
+
+/// Plan the rebind for a project directory, if one is warranted.
+///
+/// Only a directory holding a *single* live session can be rebound. With two
+/// or more, a file none of them claims is unattributable: it is as likely to
+/// be the transcript a sibling just rotated onto and whose row has not caught
+/// up as it is to be this session's. Sessions sharing a directory therefore
+/// stay on the transcript they already claim until one of them is the only
+/// one left, which is the conservative direction: a stale id costs the next
+/// launch its conversation, a wrong one costs the user two.
+///
+/// For the lone session, `previous` is the directory as the last pass saw it,
+/// and a rotation is adopted only when all of these hold:
+///
+/// 1. there *is* a previous pass — growth cannot be judged from one sample;
+/// 2. exactly one file other than the session's own grew (or appeared) since
+///    then, and the session's own file did not — a `/clear` moves the writes
+///    from one file to the next, while two files growing at once means some
+///    other process (an untracked `claude` in the same directory) is writing
+///    one of them;
+/// 3. that file's first dated record postdates both the session's first
+///    sighting and the start of its own conversation — a resume or fork copies
+///    older history to the head of the new file, and a conversation begun
+///    before this process existed is not one it wrote. An undated file is
+///    refused, and judged again once it carries a date.
+pub fn plan_rebind(sessions: &[Bound], files: &[Transcript], previous: Option<&Lengths>) -> Option<(
+    i64,
+    String,
+)> {
+    // A length check says the same thing here.
+    if sessions.len() != 1 {
+        return None
+    }
+    let session = &sessions[0]
+    let previous = previous?
+    let own_stem: Option<&str> = match &session.stem {
+        Some(s) => Some(s.as_str())
+        None => None
+    }
+    let mut own: Option<&Transcript> = None
+    if let Some(stem) = own_stem {
+        for f in files {
+            if f.stem == stem {
+                own = Some(f)
+                break
+            }
+        }
+    }
+    if let Some(own_file) = own {
+        if grew(previous, own_file) {
+            return None
+        }
+    }
+    let mut candidate: Option<&Transcript> = None
+    for f in files {
+        let is_own = match own_stem {
+            Some(stem) => f.stem == stem
+            None => false
+        }
+        if is_own || !grew(previous, f) {
+            continue
+        }
+        if candidate.is_some() {
+            return None
+        }
+        candidate = Some(f)
+    }
+    let candidate = candidate?
+    let began = candidate.first_message?
+    let first_seen = DateTime::from_system_time_utc(session.bound_at)
+    let own_began: Option<DateTime> = match own {
+        Some(f) => f.first_message
+        None => None
+    }
+    // Compares `unix_seconds`, then `nanosecond`.
+    if began.unix_seconds() < first_seen.unix_seconds() ||
+        (began.unix_seconds() == first_seen.unix_seconds() &&
+            began.nanosecond() <= first_seen.nanosecond()) {
+        return None
+    }
+    if let Some(o) = own_began {
+        if began.unix_seconds() < o.unix_seconds() ||
+            (began.unix_seconds() == o.unix_seconds() && began.nanosecond() <= o.nanosecond()) {
+            return None
+        }
+    }
+    Some((session.session_id, candidate.stem.clone()))
+}

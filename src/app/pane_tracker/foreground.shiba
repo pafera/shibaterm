@@ -1,0 +1,85 @@
+//! The shell-tab phase of the monitor tick: what each supporting terminal's
+//! foreground job is, published as `terminal_active_process_updated`.
+use std::collections::Map
+
+use pkg::app::pane_tracker::core::{PaneTracker, StatusEmitter, TickContext}
+use pkg::monitor::process::ProcessMonitor
+
+/// Each terminal's label: its foreground job's command line, `None` at the
+/// prompt. A job whose leader already exited is still a job, so it is named
+/// by pgid rather than reported idle.
+pub fn foreground_labels(jobs: &[(i64, Option<u32>)], name_of: fn(u32) -> Option<String>) -> Map<
+    i64,
+    Option<String>,
+> {
+    let mut out: Map<i64, Option<String>> = Map::new()
+    for (tid, pgid) in jobs.iter() {
+        let label = match pgid {
+            Some(pg) => match name_of(*pg) {
+                Some(name) => Some(name)
+                None => Some(format("process group {pg}"))
+            }
+            None => None
+        }
+        let _ = out.insert(*tid, label)
+    }
+    out
+}
+
+/// What to emit to move the frontend from `prev` to `current`: changed labels,
+/// and a clear for every terminal that is gone.
+pub fn label_changes(prev: &Map<i64, Option<String>>, current: &Map<i64, Option<String>>) -> Vec<(
+    i64,
+    Option<String>,
+)> {
+    let mut out: Vec<(i64, Option<String>)> = Vec::new()
+    for (tid, label) in current.iter() {
+        if prev.get(tid) != Some(label) {
+            out.push((*tid, label.clone()))
+        }
+    }
+    for tid in prev.keys() {
+        if !current.contains_key(tid) {
+            out.push((*tid, None))
+        }
+    }
+    out
+}
+
+impl PaneTracker {
+    /// Publish each shell tab's foreground job on change. `jobs` comes from
+    /// `PtyManager::shell_foreground_jobs`; their pgids must be in the
+    /// tick's process refresh.
+    pub fn update_supporting_terminal_processes(
+        &mut self,
+        jobs: &[(i64, Option<u32>)],
+        process_monitor: &ProcessMonitor,
+        ctx: &TickContext,
+        emitter: &dyn StatusEmitter,
+    ) {
+        // `ctx.sink` stands in for the app handle, and the emitter carries the
+        // actual emit.
+        if self.pty.is_none() || ctx.sink.is_none() {
+            return
+        }
+        // `foreground_labels` takes a plain fn, and a closure capturing
+        // `process_monitor` is not one — so inline the label computation
+        // through the monitor directly.
+        let mut current: Map<i64, Option<String>> = Map::new()
+        for (tid, pgid) in jobs.iter() {
+            let label = match pgid {
+                Some(pg) => match process_monitor.command_line(*pg) {
+                    Some(name) => Some(name)
+                    None => Some(format("process group {pg}"))
+                }
+                None => None
+            }
+            let _ = current.insert(*tid, label)
+        }
+        let changes = label_changes(&self.last_terminal_active_process, &current)
+        for (terminal_id, process) in changes.iter() {
+            emitter.emit_terminal_process(*terminal_id, process)
+        }
+        self.last_terminal_active_process = current
+    }
+}

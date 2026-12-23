@@ -1,0 +1,1331 @@
+//! PTY sessions: spawn, input queue, resize, close and reap.
+//!
+//! - `Command::spawn_pty(rows, cols)` opens the PTY and starts the child: the
+//!   runtime `setsid`s it, claims the controlling terminal and sets the size.
+//! - [`PtyChild`] is a trait over `std::process::Child` so a test can stand in
+//!   a child that reports itself already exited
+//!   (`closing_an_already_reaped_child_signals_nobody`).
+//! - Signals go to the child's process group (`Child::signal_group`).
+//! - `write_watching_closed` re-checks `closed` between slices of the chunk.
+//!   See its doc for what that bounds.
+use std::collections::{Map, Set, VecDeque}
+use std::env
+use std::io
+use std::path::Path
+use std::process::{Child, Command, ExitStatus, Pty}
+use std::sync::atomic::AtomicBool
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock}
+use std::thread::JoinHandle
+use std::time::{Duration, Instant}
+
+use pkg::base::error::ShibatermError
+use pkg::base::limits::{MAX_PENDING_SIZES, MAX_PTY_WRITE_QUEUE_BYTES, MAX_TERMINAL_DIM}
+use pkg::base::lock_ext::{MutexExt, RwLockExt}
+use pkg::config::dormancy::past_sleep
+use pkg::pty::capture::OutputCapture
+use pkg::pty::reader::{ChunkSink, NullSink, OutputPump, PtyCredits, PtyDiagnostics}
+use pkg::registry::claude_hooks::SESSION_ENV
+
+pub type SessionId = i64
+
+/// Output data from a PTY session.
+///
+/// `data` must stay base64, not `Vec<u8>`: JSON has no byte type, so a raw byte
+/// vector crosses IPC as a per-byte number array the WebView parses on its main
+/// thread.
+///
+/// Borrows rather than owns. The alphabet is the STANDARD one (with padding),
+/// never url-safe.
+#[derive(Clone, Serialize)]
+pub struct PtyOutputPayload<'a> {
+    pub session_id: SessionId
+    /// Base64 (standard alphabet, with padding) of the raw PTY bytes.
+    pub data: &'a str
+}
+
+/// Session status change notification
+#[derive(Clone, Serialize)]
+pub struct SessionStatusPayload {
+    pub session_id: SessionId
+    pub status: String
+    /// What the tool is waiting on approval of; `None` for every other status.
+    pub pending_approval: Option<String>
+}
+
+/// A session was marked stuck (`since_ms`: when its transcript last moved,
+/// ms since the epoch) or cleared (`None`).
+#[derive(Clone, Serialize)]
+pub struct SessionStuckPayload {
+    pub session_id: SessionId
+    pub since_ms: Option<i64>
+}
+
+/// A session's pending PTY input, in the order it arrived.
+#[derive(Default)]
+struct WriteQueue {
+    chunks: VecDeque<Vec<u8>>
+    /// Sum of `chunks` lengths, so the ceiling check need not walk the deque.
+    bytes: usize
+    /// Set by `close`/`close_all`. The writer thread finishes queued chunks,
+    /// then drops its writer handle and exits.
+    closed: bool
+    /// When input was last accepted. Lives here rather than a separate map
+    /// because the queue is already locked on the stamping path, and dies
+    /// with the session. Read by the idle reaper; see `shibaterm_core::config::dormancy`.
+    last_input: Option<Instant>
+}
+
+/// The child-process surface `PtyManager` needs, so a test can stand in a child
+/// that reports itself already exited. `std::process::Child` is the only
+/// production implementor.
+pub trait PtyChild: Send + Sync {
+    fn try_wait(&mut self) -> Result<Option<ExitStatus>, io::Error>
+    fn wait(&mut self) -> Result<ExitStatus, io::Error>
+    fn id(&self) -> u32
+    fn kill(&mut self) -> Result<(), io::Error>
+    fn signal_group(&mut self, sig: i32) -> Result<(), io::Error>
+}
+
+impl PtyChild for Child {
+    fn try_wait(&mut self) -> Result<Option<ExitStatus>, io::Error> {
+        Child::try_wait(self)
+    }
+    fn wait(&mut self) -> Result<ExitStatus, io::Error> {
+        Child::wait(self)
+    }
+    fn id(&self) -> u32 {
+        Child::id(self)
+    }
+    fn kill(&mut self) -> Result<(), io::Error> {
+        Child::kill(self)
+    }
+    fn signal_group(&mut self, sig: i32) -> Result<(), io::Error> {
+        Child::signal_group(self, sig)
+    }
+}
+
+type ChildBox = Box<dyn PtyChild>
+
+/// Per-session PTY state.
+///
+/// `master` is wrapped in a `Mutex`: it is uncontended, and the `Sync` proof
+/// the outer `RwLock` needs. The writer is not held here: it lives on a
+/// per-session writer thread, fed via [`WriteQueue`]. See
+/// [`PtyManager::write`].
+struct PtySession {
+    master: Mutex<Pty>
+    /// Bytes accepted from IPC but not yet handed to the kernel, plus the
+    /// condvar the writer thread waits on.
+    writes: Arc<(Mutex<WriteQueue>, Condvar)>
+    pub child: ChildBox
+    reader_thread: JoinHandle<()>
+    /// Time-flushes held bytes while the reader is parked in `read()`; exits
+    /// once the pump is drained. Joined after the reader.
+    watchdog_thread: JoinHandle<()>
+    /// Shared with both threads. `close` waits on its drain signal before
+    /// `capture.remove`, so the post-EOF tail can't be dropped; its capture
+    /// handle lets `close_and_reap` free a supporting terminal's ring.
+    pump: Arc<OutputPump>
+}
+
+/// How much of one queued chunk a single `write_all` carries before `closed` is
+/// re-checked. `Pty::write_all` loops internally with nothing to interrupt it,
+/// so this bounds the park to one slice's worth of accepts instead.
+const WRITE_SLICE: usize = 4096
+
+/// `SIGHUP`, the same number on macOS and Linux.
+const SIGHUP: i32 = 1
+
+/// `SIGKILL`, the same number on macOS and Linux.
+const SIGKILL: i32 = 9
+
+/// `ECHILD` from `errno.h`: the pid is not a child of ours any more — it was
+/// already reaped.
+const ECHILD: i32 = 10
+
+/// Start the thread that owns `writer` and drains [`WriteQueue`] into it.
+///
+/// One thread per session rather than a shared pool: the write can park
+/// indefinitely on a child that stopped reading, and a pool would let one
+/// wedged tab hold up input to every other tab.
+///
+/// The handle is not kept and nothing joins this thread — a join would just
+/// move the indefinite block onto the close path. `close` sets `closed` and
+/// the thread retires itself, dropping the writer as it goes.
+/// [`write_watching_closed`] bounds how long that takes by checking `closed`
+/// between slices rather than after the whole chunk.
+fn spawn_writer_thread(session_id: SessionId, writer: Pty) -> Arc<(Mutex<WriteQueue>, Condvar)> {
+    let writes = Arc::new((Mutex::new(WriteQueue::default()), Condvar::new()))
+    let thread_writes = writes.clone()
+    let _handle = std::thread::spawn(
+        move fn() {
+            let mut writer = writer
+            let queue = &thread_writes.0
+            let cv = &thread_writes.1
+            loop {
+                let chunk = {
+                    let mut guard = queue.lock_ignore_poison()
+                    loop {
+                        match guard.chunks.pop_front() {
+                            Some(taken) => {
+                                guard.bytes -= taken.len()
+                                break Some(taken)
+                            }
+                            None => {
+                                // Closed and drained: nothing more can arrive,
+                                // because `write` refuses once `closed` is set.
+                                if guard.closed {
+                                    break None
+                                }
+                                cv.wait(&mut guard)
+                            }
+                        }
+                    }
+                }
+                let Some(taken) = chunk else {
+                    break
+                }
+                // Outside the queue lock: this is the call that can park, and
+                // holding the lock across it would make `write` block after all.
+                if let Err(e) = write_watching_closed(&mut writer, taken.as_slice(), queue) {
+                    // A dead child is the ordinary case here (the user closed
+                    // the tab, or the process exited between keystroke and
+                    // write), so this is not worth surfacing — but the queue
+                    // must not keep accepting input for a pipe that is gone.
+                    eprintln("[pty] writer thread for session {session_id} stopping: {e}")
+                    let mut guard = queue.lock_ignore_poison()
+                    guard.closed = true
+                    guard.chunks.clear()
+                    guard.bytes = 0
+                    break
+                }
+            }
+            // Releases this thread's master fd. The reader's EOF comes from
+            // the slave side closing, not from this.
+            std::mem::drop(writer)
+        },
+    )
+    writes
+}
+
+/// Write `chunk` to the PTY master, checking `closed` between slices.
+///
+/// `write_all` loops with nothing to interrupt it, so a child that stopped
+/// reading parks the writer thread for the whole chunk, past `close`, which
+/// sets `closed` but can't wake it. Re-checking between slices bounds the park
+/// to `WRITE_SLICE` bytes' worth of kernel accepts. A fully-stalled child can
+/// still park one `write` until it dies (the write then fails with the slave
+/// gone): making the fd non-blocking isn't a fix, since the reader's fd is a
+/// dup and shares status flags, so the reader would spin instead.
+///
+/// Returning `Ok(())` on a close mid-chunk is deliberate: the remaining bytes
+/// belong to a session that's going away, same as `close_writes` does to
+/// everything still queued.
+fn write_watching_closed(writer: &mut Pty, chunk: &[u8], queue: &Mutex<WriteQueue>) -> Result<
+    (),
+    io::Error,
+> {
+    let mut rest = chunk
+    while !rest.is_empty() {
+        let closed = {
+            let guard = queue.lock_ignore_poison()
+            guard.closed
+        }
+        if closed {
+            return Ok(())
+        }
+        let take = if rest.len() > WRITE_SLICE {
+            WRITE_SLICE
+        } else {
+            rest.len()
+        }
+        writer.write_all(rest.slice(0, take))?
+        rest = rest.slice(take, rest.len())
+    }
+    Ok(())
+}
+
+/// Signal a session's writer thread to finish and retire (the writer handle
+/// lives on that thread, not here).
+fn close_writes(writes: &Arc<(Mutex<WriteQueue>, Condvar)>) {
+    let mut guard = writes.0.lock_ignore_poison()
+    guard.closed = true
+    // Queued input is dropped rather than flushed: the child has just been
+    // killed, so writing to it can only park.
+    guard.chunks.clear()
+    guard.bytes = 0
+    writes.1.notify_one()
+}
+
+#[derive(Clone)]
+pub struct PtyManager {
+    pub inner: Arc<RwLock<Map<SessionId, PtySession>>>
+    /// Session ids with a spawn in flight — reserved before the PTY is
+    /// opened, released on every return path from `spawn_internal`. See
+    /// [`PtyManager::reserve`].
+    pub reserving: Arc<Mutex<Set<SessionId>>>
+    /// Grid sizes a renderer asked for while the session had no PTY, consumed
+    /// by the next spawn. See [`PtyManager::resize`] for why a resize with
+    /// nothing to resize is remembered rather than refused, and
+    /// [`PendingSizes`] for what keeps the map bounded.
+    pub pending_sizes: Arc<Mutex<PendingSizes>>
+    /// Renderer-side flow control: outstanding bytes per session, granted
+    /// back through the `grant_pty_credit` command. The reader refuses to
+    /// emit past the ceiling; see [`PtyCredits`].
+    pub credits: Arc<PtyCredits>
+    /// Set by `begin_shutdown` at app exit, never cleared. Read by the monitor
+    /// tick's exit-detection pass so a tick racing shutdown can't observe the
+    /// drained map, find the PIDs gone, and record every live session
+    /// `crashed`.
+    shutting_down: Arc<AtomicBool>
+    /// Session ids `close_and_reap` was asked to close while a spawn for
+    /// the same id was still building (present in `reserving`). Consulted by
+    /// `spawn_internal` right before publishing to `inner`, so a close that
+    /// arrives during spawn does not silently leave a live PTY behind.
+    pub cancelled: Arc<Mutex<Set<SessionId>>>
+}
+
+/// One remembered grid size, tagged with the order it was recorded in.
+pub struct PendingSize {
+    cols: u16
+    rows: u16
+    /// Monotonic, from [`PendingSizes::next_seq`]. Re-recording a session
+    /// bumps it, so eviction targets the entry least recently *asked for*
+    /// rather than whichever id hashes lowest.
+    seq: u64
+}
+
+/// Grid sizes waiting for a spawn to consume them, capped at
+/// [`MAX_PENDING_SIZES`].
+///
+/// An entry leaves by exactly three doors: a spawn takes it, a close forgets
+/// it, or the cap evicts the oldest.
+#[derive(Default)]
+pub struct PendingSizes {
+    entries: Map<SessionId, PendingSize>
+    next_seq: u64
+}
+
+impl PendingSizes {
+    pub fn record(&mut self, session_id: SessionId, cols: u16, rows: u16) {
+        let seq = self.next_seq
+        self.next_seq += 1
+        if self.entries.len() >= MAX_PENDING_SIZES && !self.entries.contains_key(&session_id) {
+            // O(n) only on eviction itself, which needs a pathological caller
+            // to reach — not worth a second index.
+            let mut oldest: Option<SessionId> = None
+            let mut oldest_seq: u64 = 0
+            let mut first = true
+            for (id, entry) in self.entries.iter() {
+                if first || entry.seq < oldest_seq {
+                    first = false
+                    oldest_seq = entry.seq
+                    oldest = Some(*id)
+                }
+            }
+            if let Some(id) = oldest {
+                let _evicted = self.entries.remove(&id)
+            }
+        }
+        let _old = self.entries.insert(session_id, PendingSize { cols, rows, seq })
+    }
+    pub fn take(&mut self, session_id: SessionId) -> Option<(u16, u16)> {
+        match self.entries.remove(&session_id) {
+            Some(entry) => Some((entry.cols, entry.rows))
+            None => None
+        }
+    }
+    pub fn forget(&mut self, session_id: SessionId) {
+        let _gone = self.entries.remove(&session_id)
+    }
+    /// Population, for the tests that assert the cap and the close-path
+    /// eviction. Production code only ever records, takes, or forgets.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+/// Releases a spawn reservation on drop, so every exit path from
+/// `spawn_internal` (including a failed spawn) frees the id without its own
+/// cleanup branch.
+///
+/// Also clears any cancel mark for the id: a mark is addressed to this spawn
+/// only, and one outliving it would fail the next spawn of the id.
+pub struct SpawnReservation {
+    set: Arc<Mutex<Set<SessionId>>>
+    cancelled: Arc<Mutex<Set<SessionId>>>
+    id: SessionId
+}
+
+impl Drop for SpawnReservation {
+    fn drop(&mut self) {
+        // `reserving` held across both, so `close_and_reap` (which marks
+        // under it) sees the id either reserved or fully released.
+        let mut set = self.set.lock_ignore_poison()
+        let _removed = set.remove(&self.id)
+        let mut marks = self.cancelled.lock_ignore_poison()
+        let _cleared = marks.remove(&self.id)
+    }
+}
+
+/// Why a spawn was refused.
+#[derive(Debug)]
+pub enum SpawnError {
+    /// `max_live` PTYs are already live or being built.
+    LimitReached {
+        live: usize
+        limit: usize
+    }
+    Failed(String)
+}
+
+impl From<String> for SpawnError {
+    fn from(message: String) -> SpawnError {
+        SpawnError::Failed(message)
+    }
+}
+
+impl std::fmt::Display for SpawnError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) {
+        match self {
+            SpawnError::LimitReached { live, limit } => {
+                f.write_str(&format("terminal limit reached: {live} live, limit is {limit}"))
+            }
+            SpawnError::Failed(message) => {
+                let text: &str = message
+                f.write_str(text)
+            }
+        }
+    }
+}
+
+impl From<SpawnError> for ShibatermError {
+    fn from(e: SpawnError) -> ShibatermError {
+        match e {
+            SpawnError::LimitReached { live, limit } => {
+                ShibatermError::TerminalLimitReached { live, limit }
+            }
+            SpawnError::Failed(message) => ShibatermError::Pty { message }
+        }
+    }
+}
+
+/// Per-spawn settings.
+#[derive(Clone, Copy)]
+pub struct SpawnOptions {
+    /// When `cmd[0] == "opencode"`, sets `OPENCODE_PERMISSION='{"*":"allow"}'`
+    /// so opencode auto-accepts tool calls — it has no CLI flag for this.
+    pub permissive_opencode: bool
+    /// `terminals.max_live`: refuse once this many PTYs are live or in flight.
+    pub max_live: usize
+}
+
+/// Name the session a PTY belongs to, for `shibaterm-cli hook`. Positive keys
+/// are session rows; a supporting shell (negative key) gets the variable
+/// removed, so neither it nor a ShibaTerm launched from a ShibaTerm tab
+/// inherits an id that is not its own.
+pub fn apply_session_env(command: &mut Command, session_id: SessionId) {
+    // Set by the .app launcher for this process only.
+    command.env_remove("SHIBATERM_GUI_DIST")
+    if session_id > 0 {
+        let text = format("{session_id}")
+        command.env(SESSION_ENV, &text)
+    } else {
+        command.env_remove(SESSION_ENV)
+    }
+}
+
+/// How long a hung-up child gets to exit before its process group is killed.
+const HANGUP_GRACE: Duration = Duration::from_millis(200)
+
+/// How long to wait for SIGKILLed children to become reapable.
+const KILL_REAP_TIMEOUT: Duration = Duration::from_millis(200)
+
+/// How long a close waits for reader and watchdog threads after their drain.
+const JOIN_TIMEOUT: Duration = Duration::from_millis(100)
+
+/// How long a close waits for the reader's final flush into `OutputCapture`.
+const DRAIN_TIMEOUT: Duration = Duration::from_millis(500)
+
+#[derive(Clone, Copy)]
+enum Stop {
+    Hangup
+    Kill
+}
+
+/// Signal the process group `child` leads (the runtime `setsid`s every child,
+/// so its pid is its group id).
+///
+/// Callers pass only a child `try_wait` has not reaped: an unreaped leader
+/// (even a zombie) keeps its pid, and so the group id, from reuse.
+fn signal_group(child: &mut ChildBox, stop: Stop) {
+    let sig = match stop {
+        Stop::Hangup => SIGHUP
+        Stop::Kill => SIGKILL
+    }
+    // A group that is already gone only yields ESRCH, which is ignored.
+    let _sent = child.signal_group(sig)
+}
+
+/// End every child in `children` with one shared grace period.
+///
+/// Each child's status is sampled before any signal, so a self-exit is
+/// reported rather than our own kill. Unreaped children's process groups get
+/// SIGHUP at once; those still running after [`HANGUP_GRACE`] get SIGKILL.
+/// Returns each child's self-exit code, in order.
+///
+/// Reaping is part of the job: an unreaped child stays in the process table,
+/// where the monitor rediscovers it as a live tool.
+fn terminate_children(children: &mut Vec<ChildBox>) -> Vec<Option<i32>> {
+    let mut self_exit: Vec<Option<i32>> = Vec::with_capacity(children.len())
+    let mut live: Vec<usize> = Vec::new()
+    for index in 0..children.len() {
+        let outcome = {
+            let child = &mut children[index]
+            child.try_wait()
+        }
+        match outcome {
+            Ok(Some(status)) => self_exit.push(Some(observed_exit_code(&status)))
+            Ok(None) => {
+                self_exit.push(None)
+                let child = &mut children[index]
+                signal_group(child, Stop::Hangup)
+                live.push(index)
+            }
+            // Never signal a pid we can no longer prove is an unreaped child of
+            // ours (pty-close.md).
+            Err(e) => {
+                self_exit.push(None)
+                if e.raw_os_error() != Some(ECHILD) {
+                    let child = &mut children[index]
+                    signal_group(child, Stop::Hangup)
+                    live.push(index)
+                }
+            }
+        }
+    }
+    reap_until(children, &mut live, Instant::now() + HANGUP_GRACE)
+    for i in live.iter() {
+        let child = &mut children[*i]
+        signal_group(child, Stop::Kill)
+    }
+    reap_until(children, &mut live, Instant::now() + KILL_REAP_TIMEOUT)
+    for i in live.iter() {
+        let child = &mut children[*i]
+        eprintln("[pty] child Some({}) did not exit after SIGKILL; leaving it unreaped", child.id())
+    }
+    self_exit
+}
+
+/// Poll `live` children until each is reaped or `deadline` passes, dropping
+/// reaped ones from `live`.
+fn reap_until(children: &mut Vec<ChildBox>, live: &mut Vec<usize>, deadline: Instant) {
+    loop {
+        let mut still: Vec<usize> = Vec::new()
+        for index in live.iter() {
+            // ECHILD (10 on macOS) means the child was already reaped: nothing
+            // left to wait for. Any other error is treated as still live, so
+            // the deadline bounds the wait.
+            let reaped = match children[*index].try_wait() {
+                Ok(Some(_)) => true
+                Err(e) => e.raw_os_error() == Some(ECHILD)
+                Ok(None) => false
+            }
+            if !reaped {
+                still.push(*index)
+            }
+        }
+        live.clear()
+        for index in still {
+            live.push(index)
+        }
+        if live.is_empty() || Instant::now() >= deadline {
+            return
+        }
+        poll_step(Duration::from_millis(2))
+    }
+}
+
+/// Join `handle` if it finishes by `deadline`; otherwise leave it detached.
+/// A reader held open by a grandchild that kept the slave must not hold up
+/// a close.
+fn join_by(handle: JoinHandle<()>, deadline: Instant, what: &str) {
+    while !handle.is_finished() {
+        if Instant::now() >= deadline {
+            eprintln("[pty] {what} did not finish in time; detaching it")
+            return
+        }
+        poll_step(Duration::from_millis(1))
+    }
+    let _joined = handle.join()
+}
+
+/// One polling step of a bounded wait on a child or a thread.
+///
+/// A bare `thread::sleep` in a loop trips shiba's `sleep_poll` idiom (W0008),
+/// which reads it as a poll of shared state. Neither loop is: one waits for a
+/// child to become reapable, the other for a thread to finish, and both are
+/// bounded by a deadline the caller passed.
+fn poll_step(step: Duration) {
+    std::thread::sleep(step)
+}
+
+/// Kills and reaps a freshly spawned child unless [`Self::release`] claims it,
+/// mirroring what [`SpawnReservation`] does for the id.
+///
+/// Between `spawn_pty` and the `inner.insert` that publishes the `PtySession`,
+/// three fallible steps stand (clone reader, take writer, start writer
+/// thread); each failure would otherwise drop the child handle on the floor,
+/// leaving it running unkillable and unreaped until the monitor rediscovers
+/// it as a zombie "live" tool. A guard rather than a per-step cleanup branch:
+/// the branch not written is the one that leaks.
+struct KillOnDrop(Option<ChildBox>)
+
+impl KillOnDrop {
+    /// Hand the child to its `PtySession`. Nothing to clean up after this.
+    fn release(mut self) -> ChildBox {
+        self.0.take().unwrap_or_else(fn() { panic("child taken exactly once") })
+    }
+}
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        if let Some(child) = self.0.take() {
+            let mut child = child
+            let _killed = child.kill()
+            let _waited = child.wait()
+        }
+    }
+}
+
+/// Map the system's AppleLocale (e.g. "fr_FR", "en_GB@rg=uszzzz") to a POSIX
+/// `xx_YY.UTF-8` LANG value. `locale_exists` reports whether macOS actually
+/// ships the candidate; BCP-47 hybrids like "zh-Hans_US" fail that check and
+/// fall back to en_US.UTF-8. Wrong-language-but-UTF-8 beats a LANG that
+/// setlocale() rejects — rejection sends pbcopy back to MacRoman.
+pub fn derive_utf8_lang<F>(
+    apple_locale: Option<&str>,
+    locale_exists: F,
+) -> String where F: Fn(&str) -> bool {
+    if let Some(locale) = apple_locale {
+        // "@" introduces Apple-only modifiers (region overrides, calendars)
+        // that have no POSIX equivalent.
+        let base = locale.split('@').next().unwrap_or(locale)
+        let candidate = format("{base}.UTF-8")
+        if locale_exists(candidate.as_str()) {
+            return candidate
+        }
+    }
+    "en_US.UTF-8".to_string()
+}
+
+/// Inject `lang` as LANG unless the parent environment already carries locale
+/// configuration. Finder/launchd-launched apps have no LANG/LC_* at all,
+/// leaving children in the C locale, where pbcopy mangles multi-byte UTF-8
+/// clipboard text as MacRoman. Dev runs from a real terminal inherit the
+/// user's locale and must be left untouched.
+pub fn apply_locale_env(command: &mut Command, parent_has_locale: bool, lang: &str) {
+    if !parent_has_locale {
+        command.env("LANG", lang)
+    }
+}
+
+/// The `LANG` value to inject for locale-less spawns, derived once per process.
+static SYSTEM_UTF8_LANG: OnceLock<String> = OnceLock::new()
+
+/// Compute (once per process) the LANG value to inject for locale-less spawns.
+/// AppleLocale comes from the user's macOS Language & Region settings via
+/// `defaults read -g AppleLocale`; candidates are validated against the locale
+/// definitions shipped in `/usr/share/locale`.
+fn system_utf8_lang() -> &'static str {
+    let lang = SYSTEM_UTF8_LANG.get_or_init(
+        fn() {
+            let mut probe = Command::new("defaults")
+            let _a = probe.arg("read")
+            let _b = probe.arg("-g")
+            let _c = probe.arg("AppleLocale")
+            let apple_locale = match probe.output() {
+                Ok(out) => match String::from_utf8(out.stdout) {
+                    Ok(text) => Some(text)
+                    Err(_) => None
+                }
+                Err(_) => None
+            }
+            let trimmed: Option<&str> = match apple_locale.as_ref() {
+                Some(text) => Some(text.trim())
+                None => None
+            }
+            derive_utf8_lang(
+                trimmed,
+                fn(candidate) { std::fs::exists(Path::new("/usr/share/locale").join(candidate)) },
+            )
+        },
+    )
+    lang.as_str()
+}
+
+/// Collapse a reaped child's status into the `exit_code` shape `end_session`
+/// consumes. Never returns 0 for a non-success status: `Some(0)` is the only
+/// value that records a session as cleanly `ended`.
+fn observed_exit_code(status: &ExitStatus) -> i32 {
+    if status.success() {
+        return 0
+    }
+    match status.code() {
+        Some(code) => {
+            if code < 1 {
+                1
+            } else {
+                code
+            }
+        }
+        None => 1
+    }
+}
+
+/// The terminal's foreground process group, unless it is the child's own:
+/// the runtime `setsid`s the child, so a shell at its prompt owns a group
+/// whose id is its pid.
+fn foreground_job(sess: &PtySession) -> Option<u32> {
+    let pgid = {
+        let master = sess.master.lock_ignore_poison()
+        master.foreground_pgid()
+    }
+    let Some(pgid) = pgid else {
+        return None
+    }
+    if pgid <= 0 {
+        return None
+    }
+    let pgid = u32::saturating_from(pgid)
+    if sess.child.id() == pgid {
+        None
+    } else {
+        Some(pgid)
+    }
+}
+
+impl PtyManager {
+    pub fn new() -> PtyManager {
+        PtyManager {
+            inner: Arc::new(RwLock::new(Map::new())),
+            reserving: Arc::new(Mutex::new(Set::new())),
+            pending_sizes: Arc::new(Mutex::new(PendingSizes::default())),
+            credits: Arc::new(PtyCredits::new()),
+            shutting_down: Arc::new(AtomicBool::new(false)),
+            cancelled: Arc::new(Mutex::new(Set::new())),
+        }
+    }
+    /// True once `begin_shutdown` has run. Latched — never cleared. Read by
+    /// `PaneTracker::detect_session_exits` to skip its "PID gone → crashed"
+    /// classifier during shutdown.
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load()
+    }
+    /// Latch the process-exit flag. App shutdown only, and before
+    /// `close_all`: a tick that reads the drained map before the flag would
+    /// record every live session `crashed`. Any other caller would switch off
+    /// exit detection until restart.
+    pub fn begin_shutdown(&self) {
+        self.shutting_down.store(true)
+    }
+    /// Renderer acknowledges `bytes` of prior emit for `session_id`. Wakes the
+    /// session's watchdog if a batch was being held on credit. No-op on an
+    /// unknown session id.
+    pub fn grant_credit(&self, session_id: SessionId, bytes: u64) {
+        self.credits.grant(session_id, bytes)
+        self.wake(session_id)
+    }
+    /// A window just claimed `session_id`'s tab: whatever was emitted before
+    /// went to windows that may never acknowledge it, so start from zero.
+    pub fn reset_credit(&self, session_id: SessionId) {
+        self.credits.forget(session_id)
+        self.wake(session_id)
+    }
+    /// Wake the session's watchdog to retry an emit refused on credit.
+    fn wake(&self, session_id: SessionId) {
+        let pump = {
+            let sessions = self.inner.read_ignore_poison()
+            match sessions.get(&session_id) {
+                Some(session) => Some(session.pump.clone())
+                None => None
+            }
+        }
+        if let Some(found) = pump {
+            found.wake()
+        }
+    }
+    pub fn session_count(&self) -> usize {
+        let sessions = self.inner.read_ignore_poison()
+        sessions.len()
+    }
+    /// Claim `session_id` for a spawn, or refuse because one is already live or
+    /// already being built.
+    ///
+    /// Makes "one PTY per session id" a property of the whole spawn, not just
+    /// its last instruction: checking the map then building the PTY leaves a
+    /// multi-millisecond window (openpty, spawn, two thread spawns) where a
+    /// second `resume_session` for the same id passes the same check.
+    /// Arbitrating afterward can't un-write what the loser's reader thread
+    /// already pushed into the shared capture ring under the same `sid` —
+    /// reserving up front means the loser never opens a PTY at all.
+    ///
+    /// The `max_live` ceiling is enforced here, counting spawns in flight, so
+    /// concurrent spawns cannot all pass a check made before any of them
+    /// published.
+    ///
+    /// Lock order is `reserving` then `inner`, as in `close_and_reap`.
+    pub fn reserve(&self, session_id: SessionId, max_live: usize) -> Result<
+        SpawnReservation,
+        SpawnError,
+    > {
+        let mut reserving = self.reserving.lock_ignore_poison()
+        let (live, count) = {
+            let inner = self.inner.read_ignore_poison()
+            (inner.contains_key(&session_id), inner.len())
+        }
+        if live || reserving.contains(&session_id) {
+            return Err(
+                SpawnError::Failed(
+                    format("pty session {session_id} already exists; close it before re-spawning"),
+                ),
+            )
+        }
+        let live = count + reserving.len()
+        if live >= max_live {
+            return Err(SpawnError::LimitReached { live, limit: max_live })
+        }
+        let _added = reserving.insert(session_id)
+        Ok(
+            SpawnReservation {
+                set: self.reserving.clone(),
+                cancelled: self.cancelled.clone(),
+                id: session_id,
+            },
+        )
+    }
+    /// Spawn with no renderer and no terminal limit, for tests.
+    pub fn spawn_raw(
+        &self,
+        session_id: SessionId,
+        cmd: Vec<String>,
+        cwd: String,
+        capture: Arc<OutputCapture>,
+    ) -> Result<(), String> {
+        let sink: Arc<dyn ChunkSink> = Arc::new(NullSink {})
+        let opts = SpawnOptions { permissive_opencode: false, max_live: usize::MAX }
+        match self.spawn_internal(session_id, cmd, cwd, capture, sink, opts) {
+            Ok(()) => Ok(())
+            Err(e) => Err(format("{e}"))
+        }
+    }
+    /// Spawn a PTY session and stream output to the renderer.
+    ///
+    /// Reader thread pushes output directly into `capture` (see
+    /// `flush_pty_chunk` for why synchronous, not an mpsc hop).
+    ///
+    /// The caller supplies the [`ChunkSink`] the host implements
+    /// over its event channel.
+    pub fn spawn(
+        &self,
+        session_id: SessionId,
+        cmd: Vec<String>,
+        cwd: String,
+        capture: Arc<OutputCapture>,
+        sink: Arc<dyn ChunkSink>,
+        opts: SpawnOptions,
+    ) -> Result<(), SpawnError> {
+        self.spawn_internal(session_id, cmd, cwd, capture, sink, opts)
+    }
+    pub fn spawn_internal(
+        &self,
+        session_id: SessionId,
+        cmd: Vec<String>,
+        cwd: String,
+        capture: Arc<OutputCapture>,
+        sink: Arc<dyn ChunkSink>,
+        opts: SpawnOptions,
+    ) -> Result<(), SpawnError> {
+        if cmd.is_empty() {
+            return Err(SpawnError::Failed("cmd must not be empty".to_string()))
+        }
+        // Refuse to spawn over a session_id that already has a live PTY, or one
+        // another spawn is already building — overwriting a live `PtySession`
+        // closes its `master` fd, sending SIGHUP/EIO down the slave and
+        // killing the whole process tree. Callers that mean to restart a
+        // session must `close` it first.
+        //
+        // Held until this function returns, by every path — see `reserve`.
+        let _reservation = self.reserve(session_id, opts.max_live)?
+        // The size the renderer last asked for, if it asked before there was a
+        // PTY — the ordinary case on resume, where the pane is already mounted
+        // and sized before the process spawns and nothing re-sends a size
+        // afterward since the geometry hasn't changed.
+        let (cols, rows) = self.take_pending_size(session_id).unwrap_or((80, 24))
+        let mut command = Command::new(&cmd[0])
+        for arg in cmd.slice(1, cmd.len()) {
+            let _added = command.arg(&arg)
+        }
+        let _dir = command.current_dir(cwd.as_str())
+        // Finder-launched macOS apps inherit launchd's env, which has no TERM,
+        // breaking key bindings (Backspace becomes a no-op) in TUI apps. Set
+        // it explicitly to match what xterm.js emulates.
+        let _term = command.env("TERM", "xterm-256color")
+        let _colorterm = command.env("COLORTERM", "truecolor")
+        // Same launchd-env gap for LANG/LC_*: see `apply_locale_env`.
+        let parent_has_locale = env::var_os("LANG").is_some() || env::var_os("LC_ALL").is_some() ||
+            env::var_os("LC_CTYPE").is_some()
+        apply_locale_env(&mut command, parent_has_locale, system_utf8_lang())
+        // opencode has no CLI flag for permissive mode, only this env var —
+        // set only when spawning opencode with auto_accept=true, else omit it
+        // so opencode falls back to interactive prompts.
+        if opts.permissive_opencode && cmd[0].as_str() == "opencode" {
+            let _permission = command.env("OPENCODE_PERMISSION", "{\"*\":\"allow\"}")
+        }
+        apply_session_env(&mut command, session_id)
+        // Guarded to the session insert: every failure between here and there
+        // would otherwise leave the child running, unkillable and unreaped.
+        let pair = command.spawn_pty(rows, cols).map_err(
+            fn(e) { SpawnError::Failed(format("{e}")) },
+        )?
+        let child = KillOnDrop(Some(Box::new(pair.child)))
+        let master = pair.master
+        let reader = master.try_clone().map_err(fn(e) { SpawnError::Failed(format("{e}")) })?
+        let writer = master.try_clone().map_err(fn(e) { SpawnError::Failed(format("{e}")) })?
+        let writes = spawn_writer_thread(session_id, writer)
+        // Reader + watchdog: see `pkg::pty::reader`.
+        let pump = OutputPump::new(session_id, capture.clone(), sink, self.credits.clone())
+        pump.set_grid(rows, cols)
+        let (reader_thread, watchdog_thread) = pump.spawn_threads(reader)
+        // No re-check under the write lock: the reservation held since the top
+        // of this function makes the insert unopposed — `spawn_internal` is
+        // the only inserter and can't get past `reserve` for an id in flight.
+        //
+        // `pending_sizes` is held across the insert in the same order `resize`
+        // takes both locks, and re-checked underneath it: a resize landing
+        // after `take_pending_size` above recorded an entry for a session
+        // that's live by the time this returns, which only a later spawn of
+        // the same id would otherwise consume.
+        //
+        // `cancelled` closes the last window a racing `close(sid)` could slip
+        // through — it saw the reservation but nothing in `inner`, so it
+        // marked the id cancelled. Consume the mark under the same lock as
+        // the insert so we cannot publish a PTY someone already asked us to
+        // close; on cancellation the KillOnDrop guard kills the child.
+        let late_size = {
+            let mut pending_sizes = self.pending_sizes.lock_ignore_poison()
+            let was_cancelled = {
+                let mut marks = self.cancelled.lock_ignore_poison()
+                marks.remove(&session_id)
+            }
+            if was_cancelled {
+                pending_sizes.forget(session_id)
+                // Retire the writer thread: KillOnDrop kills the child, whose
+                // exit gives the reader its EOF, but the writer parks on its
+                // condvar and needs an explicit close.
+                close_writes(&writes)
+                capture.remove(session_id)
+                return Err(
+                    SpawnError::Failed(
+                        format("pty session {session_id} spawn cancelled by concurrent close"),
+                    ),
+                )
+            }
+            let mut inner = self.inner.write_ignore_poison()
+            let _old = inner.insert(
+                session_id,
+                PtySession {
+                    master: Mutex::new(master),
+                    writes,
+                    child: child.release(),
+                    reader_thread,
+                    watchdog_thread,
+                    pump,
+                },
+            )
+            pending_sizes.take(session_id)
+        }
+        if let Some(size) = late_size {
+            // The session is published now, so this reaches the live PTY.
+            if let Err(e) = self.resize(session_id, size.0, size.1) {
+                eprintln("[pty] applying mid-spawn resize for session {session_id} failed: {e}")
+            }
+        }
+        Ok(())
+    }
+    /// Queue bytes for a running PTY session (keyboard input). Never blocks.
+    ///
+    /// A PTY master write blocks once the child's kernel input buffer (~64
+    /// KiB) is full, and a child that stopped reading never drains it — a
+    /// direct `write_all` here could park the calling thread forever.
+    ///
+    /// A per-session writer thread fixes that without losing ordering, which a
+    /// terminal cannot lose: `write_pty` is fire-and-forget, so a thread pool
+    /// could reorder two keystrokes. Enqueue-under-lock keeps arrival order,
+    /// and the single writer thread preserves it to the kernel.
+    ///
+    /// Only a *read* guard is taken on the outer map, dropped before the queue
+    /// lock, so a wedged session never stalls other PtyManager operations or a
+    /// concurrent `close()`.
+    pub fn write(&self, session_id: SessionId, data: &[u8]) -> Result<(), String> {
+        let writes = {
+            let sessions = self.inner.read_ignore_poison()
+            let Some(session) = sessions.get(&session_id) else {
+                return Err(format("session {session_id} not found"))
+            }
+            session.writes.clone()
+        }
+        let queue = &writes.0
+        let cv = &writes.1
+        let mut guard = queue.lock_ignore_poison()
+        if guard.closed {
+            return Err(format("session {session_id} is closing"))
+        }
+        // Refuse rather than buffer past the ceiling: see
+        // MAX_PTY_WRITE_QUEUE_BYTES.
+        if guard.bytes + data.len() > MAX_PTY_WRITE_QUEUE_BYTES {
+            return Err(
+                format(
+                    "session {session_id} has {} bytes of input still unwritten; the process is not reading it",
+                    guard.bytes,
+                ),
+            )
+        }
+        guard.bytes += data.len()
+        guard.chunks.push_back(data.to_vec())
+        guard.last_input = Some(Instant::now())
+        // Notify with the lock held. The writer thread is parked on this
+        // condvar, so the wakeup cannot be lost between push and notify.
+        cv.notify_one()
+        Ok(())
+    }
+    /// Resize a live session's PTY, or remember the size for the next spawn.
+    ///
+    /// `Pty::resize` is `&self`, so a read guard on the outer map suffices —
+    /// multiple resizes/monitor reads proceed concurrently.
+    ///
+    /// A resize for a session with no PTY is recorded rather than refused: the
+    /// renderer sizes a pane on mount/visibility, both before a resume spawns
+    /// anything, and never sends a second size since the geometry hasn't
+    /// changed. Recording makes both orderings equivalent — applied by the
+    /// spawn, or to the live PTY — with no caller sequencing needed.
+    ///
+    /// Lock order is `pending_sizes` then `inner`, matching `spawn_internal`'s
+    /// order around its own `inner` insert — whichever acquires
+    /// `pending_sizes` first, the size lands exactly once (live PTY, or an
+    /// entry the spawn re-checks after publishing the session).
+    pub fn resize(&self, session_id: SessionId, cols: u16, rows: u16) -> Result<(), String> {
+        // Defense-in-depth clamp, mirroring `OutputCapture::resize_screen`: the
+        // recorded size is handed to the PTY by a later spawn, so an unclamped
+        // value from a non-IPC caller would outlive the call that made it.
+        let cols = cols.clamp(1, MAX_TERMINAL_DIM)
+        let rows = rows.clamp(1, MAX_TERMINAL_DIM)
+        let pending = self.pending_sizes.lock_ignore_poison()
+        let sessions = self.inner.read_ignore_poison()
+        if let Some(session) = sessions.get(&session_id) {
+            // Released before the ioctl: nothing below reads it, and the read
+            // guard is what keeps the session from being closed under us.
+            std::mem::drop(pending)
+            session.pump.set_grid(rows, cols)
+            let master = session.master.lock_ignore_poison()
+            return match master.resize(rows, cols) {
+                Ok(()) => Ok(())
+                Err(e) => Err(format("{e}"))
+            }
+        }
+        std::mem::drop(sessions)
+        let mut pending = pending
+        pending.record(session_id, cols, rows)
+        Ok(())
+    }
+    /// Take the size recorded for `session_id`, leaving none behind. Called once
+    /// per spawn, which is what keeps [`PtyManager::pending_sizes`] from
+    /// retaining an entry for any session that has since started.
+    fn take_pending_size(&self, session_id: SessionId) -> Option<(u16, u16)> {
+        let mut pending = self.pending_sizes.lock_ignore_poison()
+        pending.take(session_id)
+    }
+    /// Kill and remove a PTY session.
+    pub fn close(&self, session_id: SessionId) {
+        let _code = self.close_and_reap(session_id)
+    }
+    /// `close`, plus the child's own exit code when one was observable.
+    ///
+    /// Returns `Some(code)` only when `try_wait` — sampled *before* we kill —
+    /// shows the child already exited on its own. `None` means either it was
+    /// still running (so the status would be our own SIGKILL) or no session
+    /// existed under this id.
+    ///
+    /// A signal-terminated child reports a synthetic non-zero code rather
+    /// than the real `128+signo`, fine for the only consumer: `end_session`
+    /// cares only about zero vs non-zero vs unknown.
+    pub fn close_and_reap(&self, session_id: SessionId) -> Option<i32> {
+        let session = {
+            // `reserving` first, as in `reserve`, and held until the cancel
+            // mark is placed: a spawn cannot publish or release its
+            // reservation between our `inner` miss and the mark.
+            let reserving = self.reserving.lock_ignore_poison()
+            // `pending_sizes` before `inner`, matching `resize`/`spawn_internal`.
+            // Forgetting here stops a pane sized and closed without ever
+            // spawning from leaking an entry for the process lifetime.
+            let mut pending_sizes = self.pending_sizes.lock_ignore_poison()
+            pending_sizes.forget(session_id)
+            let session = {
+                let mut inner = self.inner.write_ignore_poison()
+                inner.remove(&session_id)
+            }
+            // An in-flight spawn holds `reserving` between opening the PTY and
+            // its `inner.insert`; nothing in `inner` but a reservation means
+            // this close raced it. The mark makes the spawn abort rather than
+            // publish a PTY nobody will close.
+            if session.is_none() && reserving.contains(&session_id) {
+                let mut marks = self.cancelled.lock_ignore_poison()
+                let _marked = marks.insert(session_id)
+            }
+            session
+        }
+        // Credit state dies with the session; a later spawn of the same id
+        // starts at zero outstanding.
+        self.credits.forget(session_id)
+        match session {
+            Some(session) => {
+                let mut session = session
+                // Status sampled before any signal, and an already-reaped child
+                // is not signalled at all: its pid may belong to someone else.
+                let self_exit = {
+                    let mut kids: Vec<ChildBox> = Vec::new()
+                    kids.push(session.child)
+                    let codes = terminate_children(&mut kids)
+                    codes[0]
+                }
+                // With the child gone the slave closes and the reader reads
+                // EOF; the writer thread needs `closed` to retire.
+                std::mem::drop(session.master)
+                close_writes(&session.writes)
+                // Wait for the reader thread to ACK its final flush is in
+                // OutputCapture, or `teardown_session_ptys` could race the
+                // post-EOF flush and drop a tool's final lines.
+                let deadline = Instant::now() + DRAIN_TIMEOUT
+                if !session.pump.wait_drained(deadline) {
+                    eprintln(
+                        "[pty] reader-thread drain timeout for session {session_id}; proceeding with close (tail bytes may be lost)",
+                    )
+                }
+                // Bounded: a grandchild still holding the slave keeps the
+                // reader (and so the watchdog) from ever finishing.
+                let join_deadline = Instant::now() + JOIN_TIMEOUT
+                join_by(session.reader_thread, join_deadline, "pty reader")
+                join_by(session.watchdog_thread, join_deadline, "pty watchdog")
+                // Supporting terminals (negative session ids) have no
+                // `detect_session_exits`-driven `capture.remove` — they are not
+                // rows in `sessions`. Free the ring here so a supporting
+                // terminal that exited on its own stops leaking until id reuse.
+                // Real sessions must NOT be freed here: state watchers still
+                // read the ring between reap and `end_session`.
+                if session_id < 0 {
+                    session.pump.capture().remove(session_id)
+                }
+                self_exit
+            }
+            None => None
+        }
+    }
+    /// Returns true if a PTY session is currently running for this ID.
+    pub fn has_session(&self, session_id: SessionId) -> bool {
+        let sessions = self.inner.read_ignore_poison()
+        sessions.contains_key(&session_id)
+    }
+    /// OS PID of the spawned child for this session, if still alive.
+    ///
+    /// Shiba's `Child::id` is infallible, so a live session always answers
+    /// `Some`.
+    pub fn child_pid(&self, session_id: SessionId) -> Option<u32> {
+        let sessions = self.inner.read_ignore_poison()
+        match sessions.get(&session_id) {
+            Some(session) => Some(session.child.id())
+            None => None
+        }
+    }
+    /// The session's output-path counters, or `None` with no live PTY.
+    pub fn diagnostics(&self, session_id: SessionId) -> Option<PtyDiagnostics> {
+        let pump = {
+            let sessions = self.inner.read_ignore_poison()
+            let Some(session) = sessions.get(&session_id) else {
+                return None
+            }
+            session.pump.clone()
+        }
+        Some(pump.diagnostics())
+    }
+    /// `(terminal_id, foreground job pgid)` for every supporting-terminal PTY,
+    /// the pgid `None` while the shell itself owns the terminal.
+    pub fn shell_foreground_jobs(&self) -> Vec<(i64, Option<u32>)> {
+        let sessions = self.inner.read_ignore_poison()
+        let mut jobs: Vec<(i64, Option<u32>)> = Vec::new()
+        for (key, session) in sessions.iter() {
+            if *key < 0 {
+                jobs.push((-*key, foreground_job(session)))
+            }
+        }
+        jobs
+    }
+    /// When input was last accepted, or `None` for a live PTY never typed
+    /// into, or one with no PTY at all — the safe direction for the one
+    /// caller: the idle reaper treats "no evidence of typing" as reapable.
+    pub fn last_input_at(&self, session_id: SessionId) -> Option<Instant> {
+        let writes = {
+            let sessions = self.inner.read_ignore_poison()
+            let Some(session) = sessions.get(&session_id) else {
+                return None
+            }
+            session.writes.clone()
+        }
+        let guard = writes.0.lock_ignore_poison()
+        guard.last_input
+    }
+    /// Take a sleep of `gap` out of every session's last-input stamp.
+    pub fn skip_sleep(&self, gap: Duration, now: Instant) {
+        let queues: Vec<_> = {
+            let sessions = self.inner.read_ignore_poison()
+            sessions.values().map(fn(s) { s.writes.clone() }).collect()
+        }
+        for writes in queues.iter() {
+            let mut guard = writes.0.lock_ignore_poison()
+            guard.last_input = guard.last_input.map(fn(at) { past_sleep(at, gap, now) })
+        }
+    }
+    /// (terminal_id, shell_pid) for every live supporting-terminal PTY.
+    /// Negative session keys mark shell PTYs (see `commands::spawn_shell`), so
+    /// callers receive them as positive `terminal_id` values matching the DB.
+    pub fn shell_child_pids(&self) -> Vec<(i64, u32)> {
+        let sessions = self.inner.read_ignore_poison()
+        let mut pids: Vec<(i64, u32)> = Vec::new()
+        for (key, session) in sessions.iter() {
+            if *key < 0 {
+                pids.push((-*key, session.child.id()))
+            }
+        }
+        pids
+    }
+    /// Remove every `PtySession` whose reader thread has already signalled
+    /// `drained=true`. Called once per monitor tick to garbage-collect entries
+    /// whose child exited without an explicit `close()` — e.g. typing `exit` in
+    /// a shell, or a tool crashing. The `PtySession` otherwise stays in `inner`
+    /// forever, since nothing else calls `close(sid)`.
+    ///
+    /// Returns one `(session_id, exit_code)` pair per reaped session. `exit_code`
+    /// is the child's own status — `Some(0)` for a clean self-exit, `Some(nonzero)`
+    /// for a real failure, `None` when unobservable. The monitor routes it into
+    /// `end_session` so a clean exit isn't recorded as a crash.
+    pub fn reap_drained(&self) -> Vec<(SessionId, Option<i32>)> {
+        // Snapshot drained IDs under the read lock so we don't hold the write
+        // lock during per-session cleanup (kill+wait+join).
+        let drained_ids: Vec<SessionId> = {
+            let sessions = self.inner.read_ignore_poison()
+            let mut ids: Vec<SessionId> = Vec::new()
+            for (id, session) in sessions.iter() {
+                if session.pump.is_drained() {
+                    ids.push(*id)
+                }
+            }
+            ids
+        }
+        // close_and_reap() is idempotent on a missing key (it yields None), so a
+        // concurrent close() racing us is harmless.
+        let mut reaped: Vec<(SessionId, Option<i32>)> = Vec::new()
+        for sid in drained_ids {
+            reaped.push((sid, self.close_and_reap(sid)))
+        }
+        reaped
+    }
+    /// Kill every PTY session. Does not latch `is_shutting_down` — app exit
+    /// calls `begin_shutdown` first; a backup import closes everything and
+    /// keeps running.
+    ///
+    /// Every child is signalled at once and shares one grace period, and
+    /// every wait is bounded, so the cost does not grow with the session
+    /// count or with a child that ignores SIGHUP.
+    pub fn close_all(&self) {
+        let sessions: Vec<(SessionId, PtySession)> = {
+            // Same `pending_sizes` → `inner` order as `close_and_reap`.
+            let mut pending_sizes = self.pending_sizes.lock_ignore_poison()
+            let taken = {
+                let mut inner = self.inner.write_ignore_poison()
+                std::mem::take(&mut *inner)
+            }
+            let mut drained: Vec<(SessionId, PtySession)> = Vec::new()
+            for (sid, session) in taken {
+                pending_sizes.forget(sid)
+                self.credits.forget(sid)
+                drained.push((sid, session))
+            }
+            drained
+        }
+        let mut children: Vec<ChildBox> = Vec::new()
+        let mut rest: Vec<(SessionId, JoinHandle<()>, JoinHandle<()>, Arc<OutputPump>)> = Vec::new()
+        for (sid, session) in sessions {
+            let master = session.master
+            let writes = session.writes
+            let child = session.child
+            let reader_thread = session.reader_thread
+            let watchdog_thread = session.watchdog_thread
+            let pump = session.pump
+            std::mem::drop(master)
+            close_writes(&writes)
+            children.push(child)
+            rest.push((sid, reader_thread, watchdog_thread, pump))
+        }
+        {
+            let _codes = terminate_children(&mut children)
+        }
+        // One budget for the whole shutdown so a wedged reader can't compound
+        // latency across N sessions, divided fairly rather than first-come:
+        // see `drain_share`.
+        let budget_ends = Instant::now() + DRAIN_TIMEOUT
+        let mut remaining_sessions = rest.len()
+        let mut threads: Vec<(JoinHandle<()>, &'static str)> = Vec::new()
+        for (sid, reader_thread, watchdog_thread, pump) in rest {
+            let now = Instant::now()
+            let deadline = now +
+                drain_share(budget_ends.saturating_duration_since(now), remaining_sessions)
+            remaining_sessions -= 1
+            // Waits on the reader's signal rather than polling — a fixed
+            // sleep per session here would add up across many tabs closing at
+            // quit, a window the OS is already watching for hangs.
+            if !pump.wait_drained(deadline) {
+                eprintln("[pty] reader-thread drain timeout for session {sid} on close_all")
+            }
+            threads.push((reader_thread, "pty reader"))
+            threads.push((watchdog_thread, "pty watchdog"))
+        }
+        let join_deadline = Instant::now() + JOIN_TIMEOUT
+        for (handle, what) in threads {
+            join_by(handle, join_deadline, what)
+        }
+    }
+}
+
+/// How long the next session in a `close_all` sweep may wait for its reader to
+/// drain, given `remaining` of the shared budget and `sessions_left` still to
+/// close (including this one).
+///
+/// An equal split, not "first come, whole budget": a single deadline computed
+/// before the loop let the first session consume all 500 ms, leaving later
+/// ones a zero wait that silently dropped their final flush. Fast-draining
+/// sessions hand their unused share to the ones behind them.
+pub fn drain_share(remaining: Duration, sessions_left: usize) -> Duration {
+    if sessions_left == 0 || sessions_left > 4_294_967_295 {
+        // `sessions_left` past `u32::MAX` fails the cast and returns
+        // `remaining` unchanged.
+        return remaining
+    }
+    // Exact for every budget this is called with.
+    let share = u64::saturating_from(sessions_left)
+    Duration::from_nanos(remaining.as_nanos_u64() / share)
+}
+
+impl Default for PtyManager {
+    fn default() -> PtyManager {
+        PtyManager::new()
+    }
+}

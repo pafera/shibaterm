@@ -1,0 +1,206 @@
+//! Conversation search: IPC over `pkg::monitor::conversation_index`.
+//!
+//! Sibling of `transcripts::search_transcripts`, but that one searches what the
+//! terminal *printed* (an ANSI-stripped byte stream, one hit per session); this
+//! searches what was *said and done* (prompts, replies, tool calls with files
+//! touched, one hit per turn, structured filters a byte stream has no
+//! equivalent of).
+use std::time::DateTime
+
+use pkg::app::state::AppState
+use pkg::base::error::ShibatermError
+use pkg::base::limits::MAX_TOOLS
+use pkg::base::types::{SessionLabel, datetime_json}
+use pkg::db::schema::Database
+use pkg::host::commands::helpers::db_error
+use pkg::monitor::conversation_index::{ConversationIndex, TurnHit, TurnQuery}
+use pkg::monitor::conversation_turns::TurnRole
+
+/// One matching turn, with the session metadata a result row needs to label
+/// it. Index supplies the turn, database supplies the label — same division
+/// `TranscriptSearchHit` uses: the index is deliberately not a copy of the
+/// session table.
+#[derive(Debug, Clone, Serialize)]
+pub struct ConversationHit {
+    pub session_id: i64
+    pub project_id: i64
+    pub project_name: String
+    pub tool: String
+    pub title: Option<String>
+    #[json(with = "datetime_json")]
+    pub started_at: DateTime
+    /// Position of the turn within its session, so the UI can order hits from
+    /// one session the way the conversation ran.
+    pub seq: i64
+    /// `"user"`, `"assistant"` or `"tool"`.
+    pub role: String
+    /// The tool a `"tool"` turn invoked, verbatim — including an MCP server's
+    /// own name, the only thing identifying which server was reached.
+    pub tool_name: Option<String>
+    /// The file the turn touched, when it named one.
+    pub file_path: Option<String>
+    pub body: String
+}
+
+/// What conversation search can answer for right now.
+#[derive(Debug, Clone, Serialize)]
+pub struct ConversationSearchResult {
+    pub hits: Vec<ConversationHit>
+    /// False when the index could not be opened for this run.
+    ///
+    /// Its own field rather than an empty result: "nothing to find" and
+    /// "nothing can be found" lead the user to different actions — same
+    /// distinction `CostEstimate` draws between unpriced and unmeasured.
+    pub available: bool
+}
+
+/// Ceiling on hits returned to the renderer.
+pub const DEFAULT_LIMIT: usize = 100
+
+/// Search the structured conversation. Filters are optional and compose: a
+/// needle alone is a text search, `file` alone lists every turn touching a
+/// path, both together ask what was said while working on it. No filters at
+/// all returns nothing, not the whole index — see `ConversationIndex::search`.
+pub fn search_conversations(
+    state: &AppState,
+    query: &str,
+    role: Option<String>,
+    file: Option<String>,
+    tool: Option<String>,
+    limit: Option<usize>,
+) -> Result<ConversationSearchResult, ShibatermError> {
+    let Some(index) = &state.storage.conversations else {
+        return Ok(
+            ConversationSearchResult {
+                hits: Vec::new(),
+                available: false,
+            },
+        )
+    }
+    let index = index.clone()
+    // Rejected, not ignored: silently dropping an unknown role filter would
+    // return every role under a UI that says it's showing one.
+    let parsed_role: Option<TurnRole> = match &role {
+        None => None
+        Some(text) => match TurnRole::parse(text) {
+            Some(r) => Some(r)
+            None => {
+                return Err(
+                    ShibatermError::Other { message: format("unknown conversation role {text:?}") },
+                )
+            }
+        }
+    }
+    let needle = query.trim().to_string()
+    let file_filter = trimmed_nonempty(&file)
+    let tool_filter = trimmed_nonempty(&tool)
+    let effective_limit = limit.unwrap_or(DEFAULT_LIMIT)
+    let hits = index.search(
+        &TurnQuery {
+            needle,
+            role: parsed_role,
+            file: file_filter,
+            tool: tool_filter,
+            sessions: None,
+        },
+        effective_limit,
+    ).map_err(db_error)?
+    let labelled = label(&state.storage.db, hits)?
+    Ok(
+        ConversationSearchResult {
+            hits: labelled,
+            available: true,
+        },
+    )
+}
+
+fn trimmed_nonempty(value: &Option<String>) -> Option<String> {
+    match value {
+        Some(text) => {
+            let trimmed = text.trim()
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        None => None
+    }
+}
+
+/// Attach session metadata to raw index hits.
+///
+/// One query for the distinct sessions, not one per hit: a hundred hits
+/// routinely come from a handful of sessions.
+///
+/// A hit whose session is no longer in the search index is dropped — a race
+/// with a delete, not an error; the orphan sweep removes the index rows on
+/// the next start.
+pub fn label(db: &Database, hits: Vec<TurnHit>) -> Result<Vec<ConversationHit>, ShibatermError> {
+    let mut wanted: Vec<i64> = Vec::new()
+    for h in hits.iter() {
+        wanted.push(h.session_id)
+    }
+    wanted.sort()
+    wanted.dedup()
+    let mut labels: Vec<SessionLabel> = Vec::new()
+    if !wanted.is_empty() {
+        labels = db.session_labels_for(&wanted).map_err(db_error)?
+    }
+    let mut out: Vec<ConversationHit> = Vec::new()
+    for hit in hits.into_iter() {
+        let mut found: Option<SessionLabel> = None
+        for candidate in labels.iter() {
+            if candidate.id == hit.session_id {
+                found = Some(candidate.clone())
+                break
+            }
+        }
+        let Some(label_row) = found else {
+            continue
+        }
+        out.push(
+            ConversationHit {
+                session_id: hit.session_id,
+                project_id: label_row.project_id,
+                project_name: label_row.project_name.clone(),
+                tool: label_row.tool.clone(),
+                title: label_row.title.clone(),
+                started_at: label_row.started_at.clone(),
+                seq: hit.seq,
+                role: hit.role.as_str().to_string(),
+                tool_name: hit.tool_name.clone(),
+                file_path: hit.file_path.clone(),
+                body: hit.body.clone(),
+            },
+        )
+    }
+    Ok(out)
+}
+
+/// Tool names the index has seen, most-used first.
+///
+/// With `session_id`: what that agent actually reached for — the only record
+/// anywhere of which MCP servers a session used, since an MCP call leaves no
+/// trace in the terminal or process tree beyond what the tool chose to print.
+///
+/// Without one: the list the palette's `used:` filter is chosen from.
+///
+/// Returns empty, not an error, when the index is unavailable — backs a
+/// supplementary detail-panel row, and a missing derived index shouldn't
+/// break the panel's render.
+pub fn list_conversation_tools(state: &AppState, session_id: Option<i64>) -> Result<
+    Vec<String>,
+    ShibatermError,
+> {
+    let index: &ConversationIndex = match &state.storage.conversations {
+        Some(index) => index
+        None => return Ok(Vec::new())
+    }
+    let pairs = index.tool_names(session_id, MAX_TOOLS).map_err(db_error)?
+    let mut out: Vec<String> = Vec::new()
+    for (name, _count) in pairs.into_iter() {
+        out.push(name)
+    }
+    Ok(out)
+}

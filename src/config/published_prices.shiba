@@ -1,0 +1,289 @@
+//! Diffing this build's price table against the published one.
+//!
+//! The renderer does the fetch; what arrives here is the page's markdown.
+use pkg::config::pricing::{LongPromptTier, ModelPrice, PricingConfig}
+
+const TABLE_MARKER: &str = "Base input tokens"
+
+/// One row of the published "Model pricing" table.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PublishedPrice {
+    pub name: String
+    pub prefix: String
+    pub above_tokens: Option<i64>
+    pub input: f64
+    pub output: f64
+    pub cache_write: f64
+    pub cache_write_1h: f64
+    pub cached: f64
+}
+
+/// One field where the published rate and this build's row disagree.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PriceDifference {
+    pub name: String
+    pub prefix: String
+    pub field: String
+    pub ours: f64
+    pub theirs: f64
+}
+
+/// What `check_against_published` found.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PublishedPricingCheck {
+    #[json(default)]
+    pub published_rows: usize
+    #[json(default)]
+    pub compared: usize
+    #[json(default)]
+    pub differences: Vec<PriceDifference>
+    #[json(default)]
+    pub unpriced: Vec<String>
+    #[json(default)]
+    pub missing_tiers: Vec<String>
+}
+
+/// A markdown table row as its cells, or `None` for a line that isn't one.
+fn table_cells(line: &str) -> Option<Vec<String>> {
+    let trimmed = line.trim()
+    let body = trimmed.strip_prefix('|')?
+    let body = body.strip_suffix('|').unwrap_or_else(fn() { body })
+    let mut cells = Vec::new()
+    for part in body.split('|') {
+        cells.push(part.trim().to_string())
+    }
+    Some(cells)
+}
+
+/// `$12.50 / MTok` → `12.5`, ignoring the unit or a footnote superscript.
+fn money(cell: &str) -> Option<f64> {
+    let start = cell.find('$')? + 1
+    let mut digits = String::new()
+    for c in cell[start..].chars() {
+        if c.is_ascii_digit() || c == '.' || c == ',' {
+            if c != ',' {
+                digits.push(c)
+            }
+        } else {
+            break
+        }
+    }
+    digits.parse::<f64>().ok()
+}
+
+/// Replace `[text](url)` with `text`, keeping everything else.
+fn strip_links(s: &str) -> String {
+    let mut out = String::new()
+    let chars: Vec<char> = s.chars().collect()
+    let mut i = 0usize
+    while i < chars.len() {
+        let c = chars[i]
+        if c != '[' {
+            out.push(c)
+            i += 1
+            continue
+        }
+        let mut text = String::new()
+        let mut closed = false
+        i += 1
+        while i < chars.len() {
+            let d = chars[i]
+            i += 1
+            if d == ']' {
+                closed = true
+                break
+            }
+            text.push(d)
+        }
+        if closed && i < chars.len() && chars[i] == '(' {
+            i += 1
+            let mut depth = 1
+            while i < chars.len() {
+                let d = chars[i]
+                i += 1
+                if d == '(' {
+                    depth += 1
+                } else if d == ')' {
+                    depth -= 1
+                    if depth == 0 {
+                        break
+                    }
+                }
+            }
+            out.push_str(&text)
+        } else {
+            out.push('[')
+            out.push_str(&text)
+            if closed {
+                out.push(']')
+            }
+        }
+    }
+    out
+}
+
+/// The model name without its qualifier, and that qualifier.
+fn split_name(cell: &str) -> (String, Option<String>) {
+    let stripped = strip_links(cell)
+    let trimmed = stripped.trim()
+    let Some(open) = trimmed.rfind('(') else {
+        return (trimmed.to_string(), None)
+    }
+    if !trimmed.ends_with(')') {
+        return (trimmed.to_string(), None)
+    }
+    (
+        trimmed[..open].trim().to_string(),
+        Some(trimmed[open + 1..trimmed.len() - 1].trim().to_string()),
+    )
+}
+
+/// The token boundary a qualifier names, when it names an upper tier.
+fn tier_boundary(qualifier: &str) -> Option<i64> {
+    if !qualifier.to_ascii_lowercase().contains("over") {
+        return None
+    }
+    let mut digits = String::new()
+    for c in qualifier.chars() {
+        if c.is_ascii_digit() {
+            digits.push(c)
+        }
+    }
+    digits.parse::<i64>().ok()
+}
+
+/// `Claude Opus 5.5` → `claude-opus-5-5`.
+fn prefix_for(name: &str) -> String {
+    let mut out = String::new()
+    for c in name.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase())
+        } else if !out.is_empty() && !out.ends_with('-') {
+            out.push('-')
+        }
+    }
+    out.trim_end_matches('-').to_string()
+}
+
+/// One data row, or `None` when it isn't six cells of the expected shape.
+fn parse_row(cells: &[String]) -> Option<PublishedPrice> {
+    if cells.len() != 6 {
+        return None
+    }
+    let (name, qualifier) = split_name(&cells[0])
+    let above = match &qualifier {
+        None => None
+        Some(q) => tier_boundary(q)
+    }
+    Some(
+        PublishedPrice {
+            prefix: prefix_for(&name),
+            above_tokens: above,
+            input: money(&cells[1])?,
+            output: money(&cells[5])?,
+            cache_write: money(&cells[2])?,
+            cache_write_1h: money(&cells[3])?,
+            cached: money(&cells[4])?,
+            name,
+        },
+    )
+}
+
+/// Parse the published model-pricing table, skipping every other table.
+pub fn parse_published_prices(markdown: &str) -> Vec<PublishedPrice> {
+    let mut rows = Vec::new()
+    let mut in_table = false
+    for line in markdown.lines() {
+        let Some(cells) = table_cells(line) else {
+            in_table = false
+            continue
+        }
+        if !in_table {
+            let mut marked = false
+            for c in &cells {
+                if c.contains(TABLE_MARKER) {
+                    marked = true
+                }
+            }
+            in_table = marked
+            continue
+        }
+        let mut all_delim = true
+        for c in &cells {
+            if !(c.starts_with(':') || c.starts_with('-')) {
+                all_delim = false
+            }
+        }
+        if all_delim {
+            continue
+        }
+        if let Some(row) = parse_row(&cells) {
+            rows.push(row)
+        }
+    }
+    rows
+}
+
+/// Compare this build's rows against the published ones. A published model
+/// resolves only when a row of its own key prices it.
+pub fn check_against_published(
+    cfg: &PricingConfig,
+    published: &[PublishedPrice],
+) -> PublishedPricingCheck {
+    let mut check = PublishedPricingCheck {
+        published_rows: published.len(),
+        ..Default::default()
+    }
+    for row in published {
+        let Some((key, price)) = cfg.resolved_row(&row.prefix) else {
+            check.unpriced.push(row.name.clone())
+            continue
+        }
+        if key != row.prefix {
+            check.unpriced.push(row.name.clone())
+            continue
+        }
+        let multiplier = match row.above_tokens {
+            None => 1.0
+            Some(_) => match price.long_prompt {
+                Some(tier) => tier.multiplier
+                None => {
+                    check.missing_tiers.push(row.name.clone())
+                    continue
+                }
+            }
+        }
+        check.compared += 1
+        let ours: [(&str, f64); 5] = [
+            ("input", price.input),
+            ("output", price.output),
+            ("cached", price.cached_rate()),
+            ("cache_write", price.cache_write_rate()),
+            ("cache_write_1h", price.cache_write_1h_rate()),
+        ]
+        let theirs: [f64; 5] = [
+            row.input,
+            row.output,
+            row.cached,
+            row.cache_write,
+            row.cache_write_1h,
+        ]
+        let mut idx = 0usize
+        for (field, value) in ours {
+            let ours_scaled = value * multiplier
+            if (ours_scaled - theirs[idx]).abs() > 1e-9 {
+                check.differences.push(
+                    PriceDifference {
+                        name: row.name.clone(),
+                        prefix: row.prefix.clone(),
+                        field: field.to_string(),
+                        ours: ours_scaled,
+                        theirs: theirs[idx],
+                    },
+                )
+            }
+            idx += 1
+        }
+    }
+    check
+}

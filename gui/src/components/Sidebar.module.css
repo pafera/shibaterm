@@ -1,0 +1,577 @@
+/*
+ * Sidebar styling.
+ *
+ * Hover and focus are expressed as `:hover` / `:focus-within` rather than
+ * React state. That is load-bearing, not cosmetic: the previous inline-style
+ * version tracked five separate hovered-id values in `useState`, so moving the
+ * pointer between rows re-rendered the whole sidebar.
+ *
+ * Selection is a `data-selected` attribute so it can be styled from here too,
+ * leaving only genuinely computed values (the project colour swatch, the
+ * sidebar width) inline.
+ */
+
+.sidebar {
+  flex-shrink: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  background: var(--chrome-bg-deep);
+  overflow: hidden;
+}
+
+.scroll {
+  flex: 1;
+  overflow-y: auto;
+  min-height: 0;
+}
+
+.section {
+  padding: 8px;
+  border-bottom: 1px solid var(--chrome-border);
+}
+
+/* The project list is last, so it carries no divider below it. */
+.sectionLast {
+  padding: 8px;
+}
+
+.sectionLabel {
+  color: var(--ui-text-dim);
+  font-size: var(--fs-10);
+  text-transform: uppercase;
+  margin-bottom: 6px;
+}
+
+/* A section label with a trailing control — used only where the label needs
+   one (the missing-transcript filter), so every other section keeps the
+   plain `.sectionLabel` div it already had. */
+.sectionLabelRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.sectionLabelText {
+  composes: sectionLabel;
+  margin-bottom: 0;
+}
+
+/* --- Rows -------------------------------------------------------------- */
+
+/*
+ * A row is a non-interactive container. Its clickable region and its close
+ * button are siblings inside it rather than nested, so neither is an
+ * interactive element inside another interactive element.
+ */
+.row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px;
+  border-radius: 3px;
+}
+
+.row[data-selected='true'] {
+  background: var(--ui-selection-bg);
+}
+
+/* Hover must win over selected: it is the "about to click" affordance and has
+   to be unambiguous. Equal specificity to the rule above, so source order
+   decides — do not move this block above it. */
+.row:hover,
+.row:focus-within {
+  background: var(--ui-hover-bg);
+}
+
+.rowIndented {
+  padding-left: 16px;
+  padding-top: 4px;
+  padding-bottom: 4px;
+}
+
+/* The clickable body of a row: everything except the trailing close button. */
+.rowBody {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  border: none;
+  background: none;
+  text-align: left;
+  cursor: pointer;
+  font: inherit;
+  color: inherit;
+}
+
+.rowText {
+  flex: 1;
+  min-width: 0;
+}
+
+.rowTitle,
+.rowSubtitle,
+.rowProgress {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rowTitle {
+  color: var(--ui-text-primary);
+  font-size: var(--fs-12);
+}
+
+/* Finished a turn off-screen. Accent rather than a status colour: the status
+   dot to its left already says what the session is, and this says only that
+   something happened since you last looked. */
+.unreadDot {
+  display: inline-block;
+  width: 5px;
+  height: 5px;
+  margin-right: 5px;
+  border-radius: 50%;
+  background: var(--ui-accent-primary);
+  vertical-align: middle;
+}
+
+.rowSubtitle {
+  color: var(--ui-text-dim);
+  font-size: var(--fs-9);
+}
+
+.rowProgress {
+  color: var(--ui-status-info);
+  font-size: var(--fs-9);
+  font-style: italic;
+}
+
+/* Compact, muted, and truncated like `.rowSubtitle` — a branch name is a fact
+   about the session, not a status, so it never competes with the dot/badges
+   above it for attention. */
+.rowBranch {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ui-text-dim);
+  font-size: var(--fs-9);
+}
+
+/* Inline session title, appended after the tool name on the same line. */
+.rowTitleSuffix {
+  color: var(--ui-text-dim);
+  font-size: var(--fs-10);
+  margin-left: 4px;
+}
+
+.row[data-selected='true'] .rowTitle {
+  color: var(--ui-accent-selected);
+}
+
+.row:hover .rowTitle,
+.row:focus-within .rowTitle,
+.row:hover .rowSubtitle,
+.row:focus-within .rowSubtitle,
+.row:hover .rowTitleSuffix,
+.row:focus-within .rowTitleSuffix {
+  color: var(--ui-hover-text);
+}
+
+.statusDot {
+  font-size: var(--fs-14);
+  flex-shrink: 0;
+}
+
+/* --- Close button ------------------------------------------------------ */
+
+/*
+ * Revealed by hovering or focusing anywhere in the row. It stays in the tab
+ * order at all times: `:focus-within` means tabbing to it also reveals it, so
+ * focus can no longer land on something invisible. That is why it carries no
+ * `aria-hidden` — `aria-hidden` on a focusable element is itself a defect.
+ *
+ * Overlaid on the row's right edge rather than laid out beside the body, so a
+ * hidden button reserves no width and the row text runs to the edge. When it
+ * appears it covers the end of that text, so it paints the row's hover
+ * background behind itself — otherwise the glyph would sit on top of letters.
+ */
+.closeButton {
+  position: absolute;
+  top: 50%;
+  right: 0;
+  transform: translateY(-50%);
+  color: var(--ui-text-dim);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 4px 8px;
+  min-width: 28px;
+  min-height: 28px;
+  flex-shrink: 0;
+  border: none;
+  background: none;
+  cursor: pointer;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.row:hover .closeButton,
+.row:focus-within .closeButton {
+  opacity: 1;
+  pointer-events: auto;
+  color: var(--ui-hover-text);
+  background: var(--ui-hover-bg);
+  border-radius: 3px;
+}
+
+/* --- Terminal rows ----------------------------------------------------- */
+
+.terminalMarker {
+  color: var(--ui-status-info);
+  font-size: var(--fs-14);
+  flex-shrink: 0;
+}
+
+.row:hover .terminalMarker,
+.row:focus-within .terminalMarker {
+  color: var(--ui-hover-text);
+}
+
+.activityDot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ui-status-info);
+  flex-shrink: 0;
+}
+
+.terminalLabel {
+  color: var(--ui-text-muted);
+  font-size: var(--fs-12);
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.terminalJob {
+  color: var(--ui-status-info);
+  font-size: var(--fs-9);
+  max-width: 50%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.row:hover .terminalLabel,
+.row:focus-within .terminalLabel {
+  color: var(--ui-hover-text);
+}
+
+/* --- Favourites -------------------------------------------------------- */
+
+.favoriteMarker {
+  color: var(--ui-status-favorite);
+  font-size: var(--fs-14);
+  flex-shrink: 0;
+}
+
+.row:hover .favoriteMarker,
+.row:focus-within .favoriteMarker {
+  color: var(--ui-hover-text);
+}
+
+/*
+ * The star on a project row. Always in the DOM so keyboard users can reach
+ * "add favourite"; visible only when the row is active. A project that is
+ * already favourited shows a dimmed, non-interactive indicator — the row for
+ * it exists in the Favourites section above, which is where it is removed.
+ */
+.favoriteToggle {
+  color: var(--ui-hover-text);
+  font-size: var(--fs-15);
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px 4px;
+  flex-shrink: 0;
+  border: none;
+  background: none;
+  cursor: pointer;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.row:hover .favoriteToggle,
+.row:focus-within .favoriteToggle {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.row:hover .favoriteToggle[data-favorited='true'],
+.row:focus-within .favoriteToggle[data-favorited='true'] {
+  opacity: 0.4;
+  pointer-events: none;
+}
+
+/* --- Projects ---------------------------------------------------------- */
+
+.projectRow {
+  composes: row;
+  gap: 4px;
+  padding: 4px 5px;
+}
+
+.projectBody {
+  composes: rowBody;
+  gap: 4px;
+}
+
+.projectName {
+  composes: rowTitle;
+  font-size: var(--fs-11);
+}
+
+.newRow {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+  padding: 4px 5px 6px;
+  border: none;
+  border-radius: 3px;
+  background: none;
+  color: var(--ui-text-dim);
+  font-size: var(--fs-11);
+  text-align: left;
+  cursor: pointer;
+}
+
+.newRow:hover {
+  background: var(--ui-hover-bg);
+  color: var(--ui-hover-text);
+}
+
+/* --- Overview toggle --------------------------------------------------- */
+
+.overviewRow {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 5px;
+  border: none;
+  border-radius: 3px;
+  background: none;
+  color: var(--ui-text-primary);
+  text-align: left;
+  cursor: pointer;
+}
+
+.overviewRow[aria-pressed='true'] {
+  background: var(--ui-selection-bg);
+  color: var(--ui-accent-selected);
+}
+
+/* Hover after selected, same reason as `.row`. */
+.overviewRow:hover {
+  background: var(--ui-hover-bg);
+  color: var(--ui-hover-text);
+}
+
+.overviewIcon {
+  font-size: var(--fs-13);
+}
+
+.overviewLabel {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--fs-12);
+}
+
+.overviewCount {
+  color: var(--ui-text-dim);
+  font-size: var(--fs-10);
+  flex-shrink: 0;
+}
+
+.overviewRow:hover .overviewCount {
+  color: var(--ui-hover-text);
+}
+
+/* --- Search ------------------------------------------------------------ */
+
+.searchBar {
+  padding: 6px 8px;
+  border-top: 1px solid var(--chrome-border);
+}
+
+.searchInput {
+  width: 100%;
+  background: var(--ui-control-surface);
+  border: none;
+  border-radius: 3px;
+  padding: 3px 6px;
+  color: var(--ui-text-primary);
+  font-size: var(--fs-11);
+  outline: none;
+}
+
+.searchPlaceholder {
+  width: 100%;
+  background: var(--ui-control-surface);
+  border: none;
+  border-radius: 3px;
+  padding: 3px 6px;
+  color: var(--ui-text-dim);
+  font-size: var(--fs-10);
+  text-align: left;
+  cursor: pointer;
+}
+
+/* A remote session runs on another machine: no git context, no diff, and its
+   status is read off the screen rather than from the tool's own log. That is
+   worth a badge everywhere a session is listed, not only in the detail panel. */
+.remoteBadge {
+  color: var(--ui-status-info);
+  font-size: var(--fs-8);
+  margin-left: 4px;
+  white-space: nowrap;
+}
+
+/* A discovery scan confirmed the transcript file behind this row is gone:
+   Resume would fail inside the tool or open blank, so the row says so up
+   front rather than after the click. */
+/* Active with a transcript silent past `stuck_after_mins`. */
+.stuckBadge {
+  color: var(--ui-status-waiting);
+  font-size: var(--fs-8);
+  margin-left: 4px;
+  white-space: nowrap;
+}
+
+.transcriptMissingBadge {
+  color: var(--ui-danger-text);
+  font-size: var(--fs-8);
+  margin-left: 4px;
+  white-space: nowrap;
+}
+
+/* A workspace heading. Collapsible, and absent entirely for the ungrouped
+   section — someone who has never tagged a project must see exactly the flat
+   list they had before, or the feature is a heading everyone pays for. */
+.workspaceHeader {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+  background: none;
+  border: none;
+  color: var(--ui-text-dim);
+  font: inherit;
+  font-size: var(--fs-9);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  padding: 4px 6px 2px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.workspaceHeader:hover {
+  color: var(--ui-hover-text);
+}
+
+.workspaceCount {
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+}
+
+/* --- Bulk selection ----------------------------------------------------- */
+
+/* Sits inside the row, before the body, so it never overlaps the status dot.
+   Small enough that an unticked list still reads as a list of sessions. */
+.rowCheckbox {
+  flex-shrink: 0;
+  width: 11px;
+  height: 11px;
+  margin: 0;
+  accent-color: var(--ui-accent-primary);
+  cursor: pointer;
+}
+
+.bulkBar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 6px;
+  padding: 3px 5px;
+  border-radius: 3px;
+  background: var(--ui-selection-bg);
+}
+
+.bulkCount {
+  flex: 1;
+  min-width: 0;
+  color: var(--ui-text-muted);
+  font-size: var(--fs-10);
+}
+
+.bulkAction {
+  border: 1px solid var(--chrome-border);
+  border-radius: 3px;
+  background: var(--ui-control-surface);
+  padding: 1px 7px;
+  color: var(--ui-text-dim);
+  font: inherit;
+  font-size: var(--fs-10);
+  cursor: pointer;
+}
+
+.bulkAction:hover {
+  color: var(--ui-hover-text);
+  background: var(--ui-hover-bg);
+}
+
+.bulkDanger {
+  composes: bulkAction;
+  border-color: var(--ui-danger-border);
+  color: var(--ui-danger-text);
+}
+
+.bulkDanger:hover {
+  background: var(--ui-danger-bg);
+}
+
+.transcriptFilterToggle {
+  composes: bulkAction;
+  font-size: var(--fs-9);
+}
+
+/* Summary of live remote sessions, shown below the section label. */
+.remoteSessionCount {
+  color: var(--ui-text-dim);
+  font-size: var(--fs-9);
+  white-space: nowrap;
+}
+
+.bulkTagInput {
+  flex: 1;
+  min-width: 0;
+  background: var(--ui-control-surface);
+  border: 1px solid var(--chrome-border);
+  border-radius: 3px;
+  padding: 1px 6px;
+  color: var(--ui-text-primary);
+  font: inherit;
+  font-size: var(--fs-10);
+  outline: none;
+}

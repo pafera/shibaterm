@@ -1,0 +1,231 @@
+//! One-shot merge of the shibacode rows that a re-keying left duplicated.
+use std::fs
+use std::path::Path
+use std::time::{DateTime, SystemTime}
+
+use pkg::db::schema::query_all
+use pkg::db::schema::{Database, chrono_rfc3339, meta_get, meta_set}
+
+/// `app_meta` key marking the merge as spent.
+pub const MARKER: &str = "migrate::shibacode_path_keyed_ids"
+
+/// The prefix both schemes share.
+pub const PREFIX: &str = "shibacode::"
+
+/// What one run did, for the log line and for tests.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct MergeTally {
+    /// Path-keyed rows folded into an existing id-keyed twin.
+    pub merged: usize
+    /// Path-keyed rows with no twin, re-keyed in place.
+    pub rekeyed: usize
+    /// Path-keyed rows whose file is gone, so the id cannot be recovered.
+    pub unresolved: usize
+    pub already_done: bool
+}
+
+/// Is this external id the old, path-keyed form?
+pub fn is_path_keyed(external_id: &str) -> bool {
+    match external_id.strip_prefix(PREFIX) {
+        Some(rest) => rest.contains('/')
+        None => false
+    }
+}
+
+/// The session id the file at `path` records, from its sidecar or itself.
+fn read_id_at(p: Path) -> Option<String> {
+    let text = fs::read_to_string(p).ok()?
+    let value: std::json::Value = std::json::from_str(&text).ok()?
+    value.get_str("id").map(fn(s) { s.to_string() })
+}
+
+fn session_id_at(path: Path) -> Option<String> {
+    let meta = path.with_extension("json.meta")
+    match read_id_at(&meta) {
+        Some(id) => Some(id)
+        None => read_id_at(path)
+    }
+}
+
+/// Run the merge once per database.
+pub fn run(db: &Database) -> Result<MergeTally, sqlite::Error> {
+    let conn = db.conn()?
+    let marker = meta_get(&conn, MARKER)?
+    if marker.is_some() {
+        db.pool.put(conn)
+        return Ok(
+            MergeTally {
+                merged: 0,
+                rekeyed: 0,
+                unresolved: 0,
+                already_done: true,
+            },
+        )
+    }
+    let rows = query_all(
+        &conn,
+        "SELECT id, external_id FROM sessions
+              WHERE external_id LIKE 'shibacode::%'",
+        &[],
+        fn(r) { Ok((r.i64(0), r.text_lossy(1))) },
+    )?
+    db.pool.put(conn)
+    let mut tally = MergeTally::default()
+    for (session_id, external_id) in rows.iter() {
+        if !is_path_keyed(external_id) {
+            continue
+        }
+        let path_text = &external_id[PREFIX.len()..]
+        let path = Path::new(path_text)
+        let Some(real_id) = session_id_at(path) else {
+            // The file is gone, so nothing says which session this row was.
+            tally.unresolved += 1
+            continue
+        }
+        let canonical = format("{PREFIX}{real_id}")
+        let twin_conn = db.conn()?
+        let twin_found = twin_conn.query_row(
+            "SELECT id FROM sessions WHERE external_id = ?1 AND id != ?2",
+            &[sqlite::Value::Text(canonical.clone()), sqlite::Value::Integer(*session_id)],
+            fn(r) { Ok(r.i64(0)) },
+        )
+        db.pool.put(twin_conn)
+        let twin = match twin_found {
+            Ok(id) => Some(id)
+            Err(e) => {
+                if e.code == 101 {
+                    None
+                } else {
+                    return Err(e)
+                }
+            }
+        }
+        match twin {
+            None => {
+                let sid = *session_id
+                let canon = canonical.clone()
+                db.with_tx(
+                    fn(tx) -> Result<(), sqlite::Error> {
+                        tx.execute(
+                            "UPDATE sessions SET external_id = ?1 WHERE id = ?2",
+                            &[sqlite::Value::Text(canon.clone()), sqlite::Value::Integer(sid)],
+                        )?
+                        Ok(())
+                    },
+                )?
+                tally.rekeyed += 1
+            }
+            Some(twin_id) => {
+                let sid = *session_id
+                let canon = canonical.clone()
+                db.with_tx(
+                    fn(tx) -> Result<(), sqlite::Error> {
+                        // Keep the row the user has been looking at: the one whose
+                        // session began earlier (a source-side timestamp), not the
+                        // lower row id.
+                        let started_sid: String = tx.query_row(
+                            "SELECT started_at FROM sessions WHERE id = ?1",
+                            &[sqlite::Value::Integer(sid)],
+                            fn(r) { Ok(r.text_lossy(0)) },
+                        )?
+                        let started_twin: String = tx.query_row(
+                            "SELECT started_at FROM sessions WHERE id = ?1",
+                            &[sqlite::Value::Integer(twin_id)],
+                            fn(r) { Ok(r.text_lossy(0)) },
+                        )?
+                        let (keep, drop_id) = if started_sid <= started_twin {
+                            (sid, twin_id)
+                        } else {
+                            (twin_id, sid)
+                        }
+                        // Tags are the one thing a user can have put on the copy.
+                        tx.execute(
+                            "UPDATE sessions
+                                SET tags = COALESCE(
+                                        (SELECT tags FROM sessions WHERE id = ?1),
+                                        (SELECT tags FROM sessions WHERE id = ?2))
+                              WHERE id = ?1",
+                            &[sqlite::Value::Integer(keep), sqlite::Value::Integer(drop_id)],
+                        )?
+                        // Fold the dropped twin's totals and bindings onto the
+                        // survivor before the delete.
+                        tx.execute(
+                            "UPDATE sessions SET
+                                 input_tokens        = input_tokens        + (SELECT input_tokens        FROM sessions WHERE id = ?1),
+                                 output_tokens       = output_tokens       + (SELECT output_tokens       FROM sessions WHERE id = ?1),
+                                 cached_tokens       = cached_tokens       + (SELECT cached_tokens       FROM sessions WHERE id = ?1),
+                                 cache_write_tokens  = cache_write_tokens  + (SELECT cache_write_tokens  FROM sessions WHERE id = ?1),
+                                 subagent_tokens     = subagent_tokens     + (SELECT subagent_tokens     FROM sessions WHERE id = ?1),
+                                 reported_cost_cents = COALESCE(reported_cost_cents, 0)
+                                     + COALESCE((SELECT reported_cost_cents FROM sessions WHERE id = ?1), 0),
+                                 pid          = COALESCE(pid,          (SELECT pid          FROM sessions WHERE id = ?1)),
+                                 tab_position = COALESCE(tab_position, (SELECT tab_position FROM sessions WHERE id = ?1)),
+                                 exit_code    = COALESCE(exit_code,    (SELECT exit_code    FROM sessions WHERE id = ?1)),
+                                 model        = COALESCE(model,        (SELECT model        FROM sessions WHERE id = ?1)),
+                                 ended_at     = CASE
+                                     WHEN ended_at IS NULL THEN (SELECT ended_at FROM sessions WHERE id = ?1)
+                                     WHEN (SELECT ended_at FROM sessions WHERE id = ?1) IS NULL THEN ended_at
+                                     WHEN (SELECT ended_at FROM sessions WHERE id = ?1) > ended_at
+                                         THEN (SELECT ended_at FROM sessions WHERE id = ?1)
+                                     ELSE ended_at
+                                 END
+                               WHERE id = ?2",
+                            &[sqlite::Value::Integer(drop_id), sqlite::Value::Integer(keep)],
+                        )?
+                        // Re-point the ledger and time series onto the survivor,
+                        // summing where both hold the same key.
+                        tx.execute(
+                            "INSERT INTO session_model_usage
+                                 (session_id, model, input, output, cached, cache_write, cache_write_1h)
+                             SELECT ?1, model, input, output, cached, cache_write, cache_write_1h
+                               FROM session_model_usage WHERE session_id = ?2
+                             ON CONFLICT(session_id, model) DO UPDATE SET
+                                 input          = input          + excluded.input,
+                                 output         = output         + excluded.output,
+                                 cached         = cached         + excluded.cached,
+                                 cache_write    = cache_write    + excluded.cache_write,
+                                 cache_write_1h = cache_write_1h + excluded.cache_write_1h",
+                            &[sqlite::Value::Integer(keep), sqlite::Value::Integer(drop_id)],
+                        )?
+                        tx.execute(
+                            "INSERT INTO session_usage_samples
+                                 (session_id, bucket_start, model, tokens, input, output, cached, cache_write, cache_write_1h)
+                             SELECT ?1, bucket_start, model, tokens, input, output, cached, cache_write, cache_write_1h
+                               FROM session_usage_samples WHERE session_id = ?2
+                             ON CONFLICT(session_id, bucket_start, model) DO UPDATE SET
+                                 tokens         = tokens         + excluded.tokens,
+                                 input          = input          + excluded.input,
+                                 output         = output         + excluded.output,
+                                 cached         = cached         + excluded.cached,
+                                 cache_write    = cache_write    + excluded.cache_write,
+                                 cache_write_1h = cache_write_1h + excluded.cache_write_1h",
+                            &[sqlite::Value::Integer(keep), sqlite::Value::Integer(drop_id)],
+                        )?
+                        tx.execute(
+                            "DELETE FROM sessions WHERE id = ?1",
+                            &[sqlite::Value::Integer(drop_id)],
+                        )?
+                        // The survivor takes the canonical id, whichever row it was.
+                        tx.execute(
+                            "UPDATE sessions SET external_id = ?1 WHERE id = ?2",
+                            &[sqlite::Value::Text(canon.clone()), sqlite::Value::Integer(keep)],
+                        )?
+                        Ok(())
+                    },
+                )?
+                tally.merged += 1
+            }
+        }
+    }
+    // A merge moved samples onto the survivor, bypassing the incremental
+    // rollup. Rebuilt once here, at the end of the pass, not per merge.
+    if tally.merged > 0 {
+        db.rebuild_usage_daily()?
+    }
+    let now = DateTime::from_system_time_utc(SystemTime::now())
+    let conn = db.conn()?
+    let marked = meta_set(&conn, MARKER, &chrono_rfc3339(&now))
+    db.pool.put(conn)
+    marked?
+    Ok(tally)
+}

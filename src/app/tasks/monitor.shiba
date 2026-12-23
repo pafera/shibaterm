@@ -1,0 +1,363 @@
+//! The process/session monitor loop and its supervisor.
+//!
+//! Notes:
+//!
+//! * Each iteration runs on a worker thread that the loop joins: `Ok` carries
+//!   `(tracker, process_monitor, result)` back, `Err(panic)` rebuilds state.
+//! * The sleep/wake-gap detector runs on the loop thread before the worker
+//!   spawns.
+//! * `MONITOR_TICK_*_SECS` are local `pub` consts.
+use std::json
+use std::sync::Arc
+use std::sync::atomic::Ordering
+use std::thread
+use std::time::{Duration, Instant, SystemTime}
+
+use pkg::app::notifications::{NotificationManager, NotificationSink}
+use pkg::app::pane_tracker::core::{AppHandleStatusEmitter, PaneTracker}
+use pkg::app::state::AppState
+use pkg::base::lock_ext::RwLockExt
+use pkg::config::dormancy::{SleepGap, awake_time}
+use pkg::monitor::process::ProcessMonitor
+
+/// Active cadence in seconds.
+pub const MONITOR_TICK_ACTIVE_SECS: u64 = 2
+
+/// Idle cadence in seconds. Only when no session is active and the app is
+/// backgrounded.
+pub const MONITOR_TICK_IDLE_SECS: u64 = 30
+
+/// Decide the next monitor-loop sleep duration given the count of active
+/// sessions and whether the app window is currently frontmost. Pure helper,
+/// unit-tested; the loop wires it up via `Notify::notified_timeout` so any
+/// wake-up (new session, window focus, a tool writing its session file)
+/// cuts the sleep short.
+///
+/// With `fs_wake` carrying detection latency, this timer is only a backstop
+/// and can afford to be slow. The frontend derives its staleness threshold
+/// from the `cadence_ms` this loop reports rather than a hardcoded
+/// constant, so lengthening it here moves the "tracking looks dead" banner
+/// automatically — see `heartbeat_payload`.
+pub fn monitor_sleep_interval(active_sessions: usize, app_is_frontmost: bool) -> Duration {
+    if active_sessions == 0 && !app_is_frontmost {
+        Duration::from_secs(MONITOR_TICK_IDLE_SECS)
+    } else {
+        Duration::from_secs(MONITOR_TICK_ACTIVE_SECS)
+    }
+}
+
+/// Restart delays for a monitor loop whose tick panicked: 1s, 2s, 4s … capped
+/// at [`MONITOR_RESTART_MAX_SECS`].
+pub const MONITOR_RESTART_BASE_SECS: u64 = 1
+
+/// Cap on one restart backoff.
+pub const MONITOR_RESTART_MAX_SECS: u64 = 60
+
+/// Restarts allowed inside one crash episode before the loop gives up for good.
+pub const MONITOR_MAX_RESTARTS: u32 = 5
+
+/// Successful ticks after which a restarted monitor counts as recovered and
+/// its restart budget is refilled. About a minute at the 2 s active cadence:
+/// long enough a crash loop can't clear it, short enough a once-a-day panic
+/// never accumulates toward permanent death.
+pub const MONITOR_RESTART_FORGIVE_TICKS: u64 = 30
+
+/// How long to wait before restarting a monitor whose tick panicked, or `None`
+/// once the restart budget is spent and the loop should stay down.
+///
+/// Exponential backoff answers "don't busy-spin against a deterministic crash"
+/// without giving up entirely, which for a terminal app would cost every live
+/// session and shell tab on a forced restart. A bounded budget answers the case
+/// where the crash really is deterministic.
+pub fn monitor_restart_backoff(restarts: u32) -> Option<Duration> {
+    if restarts == 0 || restarts > MONITOR_MAX_RESTARTS {
+        return None
+    }
+    let secs = MONITOR_RESTART_BASE_SECS.saturating_mul(1u64 << restarts - 1).min(
+        MONITOR_RESTART_MAX_SECS,
+    )
+    Some(Duration::from_secs(secs))
+}
+
+/// Refill the restart budget once the loop has run cleanly for long enough.
+///
+/// Without this, `MONITOR_MAX_RESTARTS` means "restarts ever", not "restarts
+/// in a row" — a week-long uptime would exhaust the budget on five unrelated
+/// panics and die on the sixth.
+pub fn forgive_restarts(restarts: u32, ticks_since_restart: u64) -> u32 {
+    if ticks_since_restart >= MONITOR_RESTART_FORGIVE_TICKS {
+        0
+    } else {
+        restarts
+    }
+}
+
+/// Fold one tick result into the consecutive-error counter and return the
+/// error text to carry in the heartbeat: `None` on success (resets the
+/// counter), `Some(message)` on an application-level tick failure.
+///
+/// Handles only the inner `Result`; a panicked worker thread surfaces as the
+/// outer join `Err`, handled by the loop's match arm which rebuilds the
+/// tracker and restarts per [`monitor_restart_backoff`].
+///
+/// The returned message is what the frontend's degraded banner shows, so a
+/// wedged monitor names its own cause. Pure function for testability without
+/// a running app or OS process scan.
+pub fn record_tick_result(
+    tick_result: Result<(), String>,
+    consecutive_errors: &mut u32,
+) -> Option<String> {
+    match tick_result {
+        Ok(()) => {
+            *consecutive_errors = 0
+            None
+        }
+        Err(e) => {
+            *consecutive_errors = consecutive_errors.saturating_add(1)
+            Some(e)
+        }
+    }
+}
+
+/// Build the heartbeat event payload that the monitor loop emits every tick.
+///
+/// Five fields, each consumed by the frontend: `ts`/`cadence_ms` let the
+/// frontend derive its staleness threshold from the interval the backend
+/// actually chose (not a hardcoded second constant); `error_count`/
+/// `last_error` distinguish "alive but degraded" from healthy and name the
+/// failure; `restarts` distinguishes a monitor that never fell over from one on
+/// a rebuilt tracker.
+pub fn heartbeat_payload(
+    ts: u64,
+    error_count: u32,
+    last_error: Option<&str>,
+    cadence_ms: u64,
+    restarts: u32,
+) -> json::Value {
+    let mut obj = json::Object::new()
+    let _ = obj.insert("ts", ts.to_json())
+    let _ = obj.insert("error_count", error_count.to_json())
+    let err_value = match last_error {
+        Some(e) => json::Value::text(e)
+        None => json::Value::Null
+    }
+    let _ = obj.insert("last_error", err_value)
+    let _ = obj.insert("cadence_ms", cadence_ms.to_json())
+    let _ = obj.insert("restarts", restarts.to_json())
+    json::Value::object(obj)
+}
+
+/// Payload for `monitor_dead`, emitted once when the supervisor gives up.
+///
+/// Its only job is to take the **Retry** action off the staleness banner:
+/// waking `monitor.wake` notifies a `Notify` no task is listening to once
+/// the loop has exited, so offering that action would be a remedy that
+/// provably cannot work. Restarting the app is the honest advice instead.
+pub fn monitor_dead_payload(restarts: u32, last_error: Option<&str>) -> json::Value {
+    let mut obj = json::Object::new()
+    let _ = obj.insert("restarts", restarts.to_json())
+    let err_value = match last_error {
+        Some(e) => json::Value::text(e)
+        None => json::Value::Null
+    }
+    let _ = obj.insert("last_error", err_value)
+    json::Value::object(obj)
+}
+
+/// Milliseconds since the Unix epoch, saturating to 0 on a clock before it.
+pub fn now_ms() -> u64 {
+    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(
+        fn(d) { d.as_millis_u64() },
+    ).unwrap_or(0)
+}
+
+/// Build one `(tracker, process_monitor)` pair from the shared state.
+///
+/// A fn, not a one-off: a panicked tick consumes the tracker (moved into the
+/// worker closure, returned back each iteration), so supervising means
+/// being able to rebuild it — every dependency here is cloned, not moved.
+pub fn build_state(state: &AppState) -> (PaneTracker, ProcessMonitor) {
+    let notif_config = {
+        let guard = state.config.current.read_ignore_poison()
+        guard.notifications.clone()
+    }
+    let mut tracker = PaneTracker::new_with_state_watchers(
+        state.storage.db.clone(),
+        state.config.current.clone(),
+        state.monitor.state_watchers.clone(),
+    ).with_notification_manager(NotificationManager::new(notif_config)).with_output_capture(
+        state.terminals.capture.clone(),
+    ).with_app_frontmost(state.windows.app_is_frontmost.clone()).with_focused_sessions(
+        state.windows.focused_sessions.clone(),
+    ).with_pty_manager(state.terminals.pty.clone())
+    tracker.set_active_session_counter(state.monitor.active_session_count.clone())
+    tracker.set_session_activity_map(state.monitor.session_activity.clone())
+    tracker.set_hook_signal_queue(state.monitor.hook_signals.clone())
+    tracker.set_stuck_map(state.monitor.stuck_sessions.clone())
+    (tracker, ProcessMonitor::new())
+}
+
+/// Run the session tracker on a timer, supervised.
+///
+/// The tick is sync (file I/O, process scans, DB writes), so each iteration
+/// runs on a worker thread; state moves into the closure and back so the
+/// next iteration can reuse it. A panicked tick consumes that state, which is
+/// why recovery means rebuilding via [`build_state`], not resuming.
+pub fn spawn(state: Arc<AppState>, sink: Arc<dyn NotificationSink>) {
+    let _ = thread::spawn(
+        move fn() {
+            let mut current = build_state(&state)
+            // `Instant` counts time asleep; see `config::dormancy::SleepGap`.
+            let mut sleep_wake = SleepGap::new(Instant::now(), awake_time())
+            // Consecutive tick errors since the last success. Carried in every
+            // heartbeat so the frontend distinguishes "degraded" from "healthy"
+            // without a missing heartbeat on one DB-busy error.
+            let mut consecutive_errors: u32 = 0
+            // Supervision state: how many times a panicked tick has been restarted
+            // in the current episode, and how many ticks have run since the last
+            // restart (which is what retires the episode).
+            let mut restarts: u32 = 0
+            let mut ticks_since_restart: u64 = 0
+            // Built once; cloned into each worker (the `Arc` inside is the only
+            // state).
+            let status_emitter = AppHandleStatusEmitter::new(sink.clone())
+            loop {
+                let pty_for_reap = state.terminals.pty.clone()
+                let sink_inner = sink.clone()
+                let status_emitter = status_emitter.clone()
+                // Detect gap here (before the worker) so the two clock
+                // samples aren't drawn from the worker's possibly-different
+                // scheduling latency.
+                let sleep_gap = sleep_wake.tick(Instant::now(), awake_time())
+                let (tracker_in, monitor_in) = current
+                let worker = thread::spawn(
+                    move fn() {
+                        let (mut tracker, mut process_monitor) = (tracker_in, monitor_in)
+                        if let Some(gap) = sleep_gap {
+                            tracker.apply_notification_sleep_wake_gap(gap)
+                        }
+                        // Garbage-collect PtySession entries whose reader
+                        // thread signalled `drained`. Placement rules:
+                        //
+                        // On the worker, not the loop thread: close() busy-waits
+                        // ~500 ms, joins two threads, and calls child.wait().
+                        //
+                        // BEFORE tick, not after: child.wait() harvests the real
+                        // exit code (how tick tells `/exit` from a crash) and clears
+                        // the zombie. Reversed, a self-exit is classified one tick
+                        // before the status explaining it arrives.
+                        tracker.record_reaped_exits(&pty_for_reap.reap_drained())
+                        let result = tracker.tick(
+                            &mut process_monitor,
+                            Some(sink_inner),
+                            &status_emitter,
+                        )
+                        (tracker, process_monitor, result)
+                    },
+                )
+                // Idle-aware sleep: with nothing to observe (no active sessions
+                // and app backgrounded), stretch to MONITOR_TICK_IDLE_SECS.
+                // Session create/resume or window-focus cuts it short via
+                // `monitor.wake.notify_one()` + `notified_timeout`.
+                // Reads the in-memory hint counter, not the sessions table.
+                //
+                // Computed AFTER the join: the tick just finished may have
+                // changed the active count or frontmost flag, and the heartbeat
+                // carries this interval — it must be the cadence actually about
+                // to be slept, from the state the tick left behind.
+                let mut sleep_for = Duration::ZERO
+                match worker.join() {
+                    Ok((tracker, process_monitor, result)) => {
+                        let last_error = record_tick_result(result, &mut consecutive_errors)
+                        if let Some(ref e) = last_error {
+                            eprintln(
+                                "[monitor] tick failed (consecutive_errors={consecutive_errors}): {e}",
+                            )
+                        }
+                        // Re-read the idle hints now that the tick has landed
+                        // (see the `sleep_for` note above), then emit.
+                        let active_count = usize::saturating_from(
+                            state.monitor.active_session_count.load().max(0),
+                        )
+                        let frontmost = state.windows.app_is_frontmost.load()
+                        sleep_for = monitor_sleep_interval(active_count, frontmost)
+                        // Emit on success AND transient error, so one DB-busy
+                        // tick doesn't read as death;
+                        // `error_count`/`last_error` ride along so a monitor
+                        // failing *every* tick is still distinguishable.
+                        let ts = now_ms()
+                        if let Err(e) = sink.emit(
+                            "monitor_heartbeat",
+                            heartbeat_payload(
+                                ts,
+                                consecutive_errors,
+                                last_error.as_deref(),
+                                sleep_for.as_millis_u64(),
+                                restarts,
+                            ),
+                        ) {
+                            eprintln("[monitor] emit monitor_heartbeat failed: {e}")
+                        }
+                        ticks_since_restart = ticks_since_restart.saturating_add(1)
+                        restarts = forgive_restarts(restarts, ticks_since_restart)
+                        current = (tracker, process_monitor)
+                    }
+                    Err(join_err) => {
+                        // A panicked worker takes the tracker with it; rebuilding
+                        // is cheap since durable state lives in the DB and
+                        // everything cached is derived.
+                        restarts = restarts.saturating_add(1)
+                        ticks_since_restart = 0
+                        consecutive_errors = consecutive_errors.saturating_add(1)
+                        let reason = format("monitor tick panicked: {}", join_err.message())
+                        let ts = now_ms()
+                        let backoff = monitor_restart_backoff(restarts)
+                        if backoff.is_none() {
+                            eprintln(
+                                "[monitor] {reason} — giving up after {restarts} restart(s); session tracking is stopped",
+                            )
+                            // The last word from this loop. Without it the frontend
+                            // would fall back to its staleness timer and offer a
+                            // Retry that cannot work.
+                            if let Err(e) = sink.emit(
+                                "monitor_dead",
+                                monitor_dead_payload(restarts.saturating_sub(1), Some(&reason)),
+                            ) {
+                                eprintln("[monitor] emit monitor_dead failed: {e}")
+                            }
+                            break
+                        }
+                        let backoff = backoff.unwrap()
+                        eprintln(
+                            "[monitor] {reason} — restarting in {backoff:?} (restart {restarts} of {MONITOR_MAX_RESTARTS})",
+                        )
+                        // Beat before sleeping, with the backoff as the cadence:
+                        // otherwise a 60s backoff reads as a wedged monitor and
+                        // raises the wrong banner. `last_error` lets the banner
+                        // name the panic.
+                        if let Err(e) = sink.emit(
+                            "monitor_heartbeat",
+                            heartbeat_payload(
+                                ts,
+                                consecutive_errors,
+                                Some(&reason),
+                                backoff.as_millis_u64(),
+                                restarts,
+                            ),
+                        ) {
+                            eprintln("[monitor] emit monitor_heartbeat failed: {e}")
+                        }
+                        // Backing off, not spinning, bounds a deterministic
+                        // crash's worst case to one tick per minute. Not
+                        // interruptible by the wake `Notify` — Retry must not
+                        // shorten a crash loop's backoff.
+                        thread::sleep(backoff)
+                        current = build_state(&state)
+                        continue
+                    }
+                }
+                let _ = state.monitor.wake.notified_timeout(sleep_for)
+            }
+        },
+    )
+}

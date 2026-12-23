@@ -1,0 +1,94 @@
+//! The progress-line phase of the monitor tick: the spinner the tool is
+//! currently painting, scraped out of the capture buffer.
+//!
+//! Split out of `pane_tracker` with the other tick phases.
+//!
+//! The event goes through the `StatusEmitter` seam (see `core.shiba`).
+use pkg::app::pane_tracker::core::{PaneTracker, StatusEmitter, TickContext, background_shells_of, progress_line_of}
+use pkg::monitor::state_watcher::ToolState
+
+impl PaneTracker {
+    /// Derive each active session's live progress/spinner line from its
+    /// captured terminal output and emit `session_progress_updated` on change.
+    /// Ephemeral — never persisted.
+    ///
+    /// Gated on the authoritative state watcher: once a session is known
+    /// Waiting, emit an explicit clear so a stale spinner in the append-only
+    /// capture buffer never lingers. Tools with no state source fall back to
+    /// the most recent captured frame.
+    ///
+    /// Source grid is the session's own PTY first, then — only if that shows
+    /// no spinner — its supporting-terminal grids, so a CLI started by typing
+    /// into a shell tab still lights up the owning session row.
+    pub fn poll_progress_lines(&mut self, ctx: &TickContext, emitter: &dyn StatusEmitter) {
+        let Some(cap_arc) = self.output_capture.clone() else {
+            return
+        }
+        if ctx.sessions.is_empty() {
+            return
+        }
+        // Supporting-terminal grids are keyed by `-terminal_id`. The fallback
+        // scan below wants each session's terminals as a map lookup;
+        // `terminals_by_session` serves that from cache.
+        let terms_by_session = self.terminals_by_session()
+        for session in ctx.sessions.iter() {
+            // A `Waiting` suppressed as background sub-agent work is the tool
+            // still working — its spinner is on screen right now, and clearing
+            // on the watcher's standing state would blank the row for the whole wait.
+            let waiting = if self.background_waiting.contains_key(&session.id) {
+                false
+            } else {
+                self.last_known_state(session.id) == Some(ToolState::Waiting)
+            }
+            let desired: Option<String> = if waiting {
+                // A finished turn can leave a launched shell running; say so.
+                let tail = cap_arc.screen_tail(session.id, 8).unwrap_or_default()
+                background_shells_of(&tail)
+            } else {
+                // Read the rendered bottom rows of the emulated screen, not the
+                // raw byte tail, so the spinner is reconstructed tool-agnostically
+                // — Claude's `\r`-redraws and Codex's absolute-positioning both
+                // resolve to the same visible grid.
+                let primary = progress_line_of(
+                    &cap_arc.screen_tail(session.id, 8).unwrap_or_default(),
+                )
+                // Fall back to supporting-terminal grids for a CLI started
+                // manually in a shell tab. The primary PTY always wins. The
+                // recognizer is self-gating, so a plain shell produces no line.
+                match primary {
+                    Some(p) => Some(p)
+                    None => {
+                        let mut found: Option<String> = None
+                        if let Some(tids) = terms_by_session.get(&session.id) {
+                            for tid in tids.iter() {
+                                let tail = cap_arc.screen_tail(-*tid, 8).unwrap_or_default()
+                                if let Some(line) = progress_line_of(&tail) {
+                                    found = Some(line)
+                                    break
+                                }
+                            }
+                        }
+                        found
+                    }
+                }
+            }
+            // Dedupe: only act on a real change. Option lets a clear
+            // (Some(prev) -> None) emit exactly once.
+            let prev: Option<Option<String>> = match self.last_progress.get(&session.id) {
+                Some(p) => Some(p.clone())
+                None => None
+            }
+            if prev == Some(desired.clone()) {
+                continue
+            }
+            // Suppress "first sight, nothing to show" so a session that never
+            // renders a spinner doesn't emit a pointless clear.
+            let first_and_empty = prev.is_none() && desired.is_none()
+            let _ = self.last_progress.insert(session.id, desired.clone())
+            if first_and_empty {
+                continue
+            }
+            emitter.emit_progress(session.id, &desired)
+        }
+    }
+}

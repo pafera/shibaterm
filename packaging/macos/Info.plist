@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>ShibaTerm hosts terminal sessions that may invoke command-line tools needing microphone access (for example, audio recording, transcription, or voice-driven CLIs that you run inside a pane).</string>
+  <key>NSCameraUsageDescription</key>
+  <string>ShibaTerm hosts terminal sessions that may invoke command-line tools needing camera access (for example, video capture, QR scanning, or vision-driven CLIs that you run inside a pane).</string>
+</dict>
+</plist>

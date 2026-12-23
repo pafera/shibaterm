@@ -1,0 +1,336 @@
+//! Claude Code session discovery.
+//!
+//! Root: `~/.claude/projects/<encoded-project>/<stem>.jsonl`. Project decoding
+//! probes real directory entries byte-for-byte, with the naive `-`→`/` decode
+//! as fallback. Heads are bounded to `HEAD_SCAN_LINES` lines of
+//! `HEAD_LINE_LIMIT` bytes each.
+use std::fs
+use std::io
+use std::io::{BufReader}
+use std::json
+use std::path::PathBuf
+use std::time::DateTime
+
+use pkg::base::types::Tool
+use pkg::db::r#import::{BucketUsage, ExternalSession, ImportedUsage, ResponseUsage}
+use pkg::db::schema::Database
+use pkg::db::sessions::ImportOutcome
+use pkg::db::usage_repair::retally_transcript
+use pkg::discovery::title::claude_code_tail
+use pkg::discovery::{ImportCursor, ScanTally, ScanWatermark, SessionSource, TranscriptCensus, home_fallback, project_name_of}
+use pkg::monitor::title_watcher::encode_claude_project_dir
+
+pub struct ClaudeCodeSource { pub root: PathBuf }
+
+/// Most `-`-joined tokens [`decode_project_path`] will try to fold into one
+/// directory name.
+pub const RUN_TOKEN_LIMIT: usize = 12
+
+/// Lines to scan when reading a Claude Code transcript's header fields.
+pub const HEAD_SCAN_LINES: usize = 64
+
+/// Longest single line the head scan will hold in memory.
+pub const HEAD_LINE_LIMIT: u64 = 1024 * 1024
+
+impl ClaudeCodeSource {
+    pub fn new_default() -> ClaudeCodeSource {
+        ClaudeCodeSource { root: home_fallback().join(".claude").join("projects") }
+    }
+}
+
+/// Decode a Claude Code project directory name back to an absolute path,
+/// probing real entries byte-for-byte and falling back to the naive decode.
+pub fn decode_project_path(encoded: &str) -> String {
+    let naive = encoded.replace("-", "/")
+    let tokens: Vec<&str> = encoded.split('-').collect()
+    if tokens.len() == 0 || tokens[0] != "" {
+        return naive
+    }
+    let mut path = PathBuf::from("/")
+    let mut i: usize = 1
+    while i < tokens.len() {
+        let mut entries: Vec<(String, String)> = Vec::new()
+        if let Ok(rd) = fs::read_dir(&path) {
+            for entry in rd {
+                let Ok(entry) = entry else {
+                    continue
+                }
+                let entry_path = entry.path()
+                if !entry_path.is_dir() {
+                    continue
+                }
+                let real = match entry_path.file_name() {
+                    Some(n) => n.to_string()
+                    None => String::new()
+                }
+                let enc = encode_claude_project_dir(&real)
+                entries.push((real, enc))
+            }
+        }
+        let mut best: Option<(usize, String)> = None
+        let mut candidate = String::new()
+        let last = i.saturating_add(RUN_TOKEN_LIMIT).saturating_sub(1).min(tokens.len() - 1)
+        let mut k: usize = i
+        while k <= last {
+            if k > i {
+                candidate.push('-')
+            }
+            candidate.push_str(tokens[k])
+            if !candidate.is_empty() {
+                // The FIRST entry encoding to this candidate wins for this run
+                // length; later entries encoding alike (`a.b`/`a_b`) must not
+                // overwrite it. A longer run still overwrites `best`.
+                for item in &entries {
+                    if item.1 == candidate {
+                        best = Some((k, item.0.clone()))
+                        break
+                    }
+                }
+            }
+            k += 1
+        }
+        let Some((best_k, real)) = best else {
+            return naive
+        }
+        path.push(real.as_str())
+        i = best_k + 1
+    }
+    path.to_string_lossy()
+}
+
+/// The header facts a Claude Code transcript records about itself.
+#[derive(Debug, Default, Clone)]
+pub struct TranscriptHead {
+    pub cwd: Option<String>
+    pub started_at: Option<DateTime>
+}
+
+/// Parse a Claude Code record's `timestamp` field (RFC 3339).
+pub fn record_timestamp(value: &json::Value) -> Option<DateTime> {
+    let raw = value.get("timestamp")?.as_str()?
+    match DateTime::parse_rfc3339(raw) {
+        Ok(dt) => Some(dt.to_utc())
+        Err(_) => None
+    }
+}
+
+/// Read the header fields from the first [`HEAD_SCAN_LINES`] records, each line
+/// capped at [`HEAD_LINE_LIMIT`] bytes.
+pub fn transcript_head(path: &PathBuf) -> TranscriptHead {
+    let mut out = TranscriptHead::default()
+    let Ok(file) = fs::File::open(path) else {
+        return out
+    }
+    let mut reader = BufReader::new(file)
+    let mut stop_all = false
+    let mut index: usize = 0
+    while index < HEAD_SCAN_LINES && !stop_all {
+        index += 1
+        // `read_until` with `HEAD_LINE_LIMIT` as the delimiter budget: read
+        // through a capped slice by hand — collect bytes until newline or the
+        // cap, one bounded read at a time.
+        let mut line: Vec<u8> = Vec::new()
+        let mut newline_seen = false
+        let mut eof = false
+        while !newline_seen && !eof && (line.len() as u64) < HEAD_LINE_LIMIT {
+            let mut byte = vec![0u8; 1]
+            match reader.read(&mut byte) {
+                Ok(0) => eof = true
+                Ok(_) => {
+                    line.push(byte[0])
+                    if byte[0] == b'\n' {
+                        newline_seen = true
+                    }
+                }
+                Err(_) => {
+                    stop_all = true
+                    break
+                }
+            }
+        }
+        if eof && line.is_empty() {
+            break
+        }
+        if stop_all && line.is_empty() {
+            break
+        }
+        let Ok(text) = std::str::from_utf8(&line) else {
+            if eof {
+                break
+            }
+            continue
+        }
+        let Ok(value) = json::from_str::<json::Value>(text.trim_end()) else {
+            if eof {
+                break
+            }
+            continue
+        }
+        if out.cwd.is_none() {
+            if let Some(c) = value.get("cwd").and_then(fn(v) { v.as_str() }) {
+                if !c.is_empty() {
+                    out.cwd = Some(c.to_string())
+                }
+            }
+        }
+        if out.started_at.is_none() {
+            out.started_at = record_timestamp(&value)
+        }
+        if out.cwd.is_some() && out.started_at.is_some() {
+            break
+        }
+        if eof {
+            break
+        }
+    }
+    out
+}
+
+/// The `cwd` a Claude Code transcript records, or `None` when it records none.
+pub fn cwd_from_transcript(path: &PathBuf) -> Option<String> {
+    transcript_head(path).cwd
+}
+
+/// The `external_id` naming one Claude Code transcript.
+pub fn external_id(encoded_dir: &str, stem: &str) -> String {
+    format("claude-code::{encoded_dir}::{stem}")
+}
+
+/// Token totals a Claude Code transcript already carries, reusing the
+/// usage-repair re-tally, with its per-response ledger.
+pub fn usage_from_transcript(path: &PathBuf) -> (Option<ImportedUsage>, Vec<ResponseUsage>) {
+    let retally = retally_transcript(path.as_path())
+    let usage = if retally.measurable {
+        let mut per_bucket: Vec<BucketUsage> = Vec::new()
+        for ((bucket, model), totals) in retally.per_bucket.iter() {
+            per_bucket.push(
+                BucketUsage {
+                    bucket: *bucket,
+                    model: model.clone(),
+                    totals: *totals,
+                },
+            )
+        }
+        Some(
+            ImportedUsage {
+                totals: retally.totals,
+                per_model: retally.per_model.clone(),
+                per_bucket,
+            },
+        )
+    } else {
+        None
+    }
+    (usage, retally.per_response.clone())
+}
+
+impl SessionSource for ClaudeCodeSource {
+    fn name(&self) -> &str {
+        "Claude Code"
+    }
+    fn id_prefix(&self) -> &'static str {
+        "claude-code::"
+    }
+    fn scan(&self, db: &Database) -> Result<ScanTally, io::Error> {
+        if !self.root.exists() {
+            return Ok(ScanTally::default())
+        }
+        let mut tally = ScanTally::default()
+        let mut watermark = ScanWatermark::load(db, self.name(), self.id_prefix())
+        let mut cursor = ImportCursor::load(db, self.name())
+        let mut on_disk = TranscriptCensus::new(self.id_prefix())
+        let Ok(proj_entries) = fs::read_dir(&self.root) else {
+            return Ok(ScanTally::default())
+        }
+        for proj_entry in proj_entries {
+            let Ok(proj_entry) = proj_entry else {
+                continue
+            }
+            let proj_path = proj_entry.path()
+            if !proj_path.is_dir() {
+                continue
+            }
+            let encoded_name = match proj_path.file_name() {
+                Some(n) => n.to_string()
+                None => String::new()
+            }
+            let Ok(session_entries) = fs::read_dir(&proj_path) else {
+                continue
+            }
+            for sess_entry in session_entries {
+                let Ok(sess_entry) = sess_entry else {
+                    continue
+                }
+                let sess_file = sess_entry.path()
+                if sess_file.extension() != Some("jsonl") {
+                    continue
+                }
+                if !sess_file.is_file() {
+                    continue
+                }
+                let stem = match sess_file.file_stem() {
+                    Some(s) => s.to_string()
+                    None => String::new()
+                }
+                let ext_id = external_id(&encoded_name, &stem)
+                on_disk.saw(&ext_id)
+                let Some(mtime) = watermark.must_process(&sess_file, &ext_id) else {
+                    continue
+                }
+                let size = match fs::metadata(&sess_file) {
+                    Ok(m) => m.len()
+                    Err(_) => 0
+                }
+                if cursor.unchanged(&sess_file, size) {
+                    tally.skipped += 1
+                    continue
+                }
+                let head = transcript_head(&sess_file)
+                let project_path = match head.cwd.clone() {
+                    Some(c) => c
+                    None => decode_project_path(&encoded_name)
+                }
+                // Before the full parse: a filtered file is never recorded in the cursor.
+                if db.is_ignored_project_path(&project_path) {
+                    tally.filtered += 1
+                    continue
+                }
+                let project_name = project_name_of(&project_path)
+                let (title, ended_at) = claude_code_tail(&sess_file)
+                let started_at = match head.started_at.clone() {
+                    Some(t) => t
+                    None => mtime.clone()
+                }
+                let (usage, per_response) = usage_from_transcript(&sess_file)
+                let totals = match &usage {
+                    Some(u) => u.totals
+                    None => Default::default()
+                }
+                let ended = match ended_at.clone() {
+                    Some(e) => Some(e)
+                    None => Some(mtime.clone())
+                }
+                let result = db.insert_external_session(
+                    ExternalSession::new(
+                        &project_path,
+                        &project_name,
+                        Tool::ClaudeCode,
+                        &project_path,
+                        started_at,
+                        &ext_id,
+                    ).title(title.as_deref()).ended_at(ended).usage(usage).per_response(
+                        per_response,
+                    ),
+                )
+                if let Ok(ImportOutcome::Imported) | Ok(ImportOutcome::AlreadyPresent) = &result {
+                    cursor.record(&sess_file, size, size, totals)
+                }
+                tally.record(self.name(), &ext_id, result)
+            }
+        }
+        on_disk.commit(db, &tally)
+        cursor.commit(db)
+        watermark.commit(db, &tally)
+        Ok(tally)
+    }
+}

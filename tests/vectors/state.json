@@ -1,0 +1,363 @@
+{
+  "family": "state",
+  "count": 11,
+  "cases": [
+    {
+      "name": "claude-bound",
+      "tool": "claude-code",
+      "found1": true,
+      "poll1": null,
+      "usage1": null,
+      "found2": true,
+      "poll2": [
+        "waiting",
+        true
+      ],
+      "usage2": null,
+      "responses": [
+        {
+          "id": "msg_1",
+          "totals": {
+            "input": 10,
+            "output": 99,
+            "cached": 30,
+            "cache_write": 40,
+            "cache_write_1h": 0
+          },
+          "model": "claude-opus-4-6",
+          "subagent": false
+        }
+      ],
+      "activity": {
+        "kind": "awaiting_input",
+        "detail": "done"
+      },
+      "rate_limits": null,
+      "cost_cents": null,
+      "diagnosis": "following its transcript",
+      "answered": true,
+      "last_known": "waiting"
+    },
+    {
+      "name": "claude-unbound",
+      "tool": "claude-code",
+      "found1": true,
+      "poll1": null,
+      "usage1": null,
+      "found2": true,
+      "poll2": [
+        "waiting",
+        true
+      ],
+      "usage2": null,
+      "responses": [
+        {
+          "id": "msg_1",
+          "totals": {
+            "input": 10,
+            "output": 99,
+            "cached": 30,
+            "cache_write": 40,
+            "cache_write_1h": 0
+          },
+          "model": "claude-opus-4-6",
+          "subagent": false
+        }
+      ],
+      "activity": {
+        "kind": "awaiting_input",
+        "detail": "done"
+      },
+      "rate_limits": null,
+      "cost_cents": null,
+      "diagnosis": "following its transcript",
+      "answered": true,
+      "last_known": "waiting"
+    },
+    {
+      "name": "claude-missing",
+      "tool": "claude-code",
+      "found1": true,
+      "poll1": null,
+      "usage1": null,
+      "found2": true,
+      "poll2": null,
+      "usage2": null,
+      "responses": [],
+      "activity": null,
+      "rate_limits": null,
+      "cost_cents": null,
+      "diagnosis": "following its transcript",
+      "answered": false,
+      "last_known": null
+    },
+    {
+      "name": "codex-bound",
+      "tool": "codex",
+      "found1": true,
+      "poll1": null,
+      "usage1": null,
+      "found2": true,
+      "poll2": [
+        "waiting",
+        true
+      ],
+      "usage2": {
+        "tokens": {
+          "input": 800,
+          "output": 300,
+          "cached": 200,
+          "cache_write": 0,
+          "cache_write_1h": 0
+        },
+        "model": "gpt-5.5",
+        "subagent": {
+          "input": 0,
+          "output": 0,
+          "cached": 0,
+          "cache_write": 0,
+          "cache_write_1h": 0
+        },
+        "by_model": {
+          "gpt-5.5": {
+            "input": 800,
+            "output": 300,
+            "cached": 200,
+            "cache_write": 0,
+            "cache_write_1h": 0
+          }
+        }
+      },
+      "responses": [],
+      "activity": {
+        "kind": "awaiting_input",
+        "detail": null
+      },
+      "rate_limits": {
+        "primary": {
+          "used_percent": 4.0,
+          "window_minutes": 300,
+          "resets_at": 1776255257
+        },
+        "secondary": {
+          "used_percent": 1.0,
+          "window_minutes": 10080,
+          "resets_at": null
+        }
+      },
+      "cost_cents": null,
+      "diagnosis": "following its rollout",
+      "answered": true,
+      "last_known": "waiting"
+    },
+    {
+      "name": "pi-bound",
+      "tool": "pi",
+      "found1": true,
+      "poll1": null,
+      "usage1": null,
+      "found2": true,
+      "poll2": [
+        "waiting",
+        true
+      ],
+      "usage2": {
+        "tokens": {
+          "input": 1060,
+          "output": 102,
+          "cached": 50,
+          "cache_write": 4,
+          "cache_write_1h": 0
+        },
+        "model": "gpt-5-mini",
+        "subagent": {
+          "input": 0,
+          "output": 0,
+          "cached": 0,
+          "cache_write": 0,
+          "cache_write_1h": 0
+        },
+        "by_model": {
+          "gpt-5-mini": {
+            "input": 1060,
+            "output": 102,
+            "cached": 50,
+            "cache_write": 4,
+            "cache_write_1h": 0
+          }
+        }
+      },
+      "responses": [],
+      "activity": null,
+      "rate_limits": null,
+      "cost_cents": null,
+      "diagnosis": "following its session file",
+      "answered": true,
+      "last_known": "waiting"
+    },
+    {
+      "name": "copilot-cwd",
+      "tool": "copilot",
+      "found1": true,
+      "poll1": null,
+      "usage1": null,
+      "found2": true,
+      "poll2": [
+        "waiting",
+        true
+      ],
+      "usage2": null,
+      "responses": [],
+      "activity": null,
+      "rate_limits": null,
+      "cost_cents": null,
+      "diagnosis": "following its events file",
+      "answered": true,
+      "last_known": "waiting"
+    },
+    {
+      "name": "opencode-bound",
+      "tool": "opencode",
+      "found1": true,
+      "poll1": null,
+      "usage1": null,
+      "found2": true,
+      "poll2": null,
+      "usage2": {
+        "tokens": {
+          "input": 0,
+          "output": 0,
+          "cached": 0,
+          "cache_write": 0,
+          "cache_write_1h": 0
+        },
+        "model": "gpt-5.5",
+        "subagent": {
+          "input": 0,
+          "output": 0,
+          "cached": 0,
+          "cache_write": 0,
+          "cache_write_1h": 0
+        },
+        "by_model": {}
+      },
+      "responses": [],
+      "activity": null,
+      "rate_limits": null,
+      "cost_cents": null,
+      "diagnosis": "following its row in OpenCode's database",
+      "answered": false,
+      "last_known": null
+    },
+    {
+      "name": "opencode-append",
+      "tool": "opencode",
+      "found": true,
+      "poll1": null,
+      "usage1": null,
+      "poll2": [
+        "waiting",
+        true
+      ],
+      "usage2": {
+        "tokens": {
+          "input": 50,
+          "output": 10,
+          "cached": 0,
+          "cache_write": 0,
+          "cache_write_1h": 0
+        },
+        "model": "gpt-5.5",
+        "subagent": {
+          "input": 0,
+          "output": 0,
+          "cached": 0,
+          "cache_write": 0,
+          "cache_write_1h": 0
+        },
+        "by_model": {
+          "gpt-5.5": {
+            "input": 50,
+            "output": 10,
+            "cached": 0,
+            "cache_write": 0,
+            "cache_write_1h": 0
+          }
+        }
+      },
+      "diagnosis": "following its row in OpenCode's database"
+    },
+    {
+      "name": "shibacode-bound",
+      "tool": "shibacode",
+      "found1": true,
+      "poll1": null,
+      "poll2": [
+        "active",
+        true
+      ],
+      "usage2": {
+        "tokens": {
+          "input": 2,
+          "output": 2,
+          "cached": 3,
+          "cache_write": 0,
+          "cache_write_1h": 0
+        },
+        "model": "m1",
+        "subagent": {
+          "input": 0,
+          "output": 0,
+          "cached": 0,
+          "cache_write": 0,
+          "cache_write_1h": 0
+        },
+        "by_model": {
+          "m1": {
+            "input": 2,
+            "output": 2,
+            "cached": 3,
+            "cache_write": 0,
+            "cache_write_1h": 0
+          }
+        }
+      },
+      "cost_cents": 7,
+      "diagnosis": "following its session document"
+    },
+    {
+      "name": "shell-null",
+      "tool": "shell",
+      "found1": false,
+      "poll1": null,
+      "usage1": null,
+      "found2": false,
+      "poll2": null,
+      "usage2": null,
+      "responses": [],
+      "activity": null,
+      "rate_limits": null,
+      "cost_cents": null,
+      "diagnosis": "no state source for this tool",
+      "answered": false,
+      "last_known": null
+    },
+    {
+      "name": "custom-null",
+      "tool": "mytool",
+      "found1": false,
+      "poll1": null,
+      "usage1": null,
+      "found2": false,
+      "poll2": null,
+      "usage2": null,
+      "responses": [],
+      "activity": null,
+      "rate_limits": null,
+      "cost_cents": null,
+      "diagnosis": "no state source for this tool",
+      "answered": false,
+      "last_known": null
+    }
+  ]
+}

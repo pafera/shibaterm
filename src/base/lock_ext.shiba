@@ -1,0 +1,37 @@
+//! Lock helpers that recover from poisoning instead of panicking.
+//!
+//! A poisoned lock only means a thread panicked while holding it — the data is
+//! usually still valid. Used on locks shared across threads (e.g. the monitor
+//! tick vs. PTY reader threads) so one unrelated panic doesn't permanently
+//! poison the lock and kill every subsequent tick.
+//!
+//! The recovery is std's: `Mutex::lock_ignore_poison` and `RwLock`'s
+//! `read_ignore_poison`/`write_ignore_poison` take the guard of a poisoned
+//! lock instead of panicking P0008.
+use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard}
+
+/// Lock `self`, recovering the inner value if a panicking holder poisoned it.
+pub trait MutexExt<T> {
+    fn lock_ignore_poison(&self) -> MutexGuard<'_, T>
+}
+
+/// See [`MutexExt`] for the rationale and the monitor-loop caveat.
+pub trait RwLockExt<T> {
+    fn read_ignore_poison(&self) -> RwLockReadGuard<'_, T>
+    fn write_ignore_poison(&self) -> RwLockWriteGuard<'_, T>
+}
+
+impl<T> MutexExt<T> for Mutex<T> {
+    fn lock_ignore_poison(&self) -> MutexGuard<'_, T> {
+        Mutex::lock_ignore_poison(self)
+    }
+}
+
+impl<T> RwLockExt<T> for RwLock<T> {
+    fn read_ignore_poison(&self) -> RwLockReadGuard<'_, T> {
+        RwLock::read_ignore_poison(self)
+    }
+    fn write_ignore_poison(&self) -> RwLockWriteGuard<'_, T> {
+        RwLock::write_ignore_poison(self)
+    }
+}

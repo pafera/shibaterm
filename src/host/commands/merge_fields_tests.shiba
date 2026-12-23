@@ -1,0 +1,47 @@
+use std::env
+use std::fs
+use std::json
+use std::sync::Arc
+
+use pkg::app::state::AppState
+use pkg::backup::build_envelope
+use pkg::config::loader::Config
+use pkg::db::schema::Database
+use pkg::host::commands::backup::import_settings
+
+fn state_in(home: &fs::TempDir) -> AppState {
+    let db = Arc::new(Database::open_in_memory().unwrap())
+    AppState::new_with_db(db, home.path().join("transcripts"))
+}
+
+fn sql(db: &Database, text: &str) {
+    let conn = db.conn().unwrap()
+    conn.exec(text).unwrap()
+    db.pool.put(conn)
+}
+
+fn scalar(db: &Database, text: &str) -> i64 {
+    let conn = db.conn().unwrap()
+    let n = conn.query_row(text, &[], fn(r) { Ok(r.i64(0)) }).unwrap()
+    db.pool.put(conn)
+    n
+}
+
+#[test]
+fn merge_keeps_workspace_and_archived_of_new_projects() {
+    let home = fs::TempDir::new().unwrap()
+    let _g = env::scoped_var("HOME", home.path().to_string_lossy().as_str())
+    let state = state_in(&home)
+    let other = Database::open_in_memory().unwrap()
+    other.upsert_project("r", "/code/remote", None, false).unwrap()
+    sql(&other, "UPDATE projects SET workspace='work', archived=1")
+    let text = json::to_string(&build_envelope(&other, &Config::default(), false).unwrap())
+    import_settings(&state, text, "merge".to_string()).unwrap()
+    assert_eq(
+        scalar(
+            &state.storage.db,
+            "SELECT COUNT(*) FROM projects WHERE workspace='work' AND archived=1",
+        ),
+        1,
+    )
+}

@@ -1,0 +1,91 @@
+//! Tests for `conversation_index.shiba`.
+//!
+//! In-memory DB only; the resolution under test is pure path logic.
+use pkg::app::tasks::conversation_index::collect_targets
+use pkg::db::schema::Database
+
+/// Two sessions in one project, each bound to its own transcript.
+///
+/// The cwd probe answers "newest `.jsonl` in the directory", which is the
+/// same file for both — so resolving that way files one conversation under
+/// both ids and re-applies one session's byte cursor to the other's file
+/// whenever the newest changes.
+#[test]
+fn each_session_indexes_the_transcript_its_row_names() {
+    let db = Database::open_in_memory().unwrap()
+    let project = db.upsert_project("shiba", "/code/shiba", None, false).unwrap()
+    let a = db.create_session(project, "claude-code", None, None, "/code/shiba").unwrap()
+    let b = db.create_session(project, "claude-code", None, None, "/code/shiba").unwrap()
+    db.bind_session_external_id(a, "claude-code::-code-shiba::aaaa").unwrap()
+    db.bind_session_external_id(b, "claude-code::-code-shiba::bbbb").unwrap()
+    let targets = collect_targets(&db).unwrap()
+    let mut pa = String::new()
+    let mut pb = String::new()
+    for t in targets.iter() {
+        if t.session_id == a {
+            pa = t.path.to_string_lossy()
+        }
+        if t.session_id == b {
+            pb = t.path.to_string_lossy()
+        }
+    }
+    assert_ne(pa, pb, "both sessions resolved to the same transcript")
+    assert(pa.ends_with("aaaa.jsonl"), &format("{pa}"))
+    assert(pb.ends_with("bbbb.jsonl"), &format("{pb}"))
+}
+
+/// A bound session whose transcript the tool has pruned indexes nothing
+/// rather than adopting whichever file is newest in the directory.
+#[test]
+fn a_bound_session_never_falls_back_to_the_directory_probe() {
+    let db = Database::open_in_memory().unwrap()
+    let project = db.upsert_project("shiba", "/code/shiba", None, false).unwrap()
+    let s = db.create_session(project, "claude-code", None, None, "/code/shiba").unwrap()
+    db.bind_session_external_id(s, "not-a-claude-code-id").unwrap()
+    let targets = collect_targets(&db).unwrap()
+    let mut bound = false
+    for t in targets.iter() {
+        if t.session_id == s {
+            bound = true
+        }
+    }
+    assert(!bound)
+}
+
+/// A line longer than one pass must not stall the cursor.
+#[test]
+fn a_line_longer_than_a_pass_is_indexed_past() {
+    let tmp = std::fs::TempDir::new().unwrap()
+    let path = tmp.path().join("a.jsonl")
+    let user = "{\"type\":\"user\",\"message\":{\"content\":\"X\"}}\n"
+    let mut text = user.replace("X", &"x".repeat(5 * 1024 * 1024))
+    text.push_str(&user.replace("X", "after-marker"))
+    std::fs::write(&path, &text).unwrap()
+    let index = pkg::monitor::conversation_index::ConversationIndex::open_in_memory().unwrap()
+    let target = pkg::app::tasks::conversation_index::Target {
+        session_id: 1,
+        tool: pkg::base::types::Tool::ClaudeCode,
+        path,
+    }
+    pkg::app::tasks::conversation_index::index_one(&index, &target).unwrap()
+    assert_eq(index.cursor(1).unwrap().byte_offset, u64::saturating_from(text.len()))
+}
+
+#[test]
+fn a_line_over_the_cap_is_skipped() {
+    let tmp = std::fs::TempDir::new().unwrap()
+    let path = tmp.path().join("a.jsonl")
+    let mut text = "x".repeat(65 * 1024 * 1024)
+    text.push_str("\n{\"type\":\"user\",\"message\":{\"content\":\"after-marker\"}}\n")
+    std::fs::write(&path, &text).unwrap()
+    let index = pkg::monitor::conversation_index::ConversationIndex::open_in_memory().unwrap()
+    let target = pkg::app::tasks::conversation_index::Target {
+        session_id: 1,
+        tool: pkg::base::types::Tool::ClaudeCode,
+        path,
+    }
+    for _ in 0..2 {
+        pkg::app::tasks::conversation_index::index_one(&index, &target).unwrap()
+    }
+    assert_eq(index.cursor(1).unwrap().byte_offset, u64::saturating_from(text.len()))
+}

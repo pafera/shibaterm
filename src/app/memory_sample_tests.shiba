@@ -1,0 +1,50 @@
+//! Tests for `memory_sample.shiba`.
+use std::process
+
+use pkg::app::memory_sample::{collect, format_sample, Proc}
+
+#[test]
+fn collect_finds_this_process_with_a_footprint() {
+    let me = process::id()
+    let procs = collect(me)
+    assert(
+        procs.iter().any(fn(p) { p.pid == me && p.footprint > 0 }),
+        "this process is in the sample with a footprint",
+    )
+}
+
+fn p(pid: i32, name: &str, mb: u64) -> Proc {
+    Proc { pid, name: name.to_string(), footprint: mb * 1024 * 1024 }
+}
+
+#[test]
+fn splits_app_from_terminals_and_sums_by_name() {
+    let procs = vec![
+        p(10, "shibaterm", 130),
+        p(11, "com.apple.WebKit.WebContent", 2960),
+        p(20, "rust-analyzer", 4000),
+        p(21, "rust-analyzer", 4540),
+        p(22, "node", 60),
+    ]
+    assert_eq(
+        format_sample(&procs, 10),
+        "[mem] app 3090 MB (shibaterm[10] 130 MB, WebContent[11] 2960 MB); terminals 8600 MB across 3 procs (top: rust-analyzer 8540 MB, node 60 MB)",
+    )
+}
+
+#[test]
+fn top_list_is_capped() {
+    let mut procs: Vec<Proc> = Vec::new()
+    let mut i: i32 = 0
+    while i < 8 {
+        let name = format("p{i}")
+        procs.push(p(100 + i, &name, 10 + u64::saturating_from(i)))
+        i += 1
+    }
+    let line = format_sample(&procs, 1)
+    assert(line.contains("across 8 procs"), "all eight terminals counted")
+    assert(
+        line.contains("top: p7 17 MB, p6 16 MB, p5 15 MB, p4 14 MB, p3 13 MB)"),
+        "top five, largest first",
+    )
+}

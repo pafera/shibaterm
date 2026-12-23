@@ -1,0 +1,498 @@
+//! Tests for `transcripts.shiba`.
+//!
+//! The shiba seam takes `&AppState`, so the fixture assembles an `AppState`
+//! over an in-memory DB and a throwaway transcript dir under a scoped `HOME`
+//! (`AppState::new_with_db` loads the real config — the `state_tests.shiba`
+//! pattern) and the tests call the blocking fns with the state.
+use std::env
+use std::fs
+use std::path::{Path, PathBuf}
+use std::sync::Arc
+use std::time::SystemTime
+
+use pkg::app::state::AppState
+use pkg::base::error::ShibatermError
+use pkg::base::types::{SessionLabel, TokenTotals}
+use pkg::db::schema::Database
+use pkg::db::sessions::SessionLabelFilters
+use pkg::host::commands::transcripts::{SLUG_LIMIT, export_blocking, render_index, render_markdown, search_blocking, slugify}
+use pkg::monitor::transcript::Matcher
+
+/// Isolated `AppState` for tests: in-memory DB, throwaway transcript dir.
+/// Derived from `src/app/state_tests.shiba`'s `test_state`.
+fn test_state() -> (AppState, fs::TempDir) {
+    let home = fs::TempDir::new().unwrap()
+    let db = Arc::new(Database::open_in_memory().unwrap())
+    let tmp = fs::TempDir::new().unwrap()
+    let state = {
+        let _guard = env::scoped_var("HOME", home.path().to_string_lossy().as_str())
+        AppState::new_with_db(db, tmp.path().join("transcripts"))
+    }
+    (state, tmp)
+}
+
+/// Project "proj" with claude-code/codex/shell sessions.
+fn fixture() -> (AppState, fs::TempDir, Vec<i64>) {
+    let (state, tmp) = test_state()
+    let project = state.storage.db.upsert_project("proj", "/tmp/proj", None, false).unwrap()
+    let mut ids: Vec<i64> = Vec::new()
+    for tool in ["claude-code", "codex", "shell"] {
+        let id = state.storage.db.create_session(project, tool, None, None, "/tmp/proj").unwrap()
+        ids.push(id)
+    }
+    (state, tmp, ids)
+}
+
+fn search(
+    state: &AppState,
+    query: &str,
+    limit: usize,
+) -> Vec<pkg::host::commands::transcripts::TranscriptSearchHit> {
+    let matcher = Matcher::compile(query, false, false).unwrap()
+    search_blocking(state, &matcher, limit, &SessionLabelFilters::default()).unwrap()
+}
+
+fn exportable_session() -> pkg::base::types::Session {
+    let db = Database::open_in_memory().unwrap()
+    let project = db.upsert_project("proj", "/tmp/proj", None, false).unwrap()
+    let id = db.create_session(project, "claude-code", None, None, "/tmp/proj").unwrap()
+    db.add_session_usage(
+        id,
+        TokenTotals {
+            input: 10,
+            output: 20,
+            cached: 30,
+            cache_write: 0,
+            cache_write_1h: 0,
+        },
+        Some("claude-opus-4-6"),
+        0,
+    ).unwrap()
+    db.set_session_git_start(id, Some("main"), None).unwrap()
+    db.get_session(id).unwrap()
+}
+
+fn now_dt() -> std::time::DateTime {
+    std::time::DateTime::from_system_time_utc(SystemTime::now())
+}
+
+/// Built at runtime, so that secret scanners do not flag this file. The
+/// redaction rule needs >= 16 chars after the `sk-`.
+fn fake_api_key() -> String {
+    format("sk-ant-api03-{}", "x".repeat(24))
+}
+
+fn backdate_session(db: &Database, id: i64) {
+    let conn = db.conn_for_tests().unwrap()
+    conn.execute(
+        "UPDATE sessions SET started_at = datetime('now','-30 days') WHERE id = ?1",
+        &[sqlite::Value::Integer(id)],
+    ).unwrap()
+    db.pool.put(conn)
+}
+
+fn days_ago(secs: i64) -> std::time::DateTime {
+    let now = std::time::DateTime::from_system_time_utc(SystemTime::now())
+    std::time::DateTime::from_unix(now.unix_seconds() - secs * 86400, now.nanosecond())
+}
+
+fn read_names(dir: Path) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new()
+    for entry in fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap()
+        names.push(entry.file_name().to_str().unwrap().to_string())
+    }
+    names.sort()
+    names
+}
+
+#[test]
+fn the_export_carries_the_metadata_the_transcript_itself_does_not() {
+    let doc = render_markdown(&exportable_session(), Some("proj"), "hello\n")
+    assert(doc.starts_with("# proj — claude-code"), &format("{doc}"))
+    assert(doc.contains("**Working directory:** `/tmp/proj`"), &format("{doc}"))
+    assert(doc.contains("**Branch:** `main`"), &format("{doc}"))
+    assert(doc.contains("**Tokens:** 10 in · 20 out · 30 cached"), &format("{doc}"))
+    assert(doc.contains("**Model:** `claude-opus-4-6`"), &format("{doc}"))
+    assert(doc.contains("hello"), &format("{doc}"))
+}
+
+#[test]
+fn the_export_redacts_credential_shaped_values_and_says_so() {
+    let key = fake_api_key()
+    let body = format("$ export ANTHROPIC_API_KEY={key}\n$ done\n")
+    let doc = render_markdown(&exportable_session(), Some("proj"), &body)
+    assert(!doc.contains(&key), &format("{doc}"))
+    assert(doc.contains("[redacted]"), &format("{doc}"))
+    assert(doc.contains("$ done"), &format("the rest of the session survives: {doc}"))
+    assert(
+        doc.contains("were replaced with"),
+        &format("the reader must be told redaction ran: {doc}"),
+    )
+}
+
+#[test]
+fn a_transcript_containing_a_code_fence_does_not_close_the_export_early() {
+    let body = "before\n```\ninner\n```\nafter\n"
+    let doc = render_markdown(&exportable_session(), Some("proj"), body)
+    let fence = "````"
+    assert_eq(
+        doc.matches(fence).count(),
+        2,
+        "expected exactly one open and one close at {fence:?}: {doc}",
+    )
+    assert(doc.contains("after"), &format("the tail survived the inner fence: {doc}"))
+}
+
+#[test]
+fn the_export_fence_outgrows_the_longest_run_in_the_body() {
+    let doc = render_markdown(&exportable_session(), None, "`````\nx\n`````\n")
+    assert(doc.contains("``````"), &format("fence must exceed the body's run: {doc}"))
+}
+
+#[test]
+fn a_body_with_no_trailing_newline_still_closes_its_fence_on_its_own_line() {
+    let doc = render_markdown(&exportable_session(), None, "no newline at end")
+    assert(doc.contains("no newline at end\n```"), &format("{doc}"))
+}
+
+#[test]
+fn a_session_with_no_tokens_gets_no_token_line() {
+    let db = Database::open_in_memory().unwrap()
+    let project = db.upsert_project("p", "/tmp/p", None, false).unwrap()
+    let id = db.create_session(project, "shell", None, None, "/tmp/p").unwrap()
+    let doc = render_markdown(&db.get_session(id).unwrap(), Some("p"), "x\n")
+    assert(!doc.contains("**Tokens:**"), &format("{doc}"))
+    assert(!doc.contains("**Model:**"), &format("{doc}"))
+}
+
+#[test]
+fn slugify_yields_a_name_that_cannot_be_a_path() {
+    assert_eq(slugify("Fixed the WAL pragma"), "fixed-the-wal-pragma")
+    assert_eq(slugify("../../etc/passwd"), "etc-passwd")
+    assert_eq(slugify("C:\\Windows\\System32"), "c-windows-system32")
+    assert_eq(slugify("  leading and trailing  "), "leading-and-trailing")
+    assert_eq(slugify("...."), "session", "never an empty segment")
+    assert_eq(slugify("日本語のタイトル"), "session")
+    assert(
+        slugify(&"x".repeat(200)).len() <= SLUG_LIMIT,
+        "assertion failed: slugify(&\\\"x\\\".repeat(200)).len() <= SLUG_LIMIT",
+    )
+}
+
+/// Fixture sessions with output + titles.
+fn export_fixture() -> (AppState, fs::TempDir, Vec<i64>, i64) {
+    let (state, tmp, ids) = fixture()
+    let project = state.storage.db.get_session(ids[0]).unwrap().project_id
+    for (i, id) in ids.iter().enumerate() {
+        state.storage.transcripts.record(*id, format("session {i} output\n").as_bytes())
+        state.storage.transcripts.finish(*id)
+        state.storage.db.set_session_title(*id, &format("Did thing {i}")).unwrap()
+    }
+    (state, tmp, ids, project)
+}
+
+fn export(
+    state: &AppState,
+    root: Path,
+    filters: &SessionLabelFilters,
+) -> pkg::host::commands::transcripts::BulkExportSummary {
+    export_blocking(root, state, filters, now_dt()).unwrap()
+}
+
+#[test]
+fn a_bulk_export_writes_one_file_per_session_plus_an_index() {
+    let (state, tmp, ids, _) = export_fixture()
+    let root = tmp.path().join("out")
+    fs::create_dir(&root).unwrap()
+    let summary = export(&state, &root, &SessionLabelFilters::default())
+    assert_eq(summary.exported, ids.len())
+    assert_eq(summary.skipped, 0)
+    assert(!summary.truncated, "assertion failed: !summary.truncated")
+    let dir = PathBuf::from(&summary.path)
+    let names = read_names(&dir)
+    assert_eq(
+        names,
+        vec![
+            "001-did-thing-0-1.md".to_string(),
+            "002-did-thing-1-2.md".to_string(),
+            "003-did-thing-2-3.md".to_string(),
+            "index.md".to_string(),
+        ],
+    )
+    let first = fs::read_to_string(dir.join("001-did-thing-0-1.md")).unwrap()
+    assert(first.contains("session 0 output"), &format("{first}"))
+    assert(first.contains("# proj — claude-code"), &format("{first}"))
+}
+
+/// Numbering ascends with time; the DB hands back newest-first for search.
+#[test]
+fn exported_files_are_numbered_oldest_first() {
+    let (state, tmp, ids, _) = export_fixture()
+    let root = tmp.path().join("out")
+    fs::create_dir(&root).unwrap()
+    let summary = export(&state, &root, &SessionLabelFilters::default())
+    let index = fs::read_to_string(PathBuf::from(&summary.path).join("index.md")).unwrap()
+    let first = index.find("Did thing 0").unwrap()
+    let last = index.find("Did thing 2").unwrap()
+    assert(first < last, &format("index must read oldest to newest:\n{index}"))
+    assert(index.contains(&format("-{}.md", ids[0])), &format("{index}"))
+}
+
+/// The filters are the search's filters, so a scope needs no second grammar.
+#[test]
+fn an_export_scope_is_narrowed_by_the_same_filters_a_search_uses() {
+    let (state, tmp, ids, project) = export_fixture()
+    let root = tmp.path().join("out")
+    fs::create_dir(&root).unwrap()
+    let filters = SessionLabelFilters {
+        project_id: Some(project),
+        tool: Some("codex".to_string()),
+        ..SessionLabelFilters::default()
+    }
+    let summary = export(&state, &root, &filters)
+    assert_eq(summary.exported, 1)
+    assert(
+        PathBuf::from(&summary.path).join(format("001-did-thing-1-{}.md", ids[1])).exists(),
+        "assertion failed: PathBuf::from(&summary.path).join(format!(\\\"001-did-thing-1-{}.md\\\", ids[1])).exists()",
+    )
+}
+
+#[test]
+fn an_until_bound_excludes_sessions_after_the_window() {
+    let (state, tmp, ids, _) = export_fixture()
+    backdate_session(&state.storage.db, ids[0])
+    let root = tmp.path().join("out")
+    fs::create_dir(&root).unwrap()
+    let filters = SessionLabelFilters {
+        until: Some(days_ago(7)),
+        ..SessionLabelFilters::default()
+    }
+    let summary = export(&state, &root, &filters)
+    assert_eq(summary.exported, 1, "only the backdated session is in range")
+}
+
+/// A session with no stored transcript is reported, not silently dropped.
+#[test]
+fn sessions_without_a_transcript_are_counted_as_skipped() {
+    let (state, tmp, _, _) = export_fixture()
+    let project = state.storage.db.upsert_project("p2", "/tmp/p2", None, false).unwrap()
+    state.storage.db.create_session(project, "claude-code", None, None, "/tmp/p2").unwrap()
+    let root = tmp.path().join("out")
+    fs::create_dir(&root).unwrap()
+    let summary = export(&state, &root, &SessionLabelFilters::default())
+    assert_eq(summary.skipped, 1)
+    let index = fs::read_to_string(PathBuf::from(&summary.path).join("index.md")).unwrap()
+    assert(index.contains("have no stored transcript"), &format("{index}"))
+}
+
+#[test]
+fn an_empty_scope_is_an_error_rather_than_an_empty_folder() {
+    let (state, tmp, _, _) = export_fixture()
+    let root = tmp.path().join("out")
+    fs::create_dir(&root).unwrap()
+    let filters = SessionLabelFilters {
+        project_id: Some(9999),
+        ..SessionLabelFilters::default()
+    }
+    let err = export_blocking(&root, &state, &filters, now_dt()).unwrap_err()
+    let is_not_found = match &err {
+        ShibatermError::NotFound { resource: _ } => true
+        _ => false
+    }
+    assert(is_not_found, &format("{err:?}"))
+    assert_eq(read_names(&root).len(), 0, "nothing is created for an empty scope")
+}
+
+/// Every exported file goes through the same redaction — including the
+/// index, whose rows are scraped titles.
+#[test]
+fn a_bulk_export_redacts_credentials_in_both_the_bodies_and_the_index() {
+    let (state, tmp, ids, _) = export_fixture()
+    let key = fake_api_key()
+    state.storage.transcripts.record(ids[0], format("export ANTHROPIC_API_KEY={key}\n").as_bytes())
+    state.storage.transcripts.finish(ids[0])
+    state.storage.db.set_session_title(ids[0], &key).unwrap()
+    let root = tmp.path().join("out")
+    fs::create_dir(&root).unwrap()
+    let summary = export(&state, &root, &SessionLabelFilters::default())
+    let dir = PathBuf::from(&summary.path)
+    for entry in fs::read_dir(&dir).unwrap() {
+        let entry = entry.unwrap()
+        let text = fs::read_to_string(entry.path()).unwrap()
+        assert(!text.contains(&key), &format("{} leaked a credential", entry.path().display()))
+    }
+}
+
+/// The export owns its directory: an existing one would interleave two
+/// exports' numbering, and a planted symlink would write outside the folder.
+#[test]
+fn an_export_refuses_a_directory_that_already_exists() {
+    let (state, tmp, _, _) = export_fixture()
+    let root = tmp.path().join("out")
+    fs::create_dir(&root).unwrap()
+    let stamp = now_dt()
+    export_blocking(&root, &state, &SessionLabelFilters::default(), stamp).unwrap()
+    let err = export_blocking(&root, &state, &SessionLabelFilters::default(), stamp).unwrap_err()
+    let is_io = match &err {
+        ShibatermError::Io { path: _, message: _ } => true
+        _ => false
+    }
+    assert(is_io, &format("{err:?}"))
+}
+
+#[test]
+fn search_returns_hits_labelled_with_their_session_metadata() {
+    let (state, _tmp, ids) = fixture()
+    state.storage.transcripts.record(ids[0], b"fixed the WAL pragma today\n")
+    state.storage.transcripts.finish(ids[0])
+    let hits = search(&state, "wal pragma", 10)
+    assert_eq(hits.len(), 1)
+    assert_eq(hits[0].session_id, ids[0])
+    assert_eq(hits[0].tool, "claude-code")
+    assert_eq(hits[0].project_name, "proj")
+    assert_eq(hits[0].snippets[0].text, "fixed the WAL pragma today")
+}
+
+/// A session with no transcript must never be opened — the filesystem
+/// listing decides, not a failed decompress per candidate.
+#[test]
+fn sessions_without_transcripts_are_skipped() {
+    let (state, _tmp, ids) = fixture()
+    state.storage.transcripts.record(ids[1], b"needle\n")
+    state.storage.transcripts.finish(ids[1])
+    let hits = search(&state, "needle", 10)
+    assert_eq(hits.len(), 1)
+    assert_eq(hits[0].session_id, ids[1])
+}
+
+/// Newest-first is the store's contract; the ordering must survive the
+/// round trip from the DB candidate list.
+#[test]
+fn hits_come_back_newest_session_first() {
+    let (state, _tmp, ids) = fixture()
+    for id in &ids {
+        state.storage.transcripts.record(*id, b"shared phrase\n")
+        state.storage.transcripts.finish(*id)
+    }
+    let hits = search(&state, "shared phrase", 10)
+    let order: Vec<i64> = hits.iter().map(fn(h) { h.session_id }).collect()
+    let mut newest_first = ids.clone()
+    newest_first.reverse()
+    assert_eq(order, newest_first)
+}
+
+/// A phrase in three sessions comes back once when scoped to one tool.
+#[test]
+fn a_tool_filter_narrows_the_candidates() {
+    let (state, _tmp, ids) = fixture()
+    for id in &ids {
+        state.storage.transcripts.record(*id, b"shared phrase\n")
+        state.storage.transcripts.finish(*id)
+    }
+    let matcher = Matcher::compile("shared phrase", false, false).unwrap()
+    let filters = SessionLabelFilters {
+        tool: Some("codex".to_string()),
+        ..SessionLabelFilters::default()
+    }
+    let hits = search_blocking(&state, &matcher, 10, &filters).unwrap()
+    assert_eq(hits.iter().map(fn(h) { h.session_id }).collect::<Vec<i64>>(), vec![ids[1]])
+}
+
+/// `tool:claude` is typed; `claude-code` is stored. The filter
+/// canonicalises so the two meet.
+#[test]
+fn a_tool_filter_accepts_any_spelling_the_tool_parser_does() {
+    let (state, _tmp, ids) = fixture()
+    state.storage.transcripts.record(ids[0], b"shared phrase\n")
+    state.storage.transcripts.finish(ids[0])
+    let matcher = Matcher::compile("shared phrase", false, false).unwrap()
+    let filters = SessionLabelFilters {
+        tool: Some("claude".to_string()),
+        ..SessionLabelFilters::default()
+    }
+    let hits = search_blocking(&state, &matcher, 10, &filters).unwrap()
+    assert_eq(hits.iter().map(fn(h) { h.session_id }).collect::<Vec<i64>>(), vec![ids[0]])
+}
+
+/// Must exclude another project's sessions and still find the right one.
+#[test]
+fn a_project_filter_excludes_other_projects() {
+    let (state, _tmp, ids) = fixture()
+    let other = state.storage.db.upsert_project("other", "/tmp/other", None, false).unwrap()
+    let other_session = state.storage.db.create_session(
+        other,
+        "claude-code",
+        None,
+        None,
+        "/tmp/other",
+    ).unwrap()
+    for id in ids.iter().copied().chain([other_session].into_iter()) {
+        state.storage.transcripts.record(id, b"shared phrase\n")
+        state.storage.transcripts.finish(id)
+    }
+    let matcher = Matcher::compile("shared phrase", false, false).unwrap()
+    let filters = SessionLabelFilters {
+        project_id: Some(other),
+        ..SessionLabelFilters::default()
+    }
+    let hits = search_blocking(&state, &matcher, 10, &filters).unwrap()
+    assert_eq(hits.iter().map(fn(h) { h.session_id }).collect::<Vec<i64>>(), vec![other_session])
+}
+
+/// `since` is a lower bound on the same `COALESCE(ended_at, started_at)`
+/// the ordering uses, so a session backdated past it drops out.
+#[test]
+fn a_since_filter_excludes_older_sessions() {
+    let (state, _tmp, ids) = fixture()
+    for id in &ids {
+        state.storage.transcripts.record(*id, b"shared phrase\n")
+        state.storage.transcripts.finish(*id)
+    }
+    backdate_session(&state.storage.db, ids[0])
+    let matcher = Matcher::compile("shared phrase", false, false).unwrap()
+    let filters = SessionLabelFilters {
+        since: Some(days_ago(7)),
+        ..SessionLabelFilters::default()
+    }
+    let hits = search_blocking(&state, &matcher, 10, &filters).unwrap()
+    let found: Vec<i64> = hits.iter().map(fn(h) { h.session_id }).collect()
+    assert(!found.contains(&ids[0]), &format("backdated session survived: {found:?}"))
+    assert_eq(found.len(), 2)
+}
+
+/// The default must mean "no constraint", not "match nothing".
+#[test]
+fn default_filters_match_everything() {
+    let (state, _tmp, ids) = fixture()
+    for id in &ids {
+        state.storage.transcripts.record(*id, b"shared phrase\n")
+        state.storage.transcripts.finish(*id)
+    }
+    assert_eq(search(&state, "shared phrase", 10).len(), ids.len())
+}
+
+#[test]
+fn a_transcript_with_no_session_row_is_dropped_rather_than_labelled_blank() {
+    let (state, _tmp, _ids) = fixture()
+    state.storage.transcripts.record(9999, b"orphan transcript\n")
+    state.storage.transcripts.finish(9999)
+    let hits = search(&state, "orphan", 10)
+    assert(hits.is_empty(), &format("no session row, no hit: {hits:?}"))
+}
+
+/// `render_index` is exercised through the bulk tests above; this pins its
+/// empty-title fallback directly.
+#[test]
+fn render_index_untitled_fallback_is_exercised() {
+    let label = SessionLabel {
+        id: 7,
+        project_id: 1,
+        project_name: "proj".to_string(),
+        tool: "shell".to_string(),
+        title: None,
+        started_at: now_dt(),
+    }
+    let index = render_index(&vec![("001-x-7.md".to_string(), label)], &now_dt(), 0)
+    assert(index.contains("(untitled)"), &format("{index}"))
+}

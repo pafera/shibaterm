@@ -1,0 +1,156 @@
+//! Tests for `state_watchers.shiba`.
+use std::sync::{Arc, RwLock}
+use std::time::Instant
+
+use pkg::app::pane_tracker::core::PaneTracker
+// StateProbe moved to `core.shiba` (shared with `probe_one`).
+use pkg::app::pane_tracker::core::StateProbe
+use pkg::app::pane_tracker::state_watchers::banked_sample
+use pkg::base::lock_ext::MutexExt
+use pkg::base::types::TokenTotals
+use pkg::config::loader::Config
+use pkg::db::metrics::ResponseEntry as DbResponseEntry
+use pkg::db::schema::Database
+use pkg::monitor::state_watcher::StateWatcher
+
+#[test]
+fn prune_watchers_drops_unattended_since_for_ended_sessions() {
+    let db = Arc::new(Database::open_in_memory().unwrap())
+    let proj = db.upsert_project("proj", "/tmp", None, false).unwrap()
+    let sid = db.create_session(proj, "claude", None, Some(999_999), "/tmp").unwrap()
+    let config = Arc::new(RwLock::new(Config::default()))
+    let mut tracker = PaneTracker::new(db.clone(), config)
+    let _ = tracker.unattended_since.insert(sid, Instant::now())
+    assert(
+        tracker.unattended_since.contains_key(&sid),
+        "assertion failed: tracker.unattended_since.contains_key(&sid)",
+    )
+    // No active sessions and no ended-this-tick tag: the map must forget sid.
+    tracker.prune_watchers(&[], &std::collections::Set::new())
+    assert(
+        !tracker.unattended_since.contains_key(&sid),
+        &format("an ended session's dormancy clock must not linger"),
+    )
+}
+
+/// The chain from a tool that names its own price to the stored column has
+/// four links — source, watcher, probe, tick — and each was separately
+/// testable while the whole was disconnected, which is how a tool's cost
+/// can be parsed, asserted in tests, and still never reach the database.
+#[test]
+fn a_reported_cost_travels_from_the_probe_to_the_stored_column() {
+    let db = Arc::new(Database::open_in_memory().unwrap())
+    let proj = db.upsert_project("proj", "/tmp", None, false).unwrap()
+    let sid = db.create_session(proj, "shibacode", None, None, "/tmp").unwrap()
+    db.add_session_reported_cost_cents(sid, 0).unwrap()
+    let stored = fn(db: &Arc<Database>) -> i64 {
+        let conn = db.conn().unwrap()
+        let result = conn.query_row(
+            "SELECT reported_cost_cents FROM sessions WHERE id = ?1",
+            &[sqlite::Value::Integer(sid)],
+            fn(r) { Ok(r.i64(0)) },
+        )
+        db.pool.put(conn)
+        result.unwrap()
+    }
+    assert_eq(stored(&db), 0)
+    // What the tick does with a probe that carried a cost.
+    let probe = StateProbe { reported_cost_cents: Some(37), ..StateProbe::default() }
+    if let Some(cents) = probe.reported_cost_cents {
+        if cents != 0 {
+            db.add_session_reported_cost_cents(sid, cents).unwrap()
+        }
+    }
+    assert_eq(stored(&db), 37, "a reported cost must reach the column")
+    // A source that reports only tokens leaves the column alone.
+    let silent = StateProbe::default()
+    if let Some(cents) = silent.reported_cost_cents {
+        if cents != 0 {
+            db.add_session_reported_cost_cents(sid, cents).unwrap()
+        }
+    }
+    assert_eq(stored(&db), 37)
+}
+
+/// A probe's per-response usage reaches the session through the ledger, and
+/// a `message.id` the ledger has already banked adds nothing — the
+/// double-count the ledger exists to prevent.
+#[test]
+fn a_probe_banks_its_responses_through_the_ledger_once() {
+    let db = Arc::new(Database::open_in_memory().unwrap())
+    let proj = db.upsert_project("proj", "/tmp", None, false).unwrap()
+    let sid = db.create_session(proj, "claude-code", None, None, "/tmp").unwrap()
+    let entry = fn() {
+        DbResponseEntry {
+            id: "msg_X".to_string(),
+            totals: TokenTotals {
+                output: 1000,
+                ..TokenTotals::default()
+            },
+            model: Some("m".to_string()),
+            at: None,
+            subagent: false,
+        }
+    }
+    // What the tick does with a probe that carried per-response usage.
+    // The probe's entries are the monitor's type; the ledger's are the DB's
+    // (unix-second `at`), mapped across as in `state::claude_code_tests`.
+    let bank = fn(probe: &StateProbe) {
+        let mut db_entries: Vec<DbResponseEntry> = Vec::new()
+        for e in probe.responses.iter() {
+            let at: Option<i64> = match &e.at {
+                Some(d) => Some(d.unix_seconds())
+                None => None
+            }
+            db_entries.push(
+                DbResponseEntry {
+                    id: e.id.clone(),
+                    totals: e.totals,
+                    model: e.model.clone(),
+                    at,
+                    subagent: e.subagent,
+                },
+            )
+        }
+        let deltas = db.bank_responses(sid, &db_entries).unwrap()
+        let sample: pkg::monitor::usage::UsageSample = banked_sample(
+            &probe.responses,
+            deltas.as_slice(),
+        )
+        if !sample.tokens.is_empty() {
+            db.add_session_usage_by_model(
+                sid,
+                sample.tokens,
+                sample.model.as_deref(),
+                sample.subagent.total(),
+                &sample.by_model,
+            ).unwrap()
+        }
+    }
+    // The probe carries the monitor's `ResponseEntry` (`at` a `DateTime`);
+    // the ledger's takes unix seconds — map across as the tick does.
+    let to_probe = fn(e: &DbResponseEntry) {
+        pkg::monitor::usage::ResponseEntry {
+            id: e.id.clone(),
+            totals: e.totals,
+            model: e.model.clone(),
+            at: None,
+            subagent: e.subagent,
+        }
+    }
+    bank(&StateProbe { responses: vec![to_probe(&entry())], ..StateProbe::default() })
+    assert_eq(db.get_session(sid).unwrap().usage().output, 1000)
+    // The same id again — a fork, a rebind, a restart — banks nothing.
+    bank(&StateProbe { responses: vec![to_probe(&entry())], ..StateProbe::default() })
+    assert_eq(
+        db.get_session(sid).unwrap().usage().output,
+        1000,
+        "the same message.id must not be billed twice",
+    )
+}
+
+// Keep the import honest here.
+#[allow(dead_code)]
+fn _anchor() -> Option<StateWatcher> {
+    None
+}

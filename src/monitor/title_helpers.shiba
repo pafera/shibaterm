@@ -1,0 +1,339 @@
+//! Parser helpers used by `monitor::title_watcher` to extract the most recent
+//! user prompt from a running tool's on-disk conversation log.
+use std::fs
+use std::io
+use std::json
+use std::path::PathBuf
+use std::time::{DateTime, SystemTime}
+
+/// Visible characters a title may carry.
+pub const TITLE_CHAR_LIMIT: usize = 200
+
+/// Cap on the first-line read. A session-meta header is a few hundred bytes on
+/// real files. Reading past the cap would let one bad file balloon the
+/// scanner's memory.
+pub const FIRST_LINE_LIMIT: u64 = 1024 * 1024
+
+/// Extract text from a `content` value that is either a plain string
+/// or an array of content blocks containing `{"type": "text", "text": "..."}`.
+pub fn extract_text_from_content(content: &json::Value) -> Option<String> {
+    if let Some(s) = content.as_str() {
+        return Some(s.to_string())
+    }
+    if let Some(arr) = content.as_array() {
+        for block in arr {
+            if block.get("type").and_then(fn(v) { v.as_str() }) == Some("text") {
+                if let Some(text) = block.get("text").and_then(fn(v) { v.as_str() }) {
+                    return Some(text.to_string())
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Truncate `s` to at most `max_chars` Unicode scalar values, after
+/// stripping every C0/C1 control and Unicode bidi/directional-override
+/// codepoint.
+///
+/// Titles are read out of tool session logs written by external processes;
+/// a `\n[monitor] wiped disk` could otherwise forge a log record for a
+/// downstream reader, and a bidi override in a filename-shaped title lets
+/// `foo.txt` display as `txt.foo` in every list the title appears in.
+/// Stripping happens *before* the length cap so `max_chars` counts visible
+/// characters.
+pub fn truncate_title(s: &str, max_chars: usize) -> String {
+    let mut cleaned = String::new()
+    for c in s.chars() {
+        if !is_disallowed_title_char(c) {
+            cleaned.push(c)
+        }
+    }
+    let char_vec: Vec<char> = cleaned.chars().collect()
+    let taken: String = char_vec.iter().take(max_chars).collect()
+    if char_vec.len() > max_chars {
+        // String was longer than max_chars
+        let prefix: String = taken.chars().take(max_chars.saturating_sub(1)).collect()
+        format("{prefix}…")
+    } else {
+        taken
+    }
+}
+
+/// Characters that a title should never contain: every control character,
+/// plus the Unicode bidi/zero-width codepoints stripped by
+/// `strip_untrusted_text`. Space and other printable whitespace are kept.
+fn is_disallowed_title_char(c: char) -> bool {
+    c.is_control() || is_bidi_or_zero_width(c)
+}
+
+/// Bidi-formatting and zero-width codepoints untrusted text must never carry
+/// raw: a bidi override changes reading order (`fix.exe` can render as
+/// `exe.fix`), and a zero-width character hides inside an otherwise-plain
+/// string. Shared by every surface that renders text it did not generate —
+/// a title, a tag, a CLI table cell — so the list is asserted once rather
+/// than per call site.
+pub fn strip_untrusted_text(s: &str) -> String {
+    let mut out = String::new()
+    for c in s.chars() {
+        if !is_bidi_or_zero_width(c) {
+            out.push(c)
+        }
+    }
+    out
+}
+
+fn is_bidi_or_zero_width(c: char) -> bool {
+    let cp = c as u32
+    // Left-to-right / right-to-left marks.
+    cp == 0x200E || cp == 0x200F || (cp >= 0x202A && cp <= 0x202E) ||
+        (cp >= 0x2066 && cp <= 0x2069) ||
+        (cp >= 0x200B && cp <= 0x200D) ||
+        cp == 0xFEFF
+    // Embedding and override formatting (deprecated but still rendered).
+    // Isolate formatting (the current bidi mechanism).
+    // Zero-width space/non-joiner/joiner and the byte-order mark.
+}
+
+/// Scan `s` line-by-line for Claude Code user messages.
+///
+/// Matches `"type": "user"` entries where `isMeta` is not `true`.
+/// Also recognises the `"type": "last-prompt"` summary entry written at session end.
+/// Returns the **last** matching message text found (scanning forward).
+pub fn last_claude_code_prompt_in_str(s: &str) -> Option<String> {
+    let mut result: Option<String> = None
+    for line in s.lines() {
+        let val: json::Value = match json::from_str(line) {
+            Ok(v) => v
+            Err(_) => continue
+        }
+        match val.get("type").and_then(fn(v) { v.as_str() }) {
+            Some("last-prompt") => {
+                // Compact summary entry — use directly if present
+                if let Some(text) = val.get("lastPrompt").and_then(fn(v) { v.as_str() }) {
+                    let trimmed = text.trim()
+                    if !trimmed.is_empty() {
+                        result = Some(truncate_title(trimmed, TITLE_CHAR_LIMIT))
+                    }
+                }
+            }
+            Some("user") => {
+                // Skip isMeta messages (tool caveat wrappers etc.)
+                if val.get("isMeta").and_then(fn(v) { v.as_bool() }).unwrap_or(false) {
+                    continue
+                }
+                // Content lives in message.content
+                let content = val.pointer("/message/content")
+                if let Some(cv) = content {
+                    // Skip tool-result arrays (AI tool responses returned by the shell)
+                    if let Some(arr) = cv.as_array() {
+                        if arr.iter().any(
+                            fn(b) {
+                                b.get("type").and_then(fn(t) { t.as_str() }) == Some("tool_result")
+                            },
+                        ) {
+                            continue
+                        }
+                    }
+                    if let Some(text) = extract_text_from_content(cv) {
+                        let trimmed = text.trim()
+                        // Skip slash-command invocations and local command output
+                        if trimmed.starts_with('<') {
+                            continue
+                        }
+                        if !trimmed.is_empty() {
+                            result = Some(truncate_title(trimmed, TITLE_CHAR_LIMIT))
+                        }
+                    }
+                }
+            }
+            _ => continue
+        }
+    }
+    result
+}
+
+/// Scan `s` line-by-line for Codex `"role": "user"` messages.
+/// Returns the **last** matching message text found.
+pub fn last_codex_prompt_in_str(s: &str) -> Option<String> {
+    let mut result: Option<String> = None
+    for line in s.lines() {
+        let val: json::Value = match json::from_str(line) {
+            Ok(v) => v
+            Err(_) => continue
+        }
+        let role = val.get("role").and_then(fn(v) { v.as_str() }).or_else(
+            fn() { val.pointer("/payload/role").and_then(fn(v) { v.as_str() }) },
+        )
+        if role != Some("user") {
+            continue
+        }
+        let cv = match val.get("content") {
+            Some(c) => Some(c)
+            None => val.pointer("/payload/content")
+        }
+        if let Some(cv) = cv {
+            if let Some(text) = extract_text_from_content(cv) {
+                let trimmed = text.trim()
+                if !trimmed.is_empty() {
+                    result = Some(truncate_title(trimmed, TITLE_CHAR_LIMIT))
+                }
+            }
+        }
+    }
+    result
+}
+
+/// Read only the first line of a file via a buffered reader, capped at
+/// `FIRST_LINE_LIMIT`.
+///
+/// Trailing newline stripped so callers can hand the result straight to a JSON
+/// parser.
+pub fn read_first_line(path: &PathBuf) -> Option<String> {
+    // `fs::read_limited` errors when the file exceeds the cap.
+    let Ok(mut file) = fs::File::open(path) else {
+        return None
+    }
+    let mut bytes: Vec<u8> = Vec::new()
+    let mut buf = vec![0u8; 65536]
+    loop {
+        let n = match file.read(&mut buf) {
+            Ok(0) => break
+            Ok(n) => n
+            Err(_) => return None
+        }
+        let room = usize::saturating_from(FIRST_LINE_LIMIT).saturating_sub(bytes.len())
+        if room == 0 {
+            break
+        }
+        let take = n.min(room)
+        bytes.extend_from_slice(&buf[..take])
+        if take < n {
+            break
+        }
+    }
+    if bytes.is_empty() {
+        return None
+    }
+    // The first line is scanned by hand.
+    let mut end = bytes.len()
+    for (i, b) in bytes.iter().enumerate() {
+        if *b == b'\n' {
+            end = i
+            break
+        }
+    }
+    let Ok(mut line) = String::from_utf8(bytes[..end].to_vec()) else {
+        return None
+    }
+    while line.ends_with('\r') {
+        line.pop()
+    }
+    Some(line)
+}
+
+/// Parse the session_meta payload from the first line of a Codex JSONL file.
+/// Returns (id, cwd, timestamp) if the first line is a valid session_meta record.
+///
+/// `title_watcher::find_codex_file` uses the `cwd` field to match a running
+/// Codex process to its on-disk conversation log.
+pub fn parse_session_meta(path: &PathBuf) -> Option<(String, String, Option<DateTime>)> {
+    let first_line = read_first_line(path)?
+    let value: json::Value = match json::from_str(&first_line) {
+        Ok(v) => v
+        Err(_) => return None
+    }
+    if value.get("type").and_then(fn(v) { v.as_str() }) != Some("session_meta") {
+        return None
+    }
+    let payload = value.get("payload")?
+    let id = match payload.get("id").and_then(fn(v) { v.as_str() }) {
+        Some(s) => s.to_string()
+        None => return None
+    }
+    let cwd = match payload.get("cwd").and_then(fn(v) { v.as_str() }) {
+        Some(s) => s.to_string()
+        None => return None
+    }
+    let timestamp = payload.get("timestamp").and_then(fn(v) { v.as_str() }).and_then(
+        fn(s) {
+            match DateTime::parse_rfc3339(s) {
+                Ok(dt) => Some(dt.to_utc())
+                Err(_) => None
+            }
+        },
+    )
+    Some((id, cwd, timestamp))
+}
+
+/// Every `.jsonl` file under a Codex `sessions` root, paired with its mtime,
+/// in directory-walk order.
+///
+/// Codex writes one file per session into a `YYYY/MM/DD` tree; both the live
+/// title watcher and the startup discovery scan need this list, so the walk
+/// lives here once rather than as two copies that could drift.
+///
+/// Ordering is filesystem order; a caller wanting newest-first sorts (stable,
+/// so same-mtime files keep walk order). One `stat` per candidate answers
+/// both "is this a file" and "when was it written".
+///
+/// An unreadable directory is handed to `on_unreadable` and skipped rather
+/// than aborting the walk — one bad day must not hide every other session.
+/// Reporting (not logging) lets a hot-loop caller stay quiet while a
+/// once-per-launch caller records the failure.
+///
+/// The walk is exactly three levels (year/month/day).
+pub fn codex_session_files(
+    sessions_root: &PathBuf,
+    on_unreadable: &mut dyn FnMut(&PathBuf, &io::Error),
+) -> Vec<(SystemTime, PathBuf)> {
+    fn read_children(
+        dir: &PathBuf,
+        on_unreadable: &mut dyn FnMut(&PathBuf, &io::Error),
+    ) -> Vec<PathBuf> {
+        match fs::read_dir(dir) {
+            Ok(entries) => {
+                let mut out = Vec::new()
+                for entry in entries {
+                    if let Ok(e) = entry {
+                        out.push(e.path())
+                    }
+                }
+                out
+            }
+            Err(e) => {
+                on_unreadable(dir, &e)
+                Vec::new()
+            }
+        }
+    }
+    let mut files = Vec::new()
+    for year in read_children(sessions_root, on_unreadable) {
+        if !year.is_dir() {
+            continue
+        }
+        for month in read_children(&year, on_unreadable) {
+            if !month.is_dir() {
+                continue
+            }
+            for day in read_children(&month, on_unreadable) {
+                if !day.is_dir() {
+                    continue
+                }
+                for path in read_children(&day, on_unreadable) {
+                    if path.extension() != Some("jsonl") {
+                        continue
+                    }
+                    let Ok(meta) = fs::metadata(&path) else {
+                        continue
+                    }
+                    if !meta.is_file() {
+                        continue
+                    }
+                    files.push((meta.modified(), path))
+                }
+            }
+        }
+    }
+    files
+}

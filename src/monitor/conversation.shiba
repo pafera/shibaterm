@@ -1,0 +1,306 @@
+//! Per-tool conversation-file resolution and prompt extraction.
+//!
+//! Dispatch must go through `Tool`, never a substring match on a raw tool name
+//! — a user `[[ai_tools]]` id could contain a built-in's name and wrongly
+//! inherit its parser.
+//!
+//! Transcript location converges on canonical `title_watcher` finders.
+//! Pi/ShibaCode location and title readers delegate to the discovery modules,
+//! so the live watcher and the importer cannot disagree.
+use std::fs
+use std::path::PathBuf
+use std::time::{Duration, SystemTime}
+
+use pkg::base::paths::resolved_home
+use pkg::base::types::Tool
+use pkg::discovery::pi::parse_session_header as discovery_parse_session_header
+use pkg::discovery::shibacode::resume_path as discovery_resume_path
+use pkg::discovery::shibacode::session_cwd as discovery_session_cwd
+use pkg::discovery::shibacode::sessions_root as discovery_sessions_root
+use pkg::discovery::title::extract_shibacode_title as discovery_extract_shibacode_title
+use pkg::discovery::title::last_pi_prompt_in_str as discovery_last_pi_prompt_in_str
+use pkg::monitor::title_helpers::{last_claude_code_prompt_in_str, last_codex_prompt_in_str}
+use pkg::monitor::title_watcher::{claude_code_path_from_external_id, find_claude_code_file, find_codex_file, find_codex_file_by_id}
+
+/// How a tool's conversation file has to be read.
+///
+/// The distinction is not a preference — it is a property of the on-disk
+/// format, and reading one as the other produces nonsense.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadMode {
+    /// Append-only JSONL. Read from the last byte offset and parse the new
+    /// lines; earlier content cannot change.
+    Tail
+    /// A single JSON document rewritten in place on every turn. A byte offset
+    /// is meaningless — the bytes at offset N are different bytes than they
+    /// were — so the file is re-read and re-parsed whenever its mtime moves.
+    WholeDocument
+}
+
+/// How `tool`'s conversation file must be read. Only consulted when
+/// `find_conversation_file` returned a path, so tools with no live file have
+/// no meaningful answer and take the default.
+pub fn read_mode(tool: &Tool) -> ReadMode {
+    match tool {
+        Tool::ShibaCode => ReadMode::WholeDocument
+        _ => ReadMode::Tail
+    }
+}
+
+/// Locate the conversation file a session's `external_id` names.
+///
+/// The id says which transcript the row is bound to; `find_conversation_file`
+/// only says which is newest in the directory. Where a project holds more than
+/// one session those are different files, and every session in it would
+/// otherwise resolve to the same one.
+///
+/// `None` for a tool whose id does not encode a path, which is the signal to
+/// fall back to the cwd probe.
+pub fn conversation_file_from_external_id(tool: &Tool, external_id: &str) -> Option<PathBuf> {
+    match tool {
+        Tool::ClaudeCode => claude_code_path_from_external_id(external_id)
+        Tool::Codex => match external_id.strip_prefix("codex::") {
+            Some(id) => find_codex_file_by_id(id)
+            None => None
+        }
+        // shibacode's external id keys on its session uuid; the file name
+        // carries the update time, so resolve it through the meta scan.
+        Tool::ShibaCode => match external_id.strip_prefix("shibacode::") {
+            Some(id) => discovery_resume_path(id)
+            None => None
+        }
+        _ => None
+    }
+}
+
+/// How far before a session's first sighting a conversation file may have
+/// been written and still be this session's.
+///
+/// The tool creates its file at startup, which can be a moment before the
+/// monitor's first tick sees the process; five seconds admits that without
+/// admitting the previous conversation in the same directory.
+pub const MTIME_SLACK: Duration = Duration::from_secs(5)
+
+/// Locate the live conversation file for a session of `tool` running in `cwd`.
+///
+/// `not_before` is when this session was first seen; a candidate whose mtime
+/// predates it by more than `MTIME_SLACK` belongs to an earlier conversation
+/// and is ignored. Without it a fresh tab in a used directory adopts the
+/// previous session's file until the next re-probe, and every byte that file
+/// grows meanwhile is billed to the new tab.
+///
+/// `None` means "no cutoff" — the startup index and the title watcher (which
+/// applies its own `session_started_unix` at read time) both pass it.
+///
+/// `None` also means "this build cannot follow this tool's conversation",
+/// which is a supported state. Each `None` arm below states its reason.
+pub fn find_conversation_file(
+    tool: &Tool,
+    cwd: &str,
+    not_before: Option<SystemTime>,
+) -> Option<PathBuf> {
+    match tool {
+        // Claude Code applies its own cutoff on the first read
+        // (`LiveTitleWatcher::session_started_unix`), and a resumed session
+        // binds by `external_id` rather than probing. A second filter here
+        // would hide the transcript a resumed tab legitimately reopened.
+        Tool::ClaudeCode => find_claude_code_file(cwd)
+        Tool::Codex => find_codex_file(cwd, not_before)
+        Tool::Pi => find_pi_file(cwd, not_before)
+        Tool::ShibaCode => find_shibacode_file(cwd, not_before)
+        // `CopilotSource` locates events.jsonl, but no fixture verifies the
+        // user-message shape inside it — a wrong title is worse than none, so
+        // this stays None until a fixture exists.
+        Tool::Copilot => None
+        // OpenCode conversations live in opencode.db (SQLite), not a growing
+        // file — a different mechanism than this module abstracts.
+        Tool::OpenCode => None
+        // A bare shell has no conversation, and a `[[ai_tools]]`-declared CLI has
+        // no format this build knows. Both are the honest `None`.
+        Tool::Shell => None
+        Tool::Custom(_) => None
+    }
+}
+
+/// Can this build follow `tool`'s conversation at all — i.e. does it derive
+/// session titles from the last user prompt?
+///
+/// Mirrors `find_conversation_file`'s arms directly (rather than a `cwd`
+/// call) so the two cannot disagree about which tools are covered.
+pub fn can_follow_conversation(tool: &Tool) -> bool {
+    match tool {
+        Tool::ClaudeCode => true
+        Tool::Codex => true
+        Tool::Pi => true
+        Tool::ShibaCode => true
+        Tool::Copilot => false
+        Tool::OpenCode => false
+        Tool::Shell => false
+        Tool::Custom(_) => false
+    }
+}
+
+/// Extract the most recent user prompt from a chunk of `tool`'s conversation
+/// file, for the `ReadMode::Tail` tools. Exhaustive so it can't silently
+/// disagree with `find_conversation_file` about which tools are covered.
+pub fn last_prompt_in_str(s: &str, tool: &Tool) -> Option<String> {
+    match tool {
+        Tool::ClaudeCode => last_claude_code_prompt_in_str(s)
+        Tool::Codex => last_codex_prompt_in_str(s)
+        Tool::Pi => discovery_last_pi_prompt_in_str(s)
+        // Whole-document; goes through `prompt_from_document` instead.
+        Tool::ShibaCode => None
+        // See `find_conversation_file` for each of these.
+        Tool::Copilot => None
+        Tool::OpenCode => None
+        Tool::Shell => None
+        Tool::Custom(_) => None
+    }
+}
+
+/// Extract the most recent user prompt by re-reading `path` in full, for the
+/// `ReadMode::WholeDocument` tools.
+pub fn prompt_from_document(tool: &Tool, path: &PathBuf) -> Option<String> {
+    match tool {
+        Tool::ShibaCode => discovery_extract_shibacode_title(path)
+        _ => None
+    }
+}
+
+/// Newest `.jsonl` under `~/.pi/agent/sessions/*/` whose session header names
+/// `cwd`.
+///
+/// Layout mirrors what `discovery::pi` walks, and the header parse is that
+/// module's own — the live watcher and the importer must agree about which file
+/// belongs to a session or they will disagree about its title.
+fn find_pi_file(cwd: &str, not_before: Option<SystemTime>) -> Option<PathBuf> {
+    if cwd.is_empty() {
+        return None
+    }
+    let root = resolved_home()?.join(".pi").join("agent").join("sessions")
+    // The cwd test belongs inside the search: `newest_matching_file` stops at
+    // the newest file that parses at all, so filtering afterwards returns
+    // nothing whenever another project's session was written more recently.
+    let found = newest_matching_file(
+        &root,
+        true,
+        "jsonl",
+        not_before,
+        &mut parse_session_header_cwd,
+        cwd,
+    )?
+    Some(found.0)
+}
+
+/// Newest `.json` in ShibaCode's session directory whose `.json.meta` sidecar
+/// names `cwd`.
+fn find_shibacode_file(cwd: &str, not_before: Option<SystemTime>) -> Option<PathBuf> {
+    if cwd.is_empty() {
+        return None
+    }
+    let root = discovery_sessions_root()?
+    // Same reason as `find_pi_file`: the cwd filter has to be part of the
+    // search, or a newer file from another project hides this one.
+    let found = newest_matching_file(
+        &root,
+        false,
+        "json",
+        not_before,
+        &mut discovery_session_cwd,
+        cwd,
+    )?
+    Some(found.0)
+}
+
+/// The earliest mtime a candidate may carry and still belong to a session
+/// first seen at `not_before`.
+///
+/// Shared with the Codex probe in `title_watcher`, so the two paths that walk
+/// a session directory cannot disagree about how old is too old.
+pub fn cutoff_for(not_before: Option<SystemTime>) -> Option<SystemTime> {
+    match not_before {
+        Some(t) => Some(t.checked_sub(MTIME_SLACK).unwrap_or(t))
+        None => None
+    }
+}
+
+/// Newest file with `extension` under `root` (optionally one directory level
+/// deeper), paired with whatever `cwd_of` reads out of it — but only when that
+/// reading equals `want_cwd`: the cwd test is part of the search, so a newer
+/// file from another project never hides this cwd's file.
+///
+/// Sorted by mtime, stopping at the first parse hit: the file a live session
+/// writes is by construction the most recent, and this runs on the monitor
+/// thread every time a watcher is still looking for its file.
+fn newest_matching_file(
+    root: &PathBuf,
+    nested: bool,
+    extension: &str,
+    not_before: Option<SystemTime>,
+    cwd_of: &mut dyn FnMut(&PathBuf) -> Option<String>,
+    want_cwd: &str,
+) -> Option<(PathBuf, String)> {
+    let mut candidates: Vec<(SystemTime, PathBuf)> = Vec::new()
+    fn consider(dir: &PathBuf, extension: &str, candidates: &mut Vec<(SystemTime, PathBuf)>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return
+        }
+        for entry in entries {
+            let Ok(entry) = entry else {
+                continue
+            }
+            let path = entry.path()
+            if !path.is_file() || path.extension() != Some(extension) {
+                continue
+            }
+            if let Ok(meta) = entry.metadata() {
+                candidates.push((meta.modified(), path))
+            }
+        }
+    }
+    if nested {
+        let Ok(entries) = fs::read_dir(root) else {
+            return None
+        }
+        for entry in entries {
+            let Ok(entry) = entry else {
+                continue
+            }
+            let dir = entry.path()
+            if dir.is_dir() {
+                consider(&dir, extension, &mut candidates)
+            }
+        }
+    } else {
+        consider(root, extension, &mut candidates)
+    }
+    candidates.sort_by(fn(a, b) { b.0.cmp(&a.0) })
+    // Sorted newest-first, so a cutoff keeps a prefix — and drops the rest
+    // before the expensive `cwd_of` parses.
+    if let Some(cutoff) = cutoff_for(not_before) {
+        let mut kept: Vec<(SystemTime, PathBuf)> = Vec::new()
+        for (mtime, path) in candidates.iter() {
+            if *mtime >= cutoff {
+                kept.push((mtime.clone(), path.clone()))
+            }
+        }
+        candidates = kept
+    }
+    for (_, path) in candidates.iter() {
+        if let Some(cwd) = cwd_of(path) {
+            if cwd == want_cwd {
+                return Some((path.clone(), cwd))
+            }
+        }
+    }
+    None
+}
+
+/// `discovery::pi::parse_session_header` — the cwd field only
+/// (the tuple's id/timestamp are unused by this module).
+fn parse_session_header_cwd(path: &PathBuf) -> Option<String> {
+    match discovery_parse_session_header(path) {
+        Some((_, cwd, _)) => Some(cwd)
+        None => None
+    }
+}

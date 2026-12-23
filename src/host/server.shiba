@@ -1,0 +1,608 @@
+//! The IPC channel is one HTTP server on `127.0.0.1:<ephemeral>` plus a
+//! WebSocket at `/ipc`, and -- because an `invoke(cmd, bytes,
+//! {headers})` raw-body form cannot ride a JSON text frame -- a POST invoke
+//! route at `/invoke/<cmd>` for the two raw-body commands (`write_pty`,
+//! `save_clipboard_image`). The static files need no token -- the launch
+//! token rides in the URL *fragment*, which a browser never sends to a
+//! server -- so the gate stands on the two endpoints that can act: `/ipc`
+//! and the invoke route. There it is three checks:
+//!
+//! - the launch token, in `?token=` or `X-Shiba-Token`, compared in constant time;
+//! - `Host`, which must be this loopback address, so a DNS-rebinding page cannot
+//!   point its own name at 127.0.0.1 and be believed;
+//! - `Origin`, which when present must be `http://` on that same address, so a
+//!   page on another site cannot reach the host at all.
+//!
+//! A refusal is a `403` with no body and no CORS header, ever: a probe learns
+//! that it failed, not why.
+use std::collections::Map
+use std::io::Write
+use std::json::Value
+use std::path::{Path, PathBuf}
+use std::sync::{Arc, CancelToken, Mutex}
+use std::time::{Duration, Instant}
+
+use http::server::Handler
+use http::server::Limits
+use http::server::Request
+use http::server::Response
+use http::server::Server
+use http::ws
+
+use pkg::base::limits::{GUI_HTTP_BODY_MAX_BYTES, GUI_HTTP_IDLE_SECS, GUI_SERVER_CONNECTIONS, GUI_SERVER_JOIN_SECS, GUI_TOKEN_BYTES, GUI_WORKERS}
+use pkg::host::ctx::GuiCtx
+use pkg::host::error::rejection_value
+use pkg::host::router
+use pkg::host::router::{CommandRequest}
+use pkg::host::static_files
+use pkg::host::ws_conn
+
+/// Everything else is byte-identical.
+pub const CSP: &str = "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; script-src 'self'; connect-src 'self' ipc: http://ipc.localhost https://platform.claude.com; base-uri 'none'; form-action 'none'; object-src 'none'; frame-ancestors 'none'"
+
+/// [`CSP`] with `connect-src` pinned to this server's own socket origin.
+///
+/// Built per server rather than once: the port is only known after `bind`, and a
+/// page allowed to connect to any local port is a page allowed to talk to
+/// another process's server.
+pub fn csp_for(port: u16) -> String {
+    CSP.replace(
+        "connect-src 'self' ipc: http://ipc.localhost https://platform.claude.com",
+        &format(
+            "connect-src 'self' ws://127.0.0.1:{port} http://127.0.0.1:{port} https://platform.claude.com",
+        ),
+    )
+}
+
+pub struct GuiServer {
+    pub token: String
+    port: u16
+    cancel: CancelToken
+    ctx: Arc<GuiCtx>
+    handle: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>
+    token_file: Option<PathBuf>
+}
+
+impl GuiServer {
+    /// The URL the window opens: the token (and window label) ride in the
+    /// fragment, and the shim strips them from the address bar as soon as it
+    /// has read them. `main` presents the server token; a secondary presents
+    /// its minted per-window token.
+    pub fn url(&self, label: &str) -> String {
+        let token = if label == "main" {
+            self.token.clone()
+        } else {
+            self.ctx.window_token(label).unwrap_or_default()
+        }
+        format("http://{}/#token={token}&label={label}", self.addr())
+    }
+    /// The URL handed to the helper process: the label fragment only, no token.
+    pub fn bare_url(&self, label: &str) -> String {
+        format("http://{}/#label={label}", self.addr())
+    }
+    /// The bound port.
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+    /// `http://127.0.0.1:<port>`: the origin a navigation may return to, which
+    /// is what the helper's `--allow-origin` gets.
+    pub fn origin(&self) -> String {
+        format("http://{}", self.addr())
+    }
+    /// `127.0.0.1:<port>`: what a `Host` header must say, and the socket's host.
+    pub fn addr(&self) -> String {
+        format("127.0.0.1:{}", self.port)
+    }
+    /// Stop accepting and end the connections. Joins the serve thread instead
+    /// of discarding its result, and removes the token file so no stale secret
+    /// outlives the process.
+    pub fn stop(&self) {
+        self.cancel.cancel()
+        let handle = self.handle.lock().take()
+        let Some(handle) = handle else {
+            // Another stop() owns the join (or a completed stop already
+            // removed the file): never remove the token from under it.
+            return
+        }
+        let began = Instant::now()
+        let limit = Duration::from_secs(GUI_SERVER_JOIN_SECS)
+        while !handle.is_finished() && began.elapsed() < limit {
+            std::thread::sleep(Duration::from_millis(10))
+        }
+        if handle.is_finished() {
+            let _ = handle.join()
+            // Remove only after the serve thread has actually stopped: a
+            // timed-out stop leaves both the handle (for a retry) and the
+            // token file (for a still-live server) in place.
+            if let Some(path) = &self.token_file {
+                remove_token_file_if_ours(path, &self.token)
+            }
+        } else {
+            // Keep the handle: a later stop() retries the join instead of
+            // dropping it detached.
+            let mut held = self.handle.lock()
+            *held = Some(handle)
+            eprintln("[gui] server thread did not finish within {GUI_SERVER_JOIN_SECS}s on stop")
+        }
+    }
+}
+
+/// The token the launch hands the page: `GUI_TOKEN_BYTES` of CSPRNG, lowercase
+/// hex.
+pub fn make_token() -> String {
+    let mut bytes = [0u8; GUI_TOKEN_BYTES]
+    std::random::fill(&mut bytes)
+    let mut out = String::with_capacity(GUI_TOKEN_BYTES * 2)
+    for b in bytes.iter() {
+        out.push_str(&format("{:02x}", *b))
+    }
+    out
+}
+
+/// Whether `host` names this loopback server: `127.0.0.1:<port>` or
+/// `localhost:<port>`. A bare name without the port is not this server.
+pub fn host_matches(host: &str, port: u16) -> bool {
+    let want = format(":{port}")
+    let Some(name) = host.strip_suffix(want.as_str()) else {
+        return false
+    }
+    name == "127.0.0.1" || name == "localhost"
+}
+
+/// Whether `origin` is this server's own origin.
+///
+/// The scheme is part of an origin, so `https://127.0.0.1:<port>` is a
+/// *different* origin from the plain-HTTP one the page was served over.
+pub fn origin_matches(origin: &str, port: u16) -> bool {
+    let want = format(":{port}")
+    let Some(rest) = origin.strip_prefix("http://") else {
+        return false
+    }
+    let Some(name) = rest.strip_suffix(want.as_str()) else {
+        return false
+    }
+    name == "127.0.0.1" || name == "localhost"
+}
+
+/// The token a request presented: `?token=` on the target, else the
+/// `X-Shiba-Token` header (a fetch that cannot put it in a URL).
+pub fn presented_token(request: &Request) -> Option<String> {
+    let query = query_of(&request.path)
+    if let Some(token) = ws_conn::token_of(query) {
+        return Some(token)
+    }
+    request.header("x-shiba-token").map(fn(v) { v.to_string() })
+}
+
+/// Compare without leaking where the first difference is.
+pub fn constant_time_eq(a: &str, b: &str) -> bool {
+    let left = a.as_bytes()
+    let right = b.as_bytes()
+    if left.len() != right.len() {
+        return false
+    }
+    let mut diff: u8 = 0
+    for (at, &item) in left.iter().enumerate() {
+        diff |= item ^ right[at]
+    }
+    diff == 0
+}
+
+/// The `/ipc` and invoke-route gate: token, `Host`, `Origin`.
+pub fn allowed(request: &Request, token: &str, port: u16) -> bool {
+    if !host_origin_ok(request, port) {
+        return false
+    }
+    match presented_token(request) {
+        Some(presented) => constant_time_eq(&presented, token)
+        None => false
+    }
+}
+
+/// The `Host`/`Origin` half of the gate, shared with the static route.
+fn host_origin_ok(request: &Request, port: u16) -> bool {
+    let Some(host) = request.header("host") else {
+        return false
+    }
+    if !host_matches(host, port) {
+        return false
+    }
+    if let Some(origin) = request.header("origin") {
+        if !origin_matches(origin, port) {
+            return false
+        }
+    }
+    true
+}
+
+/// The window label a request binds to: its claimed `?label=` when this
+/// host registered that window, else `main` when no label was claimed.
+/// An unregistered claim binds to nothing (the caller refuses it): the
+/// shared server token alone must not let a page impersonate a window.
+fn bound_label(ctx: &GuiCtx, query: &str) -> Option<String> {
+    match ws_conn::label_of(query) {
+        Some(claimed) => {
+            if ctx.is_registered(&claimed) {
+                Some(claimed)
+            } else {
+                None
+            }
+        }
+        None => {
+            if ctx.is_registered("main") {
+                Some("main".to_string())
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// The full per-window gate for `/ipc` and the invoke route: host/origin,
+/// a registered label, and the token that label was minted (the server
+/// token for `main`, its per-window token otherwise). `Some(label)` is
+/// the window the request acts as; `None` is a bare 403.
+fn bind_allowed(ctx: &GuiCtx, request: &Request, server_token: &str, port: u16) -> Option<String> {
+    if !host_origin_ok(request, port) {
+        return None
+    }
+    let label = bound_label(ctx, query_of(&request.path))?
+    let expected = if label.as_str() == "main" {
+        server_token.to_string()
+    } else {
+        ctx.window_token(&label)?
+    }
+    match presented_token(request) {
+        Some(presented) if constant_time_eq(&presented, &expected) => Some(label)
+        _ => None
+    }
+}
+
+/// The only commands the raw HTTP invoke route serves: the two whose
+/// frontend form carries a raw body. Everything else rides the WS socket.
+fn is_raw_invoke_cmd(cmd: &str) -> bool {
+    cmd == "write_pty" || cmd == "save_clipboard_image"
+}
+
+/// The path part of a request target.
+fn path_of(target: &str) -> &str {
+    match target.find('?') {
+        Some(at) => &target[..at]
+        None => target
+    }
+}
+
+/// The query part of a request target ("" when there is none).
+fn query_of(target: &str) -> &str {
+    match target.find('?') {
+        Some(at) => &target[at + 1..]
+        None => ""
+    }
+}
+
+/// Add the two headers every answer carries.
+fn finished(response: Response, port: u16) -> Response {
+    response.header("Content-Security-Policy", &csp_for(port)).header(
+        "X-Content-Type-Options",
+        "nosniff",
+    )
+}
+
+/// The command name of an invoke target (`/invoke/<cmd>`), if it is one.
+pub fn invoke_cmd(path: &str) -> Option<String> {
+    let rest = path.strip_prefix("/invoke/")?
+    if rest.is_empty() || rest.contains('/') {
+        return None
+    }
+    Some(rest.to_string())
+}
+
+/// The request headers as the router's map (names lowercased by the http
+/// server's parser; every entry, one value per name — the router's raw-body
+/// handlers read single-valued headers).
+fn headers_map(request: &Request) -> Map<String, String> {
+    let mut out: Map<String, String> = Map::new()
+    for (name, value) in request.headers.entries() {
+        let _ = out.insert(name.to_ascii_lowercase(), value)
+    }
+    out
+}
+
+/// Answer one raw HTTP invoke: the body is the raw bytes (`raw_is_json`
+/// false), the headers ride along, and the reply is the frontend's HTTP shape —
+/// the JSON value on success, the rejection value on failure (status 200
+/// either way, because the frontend's invoke
+/// promise settles from the body, not the status).
+fn invoke_http(ctx: &GuiCtx, label: &str, cmd: &str, request: &Request, port: u16) -> Response {
+    if request.body.len() > GUI_HTTP_BODY_MAX_BYTES {
+        return finished(Response::new(413), port)
+    }
+    let req = CommandRequest {
+        state: ctx.state.as_ref(),
+        seams: ctx.seams_for(label, None),
+        args: Map::new(),
+        raw: request.body.clone(),
+        raw_is_json: false,
+        headers: headers_map(request),
+    }
+    let envelope = match router::dispatch(&req, cmd) {
+        Ok(value) => {
+            let mut o = std::json::Object::new()
+            let _ = o.insert("ok".to_string(), value)
+            Value::object(o)
+        }
+        Err(err) => {
+            let mut o = std::json::Object::new()
+            let _ = o.insert("err".to_string(), rejection_value(&err))
+            Value::object(o)
+        }
+    }
+    let mut response = Response::json(&std::json::to_string(&envelope))
+    response.status = 200
+    finished(response, port)
+}
+
+/// Refuse a body before reading it, unless it is an invoke with a valid token:
+/// a stranger's slow body would hold a connection slot.
+fn refuse_body(request: &Request, ctx: &GuiCtx, token: &str, port: u16) -> Option<Response> {
+    let sized = request.header("content-length").map(fn(v) { v.trim() != "0" }).unwrap_or(false)
+    if !sized && request.header("transfer-encoding").is_none() {
+        return None
+    }
+    let invoke = invoke_cmd(path_of(&request.path)).is_some()
+    let status = match request.method {
+        "POST" if invoke => {
+            if bind_allowed(ctx, request, token, port).is_some() {
+                return None
+            }
+            403
+        }
+        "GET" | "HEAD" if !invoke => 400
+        _ => 405
+    }
+    Some(finished(Response::new(status), port))
+}
+
+/// Answer one HTTP request.
+fn handle(
+    request: &Request,
+    ctx: &Arc<GuiCtx>,
+    dist: &PathBuf,
+    token: &str,
+    port: u16,
+) -> Response {
+    let path = path_of(&request.path)
+    if path == "/ipc" {
+        if request.method != "GET" {
+            return finished(Response::new(405), port)
+        }
+        let Some(label) = bind_allowed(ctx.as_ref(), request, token, port) else {
+            return finished(Response::new(403), port)
+        }
+        if !ws::is_upgrade(request) {
+            return finished(Response::new(400), port)
+        }
+        let mine = ctx.clone()
+        return ws::accept(
+            request,
+            Box::new(move fn(socket: ws::WebSocket) { ws_conn::serve(mine, socket, label) }),
+        )
+    }
+    if let Some(cmd) = invoke_cmd(path) {
+        if request.method != "POST" {
+            return finished(Response::new(405), port)
+        }
+        let Some(label) = bind_allowed(ctx.as_ref(), request, token, port) else {
+            return finished(Response::new(403), port)
+        }
+        if !is_raw_invoke_cmd(&cmd) {
+            return finished(Response::new(404), port)
+        }
+        return invoke_http(ctx.as_ref(), &label, &cmd, request, port)
+    }
+    // Everything else is the built front end. No token here: the fragment never
+    // reaches a server, so requiring one would make the page unloadable.
+    if request.method != "GET" && request.method != "HEAD" {
+        return finished(Response::new(405), port)
+    }
+    if !host_origin_ok(request, port) {
+        return finished(Response::new(403), port)
+    }
+    match static_files::read(dist.as_path(), path) {
+        Some(asset) => {
+            let mut response = Response::new(200)
+            response.headers.add("Content-Type", asset.content_type)
+            // A single-page build: the index must never be stale, and a hashed
+            // asset name never changes contents, so it may be cached for ever.
+            if path == "/" || path == "/index.html" {
+                response.headers.add("Cache-Control", "no-cache")
+            } else if path.starts_with("/assets/") {
+                response.headers.add("Cache-Control", "max-age=31536000, immutable")
+            }
+            response.body = asset.bytes
+            finished(response, port)
+        }
+        None => finished(static_files::not_found(), port)
+    }
+}
+
+/// Bind and serve. The token reaches pages through the launch URL fragment
+/// only: a caller that hands the token to a child process passes `token_file`
+/// and the helper reads it from there instead of argv/`ps`.
+pub fn start(ctx: Arc<GuiCtx>, dist: PathBuf) -> Result<GuiServer, String> {
+    start_with_token_file(ctx, dist, None)
+}
+
+/// `start` with an owner-only token file written before serving.
+pub fn start_with_token_file(
+    ctx: Arc<GuiCtx>,
+    dist: PathBuf,
+    token_file: Option<PathBuf>,
+) -> Result<GuiServer, String> {
+    let token = make_token()
+    if let Some(path) = &token_file {
+        if let Some(dir) = path.parent() {
+            remove_dead_token_files(dir)
+        }
+        write_token_file(path, &token)?
+    }
+    let mut limits = Limits::default()
+    // An upgraded socket holds its worker for the connection's whole life, so
+    // the pool is sized for the sockets a handful of windows open. The HTTP
+    // body cap is the raw-invoke cap (8 MiB): the 64 MiB WS ceiling is the ws
+    // layer's own limit, so no unauthenticated 64 MiB body is buffered before
+    // the gate runs.
+    limits.workers = GUI_WORKERS
+    limits.max_connections = GUI_SERVER_CONNECTIONS
+    limits.body_bytes = GUI_HTTP_BODY_MAX_BYTES
+    limits.idle = Duration::from_secs(GUI_HTTP_IDLE_SECS)
+    let server = match Server::bind("127.0.0.1:0") {
+        Ok(s) => s.limits(limits)
+        Err(e) => {
+            if let Some(path) = &token_file {
+                remove_token_file_if_ours(path, &token)
+            }
+            return Err(format("GUI host: failed to bind 127.0.0.1:0: {e}"))
+        }
+    }
+    let port = match server.local_addr() {
+        Ok(a) => a.port()
+        Err(e) => {
+            if let Some(path) = &token_file {
+                remove_token_file_if_ours(path, &token)
+            }
+            return Err(format("GUI host: the bound address is unknown: {e}"))
+        }
+    }
+    let mine = ctx.clone()
+    let token_for_handler = token.clone()
+    let dist_for_handler = dist.clone()
+    let handler: Handler = Arc::new(
+        move fn(request: &Request) -> Response {
+            handle(request, &mine, &dist_for_handler, &token_for_handler, port)
+        },
+    )
+    let gate_ctx = ctx.clone()
+    let gate_token = token.clone()
+    let server = server.admit(
+        Arc::new(
+            move fn(request: &Request) -> Option<Response> {
+                refuse_body(request, gate_ctx.as_ref(), &gate_token, port)
+            },
+        ),
+    )
+    let cancel = CancelToken::new()
+    let serving = cancel.clone()
+    let handle = std::thread::spawn(
+        move fn() {
+            let _ = server.serve(handler, &serving)
+        },
+    )
+    Ok(
+        GuiServer {
+            token,
+            port,
+            cancel,
+            ctx,
+            handle: Arc::new(Mutex::new(Some(handle))),
+            token_file,
+        },
+    )
+}
+
+/// Remove `path` only when it still holds `token`. The file is first
+/// renamed aside (atomic), so the check-then-delete can never remove a
+/// different instance's live token that landed at `path` in between
+/// (pid-reuse race); a foreign file found aside is put back if `path`
+/// is still free.
+fn remove_token_file_if_ours(path: &PathBuf, token: &str) {
+    let aside = PathBuf::from(&format("{}.stop-{}", path.display(), std::process::id()))
+    if std::fs::rename(path, &aside).is_err() {
+        return
+    }
+    let ours = match std::fs::read_to_string(&aside) {
+        Ok(text) => text.trim() == token
+        Err(_) => false
+    }
+    if ours {
+        let _ = std::fs::remove_file(&aside)
+    } else if !path.exists() {
+        let _ = std::fs::rename(&aside, path)
+    }
+}
+
+/// Delete `gui-token-<pid>.txt` (and `.stop-<pid>` asides) left by hosts
+/// that died without `stop()`. Only ESRCH counts as dead, so a live second
+/// instance, or a reused pid, keeps its file.
+fn remove_dead_token_files(dir: Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return
+    }
+    for entry in entries {
+        let Ok(entry) = entry else {
+            continue
+        }
+        let name = entry.file_name().to_string_lossy()
+        let Some(rest) = name.strip_prefix("gui-token-") else {
+            continue
+        }
+        let Some((pid, _)) = rest.split_once(".txt") else {
+            continue
+        }
+        let Ok(pid) = pid.parse::<u32>() else {
+            continue
+        }
+        let dead = match std::process::kill(pid, 0) {
+            Err(e) => e.raw_os_error() == Some(3)
+            Ok(_) => false
+        }
+        if dead {
+            let _ = std::fs::remove_file(entry.path())
+        }
+    }
+}
+
+/// Write the launch token owner-only. The parent directory is the data root,
+/// created private by startup.
+fn write_token_file(path: &PathBuf, token: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        pkg::base::paths::ensure_private_dir(parent).map_err(
+            fn(e) { format("GUI host: token dir: {e}") },
+        )?
+    }
+    // `nofollow` refuses a pre-planted symlink at this predictable
+    // per-pid path instead of following it to an attacker-chosen target.
+    let mut options = std::fs::OpenOptions::new()
+    options.create(true).write(true).truncate(true).nofollow(true).mode(0o600)
+    let mut file = options.open(path).map_err(fn(e) { format("GUI host: token file: {e}") })?
+    // Writing the token into a file whose mode could not be narrowed would
+    // publish it under the old mode.
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(
+        fn(e) { format("GUI host: token file: {e}") },
+    )?
+    file.write_all(format("{token}\n").as_bytes()).map_err(
+        fn(e) { format("GUI host: token file: {e}") },
+    )?
+    let _ = file.flush()
+    Ok(())
+}
+
+/// Where `main` writes the launch token for the helper to read. Per-pid: a
+/// fixed shared name let a second instance truncate the first's file — and the
+/// first's delayed stop delete the second's.
+pub fn token_file_path() -> Option<PathBuf> {
+    match pkg::base::paths::data_root() {
+        Ok(dir) => Some(dir.join(format("gui-token-{}.txt", std::process::id())))
+        Err(_) => None
+    }
+}
+
+/// Whether a request target is the socket.
+pub fn is_socket(target: &str) -> bool {
+    path_of(target) == "/ipc"
+}
+
+/// The query of a target, for the tests.
+pub fn query(target: &str) -> String {
+    query_of(target).to_string()
+}

@@ -1,0 +1,361 @@
+//! Tests for `digest.shiba`.
+use std::env
+use std::fs
+use std::sync::Arc
+use std::time::DateTime
+
+use pkg::app::state::AppState
+use pkg::base::types::{CostEstimate, ModelUsage, TokenTotals}
+use pkg::config::pricing::PricingConfig
+use pkg::db::digest::DigestProjectRollup
+use pkg::db::schema::Database
+use pkg::gitctx::{GitCommit, GitFileChange}
+use pkg::host::commands::digest::{Digest, build, capitalise, describe_cost, effective_rate_line, render_markdown, suggested_filename}
+
+fn window() -> (DateTime, DateTime) {
+    (DateTime::from_unix(1_784_505_600, 0), DateTime::from_unix(1_785_110_400, 0))
+}
+
+fn rollup(
+    name: &str,
+    sessions: i64,
+    model: Option<&str>,
+    tokens: TokenTotals,
+) -> DigestProjectRollup {
+    DigestProjectRollup {
+        project_id: 1,
+        name: name.to_string(),
+        path: format("/code/{name}"),
+        sessions,
+        ended: sessions,
+        crashed: 0,
+        live: 0,
+        total_duration_secs: 3600,
+        usage: tokens,
+        tools: vec!["claude-code".to_string()],
+        by_model: vec![
+            ModelUsage {
+                model: model.map(fn(s) { s.to_string() }),
+                sessions,
+                usage: tokens,
+            },
+        ],
+    }
+}
+
+fn tokens(input: i64, output: i64, cached: i64) -> TokenTotals {
+    TokenTotals { input, output, cached, cache_write_1h: 0, cache_write: 0 }
+}
+
+#[test]
+fn totals_are_the_sum_of_the_rows_beneath_them() {
+    let (since, until) = window()
+    let digest = Digest::from_rollups(
+        vec![
+            rollup("a", 3, Some("claude-sonnet-4-5"), tokens(1_000_000, 0, 0)),
+            rollup("b", 2, Some("claude-sonnet-4-5"), tokens(1_000_000, 0, 0)),
+        ],
+        &PricingConfig::default(),
+        since,
+        until,
+    )
+    assert_eq(digest.sessions, 5)
+    assert_eq(digest.usage.input, 2_000_000)
+    assert_eq(digest.total_duration_secs, 7200)
+    // $3 per million input on this family, twice.
+    assert((digest.cost.usd - 6.0).abs() < 1e-9, &format(&format("got {}", digest.cost.usd)))
+    assert_eq(digest.cost.unpriced_sessions, 0)
+}
+
+/// The header must never claim more certainty than the rows: summed
+/// from per-project estimates, not re-derived.
+#[test]
+fn an_unpriced_project_reports_tokens_without_inventing_a_cost() {
+    let (since, until) = window()
+    let digest = Digest::from_rollups(
+        vec![
+            rollup("priced", 1, Some("claude-sonnet-4-5"), tokens(1_000_000, 0, 0)),
+            rollup("mystery", 4, Some("brand-new-model"), tokens(9_000_000, 0, 0)),
+        ],
+        &PricingConfig::default(),
+        since,
+        until,
+    )
+    assert(
+        (digest.cost.usd - 3.0).abs() < 1e-9,
+        "assertion failed: (digest.cost.usd - 3.0).abs() < 1e-9",
+    )
+    assert_eq(digest.cost.unpriced_sessions, 4)
+    assert_eq(digest.usage.input, 10_000_000, "the unpriced project's tokens are still counted")
+    let mut mystery_usd = -1.0
+    let mut mystery_unpriced = -1_i64
+    for p in &digest.projects {
+        if p.name == "mystery" {
+            mystery_usd = p.cost.usd
+            mystery_unpriced = p.cost.unpriced_sessions
+        }
+    }
+    assert_eq(mystery_usd, 0.0)
+    assert_eq(mystery_unpriced, 4)
+}
+
+/// The per-project model split rides on the digest row so the panel can
+/// reprice the same tokens elsewhere without a second fetch.
+#[test]
+fn a_project_carries_its_per_model_split_for_repricing() {
+    let (since, until) = window()
+    let digest = Digest::from_rollups(
+        vec![rollup("shibaterm", 2, Some("claude-opus-4-6"), tokens(1_000_000, 0, 0))],
+        &PricingConfig::default(),
+        since,
+        until,
+    )
+    assert_eq(digest.projects[0].by_model.len(), 1)
+    assert_eq(digest.projects[0].by_model[0].model.as_deref(), Some("claude-opus-4-6"))
+}
+
+#[test]
+fn an_empty_range_renders_a_document_that_says_so() {
+    let (since, until) = window()
+    let digest = Digest::from_rollups(Vec::new(), &PricingConfig::default(), since, until)
+    let doc = render_markdown(&digest)
+    assert(doc.contains("2026-07-20 to 2026-07-27"), &format(&format("doc: {doc}")))
+    assert(doc.contains("No sessions ran in this range."), &format(&format("doc: {doc}")))
+}
+
+#[test]
+fn the_report_carries_exact_counts_and_a_priced_total() {
+    let (since, until) = window()
+    let digest = Digest::from_rollups(
+        vec![rollup("shibaterm", 2, Some("claude-sonnet-4-5"), tokens(1_234_567, 1_000, 0))],
+        &PricingConfig::default(),
+        since,
+        until,
+    )
+    let doc = render_markdown(&digest)
+    assert(doc.contains("1,234,567 in"), &format(&format("exact, grouped counts: {doc}")))
+    assert(doc.contains("## shibaterm"), &format(&format("doc: {doc}")))
+    assert(doc.contains("Tools: claude-code"), &format(&format("doc: {doc}")))
+    assert(doc.contains("~$3.72"), &format(&format("doc: {doc}")))
+    assert(doc.contains("1h 0m"), &format(&format("doc: {doc}")))
+}
+
+/// Says why the commit list is empty rather than reading as "shipped nothing".
+#[test]
+fn a_non_repository_project_explains_its_empty_commit_list() {
+    let (since, until) = window()
+    let digest = Digest::from_rollups(
+        vec![rollup("scratch", 1, None, TokenTotals::default())],
+        &PricingConfig::default(),
+        since,
+        until,
+    )
+    let doc = render_markdown(&digest)
+    assert(doc.contains("Not a git worktree"), &format(&format("doc: {doc}")))
+    assert(!doc.contains("### Commits"), &format(&format("doc: {doc}")))
+}
+
+#[test]
+fn the_report_redacts_credential_shaped_values_and_says_so() {
+    let (since, until) = window()
+    let mut digest = Digest::from_rollups(
+        vec![rollup("repo", 1, None, TokenTotals::default())],
+        &PricingConfig::default(),
+        since,
+        until,
+    )
+    digest.projects[0].is_repo = true
+    digest.projects[0].commits.push(
+        GitCommit {
+            sha: "a".repeat(40),
+            short_sha: "aaaaaaaa".to_string(),
+            subject: "oops, committed sk-ant-[REDACTED]".to_string(),
+            author: "Test".to_string(),
+            timestamp: "2026-07-21T10:00:00Z".to_string(),
+        },
+    )
+    let doc = render_markdown(&digest)
+    assert(doc.contains("[redacted]"), &format(&format("doc: {doc}")))
+    assert(
+        doc.contains("Shape matching is not exhaustive"),
+        &format(&format("the reader must be told redaction ran: {doc}")),
+    )
+}
+
+#[test]
+fn a_binary_file_is_labelled_rather_than_reported_as_zero_lines() {
+    let (since, until) = window()
+    let mut digest = Digest::from_rollups(
+        vec![rollup("repo", 1, None, TokenTotals::default())],
+        &PricingConfig::default(),
+        since,
+        until,
+    )
+    digest.projects[0].is_repo = true
+    digest.projects[0].files.push(
+        GitFileChange {
+            path: "icon.png".to_string(),
+            insertions: None,
+            deletions: None,
+        },
+    )
+    let doc = render_markdown(&digest)
+    assert(doc.contains("`icon.png` (binary)"), &format(&format("doc: {doc}")))
+    assert(!doc.contains("+0 −0"), &format(&format("doc: {doc}")))
+}
+
+#[test]
+fn sub_cent_spend_is_never_rounded_to_nothing() {
+    let cost = CostEstimate { usd: 0.004, ..CostEstimate::default() }
+    assert_eq(describe_cost(&cost), "<$0.01")
+}
+
+#[test]
+fn a_cost_of_zero_says_nothing_was_priced_rather_than_that_it_was_free() {
+    let cost = CostEstimate { unpriced_sessions: 3, ..CostEstimate::default() }
+    assert_eq(describe_cost(&cost), "no priced sessions (3 sessions on a model with no price set)")
+}
+
+#[test]
+fn a_tool_that_reports_no_usage_is_named_separately_from_an_unpriced_model() {
+    // "Counted tokens, unknown rate" vs. "never counted tokens" — a
+    // reader shown only one assumes the other didn't apply.
+    let cost = CostEstimate {
+        usd: 1.5,
+        unpriced_sessions: 2,
+        unmeasured_sessions: 4,
+        ..CostEstimate::default()
+    }
+    let line = describe_cost(&cost)
+    assert(
+        line.contains("2 sessions on a model with no price set"),
+        &format(&format("line: {line}")),
+    )
+    assert(
+        line.contains("4 sessions on a tool that reports no usage"),
+        &format(&format("line: {line}")),
+    )
+}
+
+#[test]
+fn a_fully_measured_and_priced_estimate_carries_no_caveat() {
+    let cost = CostEstimate { usd: 12.0, ..CostEstimate::default() }
+    assert_eq(describe_cost(&cost), "~$12.00")
+}
+
+/// The effective rate is the subscription payoff, and it must refuse to
+/// speak whenever either half of the ratio is missing.
+#[test]
+fn the_effective_rate_needs_both_a_fee_and_something_priced() {
+    let priced = CostEstimate { usd: 4_700.0, ..CostEstimate::default() }
+    let nothing = CostEstimate::default()
+    assert_eq(
+        effective_rate_line(&priced, None),
+        None,
+        "no fee configured — there is no ratio to state",
+    )
+    assert_eq(
+        effective_rate_line(&nothing, Some(200.0)),
+        None,
+        "nothing priced — the numerator is not zero, it is unknown",
+    )
+    assert_eq(
+        effective_rate_line(&priced, Some(0.0)),
+        None,
+        "a zero fee is not a subscription and would divide by zero",
+    )
+    assert_eq(
+        effective_rate_line(&priced, Some(f64::NAN)),
+        None,
+        "a non-finite fee cannot produce a number worth printing",
+    )
+    let line = effective_rate_line(&priced, Some(200.0)).expect("both halves present")
+    assert(line.contains("$200.00/mo"), &format(&format("line: {line}")))
+    assert(line.contains("~$4700.00"), &format(&format("line: {line}")))
+    assert(line.contains("23.5x"), &format(&format("line: {line}")))
+}
+
+/// "Spend" is a claim about the reader's bank account that must not be
+/// made for a subscriber.
+#[test]
+fn the_cost_bullet_is_labelled_by_how_the_user_is_billed() {
+    use pkg::config::pricing::BillingMode
+    assert_eq(capitalise(BillingMode::Api.cost_label()), "Estimated spend")
+    assert_eq(capitalise(BillingMode::Subscription.cost_label()), "API-equivalent")
+    assert_eq(capitalise(""), "")
+}
+
+/// Qualifies the total, not an omission — must read "this number is
+/// low", not "missing something".
+#[test]
+fn a_long_context_session_is_named_as_charged_rather_than_as_missing() {
+    let cost = CostEstimate {
+        usd: 40.0,
+        long_context_sessions: 3,
+        ..CostEstimate::default()
+    }
+    let line = describe_cost(&cost)
+    assert(
+        line.contains("3 long-context sessions charged at the standard rate"),
+        &format(&format("line: {line}")),
+    )
+    assert(
+        !line.contains("no price set"),
+        &format(&format("a long-context session IS priced: {line}")),
+    )
+}
+
+/// Counted in the total, so it must read as a rate caveat, not an omission.
+#[test]
+fn a_stale_priced_session_is_named_as_priced_on_an_older_rate() {
+    let cost = CostEstimate {
+        usd: 12.0,
+        stale_priced_sessions: 2,
+        ..CostEstimate::default()
+    }
+    let line = describe_cost(&cost)
+    assert(
+        line.contains("2 sessions priced on an older model's rate"),
+        &format(&format("line: {line}")),
+    )
+    assert(!line.contains("no price set"), &format(&format("a stale session IS priced: {line}")))
+}
+
+#[test]
+fn the_suggested_filename_names_the_range_it_covers() {
+    let (since, until) = window()
+    assert_eq(suggested_filename(since, until), "shibaterm-digest-20260720-to-20260727.md")
+}
+
+fn test_state() -> (AppState, fs::TempDir) {
+    let home = fs::TempDir::new().unwrap()
+    let db = Arc::new(Database::open_in_memory().unwrap())
+    let tmp = fs::TempDir::new().unwrap()
+    let state = {
+        let _guard = env::scoped_var("HOME", home.path().display().to_string())
+        AppState::new_with_db(db, tmp.path().join("transcripts"))
+    }
+    (state, tmp)
+}
+
+/// End to end against a real database: rollup, pricing, layout, git
+/// skipped (no worktree at these paths).
+#[test]
+fn a_digest_built_from_the_database_carries_the_windows_sessions() {
+    let (state, _tmp) = test_state()
+    let (db, proj) = pkg::db::test_support::setup().unwrap()
+    let _ = proj
+    let db2 = state.storage.db.clone()
+    let proj2 = db2.upsert_project("testproj", "/code/testproj", None, true).unwrap()
+    pkg::db::test_support::seed_finished_session(&db2, proj2, "claude-code", 1, 30).unwrap()
+    pkg::db::test_support::seed_finished_session(&db2, proj2, "codex", 2, 30).unwrap()
+    pkg::db::test_support::seed_finished_session(&db2, proj2, "claude-code", 40, 30).unwrap()
+    let _ = &db
+    let until = DateTime::from_system_time_utc(std::time::SystemTime::now())
+    let since = DateTime::from_unix(until.unix_seconds() - 7 * 86_400, 0)
+    let digest = build(&state, &PricingConfig::default(), since, until).expect("digest")
+    assert_eq(digest.projects.len(), 1)
+    assert_eq(digest.sessions, 2, "the 40-day-old session is out of range")
+    assert_eq(digest.projects[0].tools, vec!["claude-code".to_string(), "codex".to_string()])
+    assert(!digest.projects[0].is_repo, &format("/code/testproj is not a worktree on this machine"))
+}

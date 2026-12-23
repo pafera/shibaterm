@@ -1,0 +1,483 @@
+//! In-memory ring of PTY output per session, plus the lazily-built `vt`
+//! emulator fed from the same bytes.
+//!
+//! The two live under **one** lock because they are one thing — the emulator is
+//! a rendering of the ring's bytes, reconstructed by `ensure_screen` replaying
+//! them. Under separate locks, a concurrent `push` could slip bytes in between
+//! the ring snapshot and the parser's construction.
+//!
+//! Notes:
+//!
+//! - `ring` is a `Vec<u8>` because `ring_capacity` needs the real allocation.
+//!   Trimming is `copy_within` + `truncate`, a memmove of the retained tail; it
+//!   shrinks to `BUFFER_MAX_BYTES` when capacity has drifted past 2x.
+//! - A poisoned shard stays usable: `lock_ext` ignores poison.
+use std::collections::Map
+use std::sync::{Arc, Mutex, RwLock}
+use std::time::{Duration, Instant}
+
+use vt::Parser
+
+use pkg::base::limits::{BUFFER_MAX_BYTES, MAX_TERMINAL_DIM}
+use pkg::base::lock_ext::{MutexExt, RwLockExt}
+use pkg::monitor::ansi::ansi_regex
+use pkg::monitor::transcript::TranscriptStore
+
+/// Default emulator grid, matching the size `spawn_internal` opens the PTY at
+/// (`PtySize { rows: 24, cols: 80 }`). The frontend resizes to the real xterm
+/// size shortly after spawn, routed through `resize_screen`; until then the
+/// status line still lands at the bottom of these 24 rows.
+const SCREEN_DEFAULT_ROWS: u16 = 24
+
+const SCREEN_DEFAULT_COLS: u16 = 80
+
+/// How long an emulator survives with nothing reading it.
+///
+/// Lazy construction alone was not enough: one read — a resize, or a single
+/// progress poll — built a parser that then processed every byte of that
+/// session's output for the life of the tab. A session nobody is watching (a
+/// shell streaming build logs) pays that for a grid nothing renders.
+///
+/// Dropping it is cheap because the ring is the exact record of what an
+/// absent emulator missed, so the next read replays it. Comfortably longer
+/// than the monitor tick, so a session whose progress line is polled every
+/// couple of seconds keeps its parser and never replays.
+pub const SCREEN_IDLE_EVICT: Duration = Duration::from_secs(30)
+
+/// One session's capture state: the raw ring and the emulator fed from it.
+pub struct SessionCapture {
+    /// The captured bytes, oldest first.
+    pub ring: Vec<u8>
+    /// Built on demand, not at first byte: `vt::Parser` allocates a
+    /// `rows * cols` grid and does full escape processing on every byte, and
+    /// this is the hot path — a plain shell streaming logs shouldn't pay for
+    /// a grid nobody renders. `ensure_screen` replays the ring when wanted.
+    pub screen: Option<Parser>
+    /// When the emulator was last read, for [`SCREEN_IDLE_EVICT`].
+    pub screen_last_read: Option<Instant>
+}
+
+impl SessionCapture {
+    pub fn new() -> SessionCapture {
+        SessionCapture {
+            // Reserved once, up front, so a session sitting at the cap
+            // doesn't grow on the very next append.
+            ring: Vec::with_capacity(BUFFER_MAX_BYTES),
+            screen: None,
+            screen_last_read: None,
+        }
+    }
+    /// Append `data` to the ring, trim to the cap, and feed the emulator if
+    /// one exists.
+    pub fn push(&mut self, data: &[u8]) {
+        self.ring.extend_from_slice(data)
+        if self.ring.len() > BUFFER_MAX_BYTES {
+            let excess = self.ring.len() - BUFFER_MAX_BYTES
+            // I.e. every push once the ring sits at the cap. Shifting the
+            // retained tail down is allocation-free.
+            let keep = self.ring.len() - excess
+            self.ring.copy_within(excess.., 0)
+            self.ring.truncate(keep)
+            // Only reclaim when capacity has drifted well past the cap —
+            // shrinking back to the cap on every over-cap append (the old
+            // behaviour) forced a grow-then-shrink reallocation on every
+            // single append once a session reached steady state, since a
+            // ring already sitting at capacity has no room for the next
+            // chunk. Amortized growth is left alone below this threshold.
+            if self.ring.capacity() > BUFFER_MAX_BYTES * 2 {
+                // Std `Vec::shrink_to` reallocs toward max(cap, len) and never
+                // grows; len is exactly the cap here, so this lands on the cap.
+                self.ring.shrink_to(BUFFER_MAX_BYTES)
+            }
+        }
+        // Evicted here, on the thread that pays for it: this is the only
+        // place that knows the emulator is still being fed.
+        let stale = match self.screen_last_read {
+            Some(last) => last.elapsed() >= SCREEN_IDLE_EVICT
+            None => false
+        }
+        if stale {
+            self.screen = None
+            self.screen_last_read = None
+        }
+        if let Some(parser) = self.screen.as_mut() {
+            parser.process(data)
+        }
+    }
+    /// The emulator, built from a replay of the ring if it does not exist yet.
+    ///
+    /// The replay makes lazy creation invisible: the ring is the exact record
+    /// of what an absent emulator missed. Past 256 KiB the ring has dropped
+    /// its oldest bytes, but the only reader of this grid wants the bottom
+    /// few rows of the *current* screen anyway.
+    pub fn ensure_screen(&mut self, rows: u16, cols: u16) -> &mut Parser {
+        self.screen_last_read = Some(Instant::now())
+        if self.screen.is_none() {
+            let mut parser = Parser::new(rows, cols, 0)
+            parser.process(self.ring.as_slice())
+            self.screen = Some(parser)
+        }
+        self.screen.as_mut().expect("just populated above")
+    }
+}
+
+/// In-memory ring of PTY output per session. Feeds the pane-tracker's
+/// output-stability heuristic and the notification manager. Not persisted.
+///
+/// Alongside the raw ring, each session gets a headless terminal emulator
+/// (`vt::Parser`) fed the same bytes. The ring backs the idle heuristic
+/// (needs only a stable screen *hash*); the emulator backs the sidebar
+/// **progress line**, which needs the *rendered* bottom rows — AI TUIs
+/// disagree at the byte level (Claude Code redraws via `\r`, Codex via
+/// absolute cursor positioning) but converge on the same visible screen.
+///
+/// State is sharded per session (`RwLock` of `Arc` per session, map guard
+/// held only long enough to clone one out — same shape as
+/// `SharedStateWatcher` in `pane_tracker`) rather than one process-wide
+/// `Mutex<Map<..>>`: `Parser::process` is a real cost (full escape
+/// processing into a cell grid), and with a dozen tabs emitting at the 8ms
+/// flush cadence, one shared lock would serialize all of them on PTY reader
+/// threads that are otherwise parallel. Sharding leaves only a read lock on a
+/// `Map` lookup as shared contention.
+pub struct OutputCapture {
+    /// Read-mostly: written only when a session appears or is torn down.
+    sessions: RwLock<Map<i64, Arc<Mutex<SessionCapture>>>>
+    /// Durable transcript sink, attached in `AppState` and absent in this
+    /// module's unit tests. Hangs off `OutputCapture` because this type is
+    /// the single fan-in for PTY output, so one wiring point covers every
+    /// spawn path — present and future.
+    transcripts: Option<Arc<TranscriptStore>>
+}
+
+impl Default for OutputCapture {
+    fn default() -> OutputCapture {
+        OutputCapture::new()
+    }
+}
+
+impl OutputCapture {
+    pub fn new() -> OutputCapture {
+        OutputCapture {
+            sessions: RwLock::new(Map::new()),
+            transcripts: None,
+        }
+    }
+    pub fn with_transcripts(mut self, transcripts: Arc<TranscriptStore>) -> OutputCapture {
+        self.transcripts = Some(transcripts)
+        self
+    }
+    /// This session's shard, creating it if it does not exist yet.
+    ///
+    /// Takes the read lock first and only upgrades to a write on the miss —
+    /// the map is written once per session lifetime and read on every chunk,
+    /// so the common path must not queue behind writers.
+    pub fn shard(&self, session_id: i64) -> Arc<Mutex<SessionCapture>> {
+        {
+            let map = self.sessions.read_ignore_poison()
+            if let Some(existing) = map.get(&session_id) {
+                return existing.clone()
+            }
+        }
+        let mut map = self.sessions.write_ignore_poison()
+        match map.get(&session_id) {
+            Some(existing) => existing.clone()
+            None => {
+                let created = Arc::new(Mutex::new(SessionCapture::new()))
+                let _ = map.insert(session_id, created.clone())
+                created
+            }
+        }
+    }
+    /// This session's shard, or `None` when nothing has been captured under
+    /// that id — a session that never spawned, or one already torn down.
+    ///
+    /// Read-only counterpart of [`Self::shard`]: a query about an unknown
+    /// session must not allocate a shard, or polling an idle session's
+    /// progress line would leak one entry per poll.
+    fn existing_shard(&self, session_id: i64) -> Option<Arc<Mutex<SessionCapture>>> {
+        let map = self.sessions.read_ignore_poison()
+        match map.get(&session_id) {
+            Some(entry) => Some(entry.clone())
+            None => None
+        }
+    }
+    /// How many sessions currently hold capture state. Test-facing.
+    pub fn session_count(&self) -> usize {
+        let map = self.sessions.read_ignore_poison()
+        map.len()
+    }
+    /// Whether `session_id` has capture state at all.
+    pub fn has_session(&self, session_id: i64) -> bool {
+        let map = self.sessions.read_ignore_poison()
+        map.contains_key(&session_id)
+    }
+    /// Poison `session_id`'s shard the way a PTY reader thread panicking mid
+    /// `push` would.
+    ///
+    /// Lives here because the shard is private: the monitor tick's
+    /// poison-recovery paths are only testable if a test can reproduce the
+    /// state they recover from. Recovery after poisoning is std's via
+    /// `lock_ext` (`lock_ignore_poison`).
+    pub fn poison_shard_for_test(&self, session_id: i64) {
+        let shard = self.shard(session_id)
+        let handle = std::thread::spawn(
+            move fn() {
+                let _guard = shard.lock()
+                panic("simulate a PTY reader thread panic while holding a capture shard")
+            },
+        )
+        let _ = handle.join()
+    }
+    /// Whether `session_id`'s shard is poisoned. Test-facing counterpart of
+    /// [`Self::poison_shard_for_test`].
+    pub fn shard_is_poisoned(&self, session_id: i64) -> bool {
+        match self.existing_shard(session_id) {
+            Some(shard) => shard.get().is_poisoned()
+            None => false
+        }
+    }
+    /// Whether an emulator has been built for `session_id` yet. Test-facing:
+    /// `push` deliberately never builds a grid, and a regression here is
+    /// silent apart from CPU.
+    pub fn has_screen(&self, session_id: i64) -> bool {
+        match self.existing_shard(session_id) {
+            Some(shard) => {
+                let guard = shard.lock_ignore_poison()
+                guard.screen.is_some()
+            }
+            None => false
+        }
+    }
+    /// The emulator's grid size for `session_id`, or `None` when it has none.
+    pub fn screen_size(&self, session_id: i64) -> Option<(u16, u16)> {
+        let shard = self.existing_shard(session_id)?
+        let guard = shard.lock_ignore_poison()
+        match guard.screen.as_ref() {
+            Some(parser) => Some(parser.screen().size())
+            None => None
+        }
+    }
+    /// The full captured ring for `session_id`, as a lossy string.
+    pub fn buffer_text(&self, session_id: i64) -> Option<String> {
+        let shard = self.existing_shard(session_id)?
+        let guard = shard.lock_ignore_poison()
+        Some(String::from_utf8_lossy(guard.ring.as_slice()))
+    }
+    /// Bytes currently held for `session_id`.
+    pub fn buffer_len(&self, session_id: i64) -> Option<usize> {
+        let shard = self.existing_shard(session_id)?
+        let guard = shard.lock_ignore_poison()
+        Some(guard.ring.len())
+    }
+    /// Append `data` to the session buffer, discarding the oldest bytes past
+    /// `BUFFER_MAX_BYTES`. The same bytes feed the session's terminal
+    /// emulator, if one exists.
+    ///
+    /// `push` deliberately does **not** create the emulator (see
+    /// `SessionCapture::screen`'s doc); it's built on demand by
+    /// `resize_screen` / `screen_tail` via `ensure_screen`.
+    pub fn push(&self, session_id: i64, data: &[u8]) {
+        // Before this type's own lock, so the transcript ring is never held
+        // together with a session shard, and the two lock sets can't order
+        // against each other.
+        if let Some(transcripts) = self.transcripts.as_ref() {
+            transcripts.record(session_id, data)
+        }
+        // Map guard released here, before the shard is locked: the expensive
+        // vt parse must not run while another session's reader thread waits
+        // on a process-wide lock — the whole point of sharding.
+        let shard = self.shard(session_id)
+        let mut guard = shard.lock_ignore_poison()
+        guard.push(data)
+    }
+    /// Resize a session's emulator grid to match the real PTY size. Called
+    /// from the `resize_pty` command alongside `PtyManager::resize` so
+    /// absolute-positioning TUIs (Codex) render into a grid the right shape —
+    /// otherwise a status line drawn at the real bottom row would be clipped.
+    pub fn resize_screen(&self, session_id: i64, rows: u16, cols: u16) {
+        if rows == 0 || cols == 0 {
+            return
+        }
+        // Defense-in-depth clamp: unbounded dimensions from a compromised
+        // renderer would OOM the `rows * cols` grid. `resize_pty` already
+        // clamps; this bounds any other caller against the same constant.
+        let rows = if rows > MAX_TERMINAL_DIM {
+            MAX_TERMINAL_DIM
+        } else {
+            rows
+        }
+        let cols = if cols > MAX_TERMINAL_DIM {
+            MAX_TERMINAL_DIM
+        } else {
+            cols
+        }
+        // `existing_shard`, not `shard`: a resize for a session that never
+        // captured any output must not allocate a `rows * cols` grid nothing
+        // will render — up to 40 MB at the dimension cap, freed by no removal.
+        let Some(shard) = self.existing_shard(session_id) else {
+            return
+        }
+        let mut guard = shard.lock_ignore_poison()
+        guard.ensure_screen(rows, cols).set_size(rows, cols)
+    }
+    /// Escape sequences that repaint this session's current screen from a
+    /// blank terminal, sized to the caller's grid. `None` when the session
+    /// has no captured output, or when its screen renders entirely blank.
+    ///
+    /// This is the reattach path: a pane mounting against an already-running
+    /// process starts empty and stays empty until that process next writes,
+    /// which for an idle TUI is never. This module's emulator is the one
+    /// thing that knows what the screen looks like.
+    ///
+    /// `state_formatted`, not `contents_formatted`: input modes (bracketed
+    /// paste, mouse reporting) must reach the reattaching terminal too, or it
+    /// renders correctly and then mangles the next paste. What it cannot
+    /// carry is the alternate-screen switch — `vt` renders whichever grid is
+    /// current without the `?1049` toggle that selected it.
+    ///
+    /// Blank screens return `None` on purpose: the replay opens with a clear,
+    /// so answering blank output with "clear the screen" would wipe a pane
+    /// that had content.
+    pub fn screen_replay(&self, session_id: i64, rows: u16, cols: u16) -> Option<Vec<u8>> {
+        if rows == 0 || cols == 0 {
+            return None
+        }
+        // Same clamp as `resize_screen`.
+        let rows = if rows > MAX_TERMINAL_DIM {
+            MAX_TERMINAL_DIM
+        } else {
+            rows
+        }
+        let cols = if cols > MAX_TERMINAL_DIM {
+            MAX_TERMINAL_DIM
+        } else {
+            cols
+        }
+        // `existing_shard`, not `shard`: an unknown session must neither
+        // allocate nor take the write lock.
+        let shard = self.existing_shard(session_id)?
+        let mut guard = shard.lock_ignore_poison()
+        let parser = guard.ensure_screen(rows, cols)
+        // Usually already the right shape via `resize_pty`; matters when the
+        // pane's grid moved while the session had no PTY to resize.
+        parser.set_size(rows, cols)
+        let screen = parser.screen()
+        let size = screen.size()
+        let screen_cols = size.1
+        let mut any_content = false
+        for row in screen.rows(0, screen_cols) {
+            if !row.trim().is_empty() {
+                any_content = true
+            }
+        }
+        if !any_content {
+            return None
+        }
+        Some(screen.state_formatted())
+    }
+    /// The rendered bottom region of the session's screen: the last `max_rows`
+    /// non-blank rows, joined by `\n`. Input to
+    /// `monitor::progress::extract_progress_line`. A *region*, not the single
+    /// last row, because the spinner is usually pinned a few rows above the
+    /// input box / status bar. `None` when the session has no captured output
+    /// or its screen renders entirely blank.
+    pub fn screen_tail(&self, session_id: i64, max_rows: usize) -> Option<String> {
+        // Nothing captured for this id, so no grid to allocate — polled once
+        // per session per tick, so an unknown id must stay free.
+        let shard = self.existing_shard(session_id)?
+        let mut guard = shard.lock_ignore_poison()
+        let parser = guard.ensure_screen(SCREEN_DEFAULT_ROWS, SCREEN_DEFAULT_COLS)
+        let screen = parser.screen()
+        let size = screen.size()
+        let row_count = size.0
+        let cols = size.1
+        // Find the bottom-most row with content via cells, not rendering:
+        // `rows()` allocates a String per row of the whole grid, and this
+        // runs per session every tick just to keep eight rows.
+        let mut last_found: Option<u16> = None
+        let mut r = row_count
+        while r > 0 && last_found.is_none() {
+            r -= 1
+            let mut c: u16 = 0
+            while c < cols && last_found.is_none() {
+                if let Some(cell) = screen.cell(r, c) {
+                    if cell.has_contents() {
+                        last_found = Some(r)
+                    }
+                }
+                c = c.saturating_add(1)
+            }
+        }
+        let Some(last) = last_found else {
+            return None
+        }
+        let span: u16 = u16::saturating_from(max_rows.saturating_sub(1))
+        let start = last.saturating_sub(span)
+        // `last + 1` exclusive end: the equal-rows branch of `contents_between`
+        // falls back to a whole-grid `rows().nth()` render, which this avoids.
+        let region = screen.contents_between(start, 0, last.saturating_add(1), 0)
+        // Trailing newline per row; wrapped rows stay joined as one logical
+        // line, which is what the spinner recognizer wants.
+        Some(region.trim_end_matches('\n').to_string())
+    }
+    /// Remove the buffer + emulator for `session_id` (call on session
+    /// close/delete).
+    ///
+    /// Also the moment a session's transcript is written out: every teardown
+    /// path (close/delete commands, exit detector, project cascade) funnels
+    /// through here, so "persist on session end" doesn't depend on each of
+    /// them remembering to.
+    pub fn remove(&self, session_id: i64) {
+        if let Some(transcripts) = self.transcripts.as_ref() {
+            transcripts.finish(session_id)
+        }
+        // One removal drops the ring and the emulator together, since they
+        // are one value.
+        let mut map = self.sessions.write_ignore_poison()
+        let _ = map.remove(&session_id)
+    }
+    /// Drop the in-memory buffers, leaving transcript files alone.
+    pub fn clear_memory(&self) {
+        self.sessions.write_ignore_poison().clear()
+    }
+    /// Drop every buffered session. Used by `import_settings` in replace mode
+    /// where the DB is wiped — leftover buffers would be keyed on session ids
+    /// that no longer exist.
+    pub fn clear(&self) {
+        if let Some(transcripts) = self.transcripts.as_ref() {
+            transcripts.clear()
+        }
+        let mut map = self.sessions.write_ignore_poison()
+        map.clear()
+    }
+    /// Return the last `max_bytes` of the session's accumulated buffer with
+    /// ANSI escape sequences stripped. Returns None if no buffer exists.
+    /// Delegates to `buffer_tail_raw` for the common tail-extraction logic.
+    pub fn buffer_tail_ansi_stripped(&self, session_id: i64, max_bytes: usize) -> Option<String> {
+        let raw = self.buffer_tail_raw(session_id, max_bytes)?
+        Some(ansi_regex().replace_all(&raw, ""))
+    }
+    /// Return the last `max_bytes` of the session's accumulated buffer as a
+    /// lossy UTF-8 string, WITHOUT stripping ANSI escape sequences. Used by
+    /// `run_heuristic_backstop` so that `on_pane_output` (the single ANSI-strip
+    /// site) receives raw terminal content.
+    pub fn buffer_tail_raw(&self, session_id: i64, max_bytes: usize) -> Option<String> {
+        let shard = self.existing_shard(session_id)?
+        let guard = shard.lock_ignore_poison()
+        let ring = &guard.ring
+        if ring.is_empty() {
+            return Some(String::new())
+        }
+        let start = ring.len().saturating_sub(max_bytes)
+        let tail = ring.slice(start, ring.len())
+        Some(String::from_utf8_lossy(tail))
+    }
+    /// Test-only accessor for the session's ring capacity. Used by a
+    /// test to verify a burst that briefly overflowed the cap does
+    /// not leave 2× the documented size sitting in allocated memory.
+    pub fn ring_capacity(&self, session_id: i64) -> Option<usize> {
+        let shard = self.existing_shard(session_id)?
+        let guard = shard.lock_ignore_poison()
+        Some(guard.ring.capacity())
+    }
+}

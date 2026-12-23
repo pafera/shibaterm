@@ -1,0 +1,25 @@
+{
+  "$comment": [
+    "One table for both implementations of `format_tokens` / `formatTokens`:",
+    "the CLI's renderer and the TypeScript panels'. Both must print the same",
+    "count the same way.",
+    "",
+    "Cases are [input, expected]. The last is `i64::MAX`, which JS cannot",
+    "represent exactly — it must still land on the same string."
+  ],
+  "cases": [
+    [0, "0"],
+    [847, "847"],
+    [1000, "1.0k"],
+    [12400, "12k"],
+    [999999, "1000k"],
+    [1830000, "1.83M"],
+    [24000000, "24.0M"],
+    [999999999, "1000.0M"],
+    [1540000000, "1.54B"],
+    [25772900000, "25.8B"],
+    [3100000000000, "3.10T"],
+    [9223372036854775807, "9223372.0T"],
+    [-1, "—"]
+  ]
+}

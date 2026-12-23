@@ -1,0 +1,22 @@
+[package]
+name = "shibaterm_webview"
+version = "0.2.8"
+edition = "2026"
+license = "GPL-3.0-or-later"
+description = "The native windows of shibaterm: WKWebViews driven over a JSON line protocol"
+shibac = ">=0.2.2, <0.3"
+
+[dependencies]
+webview = "0.1"
+
+# One binary, and a second *package* rather than a second `[[bin]]` in the root:
+# a `[dependencies.c]` entry links into every binary of its package, so WebKit
+# stays out of the CLI only if the window lives here.
+# The binary is named `shibaterm-webview`, which is not the package name, so it
+# lives at `src/bin/shibaterm-webview.shiba`, which is where shibac looks.
+[[bin]]
+name = "shibaterm-webview"
+
+[profile.release]
+panic = "abort"
+backend = "llvm"

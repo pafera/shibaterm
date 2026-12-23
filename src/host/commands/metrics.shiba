@@ -1,0 +1,81 @@
+//! Per-session, per-model cost IPC.
+//!
+//! `db::metrics::session_model_usage` is the ledger `SessionGitContext.spend`
+//! already blends into one total; this exposes the rows behind that total,
+//! each priced independently — the same per-bucket `PricingConfig::estimate`
+//! call `commands::trends::assemble` uses for its by-model chart, so a model
+//! missing from the price table is reported once, the same way, everywhere.
+use pkg::app::state::AppState
+use pkg::base::error::ShibatermError
+use pkg::base::lock_ext::RwLockExt
+use pkg::base::types::{ModelSpend, ModelUsage, PricedUsageBucket}
+use pkg::host::commands::helpers::offload
+
+/// IPC: token and dollar breakdown per model for one session.
+///
+/// A session with one model returns one row; `db::metrics::add_session_usage_by_model`
+/// writes a `session_model_usage` row per tick's model, so a session that
+/// switched models mid-run returns one row per model actually used.
+///
+/// Wire args: `sessionId`.
+pub fn get_session_model_costs(state: &AppState, session_id: i64) -> Result<
+    Vec<ModelSpend>,
+    ShibatermError,
+> {
+    offload(state, fn(s) { get_session_model_costs_blocking(s, session_id) })
+}
+
+pub fn get_session_model_costs_blocking(state: &AppState, session_id: i64) -> Result<
+    Vec<ModelSpend>,
+    ShibatermError,
+> {
+    let by_model = state.storage.db.session_model_usage(session_id).map_err(
+        pkg::host::commands::helpers::db_error,
+    )?
+    let pricing = state.config.current.read_ignore_poison().pricing.clone()
+    let mut out: Vec<ModelSpend> = Vec::new()
+    for b in by_model {
+        out.push(pricing.model_spend(b))
+    }
+    Ok(out)
+}
+
+/// IPC: spend over time for one session, bucketed by
+/// `db::metrics::session_usage_timeline`. Priced through the same
+/// `PricingConfig::model_spend` call every other per-model row in this file
+/// goes through, so a model missing from the price table is reported once, the
+/// same way, everywhere.
+///
+/// Wire args: `sessionId`.
+pub fn get_session_cost_timeline(state: &AppState, session_id: i64) -> Result<
+    Vec<PricedUsageBucket>,
+    ShibatermError,
+> {
+    offload(state, fn(s) { get_session_cost_timeline_blocking(s, session_id) })
+}
+
+pub fn get_session_cost_timeline_blocking(state: &AppState, session_id: i64) -> Result<
+    Vec<PricedUsageBucket>,
+    ShibatermError,
+> {
+    let buckets = state.storage.db.session_usage_timeline(session_id).map_err(
+        pkg::host::commands::helpers::db_error,
+    )?
+    let pricing = state.config.current.read_ignore_poison().pricing.clone()
+    let mut out: Vec<PricedUsageBucket> = Vec::new()
+    for b in buckets {
+        out.push(
+            PricedUsageBucket {
+                bucket_start: b.bucket_start,
+                spend: pricing.model_spend(
+                    ModelUsage {
+                        model: b.model,
+                        sessions: 1,
+                        usage: b.usage,
+                    },
+                ),
+            },
+        )
+    }
+    Ok(out)
+}

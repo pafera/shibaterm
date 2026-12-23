@@ -1,0 +1,78 @@
+//! Tests for `source_scan.shiba`.
+use pkg::base::source_scan::{is_ident_char, skip_literal, skip_ws, strip_comments}
+
+fn text(chars: &[char]) -> String {
+    let mut out = String::new()
+    for c in chars.iter() {
+        out.push(*c)
+    }
+    out
+}
+
+#[test]
+fn line_comments_blank_to_spaces() {
+    assert_eq(
+        text(&strip_comments("let x = 1 // invoke(\nlet y = 2")),
+        "let x = 1           \nlet y = 2",
+    )
+}
+
+#[test]
+fn block_comments_blank_but_keep_newlines() {
+    assert_eq(text(&strip_comments("a/*x\ny*/b")), "a   \n   b")
+}
+
+#[test]
+fn unterminated_block_comment_blanks_to_eof() {
+    assert_eq(text(&strip_comments("a/*open")), "a      ")
+}
+
+#[test]
+fn literals_stay_intact() {
+    assert_eq(
+        text(&strip_comments("let s = \"//not a comment\"; // real")),
+        "let s = \"//not a comment\";        ",
+    )
+}
+
+#[test]
+fn escaped_quotes_do_not_end_literals() {
+    assert_eq(text(&strip_comments("\"a\\\"//b\" // c")), "\"a\\\"//b\"     ")
+}
+
+#[test]
+fn offsets_are_preserved() {
+    let source = "ab // cd\nef /* gh\nij */ kl"
+    let stripped = strip_comments(source)
+    assert_eq(stripped.len(), source.chars().count())
+    assert_eq(text(&stripped), "ab      \nef      \n      kl")
+}
+
+#[test]
+fn ident_chars_are_alnum_underscore_and_dollar() {
+    assert(is_ident_char('a'), "letter")
+    assert(is_ident_char('9'), "digit")
+    assert(is_ident_char('_'), "underscore")
+    assert(is_ident_char('$'), "dollar")
+    assert(!is_ident_char('-'), "dash")
+    assert(!is_ident_char(' '), "space")
+    assert(!is_ident_char('/'), "slash")
+}
+
+#[test]
+fn skip_ws_advances_past_whitespace() {
+    let chars: Vec<char> = " \t\nx".chars().collect()
+    let mut i = 0
+    skip_ws(&chars, &mut i)
+    assert_eq(i, 3)
+    skip_ws(&chars, &mut i)
+    assert_eq(i, 3)
+}
+
+#[test]
+fn skip_literal_lands_just_past_the_closing_quote() {
+    let chars: Vec<char> = "\"ab\\\"c\" rest".chars().collect()
+    assert_eq(skip_literal(&chars, 0), 7)
+    let open: Vec<char> = "\"ab".chars().collect()
+    assert_eq(skip_literal(&open, 0), 3)
+}

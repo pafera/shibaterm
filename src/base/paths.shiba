@@ -1,0 +1,259 @@
+//! Single resolution point for every location ShibaTerm writes to, and the
+//! file-mode policy that applies to all of them.
+//!
+//! 1. **No fallback for an unresolvable data directory** — `data_root` errors
+//!    rather than guessing.
+//! 2. **Everything under the data root is owner-only** (dirs `0700`, files
+//!    `0600` on Unix; loose modes are repaired in place).
+use std::env
+use std::fs
+use std::fs::{File, OpenOptions, Permissions}
+use std::io
+use std::path::{Path, PathBuf}
+
+/// Directory name under the platform data-local root; changing it orphans
+/// existing databases.
+const APP_DIR: &str = "shibaterm"
+
+/// Owner-only directory mode. Applied to the data root and every directory
+/// created beneath it.
+pub const PRIVATE_DIR_MODE: u32 = 0o700
+
+/// Owner-only file mode. Applied to the database, transcripts, and logs.
+pub const PRIVATE_FILE_MODE: u32 = 0o600
+
+/// Error when the platform data directory can't be resolved. Deliberately
+/// verbose — it's the whole diagnostic the user sees before refusing to
+/// start.
+fn no_data_dir() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::NotFound,
+        "could not determine the platform data directory (is $HOME set?). ShibaTerm refuses to start rather than write your session history to an unpredictable relative path.",
+    )
+}
+
+/// The user's home directory: `$HOME` when set (shiba's `env::home_dir()`),
+/// else the passwd entry for the real uid. Without it a launchd/Finder launch
+/// with `HOME` unset resolved nowhere, and downstream callers fell back to a
+/// literal `~`. `None` only when neither source answers.
+pub fn resolved_home() -> Option<PathBuf> {
+    if let Some(home) = env::home_dir() {
+        if !home.is_empty() {
+            return Some(home)
+        }
+    }
+    // `struct passwd` (72 bytes) on 64-bit macOS: pw_name@0, pw_passwd@8,
+    // pw_uid@16, pw_gid@20, pw_change@24, pw_class@32, pw_gecos@40, pw_dir@48,
+    // pw_shell@56. `getpwuid_r` into our own buffer. Bytes are copied out
+    // lossily (never `CStr::to_str`, which is unchecked UTF-8).
+    let mut buf: Vec<u8> = vec![0u8; 4096]
+    let mut result_holder: Vec<u8> = vec![0u8; 8]
+    let rc = unsafe {
+        getpwuid_r(
+            getuid(),
+            buf.as_mut_ptr(),
+            buf.len(),
+            result_holder.as_mut_ptr() as *mut *mut u8,
+        )
+    }
+    if rc != 0 {
+        return None
+    }
+    let pw = unsafe {
+        std::ptr::read(result_holder.as_ptr() as *const *const u8)
+    }
+    if pw.is_null() {
+        return None
+    }
+    let dir_ptr = unsafe {
+        std::ptr::read(pw.add(48) as *const *const u8)
+    }
+    if dir_ptr.is_null() {
+        return None
+    }
+    let mut bytes: Vec<u8> = Vec::new()
+    let mut i: usize = 0
+    while i < 8192 {
+        let b = unsafe {
+            std::ptr::read(dir_ptr.add(i))
+        }
+        if b == 0 {
+            break
+        }
+        bytes.push(b)
+        i += 1
+    }
+    if bytes.is_empty() {
+        return None
+    }
+    Some(PathBuf::from(&String::from_utf8_lossy(&bytes)))
+}
+
+extern "c" {
+    fn getuid() -> u32
+    fn getpwuid_r(uid: u32, pwd: *mut u8, buflen: usize, result: *mut *mut u8) -> i32
+}
+
+/// The platform data-local directory. The vector family `paths` pins these
+/// bytes.
+fn data_local_dir() -> Option<PathBuf> {
+    match resolved_home() {
+        Some(home) => Some(home.join("Library").join("Application Support"))
+        None => None
+    }
+}
+
+/// `<platform data-local dir>/shibaterm` — the parent of `sessions.db`,
+/// `transcripts/`, and (on non-macOS) `logs/`.
+///
+/// Returns `Err` rather than falling back to a literal `~/.local/share`:
+/// `~` is an ordinary directory name, so that silently wrote the user's
+/// whole history to `./~/.local/share/shibaterm/` relative to the process
+/// cwd.
+pub fn data_root() -> Result<PathBuf, io::Error> {
+    // An explicit override, so a test, a second profile, or a tool pointed
+    // at a copy can read another tree without faking `$HOME`. Empty is
+    // treated as unset: `VAR= cmd` is how a shell clears one, not how it
+    // sets an empty root.
+    if let Some(dir) = env::var_os("SHIBATERM_DATA_DIR") {
+        if !dir.as_os_str().is_empty() {
+            return Ok(PathBuf::from_os(dir))
+        }
+    }
+    match data_local_dir() {
+        Some(dir) => Ok(dir.join(APP_DIR))
+        None => Err(no_data_dir())
+    }
+}
+
+/// `<data root>/sessions.db`.
+pub fn database_path() -> Result<PathBuf, io::Error> {
+    Ok(data_root()?.join("sessions.db"))
+}
+
+/// `<data root>/transcripts`.
+pub fn transcripts_dir() -> Result<PathBuf, io::Error> {
+    Ok(data_root()?.join("transcripts"))
+}
+
+/// Per-OS directory for session log files. macOS uses
+/// `~/Library/Logs/ShibaTerm/` per the HIG, so Console.app surfaces it
+/// without the user needing to know the path.
+pub fn log_dir() -> Result<PathBuf, io::Error> {
+    match resolved_home() {
+        Some(home) => Ok(home.join("Library").join("Logs").join("ShibaTerm"))
+        None => Err(no_data_dir())
+    }
+}
+
+/// Create `dir` (and missing parents) owner-only, repairing the mode if it
+/// already exists looser. The repair matters: creation mode only applies to
+/// dirs actually created, and every install predating this helper has a
+/// `0755` tree already on disk.
+pub fn ensure_private_dir(dir: Path) -> Result<(), io::Error> {
+    // No special case for the empty path. The walk below breaks immediately and
+    // reaches the same `metadata` call. Recursive creation at the private mode
+    // where the path is new, then an unconditional narrow of the leaf. Walk up
+    // to the nearest existing ancestor, collecting the missing chain on the
+    // way; create it top-down so each new dir gets the mode.
+    let mut chain: Vec<PathBuf> = Vec::new()
+    let mut step: Option<PathBuf> = Some(dir.to_path_buf())
+    while let Some(p) = step {
+        // An empty path is the walk's end for a relative path (`a`'s parent
+        // is ``), and creating it would fail; std's `create_dir_all` skips
+        // it for the same reason.
+        if p.is_empty() || p.exists() {
+            break
+        }
+        let parent = p.parent().map(fn(parent) { parent.to_path_buf() })
+        chain.push(p)
+        step = parent
+    }
+    // Root-most first, so every directory this call creates gets the private
+    // mode. The previous split (plain `create_dir_all` when no ancestor
+    // existed) left the whole chain at the umask default, i.e.
+    // world-traversable.
+    let mut i = chain.len()
+    while i > 0 {
+        i -= 1
+        // A concurrent creator (a second instance, a racing test) makes this
+        // return `AlreadyExists`. An existing *file* is not success:
+        // `create_dir_all` re-checks `is_dir()` and propagates the error, so
+        // the mode repair below must not chmod a file to 0700.
+        if let Err(e) = fs::create_dir_with_mode(&chain[i], PRIVATE_DIR_MODE) {
+            if e.kind() != io::ErrorKind::AlreadyExists {
+                return Err(e)
+            }
+        }
+    }
+    let meta = fs::metadata(dir)?
+    if !meta.is_dir() {
+        return Err(
+            io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                &format("`{}` exists and is not a directory", dir.display()),
+            ),
+        )
+    }
+    let perms = meta.permissions()
+    if (perms.mode() & 0o777) != PRIVATE_DIR_MODE {
+        fs::set_permissions(dir, Permissions::from_mode(PRIVATE_DIR_MODE))?
+    }
+    Ok(())
+}
+
+/// Narrow an existing file to owner-only. Missing files are not an error —
+/// callers use this to repair whatever a previous version left behind.
+pub fn harden_file(path: Path) -> Result<(), io::Error> {
+    let meta = match fs::metadata(path) {
+        Ok(m) => m
+        Err(e) => {
+            if e.kind() == io::ErrorKind::NotFound {
+                return Ok(())
+            }
+            return Err(e)
+        }
+    }
+    let perms = meta.permissions()
+    if (perms.mode() & 0o777) != PRIVATE_FILE_MODE {
+        fs::set_permissions(path, Permissions::from_mode(PRIVATE_FILE_MODE))?
+    }
+    Ok(())
+}
+
+/// `File::create` with owner-only mode applied at creation, so the file is
+/// never briefly world-readable.
+pub fn create_private_file(path: Path) -> Result<File, io::Error> {
+    let mut options = OpenOptions::new()
+    options.write(true).create(true).truncate(true).mode(PRIVATE_FILE_MODE)
+    options.open(path)
+}
+
+/// Open a log file in append mode, owner-only. Append (not truncate) so two
+/// app instances racing to the same path both keep their output.
+pub fn open_private_append(path: Path) -> Result<File, io::Error> {
+    let mut options = OpenOptions::new()
+    options.create(true).append(true).mode(PRIVATE_FILE_MODE)
+    let file = options.open(path)?
+    // `mode` only applies at creation; narrow explicitly for a pre-existing
+    // log.
+    harden_file(path)?
+    Ok(file)
+}
+
+/// Repair permissions on the SQLite trio at startup, for databases created
+/// before this policy existed. Only the main file needs correct mode going
+/// forward — SQLite copies its mode onto the `-wal`/`-shm`/journal files it
+/// creates.
+pub fn harden_database_files(db_path: Path) -> Result<(), io::Error> {
+    harden_file(db_path)?
+    for suffix in ["-wal", "-shm"] {
+        let mut name = db_path.as_os_str().to_os_string()
+        name.push(suffix)
+        // `PathBuf::from_os`, not `Path::new(name.to_str().unwrap())`: a
+        // non-UTF-8 data root must not panic the startup sweep.
+        let sibling = PathBuf::from_os(name)
+        harden_file(sibling.as_path())?
+    }
+    Ok(())
+}

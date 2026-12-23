@@ -1,0 +1,93 @@
+//! Tests for `rate_limits.shiba` plus the `rate_limits` oracle-vector consumer.
+use pkg::monitor::rate_limits::{codex_rate_limits, CodexRateLimits, RateLimitWindow}
+
+#[test]
+fn reads_both_windows_from_a_token_count_event() {
+    let line = "{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{},\"rate_limits\":{\"primary\":{\"used_percent\":4.0,\"window_minutes\":300,\"resets_at\":1776255257},\"secondary\":{\"used_percent\":1.0,\"window_minutes\":10080,\"resets_at\":1776855257}}}}"
+    let limits = codex_rate_limits(line).expect("both windows present")
+    let primary = limits.primary.expect("primary")
+    assert_eq(primary.used_percent, 4.0)
+    assert_eq(primary.window_minutes, 300)
+    assert_eq(primary.resets_at, Some(1776255257))
+    let secondary = limits.secondary.expect("secondary")
+    assert_eq(secondary.used_percent, 1.0)
+    assert_eq(secondary.window_minutes, 10080)
+}
+
+#[test]
+fn a_line_with_no_rate_limits_yields_nothing() {
+    assert_eq(codex_rate_limits("{\"type\":\"event_msg\"}"), None)
+    assert_eq(codex_rate_limits("not json"), None)
+    assert_eq(codex_rate_limits("{\"payload\":{\"rate_limits\":{}}}"), None)
+}
+
+#[test]
+fn a_null_window_is_absent_not_zero_percent() {
+    let line = "{\"payload\":{\"rate_limits\":{\"primary\":null,\"secondary\":{\"used_percent\":2.0,\"window_minutes\":10080}}}}"
+    let limits = codex_rate_limits(line).expect("secondary present")
+    assert_eq(limits.primary, None)
+    assert_eq(limits.secondary.expect("secondary").used_percent, 2.0)
+}
+
+#[test]
+fn a_millisecond_reset_is_normalised_to_seconds() {
+    let line = "{\"payload\":{\"rate_limits\":{\"primary\":{\"used_percent\":4.0,\"window_minutes\":300,\"resets_at\":1776255257000}}}}"
+    let limits = codex_rate_limits(line).expect("primary")
+    assert_eq(limits.primary.expect("primary").resets_at, Some(1776255257))
+}
+
+#[test]
+fn a_window_without_a_reset_still_reports_its_percent() {
+    let line = "{\"payload\":{\"rate_limits\":{\"primary\":{\"used_percent\":4.0,\"window_minutes\":300}}}}"
+    let limits = codex_rate_limits(line).expect("primary")
+    assert_eq(limits.primary.expect("primary").resets_at, None)
+}
+
+fn window_from_json(v: &std::json::Value) -> Option<RateLimitWindow> {
+    if v.is_null() {
+        return None
+    }
+    Some(
+        RateLimitWindow {
+            used_percent: v.get("used_percent").unwrap().as_f64().unwrap(),
+            window_minutes: v.get("window_minutes").unwrap().as_i64().unwrap(),
+            resets_at: match v.get("resets_at") {
+                Some(r) => r.as_i64()
+                None => None
+            },
+        },
+    )
+}
+
+#[test]
+fn rate_limits_vectors_match_the_oracle() {
+    let text = std::fs::read_to_string("tests/vectors/rate_limits.json").unwrap()
+    let root: std::json::Value = std::json::from_str(&text).unwrap()
+    let cases = root.get("cases").unwrap().as_array().unwrap()
+    assert(cases.len() > 0, "no rate_limits vectors loaded")
+    assert_eq(cases.len() as i64, root.get_i64("count").unwrap())
+    let mut mismatches = 0
+    for case in cases.iter() {
+        let name = case.get_str("name").unwrap()
+        let input = case.get_str("input").unwrap()
+        let want_v = case.get("output").unwrap()
+        let want: Option<CodexRateLimits> = if want_v.is_null() {
+            None
+        } else {
+            Some(
+                CodexRateLimits {
+                    primary: window_from_json(want_v.get("primary").unwrap()),
+                    secondary: window_from_json(want_v.get("secondary").unwrap()),
+                },
+            )
+        }
+        let got = codex_rate_limits(input)
+        if got != want {
+            mismatches += 1
+            if mismatches <= 5 {
+                println("{name}: got {got:?} want {want:?}")
+            }
+        }
+    }
+    assert(mismatches == 0, &format("rate_limits vectors: {mismatches} mismatches"))
+}

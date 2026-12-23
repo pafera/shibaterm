@@ -1,0 +1,162 @@
+.group {
+  border-top: 1px solid var(--chrome-border);
+  margin-top: 20px;
+  padding-top: 16px;
+}
+
+.heading {
+  color: var(--ui-text-muted);
+  font-size: var(--fs-10);
+  text-transform: uppercase;
+  margin-bottom: 8px;
+}
+
+.row {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 2px 0;
+}
+
+.rowLabel {
+  color: var(--ui-text-dim);
+  font-size: var(--fs-10);
+}
+
+.rowValue {
+  color: var(--ui-text-muted);
+  font-size: var(--fs-10);
+  text-align: right;
+}
+
+.note {
+  color: var(--ui-text-dim);
+  font-size: var(--fs-9);
+  margin-top: 5px;
+  line-height: 1.6;
+}
+
+/* A row that does something. Composes `.row` so a clickable file line and a
+   static metric line stay the same shape — the affordance is the hover, not a
+   different layout. */
+.rowAction {
+  composes: row;
+  width: 100%;
+  border: none;
+  background: none;
+  border-radius: 3px;
+  cursor: pointer;
+  text-align: left;
+  font: inherit;
+}
+
+.rowAction:hover {
+  background: var(--ui-hover-bg);
+}
+
+.rowAction:hover .rowLabel,
+.rowAction:hover .rowValue {
+  color: var(--ui-hover-text);
+}
+
+/* A file row plus its "find sessions" button — two independent actions on
+   one line, so the reveal button can't be the outer element (no button-in-button). */
+.fileRow {
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
+}
+
+.fileRow .rowAction {
+  min-width: 0;
+}
+
+.fileRowFind {
+  flex: none;
+  align-self: center;
+  border: none;
+  background: none;
+  border-radius: 3px;
+  cursor: pointer;
+  color: var(--ui-text-dim);
+  font-size: var(--fs-10);
+  line-height: 1;
+  padding: 4px 6px;
+}
+
+.fileRowFind:hover {
+  background: var(--ui-hover-bg);
+  color: var(--ui-hover-text);
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.action {
+  background: var(--ui-control-surface);
+  border: 1px solid var(--chrome-border);
+  border-radius: 4px;
+  color: var(--ui-text-secondary);
+  cursor: pointer;
+  font-size: var(--fs-10);
+  padding: 3px 8px;
+}
+
+.action:hover {
+  color: var(--ui-hover-text);
+  background: var(--ui-hover-bg);
+}
+
+/* The one control in this panel that changes the user's repository. */
+.actionDanger {
+  composes: action;
+  background: var(--ui-danger-strong-bg);
+  border-color: var(--ui-status-error);
+  color: var(--ui-danger-text);
+}
+
+.toolBreakdown {
+  margin-top: 10px;
+}
+
+/* --- Weekly chart ------------------------------------------------------ */
+
+.chart {
+  margin-top: 14px;
+}
+
+.chartCaption {
+  color: var(--ui-text-dim);
+  font-size: var(--fs-9);
+  margin-bottom: 6px;
+}
+
+.bars {
+  display: flex;
+  align-items: flex-end;
+  gap: 4px;
+}
+
+.bar {
+  flex: 1;
+  border-radius: 2px;
+  background: var(--ui-accent-primary);
+}
+
+/* A week with no sessions still draws a 1px rule, so the axis reads as a
+   timeline rather than as missing data. */
+.bar[data-empty='true'] {
+  background: var(--chrome-border);
+}
+
+.axis {
+  display: flex;
+  justify-content: space-between;
+  color: var(--ui-text-dim);
+  font-size: var(--fs-9);
+  margin-top: 4px;
+}

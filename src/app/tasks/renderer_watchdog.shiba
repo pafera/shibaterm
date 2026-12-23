@@ -1,0 +1,196 @@
+//! Renderer watchdog.
+//!
+//! `spawn` takes the host's `WindowLabelsFn` and `ReloadFn`. The host's
+//! window-event hook calls `on_focus_event`, which stamps `windows.focus_since`;
+//! an absent entry reads as focused since app start.
+use std::collections::Map
+use std::sync::Arc
+use std::thread
+use std::time::{Duration, SystemTime}
+
+use pkg::app::state::AppState
+use pkg::base::lock_ext::MutexExt
+
+/// Renderer watchdog tick: wakes every `RENDERER_WATCHDOG_TICK_SECS`.
+pub const RENDERER_WATCHDOG_TICK_SECS: u64 = 3
+
+/// Missed beats before the renderer counts as dead.
+///
+/// *Derived* from the frontend's ping interval, not stated in absolute
+/// time: changing the ping interval can never leave a watchdog window too
+/// short (reloads a healthy renderer) or too long (waits out a dead one).
+/// The ping interval itself (`RENDERER_HEARTBEAT_MS` = 3000) is a shared
+/// runtime constant; see the module header.
+pub const RENDERER_MISSED_BEATS_BEFORE_STALE: u64 = 5
+
+/// `3000 * 5 / 1000` — the derived stale window.
+pub const RENDERER_STALE_SECS: u64 = 15
+
+pub const RENDERER_RELOAD_COOLDOWN_SECS: u64 = 30
+
+/// Reload one window by label.
+pub type ReloadFn = fn(&str) -> Result<(), String>
+
+/// The live window labels.
+pub type WindowLabelsFn = fn() -> Vec<String>
+
+/// Decide whether the renderer watchdog should reload the webview this tick.
+///
+/// Reloads only when the window has held OS focus longer than the staleness
+/// window, the heartbeat is `stale`, AND the cooldown has elapsed. Millis
+/// since Unix epoch throughout; saturating subtraction keeps a clock running
+/// backwards from triggering a spurious reload. Pure helper, unit-tested
+/// without a running webview or real time. `last_heartbeat_ms` seeds to app
+/// start time so the boot window counts as a fresh beat.
+///
+/// `focused_since_ms` is `None` while unfocused, and the answer is always
+/// "no" then: macOS suspends a backgrounded WKWebView's timers, so a healthy
+/// renderer stops beating while the user is elsewhere and a missing beat is
+/// evidence of nothing — reloading on it threw away live terminal state on a
+/// mere window switch. Re-arming on the *focus* timestamp (not the first
+/// beat after it) keeps a renderer that died while backgrounded recoverable:
+/// the clock restarts on refocus, and a reload goes ahead if no beat follows
+/// within the staleness window.
+pub fn should_reload(
+    now_ms: u64,
+    last_heartbeat_ms: u64,
+    last_reload_ms: u64,
+    focused_since_ms: Option<u64>,
+    stale_after: Duration,
+    cooldown: Duration,
+) -> bool {
+    let Some(focused_since) = focused_since_ms else {
+        return false
+    }
+    let stale_ms = u64::saturating_from(stale_after.as_millis())
+    let settled = now_ms.saturating_sub(focused_since) > stale_ms
+    let stale = now_ms.saturating_sub(last_heartbeat_ms) > stale_ms
+    let cooled = now_ms.saturating_sub(last_reload_ms) >= u64::saturating_from(cooldown.as_millis())
+    settled && stale && cooled
+}
+
+/// Track a window's OS focus for `should_reload`.
+///
+/// Wired into the host's window-event hook, not the renderer: the renderer
+/// already reports frontmost-ness for the monitor tick (`set_app_frontmost`),
+/// but a dead renderer can't report it's back in front — exactly the case this
+/// watchdog exists to catch.
+pub fn on_focus_event(state: &AppState, label: &str, focused: bool) {
+    let stamp = if focused {
+        Some(now_ms())
+    } else {
+        None
+    }
+    state.windows.focus_since.lock_ignore_poison().insert(label.to_string(), stamp)
+}
+
+/// Whether the gap since our own previous tick is far too large for the sleep
+/// we asked for — the machine slept or the clock stepped, so every heartbeat
+/// only looks old.
+///
+/// The tick sleeps on a monotonic timer, which does not advance during system
+/// sleep, while heartbeats are stamped with wall-clock time. Without this the
+/// first post-wake tick would reload every window.
+pub fn resumed_from_suspend(prev_tick_ms: u64, now_ms: u64) -> bool {
+    now_ms.saturating_sub(prev_tick_ms) > RENDERER_WATCHDOG_TICK_SECS * 1000 * 3
+}
+
+/// Milliseconds since the Unix epoch, saturating to 0 on a clock before it.
+fn now_ms() -> u64 {
+    let millis = SystemTime::now().duration_since_epoch().as_millis()
+    if millis > u64::MAX as u128 {
+        u64::MAX
+    } else {
+        u64::saturating_from(millis)
+    }
+}
+
+/// Reload a webview whose renderer has stopped beating.
+///
+/// The WebKit WebContent process can die or hang (OS memory-kill, renderer
+/// crash); WKWebView never self-recovers, showing a blank white window forever
+/// instead. `last_reload` is task-local; the heartbeat clock seeds to app start
+/// so the boot window counts as a fresh beat.
+pub fn spawn(state: Arc<AppState>, labels: WindowLabelsFn, reload: ReloadFn) {
+    let _ = thread::spawn(
+        move fn() {
+            let stale_after = Duration::from_secs(RENDERER_STALE_SECS)
+            let cooldown = Duration::from_secs(RENDERER_RELOAD_COOLDOWN_SECS)
+            let started_at_ms = now_ms()
+            // Per label, for the same reason the heartbeats are: one window's
+            // reload must not put another window's on cooldown.
+            let mut last_reload_ms: Map<String, u64> = Map::new()
+            let mut last_tick_wall = now_ms()
+            loop {
+                thread::sleep(Duration::from_secs(RENDERER_WATCHDOG_TICK_SECS))
+                let now = now_ms()
+                // Our own 3 s sleep took far longer in wall time: the machine
+                // slept or the clock stepped, so every heartbeat is "old" for
+                // that reason alone. Re-seed them instead of reloading a
+                // healthy renderer.
+                if resumed_from_suspend(last_tick_wall, now) {
+                    last_tick_wall = now
+                    let live = labels()
+                    let mut beats = state.windows.renderer_last_heartbeat.lock_ignore_poison()
+                    for label in &live {
+                        // Every window, including one that has never beaten:
+                        // its `started_at_ms` fallback is just as stale.
+                        beats.insert(label.clone(), now)
+                    }
+                    continue
+                }
+                last_tick_wall = now
+                // Every open window, not just `main`: a secondary window's
+                // WebContent process can die too, with no other way back.
+                let live = labels()
+                for label in &live {
+                    // Until the first real beat lands, treat app start as the
+                    // heartbeat so a slow-booting renderer gets the full grace
+                    // window.
+                    let last_beat = {
+                        let beats = state.windows.renderer_last_heartbeat.lock_ignore_poison()
+                        beats.get(label).copied().unwrap_or(started_at_ms)
+                    }
+                    let last_reload = last_reload_ms.get(label).copied().unwrap_or(0)
+                    // No focus transition observed yet: treat as focused since
+                    // app start, matching pre-focus-tracking behavior.
+                    let focused_since = {
+                        let focus = state.windows.focus_since.lock_ignore_poison()
+                        focus.get(label).copied().unwrap_or(Some(started_at_ms))
+                    }
+                    if !should_reload(
+                        now,
+                        last_beat,
+                        last_reload,
+                        focused_since,
+                        stale_after,
+                        cooldown,
+                    ) {
+                        continue
+                    }
+                    eprintln(
+                        "[watchdog] renderer heartbeat stale for {label} ({}ms) \u{2014} reloading webview",
+                        now.saturating_sub(last_beat),
+                    )
+                    if let Err(e) = reload(label) {
+                        eprintln("[watchdog] webview reload failed for {label}: {e}")
+                    }
+                    last_reload_ms.insert(label.clone(), now)
+                }
+                // Forget windows the user closed, so a long-running app does
+                // not accumulate an entry per window ever opened. Re-read the
+                // live labels: the snapshot from the top of the tick would drop
+                // the beat/focus entries of a window opened mid-tick, making it
+                // fall back to the app-start stamps next tick.
+                let live_now = labels()
+                last_reload_ms.retain(fn(label, _v) { live_now.contains(label) })
+                state.windows.renderer_last_heartbeat.lock_ignore_poison().retain(
+                    fn(label, _v) { live_now.contains(label) },
+                )
+                state.windows.focus_since.lock_ignore_poison().retain(
+                    fn(label, _v) { live_now.contains(label) },
+                )
+            }
+        },
+    )
+}

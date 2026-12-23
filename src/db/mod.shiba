@@ -1,0 +1,2 @@
+//! db: SQLite persistence. Layering: above `(config, registry)`, below
+//! monitor/discovery. One file; `Database`/`Pool` live in `schema`.

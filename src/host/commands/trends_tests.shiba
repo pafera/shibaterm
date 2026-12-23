@@ -1,0 +1,286 @@
+//! Tests for `trends.shiba`.
+use std::collections::Map
+use std::time::{DateTime, SystemTime}
+
+use pkg::base::types::TokenTotals
+use pkg::config::pricing::{ModelPrice, PricingConfig}
+use pkg::db::schema::Database
+use pkg::db::trends::LocalOffsets
+use pkg::host::commands::trends::assemble
+
+fn db_with_project() -> (Database, i64) {
+    let db = Database::open_in_memory().unwrap()
+    let project = db.upsert_project("p", "/tmp/p", None, false).unwrap()
+    (db, project)
+}
+
+fn window() -> (DateTime, DateTime) {
+    let now = SystemTime::now().unix_seconds()
+    (DateTime::from_unix(now - 14 * 86_400, 0), DateTime::from_unix(now + 86_400, 0))
+}
+
+fn exec(db: &Database, sql: &str, params: &[sqlite::Value]) {
+    let conn = db.conn().unwrap()
+    conn.execute(sql, params).unwrap()
+    db.pool.put(conn)
+}
+
+#[test]
+fn an_empty_window_reports_zeroes_rather_than_failing() {
+    let (db, _) = db_with_project()
+    let (since, until) = window()
+    let t = assemble(
+        &db,
+        &PricingConfig::default(),
+        None,
+        &since,
+        &until,
+        LocalOffsets::from_minutes(0),
+    ).unwrap()
+    assert_eq(t.sessions, 0)
+    assert(t.by_project_week.is_empty(), "assertion failed: t.by_project_week.is_empty()")
+    assert(t.by_model.is_empty(), "assertion failed: t.by_model.is_empty()")
+    assert(t.by_branch.is_empty(), "assertion failed: t.by_branch.is_empty()")
+    assert(t.by_project_outcome.is_empty(), "assertion failed: t.by_project_outcome.is_empty()")
+    assert_eq(t.first_response.median_secs, None)
+    assert_eq(t.cost.usd, 0.0)
+    assert(!t.by_day.is_empty(), "the axis still spans the window")
+}
+
+/// A project with no worktree on disk keeps its spend and reports no
+/// commits — the ratios stay `None` rather than being built from nothing.
+#[test]
+fn a_projects_outcome_reports_its_spend_without_a_ratio_when_git_is_silent() {
+    let (db, project) = db_with_project()
+    let id = db.create_session(project, "claude-code", None, None, "/tmp/p").unwrap()
+    db.add_session_usage(
+        id,
+        TokenTotals { input: 1_000_000, output: 0, cached: 0, cache_write_1h: 0, cache_write: 0 },
+        Some("claude-opus-4-6"),
+        0,
+    ).unwrap()
+    let (since, until) = window()
+    let t = assemble(
+        &db,
+        &PricingConfig::default(),
+        None,
+        &since,
+        &until,
+        LocalOffsets::from_minutes(0),
+    ).unwrap()
+    assert_eq(t.by_project_outcome.len(), 1)
+    let row = &t.by_project_outcome[0]
+    assert_eq(row.sessions, 1)
+    assert(row.cost.usd > 0.0, &format("the spend is still reported"))
+    assert_eq(row.commits, 0, "/tmp/p is not a worktree on this machine")
+    assert_eq(row.usd_per_commit, None, "no commits, no average")
+    assert_eq(row.tokens_per_changed_line, None)
+}
+
+/// Header and cells share estimates, so they can't disagree — same
+/// property `Digest::from_rollups` keeps.
+#[test]
+fn the_total_cost_is_the_sum_of_the_week_cells() {
+    let (db, project) = db_with_project()
+    for _ in 0..3 {
+        let id = db.create_session(project, "claude-code", None, None, "/tmp/p").unwrap()
+        db.add_session_usage(
+            id,
+            TokenTotals {
+                input: 1_000_000,
+                output: 100_000,
+                cached: 0,
+                cache_write_1h: 0,
+                cache_write: 0,
+            },
+            Some("claude-opus-4-6"),
+            0,
+        ).unwrap()
+    }
+    let (since, until) = window()
+    let t = assemble(
+        &db,
+        &PricingConfig::default(),
+        None,
+        &since,
+        &until,
+        LocalOffsets::from_minutes(0),
+    ).unwrap()
+    let summed: f64 = t.by_project_week.iter().map(fn(c) { c.cost.usd }).sum()
+    assert(t.cost.usd > 0.0, &format("the default table prices this model"))
+    assert(
+        (t.cost.usd - summed).abs() < 1e-9,
+        "assertion failed: (t.cost.usd - summed).abs() < 1e-9",
+    )
+    assert_eq(t.sessions, 3)
+}
+
+/// An unpriced model contributes tokens and no money, and says so in its
+/// own bucket, not only the rollup.
+#[test]
+fn an_unpriced_model_keeps_its_tokens_and_names_itself() {
+    let (db, project) = db_with_project()
+    let id = db.create_session(project, "claude-code", None, None, "/tmp/p").unwrap()
+    db.add_session_usage(
+        id,
+        TokenTotals { input: 500, output: 500, cached: 0, cache_write_1h: 0, cache_write: 0 },
+        Some("some-model-nobody-published-a-price-for"),
+        0,
+    ).unwrap()
+    let (since, until) = window()
+    let t = assemble(
+        &db,
+        &PricingConfig::default(),
+        None,
+        &since,
+        &until,
+        LocalOffsets::from_minutes(0),
+    ).unwrap()
+    assert_eq(t.by_model.len(), 1)
+    assert_eq(t.by_model[0].usage.total(), 1000)
+    assert_eq(t.by_model[0].cost.usd, 0.0)
+    assert_eq(t.by_model[0].cost.unpriced_sessions, 1)
+    assert_eq(t.cost.unpriced_sessions, 1, "and in the rollup")
+    assert_eq(t.usage.total(), 1000, "tokens are still counted")
+}
+
+/// A stale fallback is summed into the window rollup, not only the
+/// per-model bucket — the header has to carry the caveat too.
+#[test]
+fn a_stale_fallback_is_counted_in_the_window_rollup() {
+    let (db, project) = db_with_project()
+    let id = db.create_session(project, "claude-code", None, None, "/tmp/p").unwrap()
+    db.add_session_usage(
+        id,
+        TokenTotals { input: 1_000_000, output: 0, cached: 0, cache_write_1h: 0, cache_write: 0 },
+        Some("claude-opus-4-5-20251101"),
+        0,
+    ).unwrap()
+    let mut models: Map<String, ModelPrice> = Map::new()
+    let _ = models.insert("claude-opus-4".to_string(), ModelPrice::per_million(15.0, 75.0))
+    let pricing = PricingConfig {
+        models,
+        billing_mode: PricingConfig::default().billing_mode,
+        monthly_fee_usd: None,
+    }
+    let (since, until) = window()
+    let t = assemble(&db, &pricing, None, &since, &until, LocalOffsets::from_minutes(0)).unwrap()
+    assert_eq(t.by_model[0].cost.stale_priced_sessions, 1)
+    assert_eq(t.cost.stale_priced_sessions, 1, "and in the rollup")
+    assert_eq(t.cost.unpriced_sessions, 0, "a stale row is still a row")
+}
+
+/// `by_branch` prices each branch from its own model split — this
+/// session's usage is priced by the default table, so `cost.usd` must
+/// come out non-zero rather than "unpriced" because the branch struct
+/// carried no model at all.
+#[test]
+fn by_branch_prices_a_branch_from_its_own_model_split() {
+    let (db, project) = db_with_project()
+    let id = db.create_session(project, "claude-code", None, None, "/tmp/p").unwrap()
+    exec(
+        &db,
+        "UPDATE sessions SET git_branch = 'feature-x' WHERE id = ?1",
+        &[sqlite::Value::Integer(id)],
+    )
+    db.add_session_usage(
+        id,
+        TokenTotals {
+            input: 1_000_000,
+            output: 100_000,
+            cached: 0,
+            cache_write_1h: 0,
+            cache_write: 0,
+        },
+        Some("claude-opus-4-6"),
+        0,
+    ).unwrap()
+    let (since, until) = window()
+    let t = assemble(
+        &db,
+        &PricingConfig::default(),
+        None,
+        &since,
+        &until,
+        LocalOffsets::from_minutes(0),
+    ).unwrap()
+    assert_eq(t.by_branch.len(), 1)
+    assert_eq(t.by_branch[0].branch, "feature-x")
+    assert_eq(t.by_branch[0].sessions, 1)
+    assert(t.by_branch[0].cost.usd > 0.0, &format("priced, not unpriced"))
+}
+
+#[test]
+fn the_day_series_sums_to_the_session_count_it_reports() {
+    let (db, project) = db_with_project()
+    for _ in 0..5 {
+        db.create_session(project, "claude-code", None, None, "/tmp/p").unwrap()
+    }
+    let (since, until) = window()
+    let t = assemble(
+        &db,
+        &PricingConfig::default(),
+        None,
+        &since,
+        &until,
+        LocalOffsets::from_minutes(0),
+    ).unwrap()
+    let summed: i64 = t.by_day.iter().map(fn(d) { d.sessions }).sum()
+    assert_eq(summed, t.sessions)
+}
+
+#[test]
+fn first_response_percentiles_come_from_the_event_log() {
+    let (db, project) = db_with_project()
+    for gap in [60_i64, 120, 600] {
+        let id = db.create_session(project, "claude-code", None, None, "/tmp/p").unwrap()
+        exec(
+            &db,
+            "INSERT INTO session_events (session_id, kind, at) VALUES (?1, 'active', datetime('now', '-30 minutes')), (?1, 'waiting', datetime('now', '-30 minutes', ?2))",
+            &[sqlite::Value::Integer(id), sqlite::Value::Text(format("+{gap} seconds"))],
+        )
+    }
+    let (since, until) = window()
+    let t = assemble(
+        &db,
+        &PricingConfig::default(),
+        None,
+        &since,
+        &until,
+        LocalOffsets::from_minutes(0),
+    ).unwrap()
+    assert_eq(t.first_response.samples, 3)
+    assert_eq(t.first_response.median_secs, Some(120))
+    assert_eq(t.first_response.p90_secs, Some(600))
+    assert_eq(t.first_response.unmeasured_sessions, 0)
+}
+
+/// `assemble` wires `failure_breakdown` straight through — the panel's
+/// numbers must be the query's numbers, not a re-derivation from `by_day`.
+#[test]
+fn failures_are_carried_through_to_the_wire_type() {
+    let (db, project) = db_with_project()
+    let ok = db.create_session(project, "claude-code", None, None, "/tmp/p").unwrap()
+    let failed = db.create_session(project, "claude-code", None, None, "/tmp/p").unwrap()
+    exec(
+        &db,
+        "UPDATE sessions SET status = 'ended', exit_code = 0 WHERE id = ?1",
+        &[sqlite::Value::Integer(ok)],
+    )
+    exec(
+        &db,
+        "UPDATE sessions SET status = 'ended', exit_code = 1 WHERE id = ?1",
+        &[sqlite::Value::Integer(failed)],
+    )
+    let (since, until) = window()
+    let t = assemble(
+        &db,
+        &PricingConfig::default(),
+        None,
+        &since,
+        &until,
+        LocalOffsets::from_minutes(0),
+    ).unwrap()
+    assert_eq(t.failures.overall.ok, 1)
+    assert_eq(t.failures.overall.failed, 1)
+}

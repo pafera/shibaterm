@@ -1,0 +1,187 @@
+//! Storage accounting and the age-based purge — the only methods that
+//! delete session rows in bulk, reachable only through the storage panel.
+use std::time::DateTime
+
+use pkg::db::digest::{resync_usage_daily_partitions_tx, rollup_scope_tx}
+use pkg::db::schema::query_all
+use pkg::db::schema::{Database, chrono_rfc3339}
+
+/// Render `ids` as the body of a SQL `IN (…)` list. Safe only because the
+/// `&[i64]` parameter admits no caller-supplied string — `i64::Display`
+/// emits nothing but digits and a sign, so nothing here can smuggle SQL.
+///
+/// Per-placeholder binding (see [`Database::get_sessions_by_ids`]) hits
+/// SQLite's per-statement variable ceiling for an unbounded purge list; a
+/// temp table avoids that but trades a rowid lookup for a join.
+pub fn sql_id_list(ids: &[i64]) -> String {
+    let mut parts: Vec<String> = Vec::new()
+    for id in ids.iter() {
+        parts.push(format("{id}"))
+    }
+    parts.join(",")
+}
+
+/// The age-based purge's eligibility predicate, shared verbatim by the preview
+/// and the delete so the two can never disagree about what is about to go.
+/// Newest first, matching every other session listing.
+pub const PURGEABLE_SESSION_IDS: &str = "
+    SELECT id FROM sessions
+    WHERE status NOT IN ('active', 'waiting')
+      AND tab_position IS NULL
+      AND datetime(COALESCE(ended_at, started_at)) < datetime(?1)
+    ORDER BY datetime(COALESCE(ended_at, started_at)) DESC, id DESC
+"
+
+/// Parses the two timestamp encodings that coexist in the sessions tables:
+/// SQLite's `datetime('now')` produces naive "YYYY-MM-DD HH:MM:SS" (UTC);
+/// chrono's `to_rfc3339` produces "YYYY-MM-DDTHH:MM:SS+00:00". Both must parse,
+/// or a naive timestamp silently becomes `Utc::now`.
+pub fn parse_db_timestamp(s: &str) -> Option<DateTime> {
+    match DateTime::parse_rfc3339(s) {
+        Ok(d) => Some(d.to_utc())
+        Err(_) => match DateTime::parse(s) {
+            Some(d) => Some(d)
+            None => None
+        }
+    }
+}
+
+/// The blocklist-then-delete the purge runs, over an already-rendered id
+/// list. One place so the bulk pass and the per-row fallback cannot
+/// diverge on what a purge actually removes.
+fn delete_session_set(tx: &sqlite::Connection, list: &str) -> Result<(), sqlite::Error> {
+    tx.execute(
+        &format(
+            "INSERT OR IGNORE INTO deleted_external_ids (external_id)
+                 SELECT external_id FROM sessions
+                 WHERE id IN ({list}) AND external_id IS NOT NULL",
+        ),
+        &[],
+    )?
+    tx.execute(&format("DELETE FROM supporting_terminals WHERE session_id IN ({list})"), &[])?
+    tx.execute(&format("DELETE FROM active_panes WHERE session_id IN ({list})"), &[])?
+    let rollup = rollup_scope_tx(tx, list)?
+    tx.execute(&format("DELETE FROM sessions WHERE id IN ({list})"), &[])?
+    for (project_id, branch, days) in rollup.iter() {
+        resync_usage_daily_partitions_tx(tx, *project_id, branch, days)?
+    }
+    Ok(())
+}
+
+impl Database {
+    /// Row counts and the age of the oldest session, for the Storage panel —
+    /// one round trip so the numbers can't disagree with each other.
+    pub fn storage_counts(&self) -> Result<(i64, i64, Option<DateTime>), sqlite::Error> {
+        let conn = self.conn()?
+        let found = conn.query_row(
+            "SELECT (SELECT COUNT(*) FROM sessions),
+                    (SELECT COUNT(*) FROM projects),
+                    (SELECT MIN(datetime(COALESCE(ended_at, started_at))) FROM sessions)",
+            &[],
+            fn(row) {
+                let oldest: Option<String> = if row.is_null(2) {
+                    None
+                } else {
+                    Some(row.text(2)?)
+                }
+                Ok((row.i64(0), row.i64(1), oldest))
+            },
+        )
+        self.pool.put(conn)
+        let found = found?
+        let oldest = match &found.2 {
+            Some(s) => parse_db_timestamp(s)
+            None => None
+        }
+        Ok((found.0, found.1, oldest))
+    }
+    /// Ids of the sessions an age-based purge would remove, newest first.
+    ///
+    /// Three load-bearing exclusions: **live** sessions have a running PTY
+    /// this path doesn't tear down; sessions with an **open tab** are what
+    /// startup-restore reads to rebuild the tab strip; **age** is measured on
+    /// `COALESCE(ended_at, started_at)`, matching the recency ordering, so a
+    /// session resumed yesterday isn't old just because it started long ago.
+    ///
+    /// Returns ids, not a count, so the caller can also delete the
+    /// transcript files that go with the rows.
+    pub fn purgeable_session_ids(&self, cutoff: &DateTime) -> Result<Vec<i64>, sqlite::Error> {
+        let conn = self.conn()?
+        let ids = query_all(
+            &conn,
+            PURGEABLE_SESSION_IDS,
+            &[sqlite::Value::Text(chrono_rfc3339(cutoff))],
+            fn(row) { Ok(row.i64(0)) },
+        )
+        self.pool.put(conn)
+        ids
+    }
+    /// Delete every session [`purgeable_session_ids`] would return, and report
+    /// which ids went.
+    ///
+    /// Re-evaluates the predicate inside the transaction rather than reusing
+    /// a previous preview's ids — a session can be resumed between preview
+    /// and button-press, and re-selecting under the delete's own transaction
+    /// is what stops that race.
+    ///
+    /// External ids are blocklisted as `delete_session` does, or the next
+    /// startup scan just re-imports the purged session.
+    ///
+    /// **One undeletable row must not abort the sweep.** The set-based delete
+    /// is attempted first because at thousands of sessions the per-row round
+    /// trip is the whole cost; if it fails — a foreign key from a table this
+    /// build does not know about is the observed cause, and
+    /// `drop_orphan_session_children` removes the one case in the wild — the
+    /// sweep falls back to deleting each id in its own transaction and
+    /// reports the ones that went. The alternative was what shipped: 2,821
+    /// purgeable sessions held hostage by 22 rows, with the storage panel
+    /// reporting an error and freeing nothing.
+    pub fn purge_sessions_before(&self, cutoff: &DateTime) -> Result<Vec<i64>, sqlite::Error> {
+        let cutoff_text = chrono_rfc3339(cutoff)
+        let swept = self.with_tx(
+            move fn(tx) {
+                let ids = query_all(
+                    tx,
+                    PURGEABLE_SESSION_IDS,
+                    &[sqlite::Value::Text(cutoff_text.clone())],
+                    fn(row) { Ok(row.i64(0)) },
+                )?
+                if ids.is_empty() {
+                    return Ok(ids)
+                }
+                // sql_id_list's doc covers why the interpolation is safe.
+                let list = sql_id_list(&ids)
+                delete_session_set(tx, &list)?
+                Ok(ids)
+            },
+        )
+        let ids = match swept {
+            Ok(v) => v
+            Err(e) => {
+                eprintln("[db] bulk purge failed ({e}); retrying one session at a time")
+                self.purge_sessions_one_at_a_time(cutoff)?
+            }
+        }
+        if !ids.is_empty() {
+            // Same reason as `delete_session`: supporting_terminals rows changed.
+            self.bump_supporting_terminals_generation()
+        }
+        Ok(ids)
+    }
+    /// Fallback for [`purge_sessions_before`]: one transaction per session,
+    /// so a row that cannot be deleted costs only itself. Returns the ids
+    /// that actually went; the rest are logged and left in place.
+    fn purge_sessions_one_at_a_time(&self, cutoff: &DateTime) -> Result<Vec<i64>, sqlite::Error> {
+        let candidates = self.purgeable_session_ids(cutoff)?
+        let mut purged: Vec<i64> = Vec::new()
+        for id in candidates {
+            let one = format("{id}")
+            let result = self.with_tx(move fn(tx) { delete_session_set(tx, &one) })
+            match result {
+                Ok(()) => purged.push(id)
+                Err(e) => eprintln("[db] session {id} could not be purged: {e}")
+            }
+        }
+        Ok(purged)
+    }
+}

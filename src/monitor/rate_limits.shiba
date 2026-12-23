@@ -1,0 +1,108 @@
+//! Codex plan rate-limit windows, read off the `token_count` event.
+//!
+//! A subscriber has no dollar meter — the price table's figures are what the
+//! tokens *would* have cost at list price, not what the plan bills. What they
+//! actually budget against is the plan's own rate-limit window, which Codex
+//! reports on every `token_count` event as `rate_limits.primary/secondary`.
+//!
+//! Two windows, `primary` (a rolling short window, e.g. 5 hours) and
+//! `secondary` (a longer one, e.g. weekly). Each carries the percent of the
+//! window consumed and when it resets. The parser is pure and per-line, like
+//! every other extractor here — no extra I/O, no second cursor.
+use std::json
+
+/// One of Codex's two rate-limit windows.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct RateLimitWindow {
+    /// Percent of the window's allowance consumed, as Codex reports it
+    /// (0-100, not a 0-1 fraction).
+    pub used_percent: f64
+    /// Length of the window in minutes, so the reader can label it (`5h`).
+    pub window_minutes: i64
+    /// When the window resets, as a Unix timestamp in **seconds**. `None`
+    /// when the event did not carry one, so the UI shows the percent alone
+    /// rather than a fabricated clock.
+    pub resets_at: Option<i64>
+}
+
+/// The `rate_limits` block a Codex `token_count` event carries.
+///
+/// `None` on either window means Codex did not report it, which is not the
+/// same as a window at 0% — the UI omits the half it does not have.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct CodexRateLimits {
+    pub primary: Option<RateLimitWindow>
+    pub secondary: Option<RateLimitWindow>
+}
+
+/// Normalise an epoch value that may be in milliseconds into seconds.
+///
+/// Codex has written `resets_at` both ways across versions; a value past this
+/// bound is milliseconds, not a date 50,000 years out.
+fn normalize_epoch(value: i64) -> i64 {
+    // // year ~5138 in seconds`.
+    const MS_THRESHOLD: i64 = 100_000_000_000
+    if value > MS_THRESHOLD {
+        value / 1000
+    } else {
+        value
+    }
+}
+
+/// Read the plan rate-limit windows from one Codex JSONL line.
+///
+/// `rate_limits` rides under `payload` on the `token_count` event; a
+/// top-level one is accepted too, so a future shape change does not silently
+/// drop the meter. `None` when the line carries neither window.
+pub fn codex_rate_limits(line: &str) -> Option<CodexRateLimits> {
+    let val: json::Value = match json::from_str(line) {
+        Ok(v) => v
+        Err(_) => return None
+    }
+    let rl = match val.pointer("/payload/rate_limits") {
+        Some(v) => v.clone()
+        None => match val.get("rate_limits") {
+            Some(v) => v.clone()
+            None => return None
+        }
+    }
+    let limits = CodexRateLimits {
+        primary: window(&rl, "primary"),
+        secondary: window(&rl, "secondary"),
+    }
+    if limits.primary.is_some() || limits.secondary.is_some() {
+        Some(limits)
+    } else {
+        None
+    }
+}
+
+fn window(rl: &json::Value, name: &str) -> Option<RateLimitWindow> {
+    let w = rl.get(name)?
+    if w.is_null() {
+        return None
+    }
+    let resets_at = match w.get("resets_at") {
+        Some(v) => match v.as_i64() {
+            Some(n) => Some(n)
+            None => match v.as_str() {
+                Some(s) => s.parse::<i64>().ok()
+                None => None
+            }
+        }
+        None => None
+    }
+    Some(
+        RateLimitWindow {
+            used_percent: match w.get("used_percent") {
+                Some(v) => v.as_f64().unwrap_or(0.0)
+                None => 0.0
+            },
+            window_minutes: match w.get("window_minutes") {
+                Some(v) => v.as_i64().unwrap_or(0)
+                None => 0
+            },
+            resets_at: resets_at.map(normalize_epoch),
+        },
+    )
+}

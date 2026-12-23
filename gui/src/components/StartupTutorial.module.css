@@ -1,0 +1,89 @@
+.tutorial {
+  width: 100%;
+  max-width: 480px;
+  padding-top: 20px;
+  border-top: 1px solid var(--chrome-border);
+}
+
+.sectionHeader {
+  color: var(--ui-text-dim);
+  font-size: var(--fs-10);
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  margin-bottom: 14px;
+  padding-left: 4px;
+}
+
+/* --- Numbered steps ---------------------------------------------------- */
+
+.step {
+  display: flex;
+  gap: 12px;
+  align-items: flex-start;
+  margin-bottom: 16px;
+}
+
+/* Width matches the SVG the step renders; see ICON_WIDTH. */
+.stepIcon {
+  width: 96px;
+  flex-shrink: 0;
+}
+
+.stepText {
+  flex: 1;
+  min-width: 0;
+}
+
+.stepTitle {
+  font-size: var(--fs-12);
+  font-weight: 600;
+  color: var(--ui-text-primary);
+  margin-bottom: 4px;
+}
+
+.stepNumber {
+  color: var(--ui-accent-primary);
+}
+
+.stepBody {
+  font-size: var(--fs-11);
+  color: var(--ui-text-muted);
+  line-height: 1.5;
+}
+
+/* --- Feature list ------------------------------------------------------ */
+
+.features {
+  margin-top: 24px;
+  padding-top: 20px;
+  border-top: 1px solid var(--chrome-border);
+}
+
+.featureSection {
+  margin-bottom: 22px;
+}
+
+.bullets {
+  list-style: disc;
+  padding-left: 22px;
+  margin: 0;
+}
+
+.bullet {
+  font-size: var(--fs-11);
+  color: var(--ui-text-muted);
+  line-height: 1.55;
+  margin-bottom: 8px;
+}
+
+/* Keybinding / UI-label badges inside bullet text. Sized relatively so they
+   track the surrounding copy rather than the global scale. */
+.badge {
+  background: var(--ui-code-bg);
+  color: var(--ui-code-text);
+  padding: 1px 5px;
+  border-radius: 3px;
+  font-family: var(--ui-mono);
+  font-size: 0.92em;
+  white-space: nowrap;
+}

@@ -1,0 +1,171 @@
+//! Tests for `handoff.shiba`.
+use std::time::DateTime
+
+use pkg::base::types::{CostEstimate, Session, SessionStatus, TokenTotals, Tool}
+use pkg::gitctx::GitFileChange
+use pkg::host::commands::handoff::{HandoffDoc, HANDOFF_MAX_BYTES, TRUNCATION_NOTICE, last_lines, render_handoff, session_diff, split_tags}
+
+fn doc() -> HandoffDoc {
+    HandoffDoc {
+        title: "Fix the reaper".to_string(),
+        project: "shibaterm".to_string(),
+        tool: "claude-code".to_string(),
+        tags: vec!["auth".to_string(), "refactor".to_string()],
+        cwd: "/code/shibaterm".to_string(),
+        branch: Some("main".to_string()),
+        started_at: "2026-07-20T10:00:00Z".to_string(),
+        ended_at: Some("2026-07-20T11:00:00Z".to_string()),
+        status: "ended".to_string(),
+        usage: TokenTotals {
+            input: 1_234_567,
+            output: 1_000,
+            cached: 5,
+            cache_write: 0,
+            cache_write_1h: 0,
+        },
+        cost: Some(CostEstimate { usd: 6.0, ..CostEstimate::default() }),
+        tail: Some("doing the thing\nfinished the thing\n".to_string()),
+        diff: vec![
+            GitFileChange {
+                path: "src/git.rs".to_string(),
+                insertions: Some(12),
+                deletions: Some(3),
+            },
+        ],
+        diff_truncated: false,
+        diff_unavailable: None,
+    }
+}
+
+#[test]
+fn the_pack_carries_the_title_tags_branch_cost_and_git_stat() {
+    let md = render_handoff(&doc())
+    assert(md.starts_with("# Handoff: Fix the reaper"), &format(&format("md: {md}")))
+    assert(md.contains("**Project:** shibaterm"), &format(&format("md: {md}")))
+    assert(md.contains("**Tags:** auth, refactor"), &format(&format("md: {md}")))
+    assert(md.contains("**Branch:** `main`"), &format(&format("md: {md}")))
+    assert(md.contains("**Cost:** ~$6.00"), &format(&format("md: {md}")))
+    assert(md.contains("1 file changed, +12 −3"), &format(&format("md: {md}")))
+    assert(md.contains("finished the thing"), &format(&format("md: {md}")))
+    assert(md.contains("were replaced with"), &format(&format("redaction stated: {md}")))
+}
+
+/// The whole point of the bound: a handoff of a session with a megabyte
+/// of output still fits a context window.
+#[test]
+fn the_pack_is_bounded_even_for_a_huge_transcript() {
+    let mut d = doc()
+    d.tail = Some("some line of terminal output\n".repeat(40_000))
+    let md = render_handoff(&d)
+    assert(
+        md.len() <= HANDOFF_MAX_BYTES,
+        &format(&format("pack is {} bytes, cap is {HANDOFF_MAX_BYTES}", md.len())),
+    )
+    assert(md.contains(TRUNCATION_NOTICE.trim()), &format(&format("md: {md}")))
+    // The most recent output survives the cut; the oldest is dropped.
+    assert(md.contains("some line of terminal output"), &format(&format("md: {md}")))
+}
+
+/// A single enormous line must not blow the cap through a byte that lands
+/// mid-character either.
+#[test]
+fn the_bound_holds_for_one_very_long_line() {
+    let mut d = doc()
+    d.tail = Some("€".repeat(20_000))
+    let md = render_handoff(&d)
+    assert(md.len() <= HANDOFF_MAX_BYTES, &format(&format("{} bytes", md.len())))
+}
+
+#[test]
+fn a_session_with_no_stored_transcript_says_so_rather_than_rendering_nothing() {
+    let mut d = doc()
+    d.tail = None
+    let md = render_handoff(&d)
+    assert(md.contains("No stored transcript for this session."), &format(&format("md: {md}")))
+}
+
+#[test]
+fn a_missing_base_commit_reads_as_no_answer_not_as_no_changes() {
+    let mut d = doc()
+    d.diff = Vec::new()
+    d.diff_unavailable = Some("not a git worktree".to_string())
+    let md = render_handoff(&d)
+    assert(md.contains("**Git:** not a git worktree"), &format(&format("md: {md}")))
+    assert(!md.contains("0 files changed"), &format(&format("md: {md}")))
+}
+
+#[test]
+fn a_binary_file_is_counted_separately_from_line_churn() {
+    let mut d = doc()
+    d.diff.push(
+        GitFileChange {
+            path: "icon.png".to_string(),
+            insertions: None,
+            deletions: None,
+        },
+    )
+    let md = render_handoff(&d)
+    assert(md.contains("2 files changed"), &format(&format("md: {md}")))
+    assert(md.contains("1 binary"), &format(&format("md: {md}")))
+}
+
+#[test]
+fn the_last_lines_helper_keeps_the_newest_and_terminates_with_a_newline() {
+    assert_eq(last_lines("a\nb\nc\nd\n", 2), "c\nd\n")
+    assert_eq(last_lines("only\n", 5), "only\n")
+    assert_eq(last_lines("", 3), "")
+}
+
+#[test]
+fn split_tags_trims_and_drops_empties() {
+    assert_eq(
+        split_tags(Some("auth, refactor ,")),
+        vec!["auth".to_string(), "refactor".to_string()],
+    )
+    assert(split_tags(None).is_empty(), "assertion failed: split_tags(None).is_empty()")
+    assert(
+        split_tags(Some("")).is_empty(),
+        "assertion failed: split_tags(Some(\\\"\\\")).is_empty()",
+    )
+}
+
+/// `session_diff` with no recorded base commit reports why, rather than an
+/// empty list that would read as "nothing changed".
+#[test]
+fn session_diff_without_a_base_commit_is_unavailable() {
+    let session = Session {
+        id: 1,
+        project_id: 1,
+        tool: Tool::from("claude-code"),
+        pane_id: None,
+        pid: None,
+        cwd: "/tmp".to_string(),
+        bg_color: None,
+        started_at: DateTime::from_unix(1_784_505_600, 0),
+        ended_at: None,
+        status: SessionStatus::Active,
+        external_id: None,
+        title: None,
+        exit_code: None,
+        tab_position: None,
+        auto_accept: false,
+        input_tokens: 0,
+        output_tokens: 0,
+        cached_tokens: 0,
+        cache_write_tokens: 0,
+        subagent_tokens: 0,
+        model: None,
+        git_branch: None,
+        git_head_start: None,
+        parent_session_id: None,
+        remote_host: None,
+        fan_out_group: None,
+        tags: None,
+        transcript_missing: false,
+        pending_approval: None,
+    }
+    let triple = session_diff(&session)
+    assert(triple.0.is_empty(), "assertion failed: triple.0.is_empty()")
+    assert(!triple.1, "assertion failed: !triple.1")
+    assert(triple.2.is_some(), "assertion failed: triple.2.is_some()")
+}

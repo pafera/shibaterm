@@ -1,0 +1,70 @@
+//! Tests for `path_cache.shiba`. Temp files only — never the real
+//! `cache_path()` — and a temp `HOME`.
+use std::env
+use std::fs
+use std::time::{Duration, SystemTime}
+
+use pkg::shell::path_cache::{cache_key, load_from, store_to}
+
+#[test]
+fn the_key_changes_when_an_rc_file_does() {
+    // The key is the whole correctness argument: if it doesn't move when rc
+    // files do, the cache serves a stale PATH indefinitely. A temp HOME;
+    // also asserts that the key names the rc files it stats.
+    let tmp = fs::TempDir::new().unwrap()
+    let home = tmp.path().to_string_lossy()
+    let _guard = env::scoped_var("HOME", home.as_str())
+    let probe = tmp.path().join(".zshrc").to_string_lossy()
+    let before = cache_key("/bin/zsh")
+    // Same inputs, same key — otherwise every launch is a cache miss.
+    assert_eq(before, cache_key("/bin/zsh"))
+    // A different shell is a different answer.
+    assert_ne(before, cache_key("/bin/bash"))
+    // And the key actually reads the rc files rather than only the shell.
+    assert(before.contains(probe.as_str()), "assertion failed: before.contains(probe.as_str())")
+}
+
+#[test]
+fn a_stored_path_round_trips_and_a_foreign_key_misses() {
+    // Uses a temp file, never `cache_path()`, or the test would write the
+    // developer's real cache.
+    let dir = fs::TempDir::new().unwrap()
+    let cache = dir.path().join("shell-path")
+    store_to(&cache, "/bin/zsh", "/usr/bin:/bin")
+    assert_eq(load_from(&cache, "/bin/zsh"), Some("/usr/bin:/bin".to_string()))
+    // A key mismatch must miss rather than serve the wrong shell's PATH.
+    assert_eq(load_from(&cache, "/bin/bash"), None)
+}
+
+#[test]
+fn a_missing_or_truncated_cache_misses_rather_than_serving_a_partial_path() {
+    let dir = fs::TempDir::new().unwrap()
+    let cache = dir.path().join("shell-path")
+    assert_eq(load_from(&cache, "/bin/zsh"), None, "no file yet")
+    // No separator and an empty value are both shapes of a half-written
+    // file; both must read as "no answer".
+    fs::write(&cache, cache_key("/bin/zsh")).unwrap()
+    assert_eq(load_from(&cache, "/bin/zsh"), None, "no separator")
+    store_to(&cache, "/bin/zsh", "")
+    assert_eq(load_from(&cache, "/bin/zsh"), None, "empty PATH")
+}
+
+#[test]
+fn a_changed_nvm_default_or_an_old_entry_misses() {
+    let home = fs::TempDir::new().unwrap()
+    let _guard = env::scoped_var("HOME", home.path().to_string_lossy().as_str())
+    let alias = home.path().join(".nvm/alias/default")
+    fs::create_dir_all(home.path().join(".nvm/alias")).unwrap()
+    fs::write(&alias, "20\n").unwrap()
+    let cache = home.path().join("shell-path")
+    store_to(&cache, "/bin/zsh", "/n/v20/bin:/bin")
+    assert(load_from(&cache, "/bin/zsh").is_some(), "a fresh entry hits")
+    std::thread::sleep(Duration::from_millis(20))
+    fs::write(&alias, "22\n").unwrap()
+    let after_alias = load_from(&cache, "/bin/zsh")
+    store_to(&cache, "/bin/zsh", "/n/v22/bin:/bin")
+    fs::set_modified(&cache, SystemTime::now() - Duration::from_secs(30 * 86400)).unwrap()
+    let after_month = load_from(&cache, "/bin/zsh")
+    println("after alias {after_alias:?}; 30 days old {after_month:?}")
+    assert(after_alias.is_none() && after_month.is_none(), "stale PATH served")
+}

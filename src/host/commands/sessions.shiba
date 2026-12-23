@@ -1,0 +1,1274 @@
+//! Session-lifecycle IPC handlers: start, resume, close, delete, rename, list
+//! active, create-manual, tab reorder.
+//!
+//! Plain fns here; the router maps camelCase wire args onto them.
+//!
+//! Notes:
+//!
+//! * **Host seams as parameters.** The dialog types mirror `app::shutdown`'s
+//!   `QuitDialog` seam; the emit fns are plain function pointers (sync,
+//!   caller-thread, like shutdown's `ExitFn`) — the host publishes the event.
+//! * **Start context** is recorded by a detached thread that runs `gitctx::start_context` and writes
+//!   `git_branch`/`git_head_start` through the COALESCE-guarded
+//!   `set_session_git_start`.
+//! * **`SessionLedgers` arrives in two shapes**: `db::restore`'s
+//!   struct-typed rows (what `capture_session_ledgers` returns and
+//!   `restore_deleted` takes) and `base::trash`'s tuple-typed rows (what
+//!   `Trash::put` stores). `delete_session` / `undo_delete` convert
+//!   field-by-field here ([`ledgers_to_trash`] / [`ledgers_from_trash`]);
+//!   the values are identical, only the row representation differs.
+//! * `get_session_metrics` builds its `LocalOffsets` from this machine's zone
+//!   via `DateTime::from_system_time_local`: the `of_zone` probe fn maps a unix
+//!   second to the local UTC offset in minutes at that instant.
+//! * `list_failed_sessions` takes `since: DateTime` (shiba std time); the
+//!   router parses the wire RFC 3339 string.
+//! * `SESSION_HISTORY_LIMIT` is defined here: `list_sessions` is its only
+//!   consumer in this file.
+use std::fs
+use std::path::{Path, PathBuf}
+use std::sync::Arc
+use std::sync::atomic::Ordering
+use std::thread
+use std::time::{DateTime, SystemTime}
+
+use pkg::app::pane_tracker::core::ensure_state_watcher
+use pkg::app::shutdown::{DialogButtons, DialogKind, DialogResult}
+use pkg::app::state::AppState
+use pkg::base::error::ShibatermError
+use pkg::base::limits::{MAX_REMOTE_HOSTS, MAX_TAGGED_SESSIONS}
+use pkg::base::lock_ext::RwLockExt
+use pkg::base::remote::validate_host
+use pkg::base::trash::ResponseRow as TrashResponseRow
+use pkg::base::trash::SessionLedgers as TrashSessionLedgers
+use pkg::base::types::{Session, SessionEvent, SessionLabel, SessionMetrics, SessionStatus, Tool}
+use pkg::config::loader::Config
+use pkg::db::presets::{NewSessionPreset, SessionPreset}
+use pkg::db::restore::ResponseRow as DbResponseRow
+use pkg::db::restore::SessionLedgers as DbSessionLedgers
+use pkg::db::restore::{RestoreSet, SessionEventRow, SessionModelUsageRow, UsageSampleRow}
+use pkg::db::trends::LocalOffsets
+use pkg::gitctx::{repo_root, start_context, worktree_add, GitWorktree}
+use pkg::host::commands::helpers::{check_terminal_limit, db_error, save_config_section, spawn_options, teardown_session_ptys}
+use pkg::pty::reader::ChunkSink
+use pkg::registry::resume::{resume_id_of, session_launch_command, tool_supports_fork, user_set_title_of, LocalProbes}
+use pkg::registry::tool_registry::{describe_spec, install_declared, set_exclude_dynamic_system_prompt_sections, spec_for, ToolSpec, IMPORTED_SOURCE}
+
+/// Page size for `list_sessions`.
+pub const SESSION_HISTORY_LIMIT: u32 = 1000
+
+/// One session's fork lineage, both directions.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ForkLineage {
+    /// `None` for a session with no `parent_session_id`, or whose parent
+    /// row has since been deleted (`ON DELETE SET NULL` clears the id, so
+    /// this case and "never had one" look identical, which is correct: the
+    /// lineage is gone either way).
+    pub parent: Option<Session>
+    /// Every session forked directly from this one, oldest first.
+    pub children: Vec<Session>
+}
+
+/// What a resume actually did, beyond succeeding.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResumeOutcome {
+    /// The row named a conversation its tool no longer has, so this launch
+    /// started a fresh one with the same tool. The renderer toasts it: the
+    /// pane looks identical to a resume that worked, and silently handing
+    /// someone an empty conversation reads as lost history.
+    pub lost_conversation: bool
+}
+
+/// Host seam for the imported-tool confirmation (see the module header):
+/// shows the dialog natively and returns the button pressed. A plain fn
+/// pointer, like shutdown's exit seam — the host owns the window.
+pub type ShowDialogFn = fn(&ImportedToolDialog) -> DialogResult
+
+/// Publish a `session_title_updated` event (host seam, see module header).
+pub type EmitTitleFn = fn(i64, Option<String>)
+
+/// Publish a `session_tags_updated` event (host seam, see module header).
+pub type EmitTagsFn = fn(i64, Vec<String>)
+
+/// The native dialog for a first launch of an imported tool, assembled and
+/// ready for the host to show (mirrors shutdown's `QuitDialog`).
+pub struct ImportedToolDialog {
+    pub title: &'static str
+    pub kind: DialogKind
+    pub message: String
+    pub buttons: DialogButtons
+}
+
+/// The dialog's title.
+pub const IMPORTED_TOOL_DIALOG_TITLE: &str = "ShibaTerm: launch an imported tool?"
+
+/// Buttons for the imported-tool launch dialog: decline first, so a stray
+/// Return dismisses rather than runs an argv the user never read — the same
+/// rule as the MCP prompt dialog.
+pub const IMPORTED_TOOL_DECLINE: &str = "Don't Launch"
+
+/// The approving button-consent label; approval is *only* this label.
+pub const IMPORTED_TOOL_LAUNCH: &str = "Launch It"
+
+/// The native dialog's text for a first launch of an imported tool.
+///
+/// Names the exact argv via `describe_spec` — the whole point is that the user
+/// sees what will run, not just a tool id they may not recognise.
+pub fn imported_tool_launch_message(spec: &ToolSpec) -> String {
+    format(
+        "This tool was installed by an imported backup, and its launch command has not been shown before. Resuming will run:\n\n{}\n\nLaunch it?",
+        describe_spec(spec),
+    )
+}
+
+/// Buttons for the imported-tool launch dialog; see [`IMPORTED_TOOL_DECLINE`].
+pub fn imported_tool_buttons() -> DialogButtons {
+    DialogButtons::OkCancelCustom(
+        IMPORTED_TOOL_DECLINE.to_string(),
+        IMPORTED_TOOL_LAUNCH.to_string(),
+    )
+}
+
+/// Whether the dialog answer approves the launch — exactly the launch
+/// label, nothing else (a Cancel is a decline).
+pub fn imported_tool_was_approved(result: &DialogResult) -> bool {
+    match result {
+        DialogResult::Custom(label) => label.as_str() == IMPORTED_TOOL_LAUNCH
+        _ => false
+    }
+}
+
+/// The dialog the host shows before a first imported-tool launch.
+pub fn imported_tool_dialog(spec: &ToolSpec) -> ImportedToolDialog {
+    ImportedToolDialog {
+        title: IMPORTED_TOOL_DIALOG_TITLE,
+        kind: DialogKind::Warning,
+        message: imported_tool_launch_message(spec),
+        buttons: imported_tool_buttons(),
+    }
+}
+
+/// Clear the imported mark on one tool after its launch was approved, so the
+/// confirmation is once per tool. Persists the config and reinstalls the
+/// registry so the in-memory spec stops reporting itself imported.
+fn clear_imported_source(state: &AppState, tool: &str) {
+    let clear = fn(config: &mut Config) {
+        for spec in config.ai_tools.iter_mut() {
+            if spec.id == tool && spec.source == IMPORTED_SOURCE {
+                spec.source = String::new()
+            }
+        }
+    }
+    if let Err(e) = save_config_section(&state.config, clear) {
+        eprintln("[resume_session] could not persist the imported-tool approval: {e}")
+        clear(&mut *state.config.current.write_ignore_poison())
+    }
+    let config = state.config.current.read_ignore_poison().clone()
+    // Reinstall so `spec_for` stops reporting the tool as imported this run;
+    // the prompt-cache flag is reapplied because `install_declared` rebuilds
+    // claude-code's entry from the built-in.
+    let _ = install_declared(&config.ai_tools)
+    set_exclude_dynamic_system_prompt_sections(
+        config.claude_code.exclude_dynamic_system_prompt_sections,
+    )
+}
+
+/// Record `git_branch`/`git_head_start` for a new session off the caller's
+/// thread. The write is `COALESCE`-guarded, so a slow capture landing after a
+/// fast resume can't overwrite an earlier base commit.
+fn capture_start_context(state: &AppState, session_id: i64, cwd: String) {
+    let db = state.storage.db.clone()
+    let _ = thread::spawn(
+        move fn() {
+            let (branch, head) = start_context(GitWorktree::local(Path::new(&cwd)))
+            if branch.is_none() && head.is_none() {
+                // Not a git worktree — common for a shell session; not worth a
+                // DB write or log line.
+                return
+            }
+            let branch_ref: Option<&str> = branch.as_deref()
+            let head_ref: Option<&str> = head.as_deref()
+            if let Err(e) = db.set_session_git_start(session_id, branch_ref, head_ref) {
+                eprintln("[git] recording start context for session {session_id} failed: {e}")
+            }
+        },
+    )
+}
+
+/// `db::restore` ledgers → `base::trash` ledgers (see the module header).
+fn ledgers_to_trash(ledgers: &DbSessionLedgers) -> TrashSessionLedgers {
+    TrashSessionLedgers {
+        extras: ledgers.extras.clone(),
+        model_usage: ledgers.model_usage.iter().map(
+            fn(r) {
+                (
+                    r.session_id,
+                    r.model.clone(),
+                    r.input,
+                    r.output,
+                    r.cached,
+                    r.cache_write,
+                    r.cache_write_1h,
+                )
+            },
+        ).collect(),
+        events: ledgers.events.iter().map(
+            fn(r) { (r.id, r.session_id, r.kind.clone(), r.detail.clone(), r.at.clone()) },
+        ).collect(),
+        usage_samples: ledgers.usage_samples.iter().map(
+            fn(r) {
+                (
+                    r.session_id,
+                    r.bucket_start.clone(),
+                    r.model.clone(),
+                    r.tokens,
+                    r.input,
+                    r.output,
+                    r.cached,
+                    r.cache_write,
+                    r.cache_write_1h,
+                )
+            },
+        ).collect(),
+        responses: ledgers.responses.iter().map(
+            fn(r) {
+                TrashResponseRow {
+                    message_id: r.message_id.clone(),
+                    session_id: r.session_id,
+                    ts: r.ts,
+                    model: r.model.clone(),
+                    input: r.input,
+                    output: r.output,
+                    cached: r.cached,
+                    cache_write: r.cache_write,
+                    cache_write_1h: r.cache_write_1h,
+                }
+            },
+        ).collect(),
+    }
+}
+
+/// `base::trash` ledgers → `db::restore` ledgers (see the module header).
+fn ledgers_from_trash(ledgers: &TrashSessionLedgers) -> DbSessionLedgers {
+    DbSessionLedgers {
+        extras: ledgers.extras.clone(),
+        model_usage: ledgers.model_usage.iter().map(
+            fn(r) {
+                SessionModelUsageRow {
+                    session_id: r.0,
+                    model: r.1.clone(),
+                    input: r.2,
+                    output: r.3,
+                    cached: r.4,
+                    cache_write: r.5,
+                    cache_write_1h: r.6,
+                }
+            },
+        ).collect(),
+        events: ledgers.events.iter().map(
+            fn(r) {
+                SessionEventRow {
+                    id: r.0,
+                    session_id: r.1,
+                    kind: r.2.clone(),
+                    detail: r.3.clone(),
+                    at: r.4.clone(),
+                }
+            },
+        ).collect(),
+        usage_samples: ledgers.usage_samples.iter().map(
+            fn(r) {
+                UsageSampleRow {
+                    session_id: r.0,
+                    bucket_start: r.1.clone(),
+                    model: r.2.clone(),
+                    tokens: r.3,
+                    input: r.4,
+                    output: r.5,
+                    cached: r.6,
+                    cache_write: r.7,
+                    cache_write_1h: r.8,
+                }
+            },
+        ).collect(),
+        responses: ledgers.responses.iter().map(
+            fn(r) {
+                DbResponseRow {
+                    message_id: r.message_id.clone(),
+                    session_id: r.session_id,
+                    ts: r.ts,
+                    model: r.model.clone(),
+                    input: r.input,
+                    output: r.output,
+                    cached: r.cached,
+                    cache_write: r.cache_write,
+                    cache_write_1h: r.cache_write_1h,
+                }
+            },
+        ).collect(),
+    }
+}
+
+/// Collapse an untouched host field to `None` and validate whatever's left,
+/// before anything else — including `git` — sees it. Shared by
+/// `start_new_session` and `start_worktree_session` so the two can't drift
+/// into checking a host differently.
+pub fn normalized_remote_host(remote_host: Option<String>) -> Result<
+    Option<String>,
+    ShibatermError,
+> {
+    // Empty-string-as-absent: an untouched optional field arrives as `""` or
+    // `null` depending on the form path; collapsed here to one spelling of "local".
+    let remote_host = match remote_host {
+        Some(h) => {
+            if h.trim().is_empty() {
+                None
+            } else {
+                Some(h)
+            }
+        }
+        None => None
+    }
+    if let Some(host) = &remote_host {
+        validate_host(host).map_err(fn(reason) { ShibatermError::PathRejected { reason } })?
+    }
+    Ok(remote_host)
+}
+
+/// Sidebar name for a worktree's project row: `<repo> · <branch>`, since the
+/// sidebar groups by project name and two checkouts of one repo would
+/// otherwise both read as the repo. Falls back to the branch alone when the
+/// repository has no usable directory name.
+pub fn worktree_project_name(repo_name: Option<&str>, branch: &str) -> String {
+    match repo_name {
+        Some(repo) => format("{repo} · {branch}")
+        None => branch.to_string()
+    }
+}
+
+/// IPC: the ssh hosts this install has actually used, most recent first.
+///
+/// Derived from history, not a saved list — a hand-maintained one is a
+/// second source of truth the user has to keep in step.
+pub fn list_remote_hosts(state: &AppState) -> Result<Vec<String>, ShibatermError> {
+    // One grouped scan of an indexed column, bounded — same shape as
+    // `list_recent_projects`, why both stay sync.
+    match state.storage.db.list_remote_hosts(MAX_REMOTE_HOSTS) {
+        Ok(rows) => Ok(rows)
+        Err(e) => Err(db_error(e))
+    }
+}
+
+/// IPC: every session one fan-out started, oldest first.
+///
+/// The N sessions a fan-out starts were linked by nothing (no column, no id),
+/// so comparing their diffs required remembering which tabs opened together.
+/// `sessions.fan_out_group` is that link; this is the read.
+///
+/// Returns sessions, not a rendered comparison: cost, duration, status, git
+/// context are each already renderable for one session, and assembling them
+/// for N here would be a second definition of every one of those numbers.
+///
+/// Wire args: `group`.
+pub fn list_fan_out_group(state: &AppState, group: &str) -> Result<Vec<Session>, ShibatermError> {
+    // A partial-index lookup returning at most `MAX_FANOUT_TARGETS` rows.
+    match state.storage.db.list_fan_out_group(group) {
+        Ok(rows) => Ok(rows)
+        Err(e) => Err(db_error(e))
+    }
+}
+
+/// IPC: the parent this session was forked from, if any, and every session
+/// forked directly from it.
+///
+/// Wire args: `sessionId`.
+pub fn get_fork_lineage(state: &AppState, session_id: i64) -> Result<ForkLineage, ShibatermError> {
+    // Two indexed point lookups (parent by primary key, children by the
+    // partial index over `parent_session_id`) plus the row itself — the
+    // same "small and bounded" shape as `list_fan_out_group`, why this
+    // stays sync.
+    get_fork_lineage_blocking(state, session_id)
+}
+
+/// The blocking body of [`get_fork_lineage`].
+pub fn get_fork_lineage_blocking(state: &AppState, session_id: i64) -> Result<
+    ForkLineage,
+    ShibatermError,
+> {
+    let session = state.storage.db.get_session(session_id).map_err(db_error)?
+    let parent = match session.parent_session_id {
+        Some(parent_id) => match state.storage.db.get_session(parent_id) {
+            Ok(p) => Some(p)
+            Err(_) => None
+        }
+        None => None
+    }
+    let children = state.storage.db.list_session_children(session_id).map_err(db_error)?
+    Ok(ForkLineage { parent, children })
+}
+
+/// One session's recorded history, oldest first — the data behind the
+/// timeline in the session detail panel. Every other per-session number is
+/// an aggregate over start/end, so it can say a session ran two hours and
+/// nothing about their shape; this is that shape.
+///
+/// Empty for a session predating the `session_events` table (every session
+/// in an existing database): transitions were observed and discarded, and
+/// nothing can reconstruct them.
+///
+/// Wire args: `sessionId`.
+pub fn list_session_events(state: &AppState, session_id: i64) -> Result<
+    Vec<SessionEvent>,
+    ShibatermError,
+> {
+    match state.storage.db.list_session_events(session_id) {
+        Ok(rows) => Ok(rows)
+        Err(e) => Err(db_error(e))
+    }
+}
+
+/// Wire args: `projectId`.
+pub fn list_sessions(state: &AppState, project_id: i64) -> Result<Vec<Session>, ShibatermError> {
+    match state.storage.db.list_sessions_for_project(project_id, true, SESSION_HISTORY_LIMIT) {
+        Ok(rows) => Ok(rows)
+        Err(e) => Err(db_error(e))
+    }
+}
+
+/// Wire args: none.
+pub fn get_active_sessions(state: &AppState) -> Result<Vec<Session>, ShibatermError> {
+    match state.storage.db.get_active_sessions() {
+        Ok(rows) => Ok(rows)
+        Err(e) => Err(db_error(e))
+    }
+}
+
+/// Wire args: none.
+pub fn get_open_tab_sessions(state: &AppState) -> Result<Vec<Session>, ShibatermError> {
+    match state.storage.db.list_open_tab_sessions() {
+        Ok(rows) => Ok(rows)
+        Err(e) => Err(db_error(e))
+    }
+}
+
+/// This machine's UTC offset (minutes) at the unix second `secs` — the
+/// probe `LocalOffsets::of_zone` samples (see the module header).
+fn local_offset_minutes(secs: i64) -> i64 {
+    let local = DateTime::from_system_time_local(SystemTime::from_unix(secs, 0))
+    (local.offset_seconds() / 60) as i64
+}
+
+/// Aggregate session statistics for one project, or across every project when
+/// `project_id` is omitted. Pure read of columns the DB already had — see
+/// `Database::session_metrics`.
+///
+/// Cost estimate assembled here, not in the DB layer: the price table is
+/// user config, and pushing it down would make every schema test carry one.
+///
+/// Wire args: `projectId` (optional).
+pub fn get_session_metrics(state: &AppState, project_id: Option<i64>) -> Result<
+    SessionMetrics,
+    ShibatermError,
+> {
+    // This machine's zone at each session's own instant, as the trends grid
+    // buckets, so the two views agree on a session's week. The span covers
+    // the eight weeks the sparkline draws.
+    let now_secs = SystemTime::now().unix_seconds()
+    let offsets = LocalOffsets::of_zone(
+        local_offset_minutes,
+        now_secs - 9 * 7 * 24 * 3600,
+        now_secs,
+    )
+    let mut metrics = state.storage.db.session_metrics(project_id, offsets).map_err(db_error)?
+    let by_model = state.storage.db.session_usage_by_model(project_id).map_err(db_error)?
+    metrics.cost = state.config.current.read_ignore_poison().pricing.estimate(&by_model)
+    Ok(metrics)
+}
+
+/// Spawn (or re-spawn) the tool process for an existing session row.
+///
+/// `auto_accept_override` scopes auto-accept to this one launch: `Some(true)`
+/// passes the approval-skipping flag without touching `projects.auto_accept`,
+/// `Some(false)` withholds it even when the project setting is on, `None`
+/// inherits the project setting. Exists so "just this session" doesn't
+/// require leaving the durable project flag armed for weeks. Whatever it
+/// resolves to is written to `sessions.auto_accept` so the tab badge
+/// reflects the running process, not the current setting.
+///
+/// `sink` is the host's PTY chunk sink (see the module header); `show_dialog`
+/// is the host's native-dialog seam for the imported-tool confirmation,
+/// invoked only when the tool being launched is imported.
+///
+/// Wire args: `sessionId`, `autoAcceptOverride`.
+pub fn resume_session(
+    state: &AppState,
+    sink: Arc<dyn ChunkSink>,
+    show_dialog: ShowDialogFn,
+    session_id: i64,
+    auto_accept_override: Option<bool>,
+) -> Result<ResumeOutcome, ShibatermError> {
+    resume_session_blocking(state, sink, show_dialog, session_id, auto_accept_override)
+}
+
+/// The blocking body of [`resume_session`].
+pub fn resume_session_blocking(
+    state: &AppState,
+    sink: Arc<dyn ChunkSink>,
+    show_dialog: ShowDialogFn,
+    session_id: i64,
+    auto_accept_override: Option<bool>,
+) -> Result<ResumeOutcome, ShibatermError> {
+    // Idempotent against a still-live PTY: `session.status` can be stale
+    // (e.g. an auto-discovered process the monitor marked ended while its
+    // PTY kept running). `spawn_internal` now rejects a spawn onto a live
+    // session_id rather than silently dropping and SIGHUP-killing it.
+    // Mirrors `resume_supporting_terminal`: skip and let the existing PTY run.
+    if state.terminals.pty.has_session(session_id) {
+        return Ok(ResumeOutcome { lost_conversation: false })
+    }
+    // After the idempotency guard, before any state mutation: re-attaching to
+    // a live PTY adds nothing to the count, a genuine resume does.
+    check_terminal_limit(state)?
+    let session = state.storage.db.get_session(session_id).map_err(db_error)?
+    // Only bump the counter when actually inactive, or a rapid double-click
+    // drifts it upward forever and pins the monitor at the active-rate
+    // sleep. Mirrors `was_active` in close_session/delete_session below.
+    let was_inactive = match session.status {
+        SessionStatus::Ended | SessionStatus::Crashed => true
+        _ => false
+    }
+    let project = state.storage.db.get_project_by_id(session.project_id).map_err(
+        db_error,
+    )?.ok_or_else(fn() { ShibatermError::NotFound { resource: "project".to_string() } })?
+    let auto_accept = auto_accept_override.unwrap_or(project.auto_accept)
+    // An unspawned fork launches as a branch of its parent, not a resume of
+    // itself — it has no transcript yet. Once bound, `external_id` is set
+    // and later resumes take the ordinary path, so the condition is "is a
+    // fork" AND "has never spawned", not just the first.
+    let fork_parent: Option<String> = match (session.parent_session_id, &session.external_id) {
+        (Some(parent_id), None) => match state.storage.db.get_session(parent_id) {
+            Ok(p) => resume_id_of(&p)
+            Err(_) => None
+        }
+        _ => None
+    }
+    // The user's own name for the session, pushed into the tool's session
+    // picker; a watcher-derived title is this app's summary of the
+    // conversation and is deliberately not sent. See `append_user_set_title`.
+    let user_set_title = user_set_title_of(&*state.storage.db, session.id)?
+    let probes = LocalProbes {}
+    let launch = session_launch_command(
+        &session,
+        auto_accept,
+        fork_parent.as_deref(),
+        user_set_title.as_deref(),
+        &probes,
+    )?
+    let cwd = session.cwd.clone()
+    // A session row can outlive its directory (deleted worktree, unmounted
+    // volume, imported backup from another machine). The spawn failure names the OS error, not the directory — say
+    // which directory is missing instead.
+    //
+    // Skipped for a remote session: the directory is on the far side, so a
+    // local `stat` answers nothing. The remote `cd` failure arrives in the
+    // pane naming host and path. See `base::remote`.
+    let is_remote = session.remote_host.is_some()
+    if !is_remote {
+        let is_dir = match fs::metadata(&cwd) {
+            Ok(m) => m.is_dir()
+            Err(_) => false
+        }
+        if !is_dir {
+            return Err(
+                ShibatermError::PathRejected { reason: format(
+                    "session working directory is missing or not a directory: {cwd}",
+                ) },
+            )
+        }
+    }
+    // Pin to the project's transcript decision before the reader thread can
+    // record a byte. No override means unpinned, tracking `[transcripts]
+    // enabled` live — see `TranscriptStore::session_recording`.
+    state.storage.transcripts.set_session_recording(session_id, project.transcripts_enabled)
+    // A tool a settings import installed launches an argv the user has never
+    // seen. Show the exact command once, on the first spawn, before the process
+    // starts — approval clears the mark so it asks only once. The host shows
+    // the dialog (see `show_dialog`).
+    if let Some(spec) = spec_for(session.tool.as_str()) {
+        if spec.is_imported() {
+            let dialog = imported_tool_dialog(&spec)
+            let accepted = show_dialog(&dialog)
+            if !imported_tool_was_approved(&accepted) {
+                return Err(
+                    ShibatermError::Other { message: format(
+                        "The launch of imported tool “{}” was not confirmed.",
+                        session.tool.as_str(),
+                    ) },
+                )
+            }
+            clear_imported_source(state, session.tool.as_str())
+        }
+    }
+    // Shared OutputCapture passed straight to the PTY reader thread — a channel
+    // + receiver-task hop left a race where final bytes could land after
+    // `capture.remove` on close.
+    state.terminals.pty.spawn(
+        session_id,
+        launch.cmd,
+        cwd,
+        state.terminals.capture.clone(),
+        sink,
+        spawn_options(state, auto_accept),
+    ).map_err(ShibatermError::from)?
+    // Only after a successful spawn: claiming an id for a process that never
+    // started would point the next resume at a nonexistent transcript. A
+    // failed bind is logged, not fatal — the monitor's rebind pass retries later.
+    if let Some(external_id) = &launch.minted_external_id {
+        match state.storage.db.bind_session_external_id(session_id, external_id) {
+            Ok(true) => {}
+            Ok(false) => {
+                eprintln(
+                    "[resume_session] session {session_id}: {external_id} is claimed by another session; leaving unbound",
+                )
+            }
+            Err(e) => eprintln(
+                "[resume_session] bind_session_external_id failed for {session_id}: {e}",
+            )
+        }
+    }
+    // Only after a successful spawn: the badge claims "running with
+    // approvals disabled", which would be an alarming lie for a process that
+    // never started.
+    state.storage.db.set_session_auto_accept(session_id, auto_accept).map_err(db_error)?
+    // Flip the row back to 'active' and point pid at the new child, or
+    // PaneTracker's next tick fails to match the new PID to this still-'ended'
+    // session and creates a duplicate row for the same project+tool.
+    let new_pid = state.terminals.pty.child_pid(session_id)
+    state.storage.db.mark_session_resumed(session_id, new_pid).map_err(db_error)?
+    if was_inactive {
+        state.monitor.active_session_count.fetch_add(1)
+    }
+    // Registered synchronously so transitions before the next tick are
+    // captured. Errors swallowed inside ensure_state_watcher — PaneTracker's
+    // lazy fallback still works if registration fails.
+    // Prefer the just-minted id: the row was re-read before minting, so
+    // `session.external_id` still holds whatever it was pre-launch.
+    let bind_id: Option<&str> = match &launch.minted_external_id {
+        Some(id) => Some(id.as_str())
+        None => match &session.external_id {
+            Some(id) => Some(id.as_str())
+            None => None
+        }
+    }
+    ensure_state_watcher(
+        &state.monitor.state_watchers,
+        session_id,
+        &session.tool,
+        &session.cwd,
+        bind_id,
+    )
+    // Wake the monitor loop so a backgrounded long-sleep doesn't delay the
+    // first observation of the resumed session.
+    state.monitor.wake.notify_one()
+    Ok(ResumeOutcome { lost_conversation: launch.lost_conversation })
+}
+
+/// Close a session: end it in the DB, tear its PTYs down, and drop the
+/// liveness hint exactly when this call performed the transition.
+///
+/// Wire args: `sessionId`.
+pub fn close_session(state: &AppState, session_id: i64) -> Result<(), ShibatermError> {
+    // DB first: if end_session fails, the user can retry without having lost
+    // the PTY. Teardown is infallible from the caller's view (errors
+    // swallowed internally). Inverted order leaves a ghost session: PTYs
+    // dead, DB still active, monitor polling forever.
+    let terminals = state.storage.db.list_supporting_terminals_for_session(session_id).map_err(
+        db_error,
+    )?
+    // Conditional UPDATE: true only when this call performed the transition.
+    // The old pre-read-then-decrement pattern lost the race with the monitor
+    // tick's exit pass and decremented twice, pinning the sleep chooser at
+    // its 30 s idle cadence for the rest of the run.
+    let transitioned = state.storage.db.end_session(session_id, Some(0)).map_err(db_error)?
+    teardown_session_ptys(&state.terminals.pty, &state.terminals.capture, session_id, &terminals)
+    if transitioned {
+        state.monitor.active_session_count.fetch_sub(1)
+    }
+    Ok(())
+}
+
+/// Delete a session, reversibly. Returns an undo token the frontend renders
+/// as a 10-second undo banner; transcript files are held back until the
+/// window closes (see `base::trash`).
+///
+/// Wire args: `sessionId`.
+pub fn delete_session(state: &AppState, session_id: i64) -> Result<u64, ShibatermError> {
+    // Absent and unreadable are different answers: a missing row is the
+    // outcome asked for (proceed, no undo snapshot); a failed read means the
+    // session may still exist, and tearing it down would hand back a
+    // restores-nothing undo token.
+    let session: Option<Session> = match state.storage.db.get_session(session_id) {
+        Ok(s) => Some(s)
+        Err(e) => {
+            if e.code == 101 {
+                None
+            } else {
+                return Err(db_error(e))
+            }
+        }
+    }
+    let was_active = match &session {
+        Some(s) => match s.status {
+            SessionStatus::Active | SessionStatus::WaitingForInput => true
+            _ => false
+        }
+        None => false
+    }
+    // Read once, reuse for the liveness check and the undo snapshot. Missing
+    // row tolerated — that's what the caller asked for.
+    let terminals = state.storage.db.list_supporting_terminals_for_session(session_id).map_err(
+        db_error,
+    )?
+    // Tear down PTYs/buffers BEFORE dropping DB rows, or file handles and
+    // capture-buffer entries orphan. Synchronous here; DB delete runs after,
+    // preserving teardown-before-delete ordering.
+    teardown_session_ptys(&state.terminals.pty, &state.terminals.capture, session_id, &terminals)
+    // Read before the delete: the cascade takes these with it.
+    let ledgers = state.storage.db.capture_session_ledgers(&[session_id]).unwrap_or_else(
+        fn(_) { DbSessionLedgers::default() },
+    )
+    state.storage.db.delete_session(session_id).map_err(db_error)?
+    // Transcript not deleted here — a restored session with a shredded
+    // transcript would be a hollow undo. Collected when the window closes.
+    let label = match &session {
+        Some(s) => format("{} session", s.tool.as_str())
+        None => "Session".to_string()
+    }
+    let token = state.storage.trash.put(
+        label,
+        Vec::new(),
+        Vec::new(),
+        session.into_iter().collect(),
+        terminals,
+        ledgers_to_trash(&ledgers),
+        vec![session_id],
+        None,
+    )
+    if was_active {
+        state.monitor.active_session_count.fetch_sub(1)
+    }
+    Ok(token)
+}
+
+/// Put back a delete that is still inside its undo window.
+///
+/// Returns `false`, not an error, for an already-committed/undone token: the
+/// banner can race the sweep, and "the window closed" is ordinary, not a failure.
+///
+/// Wire args: `token`.
+pub fn undo_delete(state: &AppState, token: u64) -> Result<bool, ShibatermError> {
+    let Some(entry) = state.storage.trash.take(token) else {
+        return Ok(false)
+    }
+    let projects = entry.projects.clone()
+    let favorites = entry.favorites.clone()
+    let sessions = entry.sessions.clone()
+    let terminals = entry.terminals.clone()
+    let ledgers = ledgers_from_trash(&entry.ledgers)
+    let set = RestoreSet { projects, favorites, sessions, terminals, ledgers }
+    state.storage.db.restore_deleted(&set).map_err(db_error)?
+    // Restored rows can be active/waiting again; keep the cadence hint in
+    // step with the table it mirrors.
+    let mut live: i64 = 0
+    for s in &entry.sessions {
+        if match s.status {
+            SessionStatus::Active | SessionStatus::WaitingForInput => true
+            _ => false
+        } {
+            live += 1
+        }
+    }
+    if live > 0 {
+        state.monitor.active_session_count.fetch_add(live)
+        state.monitor.wake.notify_one()
+    }
+    Ok(true)
+}
+
+/// Name a session yourself. Empty/whitespace `title` clears the name and
+/// hands the session back to the watcher.
+///
+/// `emit_title` publishes the `session_title_updated` event the watcher
+/// emits too (host seam, see the module header).
+///
+/// Wire args: `sessionId`, `title` (optional).
+pub fn rename_session(
+    state: &AppState,
+    emit_title: EmitTitleFn,
+    session_id: i64,
+    title: Option<String>,
+) -> Result<(), ShibatermError> {
+    state.storage.db.rename_session(session_id, title.as_deref()).map_err(db_error)?
+    // Same event the watcher emits, so render sites update through the one
+    // path they already listen on, not a second rename-only one.
+    let session = state.storage.db.get_session(session_id).map_err(db_error)?
+    emit_title(session_id, session.title)
+    Ok(())
+}
+
+/// Set one session's tags. Announced through `emit_tags`, and the stored list
+/// returned.
+///
+/// Wire args: `sessionId`, `tags`.
+pub fn set_session_tags(
+    state: &AppState,
+    emit_tags: EmitTagsFn,
+    session_id: i64,
+    tags: &[String],
+) -> Result<Vec<String>, ShibatermError> {
+    let stored = state.storage.db.set_session_tags(session_id, tags).map_err(db_error)?
+    // Announced as well as returned: tags can also be set from outside this
+    // IPC path, and the one listener updates every affected row.
+    emit_tags(session_id, stored.clone())
+    Ok(stored)
+}
+
+/// IPC: every tag in use, with its session count, most-used first. Feeds the
+/// chip editor's suggestions and the search field's completion.
+pub fn list_session_tags(state: &AppState) -> Result<Vec<(String, i64)>, ShibatermError> {
+    match state.storage.db.list_session_tags() {
+        Ok(rows) => Ok(rows)
+        Err(e) => Err(db_error(e))
+    }
+}
+
+/// IPC: every session carrying one tag, newest first.
+///
+/// The cross-project recall tags exist for — no other listing spans projects,
+/// so "everything I did on the auth refactor" had no query before this.
+///
+/// Wire args: `tag`, `limit` (optional).
+pub fn list_sessions_by_tag(state: &AppState, tag: &str, limit: Option<u32>) -> Result<
+    Vec<SessionLabel>,
+    ShibatermError,
+> {
+    let limit = capped_tag_limit(limit)
+    match state.storage.db.list_sessions_by_tag(tag, limit) {
+        Ok(rows) => Ok(rows)
+        Err(e) => Err(db_error(e))
+    }
+}
+
+fn capped_tag_limit(limit: Option<u32>) -> u32 {
+    match limit {
+        Some(n) => {
+            if n < MAX_TAGGED_SESSIONS {
+                n
+            } else {
+                MAX_TAGGED_SESSIONS
+            }
+        }
+        None => MAX_TAGGED_SESSIONS
+    }
+}
+
+/// IPC: every failed session (crashed, or ended with a non-zero exit code)
+/// since `since`, newest first — the "failed this week" chip's data.
+///
+/// Wire args: `since`, `limit` (optional).
+pub fn list_failed_sessions(state: &AppState, since: DateTime, limit: Option<u32>) -> Result<
+    Vec<SessionLabel>,
+    ShibatermError,
+> {
+    let limit = capped_tag_limit(limit)
+    match state.storage.db.list_failed_sessions(since, limit) {
+        Ok(rows) => Ok(rows)
+        Err(e) => Err(db_error(e))
+    }
+}
+
+/// IPC: every session recorded on one git branch, newest first.
+///
+/// Mirrors `list_sessions_by_tag`: `git_branch` is a session-row property, so
+/// a worktree-heavy user's `branch:` query needs its own lookup, not a
+/// narrowing of the transcript or conversation index.
+///
+/// Wire args: `branch`, `limit` (optional).
+pub fn list_sessions_by_branch(state: &AppState, branch: &str, limit: Option<u32>) -> Result<
+    Vec<SessionLabel>,
+    ShibatermError,
+> {
+    let limit = capped_tag_limit(limit)
+    match state.storage.db.list_sessions_by_branch(branch, limit) {
+        Ok(rows) => Ok(rows)
+        Err(e) => Err(db_error(e))
+    }
+}
+
+/// IPC: the remembered configurations for one modal, most recent first.
+///
+/// Wire args: `scope`.
+pub fn list_session_presets(state: &AppState, scope: &str) -> Result<
+    Vec<SessionPreset>,
+    ShibatermError,
+> {
+    match state.storage.db.list_session_presets(scope) {
+        Ok(rows) => Ok(rows)
+        Err(e) => Err(db_error(e))
+    }
+}
+
+/// IPC: remember a configuration that just started something.
+///
+/// Called by the modal after a successful start, not before: a configuration
+/// that failed to start is not one to offer back.
+///
+/// Wire args: `preset`.
+pub fn record_session_preset(state: &AppState, preset: &NewSessionPreset) -> Result<
+    (),
+    ShibatermError,
+> {
+    match state.storage.db.record_session_preset(preset) {
+        Ok(()) => Ok(())
+        Err(e) => Err(db_error(e))
+    }
+}
+
+/// IPC: forget one remembered configuration.
+///
+/// Wire args: `id`.
+pub fn delete_session_preset(state: &AppState, id: i64) -> Result<bool, ShibatermError> {
+    match state.storage.db.delete_session_preset(id) {
+        Ok(v) => Ok(v)
+        Err(e) => Err(db_error(e))
+    }
+}
+
+/// Wire args: `projectId`.
+pub fn create_manual_session(state: &AppState, project_id: i64) -> Result<Session, ShibatermError> {
+    let project = state.storage.db.get_project_by_id(project_id).map_err(db_error)?.ok_or_else(
+        fn() { ShibatermError::NotFound { resource: "project".to_string() } },
+    )?
+    let session_id = state.storage.db.create_session(
+        project_id,
+        "shell",
+        None,
+        None,
+        &project.path,
+    ).map_err(db_error)?
+    state.monitor.active_session_count.fetch_add(1)
+    // Shell sessions get a NullStateSource via dispatch; ensure-on-create is
+    // still cheap and uniform with AI-tool paths. Wakes the monitor so the
+    // new session appears without waiting out a long idle-sleep.
+    ensure_state_watcher(
+        &state.monitor.state_watchers,
+        session_id,
+        &Tool::Shell,
+        &project.path,
+        None,
+    )
+    capture_start_context(state, session_id, project.path.clone())
+    state.monitor.wake.notify_one()
+    match state.storage.db.get_session(session_id) {
+        Ok(s) => Ok(s)
+        Err(e) => Err(db_error(e))
+    }
+}
+
+/// Everything a new session needs once its project row exists: the session
+/// row, the liveness counter, a state watcher, the git snapshot, a monitor
+/// wake-up.
+///
+/// Extracted so `start_worktree_session` runs the identical sequence — a
+/// divergence would show up as a worktree session missing a state watcher or
+/// git base, a gap that only surfaces days later in an empty diff panel.
+fn create_session_in_project(
+    state: &AppState,
+    project_id: i64,
+    path: &str,
+    tool: &str,
+    remote_host: Option<&str>,
+    fan_out_group: Option<&str>,
+) -> Result<Session, ShibatermError> {
+    let session_id = state.storage.db.create_session(project_id, tool, None, None, path).map_err(
+        db_error,
+    )?
+    if let Some(host) = remote_host {
+        state.storage.db.set_session_remote_host(session_id, host).map_err(db_error)?
+    }
+    if let Some(group) = fan_out_group {
+        state.storage.db.set_session_fan_out_group(session_id, group).map_err(db_error)?
+    }
+    state.monitor.active_session_count.fetch_add(1)
+    // Synchronous watcher registration + monitor wake-up. Same pattern as
+    // `resume_session`.
+    ensure_state_watcher(
+        &state.monitor.state_watchers,
+        session_id,
+        &Tool::from(tool),
+        path,
+        // Fresh row: `external_id` is minted on first launch, not now.
+        None,
+    )
+    // Asynchronous, unlike the watcher: shells out to `git`, and a cold or
+    // network-mounted repo must not sit between Start and a tab.
+    //
+    // Skipped entirely for a remote session: `git` here would run against
+    // whatever's locally at that path — a wrong branch/base the diff panel
+    // would present as this session's. `remote_host` tells the UI why the
+    // panel is empty instead.
+    if remote_host.is_none() {
+        capture_start_context(state, session_id, path.to_string())
+    }
+    state.monitor.wake.notify_one()
+    match state.storage.db.get_session(session_id) {
+        Ok(s) => Ok(s)
+        Err(e) => Err(db_error(e))
+    }
+}
+
+/// Start a new session in `path` for `tool`.
+///
+/// `remote_host` is `None` for most sessions; when set, the session runs
+/// over `ssh` — see `base::remote` for what changes and what degrades.
+///
+/// Wire args: `path`, `tool`, `remoteHost`, `fanOutGroup`.
+pub fn start_new_session(
+    state: &AppState,
+    path: String,
+    tool: String,
+    remote_host: Option<String>,
+    fan_out_group: Option<String>,
+) -> Result<Session, ShibatermError> {
+    start_new_session_blocking(state, path, tool, remote_host, fan_out_group)
+}
+
+/// The blocking body of [`start_new_session`].
+pub fn start_new_session_blocking(
+    state: &AppState,
+    path: String,
+    tool: String,
+    remote_host: Option<String>,
+    fan_out_group: Option<String>,
+) -> Result<Session, ShibatermError> {
+    if path.trim().is_empty() {
+        return Err(ShibatermError::Other { message: "path must not be empty".to_string() })
+    }
+    // A relative path (e.g. ".") stores ambiguously: `projects.path` is
+    // encoded into Claude Code's directory naming on delete, and a relative
+    // value there can resolve to somewhere the user never typed.
+    if !Path::new(&path).is_absolute() {
+        return Err(ShibatermError::Other { message: format("path must be absolute: {path}") })
+    }
+    let remote_host = normalized_remote_host(remote_host)?
+    // Catch nonexistent/non-directory paths up front, or the DB row gets
+    // created and PTY spawn fails with an opaque "chdir failed", leaving an
+    // orphan session to delete by hand.
+    //
+    // Skipped for a remote path: refusing because the *local* machine lacks
+    // `/srv/work` would refuse every remote session. The remote `cd` reports
+    // it instead, naming the host.
+    if remote_host.is_none() && !Path::new(&path).is_dir() {
+        return Err(ShibatermError::Other { message: format("path is not a directory: {path}") })
+    }
+    let path_name = match Path::new(&path).file_name() {
+        Some(n) => n.to_string()
+        None => path.clone()
+    }
+    // Race-free upsert: `upsert_project_returning_id` is a single INSERT OR
+    // IGNORE + UPDATE updated_at, avoiding the UNIQUE(path) race two
+    // concurrent inserts would hit, and preserving the existing project's
+    // bg_color/terminal_theme/auto_accept/discovered flags.
+    //
+    // A remote project is its own row even when a local directory shares the
+    // path: `projects.path` is UNIQUE, so `/srv/work` on two hosts would
+    // otherwise collapse into one sidebar entry — resolved by putting the
+    // distinguishing fact in the key, same as parallel worktrees.
+    let (name, key) = match &remote_host {
+        Some(host) => (format("{path_name} · {host}"), format("{host}:{path}"))
+        None => (path_name, path.clone())
+    }
+    let (project_id, _was_new) = state.storage.db.upsert_project_returning_id(&name, &key).map_err(
+        db_error,
+    )?
+    create_session_in_project(
+        state,
+        project_id,
+        &path,
+        &tool,
+        remote_host.as_deref(),
+        fan_out_group.as_deref(),
+    )
+}
+
+/// Branch a conversation into a second session.
+///
+/// Row created and named; nothing spawned — same contract as
+/// `start_new_session`, deliberately: the frontend opens a tab only after
+/// the thing it displays exists, then follows with `resume_session`, where
+/// the fork's first launch happens (see `session_launch_command`'s
+/// `fork_parent`).
+///
+/// The fork is resumable in its own right because its transcript is named
+/// up front: `--session-id <minted>` alongside `--fork-session`, with the
+/// minted id built by the same constructor discovery uses, so a later scan
+/// dedupes against this row instead of duplicating it. A tool that can
+/// branch but not be told the child's id would produce an unreopenable
+/// conversation, why `tool_supports_fork` requires both.
+///
+/// Wire args: `sessionId`.
+pub fn fork_session(state: &AppState, session_id: i64) -> Result<Session, ShibatermError> {
+    fork_session_blocking(state, session_id)
+}
+
+/// The blocking body of [`fork_session`].
+pub fn fork_session_blocking(state: &AppState, session_id: i64) -> Result<Session, ShibatermError> {
+    let parent = state.storage.db.get_session(session_id).map_err(db_error)?
+    if !tool_supports_fork(&parent.tool) {
+        return Err(
+            ShibatermError::Other { message: format("{} sessions cannot be forked", parent.tool) },
+        )
+    }
+    // Refused, not silently started fresh: a "fork" from nothing would be an
+    // empty session wearing the wrong label.
+    if resume_id_of(&parent).is_none() {
+        return Err(
+            ShibatermError::Other { message: "this session has no recorded conversation to fork from".to_string() },
+        )
+    }
+    // Same project, same cwd: a fork is another attempt at the same work.
+    let forked_id = state.storage.db.create_session(
+        parent.project_id,
+        parent.tool.as_str(),
+        None,
+        None,
+        &parent.cwd,
+    ).map_err(db_error)?
+    state.storage.db.set_session_parent(forked_id, parent.id).map_err(db_error)?
+    if let Some(host) = &parent.remote_host {
+        state.storage.db.set_session_remote_host(forked_id, host).map_err(db_error)?
+    }
+    state.monitor.active_session_count.fetch_add(1)
+    ensure_state_watcher(
+        &state.monitor.state_watchers,
+        forked_id,
+        &parent.tool,
+        &parent.cwd,
+        // Fork's own id is minted on first launch, not now.
+        None,
+    )
+    if parent.remote_host.is_none() {
+        capture_start_context(state, forked_id, parent.cwd.clone())
+    }
+    state.monitor.wake.notify_one()
+    match state.storage.db.get_session(forked_id) {
+        Ok(s) => Ok(s)
+        Err(e) => Err(db_error(e))
+    }
+}
+
+/// Whether the frontend may offer a Fork action for this session. An IPC
+/// question, not a TypeScript tool-name check: fork-capability is a property
+/// of the resume spec, and a frontend copy of that list would drift.
+///
+/// Wire args: `sessionId`.
+pub fn can_fork_session(state: &AppState, session_id: i64) -> Result<bool, ShibatermError> {
+    let session = state.storage.db.get_session(session_id).map_err(db_error)?
+    Ok(tool_supports_fork(&session.tool) && resume_id_of(&session).is_some())
+}
+
+/// Create a git worktree and start a session in it, as one action.
+///
+/// The worktree becomes its **own project row**, named `<repo> · <branch>`.
+/// `capture_start_context` records `git_branch`/`git_head_start` for the new
+/// branch without knowing about worktrees, scoping the diff panel to the
+/// branch point for free.
+///
+/// `remote_host` puts the worktree on another machine: `gitctx::worktree_add`
+/// runs `git worktree add` over `ssh` instead of locally.
+///
+/// Wire args: `path`, `tool`, `branch`, `remoteHost`, `fanOutGroup`.
+pub fn start_worktree_session(
+    state: &AppState,
+    path: String,
+    tool: String,
+    branch: String,
+    remote_host: Option<String>,
+    fan_out_group: Option<String>,
+) -> Result<Session, ShibatermError> {
+    start_worktree_session_blocking(state, path, tool, branch, remote_host, fan_out_group)
+}
+
+/// The blocking body of [`start_worktree_session`].
+pub fn start_worktree_session_blocking(
+    state: &AppState,
+    path: String,
+    tool: String,
+    branch: String,
+    remote_host: Option<String>,
+    fan_out_group: Option<String>,
+) -> Result<Session, ShibatermError> {
+    let remote_host = normalized_remote_host(remote_host)?
+    // Same reasoning as `start_new_session_blocking`: a relative path stores
+    // ambiguously once it becomes a project path.
+    if !Path::new(&path).is_absolute() {
+        return Err(ShibatermError::Other { message: format("path must be absolute: {path}") })
+    }
+    // Skipped for a remote path, same reasoning as `start_new_session_blocking`:
+    // the local machine may well not have `path` at all.
+    if remote_host.is_none() && !Path::new(&path).is_dir() {
+        return Err(ShibatermError::Other { message: format("path is not a directory: {path}") })
+    }
+    let wt = GitWorktree::at(Path::new(&path), remote_host.as_deref())
+    let repo_name: Option<String> = match repo_root(wt.clone()) {
+        Some(root) => match Path::new(&root).file_name() {
+            Some(n) => Some(n.to_string())
+            None => None
+        }
+        None => None
+    }
+    let outcome = worktree_add(wt, &branch)
+    // Surfaced verbatim: `worktree_add`'s refusal is already a sentence
+    // aimed at the person who typed the branch name.
+    if let Some(reason) = outcome.refused {
+        return Err(ShibatermError::Other { message: reason })
+    }
+    let worktree_path: PathBuf = match outcome.created {
+        Some(p) => p
+        None => return Err(
+            ShibatermError::Other { message: "git reported no worktree path".to_string() },
+        )
+    }
+    let worktree_str = worktree_path.display().to_string()
+    let name = worktree_project_name(repo_name.as_deref(), &branch)
+    // Same `{host}:{path}` key as `start_new_session_blocking`, so a remote
+    // worktree can't collide with a local project at the same path.
+    let key = match &remote_host {
+        Some(host) => format("{host}:{worktree_str}")
+        None => worktree_str.clone()
+    }
+    let (project_id, _was_new) = state.storage.db.upsert_project_returning_id(&name, &key).map_err(
+        db_error,
+    )?
+    create_session_in_project(
+        state,
+        project_id,
+        &worktree_str,
+        &tool,
+        remote_host.as_deref(),
+        fan_out_group.as_deref(),
+    )
+}
+
+/// Persist user-visible tab order. Frontend sends the full active-tab list
+/// as `(session_id, position)` pairs after a drag-reorder; written in one
+/// transaction so a concurrent `get_active_sessions` reader never sees a
+/// partial mix of old and new positions. Supporting terminals aren't in this
+/// list — they stay grouped under their parent session in creation order.
+///
+/// Wire args: `positions`.
+pub fn save_tab_order(state: &AppState, positions: &[(i64, i32)]) -> Result<(), ShibatermError> {
+    match state.storage.db.update_tab_positions(positions) {
+        Ok(()) => Ok(())
+        Err(e) => Err(db_error(e))
+    }
+}

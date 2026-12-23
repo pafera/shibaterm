@@ -1,0 +1,3 @@
+{"type":"session","id":"33333333-4444-5555-6666-777777777777","cwd":"/oracle/work","timestamp":"2026-01-01T00:00:00Z"}
+{"type":"message","message":{"role":"user","content":"hi"}}
+{"type":"message","message":{"role":"assistant","stopReason":"stop","model":"gpt-5-mini","usage":{"input":1060,"output":102,"cacheRead":50,"cacheWrite":4,"totalTokens":1216}}}

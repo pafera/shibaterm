@@ -1,0 +1,106 @@
+//! Tests for `renderer_watchdog.shiba`.
+use std::time::Duration
+
+use pkg::app::tasks::renderer_watchdog::{resumed_from_suspend, should_reload}
+
+const STALE: Duration = Duration::from_secs(15)
+
+const COOLDOWN: Duration = Duration::from_secs(30)
+
+/// Focused long enough ago that the post-focus grace window has elapsed —
+/// the state every test but the focus ones wants to hold fixed.
+const LONG_FOCUSED: Option<u64> = Some(0)
+
+#[test]
+fn a_long_tick_gap_is_a_resume_not_a_hang() {
+    assert(
+        resumed_from_suspend(1000000, 1000000 + 3600000),
+        "assertion failed: resumed_from_suspend(1000000, 1000000 + 3600000)",
+    )
+    assert(
+        !resumed_from_suspend(1000000, 1003100),
+        "assertion failed: !resumed_from_suspend(1000000, 1003100)",
+    )
+}
+
+#[test]
+fn fresh_heartbeat_does_not_reload() {
+    // 5s since last beat (< 15s stale threshold) → renderer is alive.
+    assert(
+        !should_reload(100000, 95000, 0, LONG_FOCUSED, STALE, COOLDOWN),
+        "assertion failed: !should_reload(100000, 95000, 0, LONG_FOCUSED, STALE, COOLDOWN)",
+    )
+}
+
+#[test]
+fn stale_heartbeat_past_cooldown_reloads() {
+    // 20s since last beat (> 15s) and the last reload was long ago.
+    assert(
+        should_reload(100000, 80000, 0, LONG_FOCUSED, STALE, COOLDOWN),
+        "assertion failed: should_reload(100000, 80000, 0, LONG_FOCUSED, STALE, COOLDOWN)",
+    )
+}
+
+#[test]
+fn stale_heartbeat_within_cooldown_does_not_reload() {
+    // Beat is stale (20s) but reloaded 10s ago (< 30s cooldown): give the
+    // respawned renderer time to send its first beat before reloading
+    // again.
+    assert(
+        !should_reload(100000, 80000, 90000, LONG_FOCUSED, STALE, COOLDOWN),
+        "assertion failed: !should_reload(100000, 80000, 90000, LONG_FOCUSED, STALE, COOLDOWN)",
+    )
+}
+
+#[test]
+fn staleness_boundary_is_strictly_greater_than() {
+    // Exactly at the threshold is not yet stale; one ms past is.
+    assert(
+        !should_reload(100000, 85000, 0, LONG_FOCUSED, STALE, COOLDOWN),
+        "assertion failed: !should_reload(100000, 85000, 0, LONG_FOCUSED, STALE, COOLDOWN)",
+    )
+    assert(
+        should_reload(100001, 85000, 0, LONG_FOCUSED, STALE, COOLDOWN),
+        "assertion failed: should_reload(100001, 85000, 0, LONG_FOCUSED, STALE, COOLDOWN)",
+    )
+}
+
+#[test]
+fn clock_running_backwards_does_not_reload() {
+    // If `now` is briefly behind the recorded beat (clock adjustment),
+    // saturating subtraction yields 0 elapsed → not stale, no reload.
+    assert(
+        !should_reload(80000, 100000, 0, LONG_FOCUSED, STALE, COOLDOWN),
+        "assertion failed: !should_reload(80000, 100000, 0, LONG_FOCUSED, STALE, COOLDOWN)",
+    )
+}
+
+/// The regression this gate exists for: switching away suspends the
+/// backgrounded WKWebView's timers, stopping the heartbeat. Reloading on
+/// that took a healthy app's terminals down to the spawn fallback on
+/// every window switch.
+#[test]
+fn an_unfocused_window_never_reloads_however_stale() {
+    assert(
+        !should_reload(10000000, 80000, 0, None, STALE, COOLDOWN),
+        "assertion failed: !should_reload(10000000, 80000, 0, None, STALE, COOLDOWN)",
+    )
+}
+
+/// ...and the gate must not make a renderer that died while backgrounded
+/// unrecoverable: bringing the window forward restarts the clock, and a
+/// beat that never comes reloads once the grace window is out.
+#[test]
+fn a_window_just_focused_waits_out_the_grace_window() {
+    // Focused 5s ago: the resumed renderer has not had the full staleness
+    // window to check back in yet, however long the beat has been missing.
+    assert(
+        !should_reload(100000, 10000, 0, Some(95000), STALE, COOLDOWN),
+        "assertion failed: !should_reload(100000, 10000, 0, Some(95000), STALE, COOLDOWN)",
+    )
+    // Focused 20s ago with still no beat — the renderer really is gone.
+    assert(
+        should_reload(100000, 10000, 0, Some(80000), STALE, COOLDOWN),
+        "assertion failed: should_reload(100000, 10000, 0, Some(80000), STALE, COOLDOWN)",
+    )
+}

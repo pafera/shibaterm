@@ -1,0 +1,318 @@
+//! Tests for `sessions.shiba`.
+//!
+//! The fixture is the `state_tests.shiba` pattern: a scoped throwaway
+//! `HOME`, an in-memory DB, and a temp transcript dir — `AppState::new_with_db`
+//! loads the real config, so the scoped HOME keeps the user's config out.
+use std::env
+use std::fs
+use std::sync::Arc
+
+use pkg::app::shutdown::{DialogButtons, DialogResult}
+use pkg::app::state::AppState
+use pkg::base::error::ShibatermError
+use pkg::base::lock_ext::MutexExt
+use pkg::db::schema::Database
+use pkg::host::commands::sessions::{fork_session_blocking, get_fork_lineage_blocking, imported_tool_buttons, imported_tool_launch_message, imported_tool_was_approved, normalized_remote_host, start_new_session_blocking, start_worktree_session_blocking, worktree_project_name, IMPORTED_TOOL_DECLINE, IMPORTED_TOOL_LAUNCH}
+use pkg::registry::tool_registry::builtin_specs
+
+/// Isolated `AppState` for tests: an in-memory DB and a throwaway
+/// transcript directory, never the user's real `sessions.db` or config.
+fn test_state() -> (AppState, fs::TempDir) {
+    let home = fs::TempDir::new().unwrap()
+    let db = Arc::new(Database::open_in_memory().unwrap())
+    let tmp = fs::TempDir::new().unwrap()
+    let state = {
+        let _guard = env::scoped_var("HOME", home.path().to_string_lossy().as_str())
+        AppState::new_with_db(db, tmp.path().join("transcripts"))
+    }
+    (state, tmp)
+}
+
+fn is_other(err: &ShibatermError) -> bool {
+    match err {
+        ShibatermError::Other { message: _ } => true
+        _ => false
+    }
+}
+
+fn is_path_rejected(err: &ShibatermError) -> bool {
+    match err {
+        ShibatermError::PathRejected { reason: _ } => true
+        _ => false
+    }
+}
+
+#[test]
+fn a_worktree_project_is_named_for_its_repository_and_branch() {
+    assert_eq(worktree_project_name(Some("shibaterm"), "fix/auth"), "shibaterm · fix/auth")
+}
+
+/// The row still needs a name when the repo root has none to borrow — a
+/// checkout at `/`, or a non-UTF-8 path.
+#[test]
+fn a_nameless_repository_falls_back_to_the_branch() {
+    assert_eq(worktree_project_name(None, "fix/auth"), "fix/auth")
+}
+
+/// A rejected host must fail before either caller reaches `git` — both
+/// `start_new_session_blocking` and `start_worktree_session_blocking`
+/// call this first and propagate its `Err` immediately.
+#[test]
+fn a_rejected_host_is_refused_before_anything_else() {
+    let err = normalized_remote_host(Some("-oProxyCommand=evil".to_string())).err().expect(
+        "a leading dash must be refused",
+    )
+    assert(is_path_rejected(&err), &format("expected PathRejected, got {err:?}"))
+}
+
+#[test]
+fn blank_or_absent_hosts_normalize_to_local() {
+    assert_eq(normalized_remote_host(None).unwrap(), None)
+    assert_eq(normalized_remote_host(Some(String::new())).unwrap(), None)
+    assert_eq(normalized_remote_host(Some("   ".to_string())).unwrap(), None)
+}
+
+#[test]
+fn a_valid_host_passes_through_unchanged() {
+    assert_eq(
+        normalized_remote_host(Some("build-box".to_string())).unwrap(),
+        Some("build-box".to_string()),
+    )
+}
+
+/// A relative project path (typing "." into the New Session dialog) must
+/// never reach the DB: `delete_project` later encodes `projects.path`
+/// into Claude Code's directory naming, where "." resolves to the whole
+/// session store.
+#[test]
+fn start_new_session_rejects_a_relative_path() {
+    let (state, _tmp) = test_state()
+    let err = start_new_session_blocking(
+        &state,
+        ".".to_string(),
+        "claude-code".to_string(),
+        None,
+        None,
+    ).err().expect("a relative path must be refused")
+    assert(is_other(&err), &format("expected Other, got {err:?}"))
+}
+
+/// Same guard, same reason, for the worktree-creation entry point.
+#[test]
+fn start_worktree_session_rejects_a_relative_path() {
+    let (state, _tmp) = test_state()
+    let err = start_worktree_session_blocking(
+        &state,
+        "relative/repo".to_string(),
+        "claude-code".to_string(),
+        "feature".to_string(),
+        None,
+        None,
+    ).err().expect("a relative path must be refused")
+    assert(is_other(&err), &format("expected Other, got {err:?}"))
+}
+
+#[test]
+fn start_new_session_refuses_a_path_that_is_not_a_directory() {
+    // Refused up front, or the row is created and the PTY spawn fails
+    // with an opaque "chdir failed", leaving an orphan to delete by hand.
+    let tmp = fs::TempDir::new().unwrap()
+    let file = tmp.path().join("not-a-dir")
+    fs::write(&file, b"x").unwrap()
+    let (state, _t) = test_state()
+    let err = start_new_session_blocking(
+        &state,
+        file.display().to_string(),
+        "claude-code".to_string(),
+        None,
+        None,
+    ).err().expect("a file is not a working directory")
+    assert(is_other(&err), &format("expected Other, got {err:?}"))
+}
+
+#[test]
+fn start_new_session_creates_the_project_once_and_a_session_each_time() {
+    // The project upsert is keyed on the path, so a second session in the
+    // same directory joins the first project rather than forking the
+    // sidebar into two entries for one checkout.
+    let dir = fs::TempDir::new().unwrap()
+    let path = dir.path().display().to_string()
+    let (state, _t) = test_state()
+    let first = start_new_session_blocking(
+        &state,
+        path.clone(),
+        "claude-code".to_string(),
+        None,
+        None,
+    ).expect("first session")
+    let second = start_new_session_blocking(
+        &state,
+        path.clone(),
+        "claude-code".to_string(),
+        None,
+        None,
+    ).expect("second session")
+    assert_eq(first.project_id, second.project_id)
+    assert_ne(first.id, second.id)
+    assert_eq(state.storage.db.list_projects().unwrap().len(), 1)
+    assert_eq(state.monitor.active_session_count.load(), 2, "each new row must be counted live")
+    // A watcher per session, registered synchronously: a session the
+    // monitor cannot see never reports a state.
+    let watchers = state.monitor.state_watchers.lock_ignore_poison()
+    assert(watchers.contains_key(&first.id), "watcher for first session")
+    assert(watchers.contains_key(&second.id), "watcher for second session")
+}
+
+#[test]
+fn a_remote_session_is_its_own_project_even_at_a_shared_path() {
+    // `projects.path` is UNIQUE, so `/srv/work` on two hosts would
+    // otherwise collapse into one sidebar entry.
+    let dir = fs::TempDir::new().unwrap()
+    let path = dir.path().display().to_string()
+    let (state, _t) = test_state()
+    let local = start_new_session_blocking(
+        &state,
+        path.clone(),
+        "claude-code".to_string(),
+        None,
+        None,
+    ).expect("local session")
+    let remote = start_new_session_blocking(
+        &state,
+        path.clone(),
+        "claude-code".to_string(),
+        Some("build-box".to_string()),
+        None,
+    ).expect("remote session")
+    assert_ne(local.project_id, remote.project_id)
+    assert_eq(remote.remote_host.as_deref(), Some("build-box"))
+    assert_eq(state.storage.db.list_projects().unwrap().len(), 2)
+}
+
+#[test]
+fn a_tool_that_cannot_branch_is_refused_a_fork() {
+    let dir = fs::TempDir::new().unwrap()
+    let path = dir.path().display().to_string()
+    let (state, _t) = test_state()
+    let shell = start_new_session_blocking(&state, path, "shell".to_string(), None, None).expect(
+        "shell session",
+    )
+    let err = fork_session_blocking(&state, shell.id).err().expect("a shell cannot be forked")
+    assert(is_other(&err), &format("expected Other, got {err:?}"))
+}
+
+#[test]
+fn a_session_with_no_conversation_is_refused_a_fork() {
+    // A "fork" from nothing would be an empty session wearing the label
+    // of one that had been running.
+    let dir = fs::TempDir::new().unwrap()
+    let path = dir.path().display().to_string()
+    let (state, _t) = test_state()
+    let fresh = start_new_session_blocking(
+        &state,
+        path,
+        "claude-code".to_string(),
+        None,
+        None,
+    ).expect("fresh session")
+    let err = fork_session_blocking(&state, fresh.id).err().expect(
+        "nothing has been said in this session yet",
+    )
+    assert(is_other(&err), &format("expected Other, got {err:?}"))
+}
+
+#[test]
+fn a_fork_shares_its_parents_project_and_cwd_and_records_the_lineage() {
+    let dir = fs::TempDir::new().unwrap()
+    let path = dir.path().display().to_string()
+    let (state, _t) = test_state()
+    let parent = start_new_session_blocking(
+        &state,
+        path.clone(),
+        "claude-code".to_string(),
+        None,
+        None,
+    ).expect("parent session")
+    // A recorded conversation is the precondition for a fork.
+    state.storage.db.bind_session_external_id(parent.id, "claude-code::-code-x::abcd").unwrap()
+    let forked = fork_session_blocking(&state, parent.id).expect("fork")
+    assert_eq(forked.project_id, parent.project_id)
+    assert_eq(forked.cwd, parent.cwd)
+    assert_eq(forked.parent_session_id, Some(parent.id))
+    assert_ne(forked.id, parent.id)
+    assert_eq(state.monitor.active_session_count.load(), 2)
+    assert(
+        state.monitor.state_watchers.lock_ignore_poison().contains_key(&forked.id),
+        &format("watcher for fork"),
+    )
+}
+
+#[test]
+fn fork_lineage_names_the_parent_and_every_direct_child() {
+    let dir = fs::TempDir::new().unwrap()
+    let path = dir.path().display().to_string()
+    let (state, _t) = test_state()
+    let parent = start_new_session_blocking(
+        &state,
+        path.clone(),
+        "claude-code".to_string(),
+        None,
+        None,
+    ).expect("parent session")
+    state.storage.db.bind_session_external_id(parent.id, "claude-code::-code-x::abcd").unwrap()
+    let child_a = fork_session_blocking(&state, parent.id).expect("first fork")
+    state.storage.db.bind_session_external_id(child_a.id, "claude-code::-code-x::efgh").unwrap()
+    let child_b = fork_session_blocking(&state, parent.id).expect("second fork")
+    // A grandchild of `parent`, which must not appear in its lineage.
+    let _grandchild = fork_session_blocking(&state, child_a.id).expect("grandchild fork")
+    let lineage = get_fork_lineage_blocking(&state, parent.id).unwrap()
+    assert(lineage.parent.is_none(), "the root of a fork chain has no parent")
+    let child_ids: Vec<i64> = lineage.children.iter().map(fn(s) { s.id }).collect()
+    assert_eq(child_ids, vec![child_a.id, child_b.id])
+    let child_lineage = get_fork_lineage_blocking(&state, child_a.id).unwrap()
+    let parent_id = match &child_lineage.parent {
+        Some(p) => Some(p.id)
+        None => None
+    }
+    assert_eq(parent_id, Some(parent.id))
+    assert_eq(child_lineage.children.len(), 1, "only the grandchild")
+}
+
+/// A session with no lineage on either side answers with `None` and an
+/// empty list — the common case, not an error.
+#[test]
+fn fork_lineage_is_empty_for_a_session_with_no_relatives() {
+    let dir = fs::TempDir::new().unwrap()
+    let path = dir.path().display().to_string()
+    let (state, _t) = test_state()
+    let lone = start_new_session_blocking(&state, path, "shell".to_string(), None, None).expect(
+        "lone session",
+    )
+    let lineage = get_fork_lineage_blocking(&state, lone.id).unwrap()
+    assert(lineage.parent.is_none(), "no parent")
+    assert(lineage.children.is_empty(), "no children")
+}
+
+/// The one thing standing between an imported argv and the user is the
+/// dialog naming the exact command — a vague "launch a tool?" would ask
+/// for a rubber stamp.
+#[test]
+fn the_imported_tool_dialog_shows_the_exact_argv_and_declines_by_default() {
+    let mut specs = builtin_specs()
+    let mut spec = specs.remove(0)
+    spec.id = "mycli".to_string()
+    spec.exe = "mycli".to_string()
+    spec.extra_args = vec!["--flag".to_string()]
+    let message = imported_tool_launch_message(&spec)
+    assert(message.contains("mycli"), &format("message names the tool: {message}"))
+    assert(message.contains("exe=mycli"), &format("message shows the argv: {message}"))
+    assert(message.contains("extra_args=[--flag]"), &format("message shows the argv: {message}"))
+    match imported_tool_buttons() {
+        DialogButtons::OkCancelCustom(first, _second) => {
+            assert_eq(first, IMPORTED_TOOL_DECLINE, "the default button must decline")
+        }
+    }
+    assert(imported_tool_was_approved(&DialogResult::Custom(IMPORTED_TOOL_LAUNCH.to_string())))
+    assert(!imported_tool_was_approved(&DialogResult::Custom(IMPORTED_TOOL_DECLINE.to_string())))
+    assert(!imported_tool_was_approved(&DialogResult::Cancel))
+}

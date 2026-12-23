@@ -1,0 +1,66 @@
+.list {
+  width: 100%;
+  margin-top: 8px;
+}
+
+.heading {
+  color: var(--ui-text-dim);
+  font-size: var(--fs-10);
+  text-transform: uppercase;
+  margin-bottom: 8px;
+  padding-left: 4px;
+}
+
+.row {
+  display: block;
+  width: 100%;
+  padding: 4px 6px 10px;
+  border: none;
+  border-radius: 3px;
+  background: none;
+  cursor: pointer;
+  color: var(--ui-text-muted);
+  font: inherit;
+  font-size: var(--fs-11);
+  text-align: left;
+}
+
+.row:hover,
+.row:focus-visible {
+  background: var(--ui-hover-bg);
+  color: var(--ui-hover-text);
+}
+
+/* The glyph's own colour is per-status and stays inline; hover overrides it so
+   the whole row reads as one hovered object. */
+.row:hover .glyph,
+.row:focus-visible .glyph {
+  color: var(--ui-hover-text);
+}
+
+.path,
+.title {
+  padding-left: 14px;
+  margin-top: 1px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.path {
+  color: var(--ui-text-dim);
+  font-size: var(--fs-9);
+}
+
+.title {
+  color: var(--ui-text-secondary);
+  font-size: var(--fs-10);
+  font-style: italic;
+}
+
+.row:hover .path,
+.row:focus-visible .path,
+.row:hover .title,
+.row:focus-visible .title {
+  color: var(--ui-hover-text);
+}

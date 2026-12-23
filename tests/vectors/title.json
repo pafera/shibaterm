@@ -1,0 +1,117 @@
+{
+  "family": "title",
+  "count": 23,
+  "cases": [
+    {
+      "name": "claude",
+      "output": "second prompt",
+      "vendor": "second prompt"
+    },
+    {
+      "name": "codex",
+      "output": "codex prompt two",
+      "vendor": "codex prompt two"
+    },
+    {
+      "name": "pi",
+      "output": "pi prompt",
+      "vendor": null
+    },
+    {
+      "name": "shell",
+      "output": null,
+      "vendor": null
+    },
+    {
+      "name": "custom",
+      "output": null,
+      "vendor": null
+    },
+    {
+      "name": "truncate-short",
+      "max_chars": 200,
+      "output": "hello"
+    },
+    {
+      "name": "truncate-long",
+      "max_chars": 200,
+      "output": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx…"
+    },
+    {
+      "name": "truncate-controls",
+      "max_chars": 200,
+      "output": "abcd"
+    },
+    {
+      "name": "truncate-bidi",
+      "max_chars": 200,
+      "output": "abc"
+    },
+    {
+      "name": "truncate-exact",
+      "max_chars": 200,
+      "output": "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy"
+    },
+    {
+      "name": "truncate-one-over",
+      "max_chars": 200,
+      "output": "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz…"
+    },
+    {
+      "name": "strip-untrusted",
+      "output": "abcd"
+    },
+    {
+      "name": "extract-string",
+      "output": "plain"
+    },
+    {
+      "name": "extract-array",
+      "output": "yes"
+    },
+    {
+      "name": "extract-empty",
+      "output": null
+    },
+    {
+      "name": "mode-claude",
+      "read_mode": "Tail",
+      "can_follow": true
+    },
+    {
+      "name": "mode-codex",
+      "read_mode": "Tail",
+      "can_follow": true
+    },
+    {
+      "name": "mode-pi",
+      "read_mode": "Tail",
+      "can_follow": true
+    },
+    {
+      "name": "mode-shibacode",
+      "read_mode": "WholeDocument",
+      "can_follow": true
+    },
+    {
+      "name": "mode-copilot",
+      "read_mode": "Tail",
+      "can_follow": false
+    },
+    {
+      "name": "mode-opencode",
+      "read_mode": "Tail",
+      "can_follow": false
+    },
+    {
+      "name": "mode-shell",
+      "read_mode": "Tail",
+      "can_follow": false
+    },
+    {
+      "name": "mode-custom",
+      "read_mode": "Tail",
+      "can_follow": false
+    }
+  ]
+}

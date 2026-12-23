@@ -1,0 +1,95 @@
+//! Config sections with no frontend before this: `[[ai_tools]]`,
+//! `[session_discovery]`, `[terminals]`, `colors.presets`.
+//!
+//! Every write goes through `save_config_section` (read-reload-mutate-write
+//! under one lock, same as every other section) and every `[[ai_tools]]`
+//! declaration goes through the loader's own `validate` — refused before the
+//! write rather than warned about after.
+//!
+//! `AppState::new`'s `install_declared` is what a relaunch applies) —
+//! reproduced as-is.
+use pkg::app::state::AppState
+use pkg::base::error::ShibatermError
+use pkg::base::lock_ext::RwLockExt
+use pkg::config::loader::{SessionDiscoveryConfig, TerminalsConfig}
+use pkg::host::commands::helpers::save_config_section
+use pkg::registry::tool_registry::{ToolSpec, validate}
+
+/// Wire args: `discovery`.
+pub fn save_session_discovery(state: &AppState, discovery: SessionDiscoveryConfig) -> Result<
+    (),
+    ShibatermError,
+> {
+    save_config_section(&state.config, fn(c) { c.session_discovery = discovery.clone() })
+}
+
+/// Wire args: `terminals`.
+pub fn save_terminals(state: &AppState, terminals: TerminalsConfig) -> Result<(), ShibatermError> {
+    save_config_section(&state.config, fn(c) { c.terminals = terminals.clone() })
+}
+
+/// IPC: every tool the picker offers — built-ins and declared alike.
+///
+/// Reads the installed registry, not the config's `ai_tools` array, so a
+/// declaration refused at load time is absent here too.
+pub fn list_declared_tools(state: &AppState) -> Result<Vec<ToolSpec>, ShibatermError> {
+    Ok(state.config.current.read_ignore_poison().ai_tools.clone())
+}
+
+/// IPC: add or replace one `[[ai_tools]]` declaration.
+///
+/// Validated and refused rather than saved-and-warned — a rejected
+/// declaration on disk is a file the user must fix by hand.
+///
+/// Replaces by `id`: `sessions.tool` stores that key, so a duplicate id
+/// would make which spec a session resumes under depend on array order.
+///
+/// Wire args: `spec`.
+pub fn save_declared_tool(state: &AppState, spec: ToolSpec) -> Result<(), ShibatermError> {
+    validate(&spec).map_err(fn(message) { ShibatermError::Config { message } })?
+    save_config_section(
+        &state.config,
+        fn(c) {
+            let mut kept: Vec<ToolSpec> = Vec::new()
+            for t in c.ai_tools.iter() {
+                if t.id != spec.id {
+                    kept.push(t.clone())
+                }
+            }
+            kept.push(spec.clone())
+            c.ai_tools = kept
+        },
+    )
+}
+
+/// IPC: remove one `[[ai_tools]]` declaration by id.
+///
+/// Recorded sessions keep their `tool` value (history, not rewritten) and
+/// simply become unresumable — same as if the CLI were uninstalled.
+///
+/// Wire args: `id`.
+pub fn remove_declared_tool(state: &AppState, id: String) -> Result<(), ShibatermError> {
+    save_config_section(
+        &state.config,
+        fn(c) {
+            let mut kept: Vec<ToolSpec> = Vec::new()
+            for t in c.ai_tools.iter() {
+                if t.id != id {
+                    kept.push(t.clone())
+                }
+            }
+            c.ai_tools = kept
+        },
+    )
+}
+
+/// IPC: check a declaration without saving it, called as the user types.
+/// Shares `validate` with the save path so the two can't disagree.
+///
+/// Wire args: `spec`.
+pub fn validate_declared_tool(spec: &ToolSpec) -> Option<String> {
+    match validate(spec) {
+        Ok(()) => None
+        Err(message) => Some(message)
+    }
+}

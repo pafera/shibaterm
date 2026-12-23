@@ -1,0 +1,10 @@
+{
+  "family": "limits",
+  "count": 1,
+  "cases": [
+    {
+      "name": "max_terminal_dim",
+      "output": 1000
+    }
+  ]
+}

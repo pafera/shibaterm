@@ -1,0 +1,119 @@
+//! Tests for `diag.shiba`.
+use std::time::Duration
+
+use pkg::cli::diag::{HealthIssue, PtyHealthSession, PtyHealthSnapshot, assess, findings, render_report}
+
+fn session(id: i64) -> PtyHealthSession {
+    PtyHealthSession {
+        session_id: id,
+        label: "proj".to_string(),
+        bytes_read: 1000,
+        bytes_emitted: 1000,
+        bytes_dropped: 0,
+        drops: 0,
+        resyncs: 0,
+        outstanding_credit: 0,
+        credit_limit: 1024,
+        held_bytes: 0,
+        held_limit: 1024,
+        resync_pending: false,
+        idle_secs: Some(1),
+    }
+}
+
+#[test]
+fn a_flowing_session_has_no_issues() {
+    assert(assess(&session(1), Duration::from_secs(120)).is_empty())
+}
+
+#[test]
+fn credit_at_the_ceiling_reads_as_renderer_behind() {
+    let mut s = session(1)
+    s.outstanding_credit = s.credit_limit
+    assert_eq(assess(&s, Duration::from_secs(120)), vec![HealthIssue::RendererBehind])
+}
+
+#[test]
+fn held_bytes_at_the_cap_reads_as_renderer_behind() {
+    let mut s = session(1)
+    s.held_bytes = s.held_limit
+    assert_eq(assess(&s, Duration::from_secs(120)), vec![HealthIssue::RendererBehind])
+}
+
+#[test]
+fn an_owed_repaint_reads_as_resync_pending() {
+    let mut s = session(1)
+    s.resync_pending = true
+    assert_eq(assess(&s, Duration::from_secs(120)), vec![HealthIssue::ResyncPending])
+}
+
+#[test]
+fn a_session_silent_past_the_threshold_reads_as_frozen() {
+    let mut s = session(1)
+    s.idle_secs = Some(121)
+    assert_eq(assess(&s, Duration::from_secs(120)), vec![HealthIssue::Frozen])
+    s.idle_secs = Some(120)
+    assert_eq(assess(&s, Duration::from_secs(120)), vec![HealthIssue::Frozen])
+    s.idle_secs = Some(119)
+    assert(assess(&s, Duration::from_secs(120)).is_empty())
+}
+
+#[test]
+fn an_unmeasured_idle_age_is_not_frozen() {
+    let mut s = session(1)
+    s.idle_secs = None
+    assert(assess(&s, Duration::from_secs(1)).is_empty())
+}
+
+#[test]
+fn a_zero_limit_is_not_a_pinned_renderer() {
+    let mut s = session(1)
+    s.credit_limit = 0
+    s.held_limit = 0
+    assert(assess(&s, Duration::from_secs(120)).is_empty())
+}
+
+#[test]
+fn findings_select_only_the_problem_sessions() {
+    let healthy = session(1)
+    let mut frozen = session(2)
+    frozen.idle_secs = Some(999)
+    let snapshot = PtyHealthSnapshot {
+        generated_at_ms: 0,
+        sessions: vec![healthy, frozen],
+    }
+    let found = findings(&snapshot, Duration::from_secs(120))
+    assert_eq(found.len(), 1)
+    assert_eq(found[0].0, 2)
+    assert_eq(found[0].1, vec![HealthIssue::Frozen])
+}
+
+#[test]
+fn the_report_names_problems_and_the_quiet_case() {
+    let mut s = session(7)
+    s.resync_pending = true
+    let snapshot = PtyHealthSnapshot {
+        generated_at_ms: 5,
+        sessions: vec![s],
+    }
+    let text = render_report(&snapshot, Duration::from_secs(120))
+    assert(text.contains("session 7"), &format("text: {text}"))
+    assert(text.contains("resync"), &format("text: {text}"))
+    let clean = PtyHealthSnapshot {
+        generated_at_ms: 5,
+        sessions: vec![session(1)],
+    }
+    let text = render_report(&clean, Duration::from_secs(120))
+    assert(text.contains("No problems"), &format("text: {text}"))
+}
+
+#[test]
+fn the_snapshot_round_trips_through_json() {
+    let snapshot = PtyHealthSnapshot {
+        generated_at_ms: 42,
+        sessions: vec![session(1)],
+    }
+    let json = std::json::to_string(&snapshot)
+    let back: PtyHealthSnapshot = std::json::from_str(&json).unwrap()
+    assert_eq(back, snapshot)
+}

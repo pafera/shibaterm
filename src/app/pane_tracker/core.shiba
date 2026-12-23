@@ -1,0 +1,1427 @@
+//! Shared `PaneTracker` state types: the maps and queues `AppState` carries and
+//! the tick writes.
+//!
+//! The shared types come before the tracker itself, because `AppState` references
+//! them.
+//!
+//! The phases live in the sibling files.
+use std::collections::{Map, Set}
+use std::fs
+use std::io::Read
+use std::path::PathBuf
+use std::sync::atomic::{AtomicBool, AtomicI64}
+use std::sync::{Arc, Mutex, RwLock}
+use std::time::{DateTime, Duration, Instant, SystemTime}
+
+use pkg::app::notifications::{NotificationManager, NotificationSink, NotifySubject, NotifySurface}
+use pkg::base::lock_ext::{MutexExt, RwLockExt}
+use pkg::base::notifications::NoticeGate
+use pkg::base::types::{ModelUsage, NotificationMode, Session, SessionReaped, SessionStatus, SessionTitleUpdated, Tool}
+use pkg::config::dormancy::past_sleep
+use pkg::config::loader::Config
+use pkg::db::schema::Database
+use pkg::discovery::claude_code::external_id as claude_external_id
+use pkg::monitor::process::ProcessMonitor
+use pkg::monitor::progress::{extract_background_shells, extract_progress_line}
+use pkg::monitor::rate_limits::CodexRateLimits
+use pkg::monitor::state::claude_code::line_timestamp
+use pkg::monitor::state_watcher::{Activity, StateWatcher, ToolState}
+use pkg::monitor::title_watcher::{LiveTitleWatcher, claude_project_dir}
+use pkg::monitor::transcript::detect_stuck
+use pkg::monitor::transcript_binding::{Bound, Lengths, Transcript, lengths_of, plan_rebind}
+use pkg::monitor::usage::{ResponseEntry, UsageSample}
+use pkg::pty::capture::OutputCapture
+use pkg::pty::manager::{PtyManager, SessionStatusPayload, SessionStuckPayload}
+use pkg::registry::claude_hooks::HookReport
+
+/// Latest known activity per session, shared with the command layer.
+///
+/// In memory, not a `sessions` column: it describes what a process is doing
+/// *right now*, and a stored copy would describe a process gone after restart.
+/// `list_session_activity` reads it so a window opened mid-session isn't blank.
+pub type SessionActivityMap = Arc<Mutex<Map<i64, Activity>>>
+
+/// A Claude Code hook report waiting for the next tick to apply it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HookSignal {
+    pub session_id: i64
+    pub report: HookReport
+}
+
+/// Hook reports handed from the mailbox drain to the monitor tick.
+pub type HookSignalQueue = Arc<Mutex<Vec<HookSignal>>>
+
+/// Queue a hook report, dropping the oldest past
+/// `pkg::base::limits::MAX_QUEUED_HOOK_SIGNALS`.
+pub fn push_hook_signal(queue: &HookSignalQueue, signal: HookSignal) {
+    let mut q = queue.lock_ignore_poison()
+    if q.len() >= pkg::base::limits::MAX_QUEUED_HOOK_SIGNALS {
+        let _dropped = q.remove(0)
+    }
+    q.push(signal)
+}
+
+/// Sessions currently marked stuck, each with when its transcript last moved
+/// (ms since the epoch). Shared with `list_stuck_sessions` for hydration;
+/// in memory only, since it describes a running process.
+pub type StuckMap = Arc<Mutex<Map<i64, i64>>>
+
+/// One session's `StateWatcher`, behind its own lock.
+///
+/// The per-session `Mutex` keeps the map-wide one in [`StateWatcherMap`] off
+/// the slow paths: polling a watcher does filesystem probing and a JSONL
+/// read, so holding the map guard across that would put every
+/// `ensure_state_watcher` caller behind a filesystem walk it has nothing to
+/// do with. The map guard is held only long enough to clone this handle out.
+pub type SharedStateWatcher = Arc<Mutex<StateWatcher>>
+
+/// Thread-safe registry of per-session `StateWatcher`s. `tick()` lazily
+/// creates entries here as a safety net; command handlers call
+/// `ensure_state_watcher` synchronously so the watcher is in place before
+/// tick #1.
+///
+/// Lock order is the map then a [`SharedStateWatcher`], never the reverse; no
+/// code path holds two watcher locks at once.
+pub type StateWatcherMap = Arc<Mutex<Map<i64, SharedStateWatcher>>>
+
+/// Which sessions each window has on screen, keyed by window label.
+///
+/// Written by `set_focused_sessions` from the renderer and read once per tick
+/// by the reaper — the backend otherwise only knows a window is frontmost, not
+/// which pane in it. A list per window because a split shows up to four panes;
+/// keyed by window so a blur from a left window can't land after the focus
+/// from the one just entered.
+pub type FocusedSessionMap = Arc<Mutex<Map<String, Vec<i64>>>>
+
+/// Insert a watcher for `session_id` if one does not already exist.
+/// Idempotent, so a command handler and a later `tick()` can't
+/// double-construct it. Logs and swallows errors: the caller must not fail a
+/// user-visible operation because watcher init went sideways.
+pub fn ensure_state_watcher(
+    map: &StateWatcherMap,
+    session_id: i64,
+    tool: &Tool,
+    cwd: &str,
+    external_id: Option<&str>,
+) {
+    let shared: SharedStateWatcher = {
+        let mut guard = map.lock_ignore_poison()
+        match guard.get(&session_id) {
+            Some(existing) => existing.clone()
+            None => {
+                let created = Arc::new(Mutex::new(StateWatcher::new(tool, cwd, external_id, None)))
+                let _inserted = guard.insert(session_id, created.clone())
+                created
+            }
+        }
+    }
+    if let Some(id) = external_id {
+        shared.lock_ignore_poison().ensure_external_id(id)
+    }
+}
+
+/// Abstraction over `AppHandle::emit` for status events, to make `tick`
+/// testable. Title, progress and supporting-terminal process lines ride this
+/// trait too.
+pub trait StatusEmitter: Send + Sync {
+    fn emit_status(&self, session_id: i64, status: &str)
+    /// Hint alongside the status, never a substitute for it. Defaulted to a no-op.
+    fn emit_activity(&self, _session_id: i64, _activity: &Activity) {}
+    fn emit_context(&self, _session_id: i64, _tokens: i64, _window: Option<i64>) {}
+    /// A session's process was ended for idleness. Carries no status of its own:
+    /// the frontend must park the tab dormant *before* applying `ended`, or it
+    /// renders the dead-session overlay instead of the resumable one. See
+    /// `pkg::config::dormancy`.
+    fn emit_reaped(&self, _session_id: i64, _idle_mins: u64) {}
+    /// Waiting, on approval of `question`. Defaults to a plain Waiting so an
+    /// emitter that knows nothing of approvals still sees the status.
+    fn emit_approval(&self, session_id: i64, _question: &str) {
+        self.emit_status(session_id, "waiting")
+    }
+    /// A session was marked stuck (`Some`: when its transcript last moved, in
+    /// ms since the epoch) or cleared (`None`). Defaulted to a no-op.
+    fn emit_stuck(&self, _session_id: i64, _since_ms: Option<i64>) {}
+    /// The Codex plan rate-limit windows a session's rollout reported.
+    /// Defaulted to a no-op — every tool but Codex reports none.
+    fn emit_rate_limits(&self, _session_id: i64, _limits: &CodexRateLimits) {}
+    /// A title watcher found a new prompt title.
+    fn emit_title(&self, _session_id: i64, _title: &str) {}
+    /// A supporting terminal's foreground job changed.
+    fn emit_terminal_process(&self, _terminal_id: i64, _process: &Option<String>) {}
+    /// A session's live progress line changed.
+    fn emit_progress(&self, _session_id: i64, _progress: &Option<String>) {}
+}
+
+/// The `session_rate_limits_changed` payload.
+#[derive(Debug, Clone, Serialize)]
+pub struct SessionRateLimitsPayload {
+    pub session_id: i64
+    pub rate_limits: CodexRateLimits
+}
+
+/// `StatusEmitter` over the host's `NotificationSink` channel.
+#[derive(Clone)]
+pub struct AppHandleStatusEmitter { pub sink: Arc<dyn NotificationSink> }
+
+impl AppHandleStatusEmitter {
+    pub fn new(sink: Arc<dyn NotificationSink>) -> AppHandleStatusEmitter {
+        AppHandleStatusEmitter { sink }
+    }
+    fn status_changed(&self, session_id: i64, status: &str, pending_approval: Option<&str>) {
+        let payload = SessionStatusPayload {
+            session_id,
+            status: status.to_string(),
+            pending_approval: pending_approval.map(fn(s) { s.to_string() }),
+        }
+        if let Err(e) = self.sink.emit("session_status_changed", payload.to_json()) {
+            eprintln("[pane_tracker] emit session_status_changed failed: {e}")
+        }
+    }
+}
+
+impl StatusEmitter for AppHandleStatusEmitter {
+    fn emit_status(&self, session_id: i64, status: &str) {
+        self.status_changed(session_id, status, None)
+    }
+    fn emit_approval(&self, session_id: i64, question: &str) {
+        self.status_changed(session_id, "waiting", Some(question))
+    }
+    fn emit_stuck(&self, session_id: i64, since_ms: Option<i64>) {
+        let payload = SessionStuckPayload { session_id, since_ms }
+        if let Err(e) = self.sink.emit("session_stuck_changed", payload.to_json()) {
+            eprintln("[pane_tracker] emit session_stuck_changed failed: {e}")
+        }
+    }
+    fn emit_rate_limits(&self, session_id: i64, limits: &CodexRateLimits) {
+        let payload = SessionRateLimitsPayload {
+            session_id,
+            rate_limits: *limits,
+        }
+        if let Err(e) = self.sink.emit("session_rate_limits_changed", payload.to_json()) {
+            eprintln("[pane_tracker] emit session_rate_limits_changed failed: {e}")
+        }
+    }
+    fn emit_reaped(&self, session_id: i64, idle_mins: u64) {
+        let payload = SessionReaped { session_id, idle_mins }
+        if let Err(e) = self.sink.emit("session_reaped", payload.to_json()) {
+            eprintln("[pane_tracker] emit session_reaped failed: {e}")
+        }
+    }
+    fn emit_activity(&self, session_id: i64, activity: &Activity) {
+        let mut obj = std::json::Object::new()
+        let _ = obj.insert("session_id", session_id.to_json())
+        let _ = obj.insert("activity", activity.to_json())
+        if let Err(e) = self.sink.emit("session_activity_changed", std::json::Value::object(obj)) {
+            eprintln("[pane_tracker] emit session_activity_changed failed: {e}")
+        }
+    }
+    fn emit_context(&self, session_id: i64, tokens: i64, window: Option<i64>) {
+        let mut obj = std::json::Object::new()
+        let _ = obj.insert("session_id", session_id.to_json())
+        let _ = obj.insert("tokens", tokens.to_json())
+        if let Some(w) = window {
+            let _ = obj.insert("context_window", w.to_json())
+        }
+        if let Err(e) = self.sink.emit("session_context_changed", std::json::Value::object(obj)) {
+            eprintln("[pane_tracker] emit session_context_changed failed: {e}")
+        }
+    }
+    fn emit_title(&self, session_id: i64, title: &str) {
+        let payload = SessionTitleUpdated {
+            session_id,
+            title: Some(title.to_string()),
+        }
+        if let Err(e) = self.sink.emit("session_title_updated", payload.to_json()) {
+            eprintln("[pane_tracker] emit session_title_updated failed for {session_id}: {e}")
+        }
+    }
+    fn emit_terminal_process(&self, terminal_id: i64, process: &Option<String>) {
+        let mut obj = std::json::Object::new()
+        let _ = obj.insert("terminal_id", terminal_id.to_json())
+        let proc_value = match process {
+            Some(p) => std::json::Value::text(p)
+            None => std::json::Value::Null
+        }
+        let _ = obj.insert("process", proc_value)
+        if let Err(e) = self.sink.emit(
+            "terminal_active_process_updated",
+            std::json::Value::object(obj),
+        ) {
+            eprintln(
+                "[pane_tracker] emit terminal_active_process_updated failed for {terminal_id}: {e}",
+            )
+        }
+    }
+    fn emit_progress(&self, session_id: i64, progress: &Option<String>) {
+        let mut obj = std::json::Object::new()
+        let _ = obj.insert("session_id", session_id.to_json())
+        let prog_value = match progress {
+            Some(p) => std::json::Value::text(p)
+            None => std::json::Value::Null
+        }
+        let _ = obj.insert("progress", prog_value)
+        if let Err(e) = self.sink.emit("session_progress_updated", std::json::Value::object(obj)) {
+            eprintln("[pane_tracker] emit session_progress_updated failed for {session_id}: {e}")
+        }
+    }
+}
+
+/// The per-project facts the notification path needs, resolved once per tick.
+///
+/// Carried together, not as two parallel maps: name and override are read at
+/// the same three call sites, and a map with one but not the other would be a
+/// silent "notify anyway".
+#[derive(Clone, Default)]
+pub struct ProjectNotifyInfo {
+    pub name: String
+    /// Absolute path, which is what `BudgetsConfig::monthly_for` keys on — the
+    /// UNIQUE column, unlike the name two checkouts share.
+    pub path: String
+    pub mode: Option<NotificationMode>
+}
+
+/// Everything one tick of the monitor already knows, gathered once and passed
+/// by reference so each phase states only what is genuinely its own (rather
+/// than four hand-threaded parameters on every phase function).
+///
+/// Read-only. A phase that needs to change something does so on `&mut self`,
+/// never here, so every phase reads the same facts the tick opened with.
+pub struct TickContext {
+    /// The sessions the database reported active when the tick began.
+    pub sessions: Vec<Session>
+    /// Per-project notification facts, resolved once for the whole tick.
+    pub projects: Map<i64, ProjectNotifyInfo>
+    /// The window to notify through, or `None` when there is none — which is
+    /// what every test passes and what makes the phases testable.
+    pub sink: Option<Arc<dyn NotificationSink>>
+}
+
+impl TickContext {
+    /// The notification facts for `session`'s project, or a neutral default.
+    ///
+    /// Defaulted, not skipped: a project row that vanished between the two
+    /// reads at the top of the tick must not silently suppress a notification,
+    /// and the default inherits the global policy.
+    pub fn project_of(&self, session: &Session) -> ProjectNotifyInfo {
+        match self.projects.get(&session.project_id) {
+            Some(info) => info.clone()
+            None => ProjectNotifyInfo::default()
+        }
+    }
+    /// The sink as the borrowed surface shape wants it.
+    pub fn sink_ref(&self) -> Option<&dyn NotificationSink> {
+        match &self.sink {
+            Some(s) => Some(s.as_ref())
+            None => None
+        }
+    }
+    /// Where a notification should land, given whether the window is in front.
+    /// `is_banner` is read fresh from the frontmost flag at each use, so it's a
+    /// parameter, not a field.
+    pub fn surface(&self, is_frontmost: bool) -> NotifySurface<'_> {
+        NotifySurface {
+            sink: self.sink_ref(),
+            is_banner: self.sink.is_some() && is_frontmost,
+        }
+    }
+}
+
+/// Build the `NotifySubject` the notification manager wants for `session` under
+/// `info`.
+pub fn notify_subject(session: &Session, info: &ProjectNotifyInfo) -> NotifySubject {
+    NotifySubject {
+        session: session.clone(),
+        project_name: info.name.clone(),
+        project_mode: info.mode,
+    }
+}
+
+/// One project's month-to-date spend, cached so the monitor thread does not run
+/// a window `SUM` on every banked delta.
+///
+/// `month` is part of the entry, not assumed: the cached figure is a running
+/// total, so a new month must start from zero rather than from last month's
+/// carry-over — a mismatch re-reads instead of adding on.
+pub struct MonthSpendCache {
+    pub month: String
+    pub fetched_at: Instant
+    pub by_model: Vec<ModelUsage>
+}
+
+/// Output size read off a session's tail for loop detection. Enough for the
+/// handful of non-blank lines `LOOP_TAIL_LINES` inspects, not the whole ring.
+pub const LOOP_TAIL_LEN: usize = 4096
+
+/// Non-blank trailing lines `pkg::monitor::transcript::detect_stuck`
+/// examines. Small: a loop shows up within a few redraws, and a longer window
+/// only makes a legitimate retry-with-varying-output look like a repeat.
+pub const LOOP_TAIL_LINES: usize = 4
+
+/// Wall-clock gap between transcript-rebind passes.
+///
+/// Costs one `read_dir` per project directory with a live Claude Code session,
+/// so it doesn't run every tick — a rotation only needs to be noticed before
+/// the app next restarts. Wall-clock rather than a tick count: `fs_wake` can
+/// drive `tick` at its debounce floor during a burst, and a tick count would
+/// have this firing many times a second right when the read is least useful.
+pub const REBIND_INTERVAL: Duration = Duration::from_secs(10)
+
+/// Session count at or above which state-watcher probing fans out.
+///
+/// Below it, probes run inline: at one or two sessions `thread::scope` costs
+/// more than the filesystem probes it would overlap.
+pub const PARALLEL_PROBE_MIN_SESSIONS: usize = 4
+
+/// Ceiling on threads one probe pass may use.
+///
+/// Bounded rather than one-per-session: these threads are I/O-bound on the
+/// same filesystem, so past a handful they queue on disk instead of CPU.
+pub const PARALLEL_PROBE_MAX_THREADS: usize = 4
+
+/// What one session's watcher had to say on one tick.
+///
+/// A value, not six parallel vectors, so the probe phase and the apply phase
+/// cannot disagree about which session a result belongs to.
+#[derive(Clone, Default)]
+pub struct StateProbe {
+    /// A state *transition*, if this poll produced one.
+    pub polled: Option<(ToolState, bool)>
+    pub usage: Option<UsageSample>
+    /// Per-response usage, each under its globally unique `message.id`, drained
+    /// from the source's last poll. Banked through the per-response ledger,
+    /// which keeps a response counted once wherever it reappears.
+    pub responses: Vec<ResponseEntry>
+    /// A cost the tool named itself, in cents. Carried beside `usage` rather
+    /// than inside it: a reported cost is not derived from the tokens and must
+    /// not be run through the rate table that estimates one from them.
+    pub reported_cost_cents: Option<i64>
+    /// The Codex plan rate-limit windows this poll read, if any. Carried
+    /// through the same drain a token count takes.
+    pub rate_limits: Option<CodexRateLimits>
+    pub activity: Option<Activity>
+    pub context_tokens: Option<i64>
+    /// Whether the source answered at all — the signal that tells the
+    /// heuristic backstop to stand down for this session.
+    pub answered: bool
+}
+
+/// Poll one watcher. Free function so the probe phase can call it from a scoped
+/// thread without borrowing `self`.
+pub fn probe_one(shared: &SharedStateWatcher) -> StateProbe {
+    let mut watcher = shared.lock_ignore_poison()
+    if !watcher.try_find() {
+        return StateProbe::default()
+    }
+    let polled = watcher.poll_state()
+    let answered = watcher.answered_last_poll()
+    // Drained under the same lock/pass that produced them: the source
+    // accumulates usage and activity while parsing the lines `poll_state` classified.
+    StateProbe {
+        polled,
+        usage: watcher.take_usage(),
+        responses: watcher.take_responses(),
+        reported_cost_cents: watcher.take_reported_cost_cents(),
+        rate_limits: watcher.take_rate_limits(),
+        activity: watcher.take_activity(),
+        context_tokens: watcher.take_context_tokens(),
+        answered,
+    }
+}
+
+/// `session_id -> terminal_ids`, shared by `Arc` rather than handed out as a
+/// bare map so callers can hold the grouping across the `&mut self` work in the
+/// tick loop without cloning it or fighting the borrow checker.
+pub type TerminalsBySession = Arc<Map<i64, Vec<i64>>>
+
+/// Timestamp of the first dated record in a transcript.
+///
+/// Claude Code opens a file with undated bookkeeping records (`mode`,
+/// `file-history-snapshot`), so the first line alone is usually undated.
+/// Reads a bounded head: a transcript can be hundreds of megabytes.
+///
+/// `None` for an unreadable, empty or undated head, which the planner treats
+/// as "cannot be dated" rather than as any particular age.
+pub fn first_record_timestamp(path: &PathBuf) -> Option<DateTime> {
+    let head_limit: usize = 256 * 1024
+    let Ok(mut file) = fs::File::open(path) else {
+        return None
+    }
+    let mut bytes = vec![0u8; head_limit]
+    let mut filled = 0usize
+    while filled < head_limit {
+        match file.read(&mut bytes[filled..]) {
+            Ok(0) => break
+            Ok(n) => filled += n
+            Err(_) => return None
+        }
+    }
+    let head = String::from_utf8_lossy(&bytes[..filled])
+    for line in head.lines().take(32) {
+        if let Some(ts) = line_timestamp(line.trim_end()) {
+            return Some(ts)
+        }
+    }
+    None
+}
+
+/// The sessions whose transcript cannot be located by probing their `cwd`.
+///
+/// A cwd probe answers "the newest conversation this tool has under this
+/// directory". That is this session's only while it is the sole live session
+/// with that tool and cwd — with a sibling running, the newest file is at
+/// least as likely to be the sibling's, and adopting it puts one tab's
+/// activity line and title on another tab's row. Both watchers ask this every
+/// tick and fall silent for the ids it names, which is the honest answer:
+/// nothing observable says which of two transcripts belongs to which process.
+///
+/// Keyed by tool *and* cwd, not cwd alone: each tool keeps its conversations
+/// in its own store, so a Codex and a Claude Code session in one directory
+/// never probe the same files.
+pub fn sessions_without_a_usable_cwd_probe(active_sessions: &[Session]) -> Set<i64> {
+    let mut per_namespace: Map<(Tool, String), Vec<i64>> = Map::new()
+    for session in active_sessions {
+        let key = (session.tool.clone(), session.cwd.clone())
+        match per_namespace.get_mut(&key) {
+            Some(ids) => ids.push(session.id)
+            None => {
+                let _ = per_namespace.insert(key, vec![session.id])
+            }
+        }
+    }
+    let mut out: Set<i64> = Set::new()
+    for (_key, ids) in per_namespace.iter() {
+        if ids.len() > 1 {
+            for id in ids.iter() {
+                out.insert(*id)
+            }
+        }
+    }
+    out
+}
+
+/// The handle for `session_id`, creating it if the map has none yet.
+///
+/// Returns a clone, not a borrow, so the caller can release the map guard
+/// before touching the watcher — see [`SharedStateWatcher`].
+pub fn shared_state_watcher(
+    map: &StateWatcherMap,
+    session_id: i64,
+    tool: &Tool,
+    cwd: &str,
+    external_id: Option<&str>,
+) -> SharedStateWatcher {
+    let mut guard = map.lock_ignore_poison()
+    let handle = match guard.get(&session_id) {
+        Some(existing) => existing.clone()
+        None => {
+            let created = Arc::new(Mutex::new(StateWatcher::new(tool, cwd, external_id, None)))
+            let _inserted = guard.insert(session_id, created.clone())
+            created
+        }
+    }
+    drop(guard)
+    if let Some(id) = external_id {
+        handle.lock_ignore_poison().ensure_external_id(id)
+    }
+    handle
+}
+
+/// The monitor tick's state. Fields are `pub`.
+pub struct PaneTracker {
+    pub db: Arc<Database>
+    pub config: Arc<RwLock<Config>>
+    pub notification_manager: Option<NotificationManager>
+    pub title_watchers: Map<i64, LiveTitleWatcher>
+    /// Shared with `AppState::state_watchers` so command handlers can call
+    /// `ensure_state_watcher` synchronously at session create/resume time.
+    /// `tick()`'s lazy creation is a safety net for sessions handlers didn't
+    /// pre-register (e.g. `create_manual_session` for shells, crash recovery).
+    pub state_watchers: StateWatcherMap
+    pub output_capture: Option<Arc<OutputCapture>>
+    pub app_is_frontmost: Option<Arc<AtomicBool>>
+    /// Optional so unit tests can construct a tracker without a live PTY system.
+    pub pty: Option<PtyManager>
+    /// Last process name emitted per supporting terminal. Dedupes
+    /// `terminal_active_process_updated` so the frontend sees only real changes.
+    pub last_terminal_active_process: Map<i64, Option<String>>
+    /// Last live progress line emitted per session (`None` = explicitly cleared).
+    /// Dedupes `session_progress_updated`. Pruned alongside the watchers on end.
+    pub last_progress: Map<i64, Option<String>>
+    /// Per-session baseline of the tracked PID's process `start_time`, captured
+    /// on the first tick the PID is observed alive. Compared on every later
+    /// tick so a recycled PID (OS reassigned a dead session's PID to an
+    /// unrelated live process) no longer pins the session "active" forever.
+    /// In-memory only — meaningless across restarts (PIDs and boot epoch differ).
+    pub session_pid_start_time: Map<i64, u64>
+    /// Real exit codes for sessions whose PTY child ShibaTerm reaped, keyed by
+    /// session id. Written by `record_reaped_exits` (fed from
+    /// `PtyManager::reap_drained`); `detect_session_exits` prefers a real code
+    /// over its tool/shell guess. Removed on consumption and pruned against
+    /// `active_sessions` every tick.
+    pub reaped_exit_codes: Map<i64, i32>
+    /// Hint counter shared with AppState. Decremented when this tracker
+    /// transitions a session from active → ended. See AppState docs.
+    pub active_session_count: Arc<AtomicI64>
+    /// Cached `session_id -> terminal_ids` grouping for `poll_progress_lines`'s
+    /// supporting-terminal fallback, tagged with the
+    /// `Database::supporting_terminals_generation()` it was built from — the
+    /// set changes only when a terminal is spawned or closed, so this collapses
+    /// ~30 scans a minute into one per actual change.
+    pub terms_by_session: Option<(u64, TerminalsBySession)>
+    /// Latest activity published per session, shared with `AppState` so
+    /// `list_session_activity` can hydrate a window opened mid-session.
+    /// Doubles as the dedupe key: an activity equal to the one already here is
+    /// not re-emitted.
+    pub session_activity: SessionActivityMap
+    /// When each live session's process was first observed, used by
+    /// `rebind_rotated_transcripts` to reject transcripts that predate it.
+    /// First sight stands in for launch time: a session's PTY dies with the
+    /// app, so every session here was launched after the tracker started.
+    pub session_first_seen: Map<i64, SystemTime>
+    /// Each project directory's transcript lengths at the last rebind pass, the
+    /// growth baseline `plan_rebind` judges a rotation against. Keyed by the
+    /// directory's lossy string.
+    pub transcript_lengths: Map<String, Lengths>
+    /// When the last transcript-rebind pass ran. See [`REBIND_INTERVAL`].
+    /// Wall-clock, not a tick count: `fs_wake` can drive `tick` far faster
+    /// than its nominal cadence during a burst, and a tick count would
+    /// have this firing many times a second right when the read is least useful.
+    pub last_rebind: Option<Instant>
+    /// Whether the last executed tick found anything at all to observe.
+    ///
+    /// The idle skip in [`tick`](Self::tick) needs *two* independent reasons:
+    /// `active_session_count` is maintained by command handlers, and this is
+    /// the one the tick owns, so the two must independently agree before
+    /// skipping. Starts `true`, so the first tick after construction always
+    /// runs and establishes the truth from the DB itself.
+    pub saw_sessions_last_tick: bool
+    /// When each session was first seen sitting in `Waiting`, from the
+    /// authoritative watcher rather than the DB status. A session whose tool
+    /// has no authoritative source never gets a stamp, which keeps the reaper
+    /// from guessing about a process it would end.
+    pub waiting_since: Map<i64, Instant>
+    /// Sessions whose `Waiting` is the tool working, not the user being asked.
+    /// Two shapes land here:
+    ///   1. Claude Code reports `end_turn` while background sub-agents keep
+    ///      running ("Waiting for N background agents to finish…").
+    ///   2. A new turn has started streaming (spinner+counter on screen) but
+    ///      no fresh assistant message has been appended yet, so the JSONL's
+    ///      newest line is still the prior turn's `end_turn`.
+    ///
+    /// The notification path is nomination-based and immune; `waiting_since` is
+    /// not, and the reaper would end a working agent without this;
+    /// `poll_progress_lines` also reads this set so the live spinner isn't
+    /// cleared. Cleared by the next Active transition, or by the per-tick
+    /// recheck once the screen stops showing work.
+    pub background_waiting: Map<i64, bool>
+    /// Per session, when a person last stopped looking at its pane — absent
+    /// while somebody is looking now, or while reaping is off (no clock runs).
+    /// See `pkg::config::dormancy::should_reap`. Per session, not one clock
+    /// for the window: a window-wide clock treated a glance at any tab as
+    /// attention to every session, so periodic checkers reaped nothing.
+    pub unattended_since: Map<i64, Instant>
+    /// Which sessions the renderer says are on screen right now, per window.
+    /// Shared with `AppState::focused_sessions`; `None` when no window has
+    /// reported yet, reading as "nobody is watching anything".
+    pub focused_sessions: Option<FocusedSessionMap>
+    /// Hook reports filed since the last tick. Shared with the mailbox drain.
+    pub hook_signals: HookSignalQueue
+    /// The question each session is waiting on approval of. An entry exists
+    /// exactly while the stored row carries `pending_approval`; every other
+    /// status write removes it.
+    pub pending_approvals: Map<i64, String>
+    /// Sessions marked stuck. Shared with `AppState` for hydration.
+    pub stuck: StuckMap
+    /// Deduplicates the transcript-loop signal: one notice per episode, and
+    /// the episode is forgotten on recovery. Separate from `stuck` (which the
+    /// silence arm owns) because the two arms recover on different evidence.
+    pub loop_gate: NoticeGate
+    /// Sessions currently inside a loop episode the tick has announced. Kept
+    /// beside `loop_gate`, which has no bulk sweep, so an ended session's
+    /// episode can be dropped and a reused id cannot inherit a loop it never
+    /// had.
+    pub loop_episodes: Set<i64>
+    /// Month-to-date spend per project, so the monthly budget check reads a
+    /// window `SUM` at most once a minute instead of once per banked delta.
+    /// See `pkg::app::pane_tracker::budgets::MonthSpendCache`.
+    pub month_spend: Map<i64, MonthSpendCache>
+}
+
+impl PaneTracker {
+    pub fn new(db: Arc<Database>, config: Arc<RwLock<Config>>) -> PaneTracker {
+        PaneTracker::new_with_state_watchers(db, config, Arc::new(Mutex::new(Map::new())))
+    }
+    /// Construct a tracker that shares its `state_watchers` map with another
+    /// owner (typically `AppState`, so command handlers can `ensure` watchers).
+    pub fn new_with_state_watchers(
+        db: Arc<Database>,
+        config: Arc<RwLock<Config>>,
+        state_watchers: StateWatcherMap,
+    ) -> PaneTracker {
+        PaneTracker {
+            db,
+            config,
+            notification_manager: None,
+            title_watchers: Map::new(),
+            state_watchers,
+            output_capture: None,
+            app_is_frontmost: None,
+            pty: None,
+            last_terminal_active_process: Map::new(),
+            last_progress: Map::new(),
+            session_pid_start_time: Map::new(),
+            reaped_exit_codes: Map::new(),
+            active_session_count: Arc::new(AtomicI64::new(0)),
+            terms_by_session: None,
+            session_activity: Arc::new(Mutex::new(Map::new())),
+            session_first_seen: Map::new(),
+            transcript_lengths: Map::new(),
+            last_rebind: None,
+            // Zero rather than the interval, so the first tick after startup
+            // scans: the sidebar's process labels should be right immediately,
+            // not ten seconds in.
+            saw_sessions_last_tick: true,
+            waiting_since: Map::new(),
+            background_waiting: Map::new(),
+            unattended_since: Map::new(),
+            focused_sessions: None,
+            hook_signals: Arc::new(Mutex::new(Vec::new())),
+            pending_approvals: Map::new(),
+            stuck: Arc::new(Mutex::new(Map::new())),
+            loop_gate: NoticeGate::new(),
+            loop_episodes: Set::new(),
+            month_spend: Map::new(),
+        }
+    }
+    /// Share the hook-report queue with the mailbox drain.
+    pub fn set_hook_signal_queue(&mut self, queue: HookSignalQueue) {
+        self.hook_signals = queue
+    }
+    /// Share the stuck map with `AppState` so `list_stuck_sessions` reads it.
+    pub fn set_stuck_map(&mut self, map: StuckMap) {
+        self.stuck = map
+    }
+    /// Share the activity map with `AppState` so IPC reads and tick's writes
+    /// see the same table. Optional — tests construct trackers with their own map.
+    pub fn set_session_activity_map(&mut self, map: SessionActivityMap) {
+        self.session_activity = map
+    }
+    /// Attach the AppState-shared counter so the tracker can decrement it on
+    /// detected process exits. Optional — unset means decrements are no-ops.
+    pub fn set_active_session_counter(&mut self, counter: Arc<AtomicI64>) {
+        self.active_session_count = counter
+    }
+    /// Hand over `(session_id, exit_code)` pairs from `PtyManager::reap_drained`
+    /// so `detect_session_exits` can report the real end status instead of
+    /// guessing.
+    ///
+    /// Must be called *before* `tick`, from the same loop iteration: reaping
+    /// `wait()`s away the child's zombie entry, which is what makes
+    /// `is_process_alive` report the PID gone — so the tick that notices the
+    /// exit is the one right after the reap that explains it. Pairs with no
+    /// observable code fall back to the tool/shell heuristic.
+    pub fn record_reaped_exits(&mut self, reaped: &[(i64, Option<i32>)]) {
+        for (session_id, exit_code) in reaped.iter() {
+            // Negative PtyManager keys are supporting-terminal shell PTYs (see
+            // commands::spawn_shell); they have no session row to end.
+            if *session_id > 0 {
+                if let Some(code) = *exit_code {
+                    let _ = self.reaped_exit_codes.insert(*session_id, code)
+                }
+            }
+        }
+    }
+    pub fn with_pty_manager(mut self, pty: PtyManager) -> PaneTracker {
+        self.pty = Some(pty)
+        self
+    }
+    pub fn with_notification_manager(mut self, mgr: NotificationManager) -> PaneTracker {
+        self.notification_manager = Some(mgr)
+        self
+    }
+    /// Take a sleep of `gap` out of every idle clock, so waking the machine
+    /// neither reaps a session, marks one stuck, nor fires a burst of pings.
+    pub fn apply_notification_sleep_wake_gap(&mut self, gap: Duration) {
+        let now = Instant::now()
+        for v in self.waiting_since.values_mut() {
+            *v = past_sleep(*v, gap, now)
+        }
+        for v in self.unattended_since.values_mut() {
+            *v = past_sleep(*v, gap, now)
+        }
+        {
+            let watchers = self.state_watchers.lock_ignore_poison()
+            for w in watchers.values() {
+                w.lock_ignore_poison().skip_sleep(gap, now)
+            }
+        }
+        if let Some(pty) = self.pty.as_ref() {
+            pty.skip_sleep(gap, now)
+        }
+        if let Some(nm) = self.notification_manager.as_mut() {
+            nm.apply_sleep_wake_gap(gap)
+        }
+    }
+    pub fn with_output_capture(mut self, cap: Arc<OutputCapture>) -> PaneTracker {
+        self.output_capture = Some(cap)
+        self
+    }
+    pub fn with_app_frontmost(mut self, frontmost: Arc<AtomicBool>) -> PaneTracker {
+        self.app_is_frontmost = Some(frontmost)
+        self
+    }
+    pub fn with_focused_sessions(mut self, focused: FocusedSessionMap) -> PaneTracker {
+        self.focused_sessions = Some(focused)
+        self
+    }
+    /// The sessions some window currently has on screen — "panes a person can
+    /// see", not "tabs open somewhere". Empty when no window has reported yet.
+    pub fn focused_now(&self) -> Set<i64> {
+        let mut out: Set<i64> = Set::new()
+        if let Some(map) = self.focused_sessions.as_ref() {
+            let guard = map.lock_ignore_poison()
+            for (_window, ids) in guard.iter() {
+                for id in ids.iter() {
+                    out.insert(*id)
+                }
+            }
+        }
+        out
+    }
+    pub fn sync_notification_config(&mut self) {
+        // Recover from poison: the config RwLock is shared with command
+        // handlers, so an unrelated panic must not permanently wedge the
+        // monitor.
+        let notifications = {
+            let cfg = self.config.read_ignore_poison()
+            cfg.notifications.clone()
+        }
+        if let Some(nm) = self.notification_manager.as_mut() {
+            nm.update_config(notifications)
+        }
+    }
+    pub fn is_frontmost(&self) -> bool {
+        match self.app_is_frontmost.as_ref() {
+            Some(f) => f.load()
+            None => false
+        }
+    }
+    /// The standing state of `session_id`'s watcher, if it has one. The
+    /// handle is cloned out first: the map guard is never held across a
+    /// watcher lock. See [`SharedStateWatcher`].
+    pub fn last_known_state(&self, session_id: i64) -> Option<ToolState> {
+        let shared = {
+            let guard = self.state_watchers.lock_ignore_poison()
+            match guard.get(&session_id) {
+                Some(w) => Some(w.clone())
+                None => None
+            }
+        }
+        match shared {
+            Some(w) => w.lock_ignore_poison().last_known_state()
+            None => None
+        }
+    }
+    /// Per active session, poll the title watcher and
+    /// update the DB title + emit `session_title_updated` on a new prompt.
+    pub fn poll_title_watchers(
+        &mut self,
+        active_sessions: &[Session],
+        emitter: &dyn StatusEmitter,
+    ) {
+        let no_probe = sessions_without_a_usable_cwd_probe(active_sessions)
+        for session in active_sessions {
+            if !self.title_watchers.contains_key(&session.id) {
+                let watcher = LiveTitleWatcher::new(
+                    session.tool.clone(),
+                    session.cwd.clone(),
+                    session.started_at.unix_seconds(),
+                    session.external_id.clone(),
+                )
+                let _ = self.title_watchers.insert(session.id, watcher)
+            }
+            let mut title: Option<String> = None
+            let found = {
+                let Some(watcher) = self.title_watchers.get_mut(&session.id) else {
+                    continue
+                }
+                if let Some(id) = session.external_id.as_deref() {
+                    watcher.ensure_external_id(id)
+                }
+                watcher.set_cwd_probe_allowed(!no_probe.contains(&session.id))
+                if watcher.try_find() {
+                    title = watcher.poll_new_prompt()
+                    title.is_some()
+                } else {
+                    false
+                }
+            }
+            let _ = found
+            if let Some(found_title) = title {
+                // Clone out of the map lock scope above: the title is owned.
+                if let Err(e) = self.db.set_session_title(session.id, &found_title) {
+                    eprintln("[pane_tracker] set_session_title failed for {}: {e}", session.id)
+                }
+                emitter.emit_title(session.id, &found_title)
+            }
+        }
+    }
+    /// Move each live Claude Code session's `external_id` onto the transcript
+    /// it is actually writing.
+    ///
+    /// The session id a tab launched with stops describing the conversation the
+    /// moment the user types `/clear`, and the row is what the next launch
+    /// resumes from — so without this, restarting ShibaTerm reopens the
+    /// pre-clear conversation. See `pkg::monitor::transcript_binding` for
+    /// why this is inferred from file growth rather than read from the transcript.
+    ///
+    /// Claude Code only: other tools' transcript layouts differ and none is
+    /// known to rotate mid-session.
+    pub fn rebind_rotated_transcripts(&mut self, active_sessions: &[Session]) -> Vec<(
+        i64,
+        String,
+    )> {
+        let now = SystemTime::now()
+        // By project directory, so each directory's files are read once and
+        // every session competing for them is considered together. Keyed by the
+        // directory's lossy string.
+        let mut by_dir: Map<String, Vec<Bound>> = Map::new()
+        for session in active_sessions {
+            if session.tool != Tool::ClaudeCode {
+                continue
+            }
+            let first_seen = match self.session_first_seen.get(&session.id) {
+                Some(t) => *t
+                None => {
+                    let _ = self.session_first_seen.insert(session.id, now)
+                    now
+                }
+            }
+            let Some(dir) = claude_project_dir(&session.cwd) else {
+                continue
+            }
+            let stem = match &session.external_id {
+                Some(id) => {
+                    let tail = match id.rfind("::") {
+                        Some(idx) => id[idx + 2..].to_string()
+                        None => id.clone()
+                    }
+                    Some(tail)
+                }
+                None => None
+            }
+            let bound = Bound {
+                session_id: session.id,
+                stem,
+                bound_at: first_seen,
+            }
+            let key = dir.to_string_lossy()
+            match by_dir.get_mut(&key) {
+                Some(list) => list.push(bound)
+                None => {
+                    let _ = by_dir.insert(key, vec![bound])
+                }
+            }
+        }
+        self.rebind_in_dirs(by_dir)
+    }
+    /// The filesystem-and-database half of [`Self::rebind_rotated_transcripts`],
+    /// split from the `~/.claude/projects` lookup so tests can hand it a
+    /// directory instead of a home directory.
+    pub fn rebind_in_dirs(&mut self, by_dir: Map<String, Vec<Bound>>) -> Vec<(i64, String)> {
+        // A directory not examined this pass loses its baseline, so growth is
+        // never judged across a gap in which a sibling may have written.
+        let mut lengths = std::mem::take(&mut self.transcript_lengths)
+        let mut committed: Vec<(i64, String)> = Vec::new()
+        for (dir_key, sessions) in by_dir.iter() {
+            // The planner refuses a directory with more than one live session
+            // anyway; checking here keeps the per-file read below off the
+            // path that would discard it.
+            if sessions.len() != 1 {
+                continue
+            }
+            // `PathBuf::from` wants a `&str` here.
+            let dir = PathBuf::from(dir_key)
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue
+            }
+            let mut files: Vec<Transcript> = Vec::new()
+            for entry in entries {
+                let Ok(entry) = entry else {
+                    continue
+                }
+                let name = entry.file_name().to_string_lossy()
+                if !name.ends_with(".jsonl") {
+                    continue
+                }
+                let stem = name[..name.len() - 6].to_string()
+                let full = dir.join(&name)
+                let Ok(m) = fs::metadata(&full) else {
+                    continue
+                }
+                let len = m.len()
+                files.push(
+                    Transcript {
+                        stem,
+                        len,
+                        first_message: first_record_timestamp(&full),
+                    },
+                )
+            }
+            let previous = lengths.remove(dir_key)
+            let fresh = lengths_of(&files)
+            let _inserted = self.transcript_lengths.insert(dir_key.clone(), fresh)
+            let planned = match &previous {
+                Some(prev) => plan_rebind(sessions, &files, Some(prev))
+                None => plan_rebind(sessions, &files, None)
+            }
+            let Some((session_id, stem)) = planned else {
+                continue
+            }
+            // The directory's own name, not a re-encoding of the cwd: the
+            // discovery scan builds its id the same way, and the two must match to dedupe.
+            let encoded = match dir_key.rfind('/') {
+                Some(idx) => dir_key[idx + 1..].to_string()
+                None => dir_key.clone()
+            }
+            let external_id = claude_external_id(&encoded, &stem)
+            // The id this session held before the rotation. Recorded as an
+            // alias once the move lands, so the scan that still finds the old
+            // transcript does not re-import it as a second session and count
+            // its tokens again.
+            let mut previous_external_id: Option<String> = None
+            for b in sessions.iter() {
+                if b.session_id == session_id {
+                    if let Some(old_stem) = &b.stem {
+                        previous_external_id = Some(claude_external_id(&encoded, old_stem))
+                    }
+                }
+            }
+            match self.db.bind_session_external_id(session_id, &external_id) {
+                Ok(true) => {
+                    if let Some(old) = &previous_external_id {
+                        if let Err(e) = self.db.record_session_external_alias(old, session_id) {
+                            eprintln(
+                                "[pane_tracker] could not record alias {old} for {session_id}: {e}",
+                            )
+                        }
+                    }
+                    // Push the new id to the state watcher so the rotated
+                    // file is tailed on THIS tick, not the next 30-tick
+                    // rebind pass — otherwise the usage between rotation
+                    // and next rebind is billed to nobody. `ensure_external_id`
+                    // dispatches to `ClaudeCodeSource::set_external_id`,
+                    // which now seeks to file start on a rotation.
+                    // Cloned out of the map in its own statement: held in the
+                    // `if let` scrutinee, the guard would still be locked while
+                    // the body locks the handle.
+                    let watcher = {
+                        let guard = self.state_watchers.lock_ignore_poison()
+                        match guard.get(&session_id) {
+                            Some(w) => Some(w.clone())
+                            None => None
+                        }
+                    }
+                    if let Some(handle) = watcher {
+                        handle.lock_ignore_poison().ensure_external_id(&external_id)
+                    }
+                    // Every rebind is logged, not only the failures: a wrong
+                    // one moves a session's whole conversation and its token
+                    // accounting, and a log that records only refusals cannot
+                    // say when that happened.
+                    eprintln("[pane_tracker] session {session_id} rebound to {external_id}")
+                    committed.push((session_id, external_id.clone()))
+                }
+                Ok(false) => eprintln(
+                    "[pane_tracker] session {session_id}: {external_id} is claimed by another session; not rebinding",
+                )
+                Err(e) => eprintln(
+                    "[pane_tracker] bind_session_external_id failed for {session_id}: {e}",
+                )
+            }
+        }
+        committed
+    }
+    /// The `session_id -> terminal_ids` grouping of `supporting_terminals`,
+    /// rebuilt from the DB only when the table has changed since the cached
+    /// copy was built.
+    ///
+    /// On a query failure the previous grouping is kept and the generation tag
+    /// left untouched, so a transient DB error degrades to a stale fallback and
+    /// retries next tick, rather than caching an empty map that sticks.
+    pub fn terminals_by_session(&mut self) -> TerminalsBySession {
+        let gen = self.db.supporting_terminals_generation()
+        if let Some((cached_gen, map)) = &self.terms_by_session {
+            if *cached_gen == gen {
+                return map.clone()
+            }
+        }
+        match self.db.list_all_supporting_terminals() {
+            Ok(terms) => {
+                let mut m: Map<i64, Vec<i64>> = Map::new()
+                for t in terms.iter() {
+                    match m.get_mut(&t.session_id) {
+                        Some(ids) => ids.push(t.id)
+                        None => {
+                            let _ = m.insert(t.session_id, vec![t.id])
+                        }
+                    }
+                }
+                let map: TerminalsBySession = Arc::new(m)
+                self.terms_by_session = Some((gen, map.clone()))
+                map
+            }
+            Err(e) => {
+                eprintln("[pane_tracker] list_all_supporting_terminals failed: {e}")
+                match &self.terms_by_session {
+                    Some((_gen, m)) => m.clone()
+                    None => Arc::new(Map::new())
+                }
+            }
+        }
+    }
+    /// Sweep dead terminals from the dedup map. `update_supporting_terminal_processes`
+    /// above already replaces the map wholesale when (pty, app) are both set,
+    /// but unit tests and crash-recovery paths can construct trackers without
+    /// a PtyManager/AppHandle, where the map would otherwise accumulate
+    /// forever. Also defends against a terminal whose PTY exited but whose DB
+    /// row was deleted: the dedup map must never outlast the DB record.
+    pub fn sweep_dead_terminal_dedup_against_db(&mut self, has_sink: bool) {
+        // Redundant when both are present: update_supporting_terminal_processes
+        // already rebuilt the map wholesale from the live PTY set this tick.
+        if self.pty.is_some() && has_sink {
+            return
+        }
+        let live_terminal_ids: Set<i64> = match self.db.list_all_supporting_terminals() {
+            Ok(ts) => {
+                let mut out: Set<i64> = Set::new()
+                for t in ts.iter() {
+                    out.insert(t.id)
+                }
+                out
+            }
+            Err(_) => Set::new()
+        }
+        PaneTracker::sweep_dead_terminal_dedup(
+            &mut self.last_terminal_active_process,
+            &live_terminal_ids,
+        )
+    }
+    /// Drop any entry in `dedup` whose terminal id is not in `live_ids`.
+    pub fn sweep_dead_terminal_dedup(dedup: &mut Map<i64, Option<String>>, live_ids: &Set<i64>) {
+        dedup.retain(fn(id, _v) { live_ids.contains(id) })
+    }
+    /// Called every 2 seconds. Drives state/title watchers, the screen-stable
+    /// notification heuristic, end-of-session detection, and supporting-terminal
+    /// active-process labels for sessions ShibaTerm itself spawned.
+    ///
+    /// `process_monitor` is required for the `is_pid_running` end-of-session
+    /// check and for naming each shell tab's foreground job.
+    pub fn tick(
+        &mut self,
+        process_monitor: &mut ProcessMonitor,
+        sink: Option<Arc<dyn NotificationSink>>,
+        status_emitter: &dyn StatusEmitter,
+    ) -> Result<(), String> {
+        self.sync_notification_config()
+        // Nothing to observe — no session live, no shell tab open — so every
+        // phase below would run over an empty list.
+        //
+        // Two independent reasons are required to skip: `active_session_count`
+        // is the hint command handlers maintain, `saw_sessions_last_tick` is
+        // what this loop itself saw in the DB. Skipping on the hint alone would
+        // mean a drift between the two leaves the tick stopped forever, since a
+        // spawn bumps the counter but the pair only agrees "idle" when the
+        // previous tick also read an empty table.
+        //
+        // The dedup sweep still runs: it's a no-op whenever PtyManager and
+        // AppHandle are both present, and the trackers lacking them need it.
+        let mut shell_pids: Vec<u32> = Vec::new()
+        if let Some(pty) = self.pty.as_ref() {
+            for (_tid, pid) in pty.shell_child_pids().iter() {
+                shell_pids.push(*pid)
+            }
+        }
+        let has_live_terminals = !shell_pids.is_empty()
+        if !has_live_terminals && !self.saw_sessions_last_tick {
+            if self.active_session_count.load() <= 0 {
+                self.sweep_dead_terminal_dedup_against_db(sink.is_some())
+                return Ok(())
+            }
+        }
+        let projects = self.db.list_projects().map_err(fn(e) { format("{e}") })?
+        let mut active_sessions = self.db.get_active_sessions().map_err(fn(e) { format("{e}") })?
+        self.saw_sessions_last_tick = !active_sessions.is_empty()
+        // Every live session is stamped before any watcher probes: a cwd probe
+        // must not adopt a conversation written before this process existed,
+        // or a fresh tab inherits the previous session's file and is billed
+        // for bytes another process appends. Same stamp
+        // `rebind_rotated_transcripts` gives a Claude session.
+        let seen_now = SystemTime::now()
+        for session in active_sessions.iter() {
+            if !self.session_first_seen.contains_key(&session.id) {
+                let _ = self.session_first_seen.insert(session.id, seen_now)
+            }
+        }
+        // A targeted refresh only: every pid this tick asks about is known.
+        let now = Instant::now()
+        let mut fg_jobs: Vec<(i64, Option<u32>)> = Vec::new()
+        if self.pty.is_some() && has_live_terminals {
+            if let Some(pty) = self.pty.as_ref() {
+                fg_jobs = pty.shell_foreground_jobs()
+            }
+        }
+        // Shell pids ride along because `detect_session_exits` and the reaper
+        // consult them; foreground pgids so their command lines can be named.
+        let mut pids: Vec<u32> = Vec::new()
+        for s in active_sessions.iter() {
+            if let Some(pid) = s.pid {
+                pids.push(pid)
+            }
+        }
+        for pid in shell_pids.iter() {
+            pids.push(*pid)
+        }
+        for (_tid, pgid) in fg_jobs.iter() {
+            if let Some(pg) = *pgid {
+                pids.push(pg)
+            }
+        }
+        if !pids.is_empty() {
+            process_monitor.refresh_pids(&pids)
+        }
+        self.poll_title_watchers(&active_sessions, status_emitter)
+        // Before the state watchers, so a rotated session already points at the
+        // new transcript when everything downstream reads the row.
+        let rebind_due = match self.last_rebind {
+            Some(t) => now.duration_since(t) >= REBIND_INTERVAL
+            None => true
+        }
+        if rebind_due {
+            self.last_rebind = Some(now)
+            // Applied to the snapshot, not just the database: every phase
+            // below reads `active_sessions` and pushes the id it finds there
+            // back onto the state watcher. Leaving the pre-rebind value in it
+            // makes the watcher flip to the old transcript for one tick and
+            // back on the next, and each flip reads a whole file.
+            let rebound = self.rebind_rotated_transcripts(&active_sessions)
+            for (session_id, external_id) in rebound.iter() {
+                for session in active_sessions.iter_mut() {
+                    if session.id == *session_id {
+                        session.external_id = Some(external_id.clone())
+                    }
+                }
+            }
+        }
+        // State watchers — authoritative active/waiting detection per covered tool.
+        let mut project_names: Map<i64, ProjectNotifyInfo> = Map::new()
+        for p in projects.iter() {
+            let info = ProjectNotifyInfo {
+                name: p.name.clone(),
+                path: p.path.clone(),
+                mode: p.notifications_mode,
+            }
+            let _ = project_names.insert(p.id, info)
+        }
+        // Everything the phases below share, resolved once. See `TickContext`.
+        let mut ctx = TickContext {
+            sessions: active_sessions.clone(),
+            projects: project_names.clone(),
+            sink: sink.clone(),
+        }
+        // Sessions the authoritative watcher answered for; the heuristic
+        // backstop skips them so the two detectors can't both fire.
+        let covered = self.poll_state_watchers(
+            &active_sessions,
+            &project_names,
+            &ctx,
+            status_emitter,
+        )
+        self.run_heuristic_backstop(&active_sessions, &project_names, &ctx, &covered)
+        // Content-based stuck detection: the transcript tail shows a loop
+        // (the same tool call retried, or errors widening). Distinct from the
+        // silence arm inside `poll_state_watchers` and routed through the same
+        // notification path, so a session is announced once per episode.
+        self.detect_loop_stuck(&ctx, status_emitter)
+        self.poll_progress_lines(&ctx, status_emitter)
+        let mut ended_this_tick = self.detect_session_exits(&ctx, status_emitter, process_monitor)
+        // After exit detection, so a session that died on its own can't also
+        // be "reaped"; before `prune_watchers`, so a reaped session's watchers
+        // drop on the same tick as everything else that ended.
+        let mut still_live: Vec<Session> = Vec::new()
+        for s in active_sessions.iter() {
+            if !ended_this_tick.contains(&s.id) {
+                still_live.push(s.clone())
+            }
+        }
+        // Narrowed to survivors: reaping must not see a session that already
+        // ended this tick.
+        ctx.sessions = still_live
+        let reaped = self.reap_idle_sessions(&ctx, status_emitter, Instant::now())
+        for id in reaped.iter() {
+            ended_this_tick.insert(*id)
+        }
+        self.prune_watchers(&active_sessions, &ended_this_tick)
+        self.update_supporting_terminal_processes(&fg_jobs, process_monitor, &ctx, status_emitter)
+        self.sweep_dead_terminal_dedup_against_db(sink.is_some())
+        Ok(())
+    }
+    /// Report a session whose transcript tail is a loop — the same tool call
+    /// repeated, or errors whose token count climbs with each retry.
+    ///
+    /// The content-based half of stuck detection; `update_stuck` (in
+    /// `state_watchers`) is the silence half. Both surface through
+    /// `StatusEmitter::emit_stuck` and `NotificationManager`, and both keep
+    /// their own per-session episode state so one arm recovering cannot clear
+    /// the other's badge.
+    ///
+    /// The tail read is the session's rendered output — the same bytes the
+    /// transcript store persists — taken from the output capture's ring. A
+    /// session the user is being asked to answer is never a loop: its tail is
+    /// a prompt, and a Waiting session is skipped outright so idleness can
+    /// never read as progress-less work. See
+    /// `pkg::monitor::transcript::detect_stuck`.
+    pub fn detect_loop_stuck(&mut self, ctx: &TickContext, emitter: &dyn StatusEmitter) {
+        let is_frontmost = self.is_frontmost()
+        // `stuck_after_mins == 0` turns the whole indicator off, the loop arm
+        // with the silence arm — a user who disabled it wants no badge.
+        let enabled = {
+            let cfg = self.config.read_ignore_poison()
+            cfg.notifications.stuck_after_mins != 0
+        }
+        let capture = self.output_capture.clone()
+        for session in ctx.sessions.iter() {
+            // Waiting on the user, or a Waiting the tool is holding back while
+            // background work runs: never a loop, and a standing episode ends.
+            let waiting = self.last_known_state(session.id) == Some(ToolState::Waiting) ||
+                self.background_waiting.contains_key(&session.id)
+            let detected = if waiting || !enabled {
+                None
+            } else {
+                let tail = match &capture {
+                    Some(c) => {
+                        c.buffer_tail_ansi_stripped(session.id, LOOP_TAIL_LEN).unwrap_or_default()
+                    }
+                    None => String::new()
+                }
+                detect_stuck(&tail, LOOP_TAIL_LINES)
+            }
+            let was = self.loop_gate.is_stuck(session.id)
+            let observed = self.loop_gate.observe(session.id, detected)
+            match observed {
+                Some(kind) => {
+                    let since = unix_ms_now()
+                    self.loop_episodes.insert(session.id)
+                    emitter.emit_stuck(session.id, Some(since))
+                    let info = ctx.project_of(session)
+                    if let Some(nm) = self.notification_manager.as_mut() {
+                        let subject = notify_subject(session, &info)
+                        nm.on_stuck_loop(subject, kind, ctx.surface(is_frontmost))
+                    }
+                }
+                None => {
+                    if was && detected.is_none() {
+                        self.loop_episodes.remove(&session.id)
+                        // Silence-stuck is a different detector with its own
+                        // state, and `update_stuck` only emits on entry: clearing
+                        // the badge here would leave a still-stuck session with no
+                        // badge until it recovered and got stuck again.
+                        if !self.stuck.lock_ignore_poison().contains_key(&session.id) {
+                            emitter.emit_stuck(session.id, None)
+                        }
+                    }
+                }
+            }
+        }
+        // An ended session's episode state must not leak, and a reused id must
+        // not inherit a loop it never had. `NoticeGate` has no bulk sweep, so
+        // the sessions it holds are the ones tracked in `loop_episodes`; every
+        // other active session was already visited above.
+        let mut live: Set<i64> = Set::new()
+        for s in ctx.sessions.iter() {
+            live.insert(s.id)
+        }
+        let mut stale: Vec<i64> = Vec::new()
+        for id in self.loop_episodes.iter() {
+            if !live.contains(id) {
+                stale.push(*id)
+            }
+        }
+        for id in stale.iter() {
+            self.loop_episodes.remove(id)
+            self.loop_gate.forget(*id)
+        }
+    }
+}
+
+/// Whole milliseconds since the epoch.
+pub fn unix_ms_now() -> i64 {
+    let now = DateTime::from_system_time_utc(SystemTime::now())
+    now.unix_seconds().saturating_mul(1000) + (now.nanosecond() / 1_000_000) as i64
+}
+
+/// Re-exported for the phase files: the session status a `ToolState` maps to.
+pub fn status_of(state: ToolState) -> SessionStatus {
+    match state {
+        ToolState::Active => SessionStatus::Active
+        ToolState::Waiting => SessionStatus::WaitingForInput
+    }
+}
+
+/// The rendered-screen helpers the state-watcher phase and the progress
+/// phase share (kept here so neither phase reaches into the other).
+pub fn screen_tail_of(
+    capture: &Option<Arc<OutputCapture>>,
+    session_id: i64,
+    rows: usize,
+) -> String {
+    match capture {
+        Some(cap) => cap.screen_tail(session_id, rows).unwrap_or_default()
+        None => String::new()
+    }
+}
+
+impl PaneTracker {
+    /// Does `screen_tail` show a spinner that is actually still moving?
+    ///
+    /// A screen-scraped match is compared against `last_progress`, the line
+    /// this same session showed one tick ago (populated by
+    /// `poll_progress_lines`, which runs later in the same tick loop — so this
+    /// is always last tick's value, never this one's). A live spinner redraws
+    /// every tick; a finished-turn line that merely looks like one (a tool
+    /// summary or completed-step marker with a stray `(12s)`) sits there
+    /// unchanged, so it fails this check on the tick after it first appears.
+    pub fn screen_spinner_is_live(&self, session_id: i64, screen_tail: &str) -> bool {
+        let Some(line) = extract_progress_line(screen_tail) else {
+            return false
+        }
+        match self.last_progress.get(&session_id) {
+            Some(prev) => prev != &Some(line)
+            None => true
+        }
+    }
+    /// Does the current screen show the tool still working — a background
+    /// status line or a live spinner?
+    ///
+    /// The screen, never the raw output history: a background line scrolled
+    /// off minutes ago is still in the history and would hold a real end of
+    /// turn back forever.
+    pub fn screen_shows_work(&self, session_id: i64, screen_tail: &str) -> bool {
+        pkg::app::notifications::waiting_on_background(screen_tail) ||
+            self.screen_spinner_is_live(session_id, screen_tail)
+    }
+    /// The bottom `rows` of the session's rendered screen, or `""` with no capture.
+    pub fn screen_tail(&self, session_id: i64, rows: usize) -> String {
+        screen_tail_of(&self.output_capture, session_id, rows)
+    }
+}
+
+/// Pull the progress/background helpers through so phase files share one import
+/// site.
+pub fn progress_line_of(tail: &str) -> Option<String> {
+    extract_progress_line(tail)
+}
+
+pub fn background_shells_of(tail: &str) -> Option<String> {
+    extract_background_shells(tail)
+}

@@ -1,0 +1,81 @@
+//! Tests for `inbox.shiba`. `delete_session` is the real `db::sessions` method.
+use pkg::db::inbox::McpRequestKind
+use pkg::db::schema::Database
+use pkg::db::test_support::{session_fixture, setup}
+
+#[test]
+fn an_intent_is_handed_to_exactly_one_drain_pass() {
+    let (db, sid) = session_fixture().unwrap()
+    db.enqueue_mcp_request(McpRequestKind::Tag, sid, "auth,refactor").unwrap()
+    let first = db.take_mcp_requests().unwrap()
+    assert_eq(first.len(), 1)
+    assert_eq(first[0].kind, McpRequestKind::Tag)
+    assert_eq(first[0].payload, "auth,refactor")
+    assert(
+        db.take_mcp_requests().unwrap().is_empty(),
+        &format("a taken intent must not be applied twice"),
+    )
+}
+
+#[test]
+fn every_kind_round_trips_through_its_stored_spelling() {
+    let kinds = vec![McpRequestKind::Tag, McpRequestKind::Prompt, McpRequestKind::Hook]
+    for kind in kinds.iter() {
+        assert_eq(McpRequestKind::parse(kind.as_str()), Some(*kind))
+    }
+}
+
+#[test]
+fn intents_are_taken_oldest_first() {
+    let (db, sid) = session_fixture().unwrap()
+    for text in ["one", "two", "three"] {
+        db.enqueue_mcp_request(McpRequestKind::Prompt, sid, text).unwrap()
+    }
+    let mut taken: Vec<String> = Vec::new()
+    for r in db.take_mcp_requests().unwrap().iter() {
+        taken.push(r.payload.clone())
+    }
+    assert_eq(taken, vec!["one".to_string(), "two".to_string(), "three".to_string()])
+}
+
+/// The reason the table has no foreign key: a mailbox that could refuse a
+/// session's delete would be the same defect that once blocked every
+/// delete in the app.
+#[test]
+fn a_pending_intent_never_blocks_the_session_it_names() {
+    let (db, sid) = session_fixture().unwrap()
+    db.enqueue_mcp_request(McpRequestKind::Prompt, sid, "keep going").unwrap()
+    db.delete_session(sid).unwrap()
+    let taken = db.take_mcp_requests().unwrap()
+    assert_eq(taken.len(), 1, "the intent outlives the row it names")
+    let conn = db.conn().unwrap()
+    let gone = conn.query_row(
+        "SELECT COUNT(*) FROM sessions WHERE id = ?1",
+        &[sqlite::Value::Integer(sid)],
+        fn(r) { Ok(r.i64(0)) },
+    )
+    db.pool.put(conn)
+    assert_eq(gone.unwrap(), 0, "the session is really gone")
+}
+
+/// A kind written by a newer build must not accumulate forever against an
+/// older one that cannot apply it.
+#[test]
+fn an_unrecognised_kind_is_dropped_rather_than_retried() {
+    let (db, _project) = setup().unwrap()
+    {
+        let conn = db.conn().unwrap()
+        let result = conn.execute(
+            "INSERT INTO mcp_requests (kind, session_id, payload)
+             VALUES ('rename', 1, 'x')",
+            &[],
+        )
+        db.pool.put(conn)
+        result.unwrap()
+    }
+    assert(
+        db.take_mcp_requests().unwrap().is_empty(),
+        "assertion failed: db.take_mcp_requests().unwrap().is_empty()",
+    )
+    assert(db.take_mcp_requests().unwrap().is_empty(), &format("it was removed, not skipped"))
+}

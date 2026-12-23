@@ -1,0 +1,115 @@
+//! Tests. Each probe shells out to `<tool> --help` and greps for the flag our
+//! resume command emits; a missing binary self-skips unless
+//! `SHIBATERM_REQUIRE_CLI_PROBES` names it.
+use std::env
+use std::process::Command
+
+const REQUIRE_ENV: &str = "SHIBATERM_REQUIRE_CLI_PROBES"
+
+fn is_named_in(list: Option<&str>, bin: &str) -> bool {
+    match list {
+        Some(text) => text.split(',').any(fn(name) { name.trim() == bin })
+        None => false
+    }
+}
+
+fn probe_is_required(bin: &str) -> bool {
+    let listed = env::var(REQUIRE_ENV).ok()
+    match &listed {
+        Some(text) => is_named_in(Some(text.as_str()), bin)
+        None => false
+    }
+}
+
+fn help_output(bin: &str, extra_args: &[&str]) -> Option<String> {
+    let mut cmd = Command::new(bin)
+    cmd.args(extra_args)
+    cmd.arg("--help")
+    match cmd.output() {
+        Ok(output) => {
+            let mut text = String::from_utf8_lossy(&output.stdout)
+            text.push_str(&String::from_utf8_lossy(&output.stderr))
+            Some(text)
+        }
+        Err(e) => {
+            assert(
+                !probe_is_required(bin),
+                &format(
+                    "`{bin}` is named in {REQUIRE_ENV} but could not be run ({e}). The job that sets that variable is responsible for installing it; a silent skip here would report the contract as holding when nothing was checked.",
+                ),
+            )
+            eprintln("SKIP: `{bin}` not found on PATH")
+            None
+        }
+    }
+}
+
+fn assert_help_contains(bin: &str, extra_args: &[&str], needle: &str) {
+    if let Some(help) = help_output(bin, extra_args) {
+        {
+            let shown_args = if extra_args.is_empty() {
+                String::new()
+            } else {
+                format("{} ", extra_args.join(" "))
+            }
+            assert(
+                help.contains(needle),
+                &format(
+                    "`{bin} {shown_args}--help` no longer mentions `{needle}`. Our resume command for this tool is probably broken — check src/registry/resume.shiba.",
+                ),
+            )
+        }
+    }
+}
+
+#[test]
+fn claude_resume_flag_still_exists() {
+    assert_help_contains("claude", &[], "--resume")
+}
+
+#[test]
+fn claude_session_id_flag_still_exists() {
+    assert_help_contains("claude", &[], "--session-id")
+}
+
+#[test]
+fn claude_fork_session_flag_still_exists() {
+    assert_help_contains("claude", &[], "--fork-session")
+}
+
+#[test]
+fn opencode_session_flag_still_exists() {
+    assert_help_contains("opencode", &[], "--session")
+}
+
+#[test]
+fn copilot_resume_flag_still_exists() {
+    assert_help_contains("copilot", &[], "--resume")
+}
+
+#[test]
+fn codex_resume_subcommand_still_exists() {
+    assert_help_contains("codex", &[], "resume")
+    assert_help_contains("codex", &["resume"], "SESSION_ID")
+}
+
+#[test]
+fn pi_session_flag_still_exists() {
+    assert_help_contains("pi", &[], "--session")
+}
+
+#[test]
+fn required_probe_list_matches_whole_names_only() {
+    let list = Some("claude, codex")
+    assert(is_named_in(list, "claude"), "a listed name is required")
+    assert(is_named_in(list, "codex"), "surrounding space is tolerated")
+    assert(
+        !is_named_in(list, "clau"),
+        "a prefix of a listed name must not be required — a substring check here would silently promote binaries CI never installed",
+    )
+    assert(!is_named_in(list, "opencode"), "an unlisted name must still self-skip")
+    assert(
+        !is_named_in(None, "claude"),
+        "unset means every tool self-skips, so a developer without the CLIs installed is never blocked",
+    )
+}

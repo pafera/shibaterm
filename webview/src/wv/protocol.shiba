@@ -1,0 +1,401 @@
+//! Host to helper on stdin: `focus`, `quit`, `window.open`, `window.close`,
+//! `window.reload`, `window.set_title`, `dialog.open`, `dialog.save`,
+//! `dialog.alert`, `clipboard.read_image`. Helper to host on stdout: `ready`,
+//! `closed`, `close_requested`, `drag`, `drop`, `blocked`, `menu` (a
+//! custom-menu item's id), `reply`.
+//!
+//! Every frame is built through the JSON `Object` API rather than `format!`: a
+//! URL or a path carries `"` and `\` often enough that hand-rolled escaping is
+//! a bug waiting for its first Windows path.
+//!
+//! Unknown commands: when the command carries an `id` the helper answers
+//! `unknown cmd: <name>` (shibacode's shape); a command without one is
+//! ignored rather than answered, because nothing could match the reply.
+use std::option::Option
+use std::string::String
+
+/// How a refused `window.reload` is worded when the window has no stored URL
+/// to navigate back to.
+pub const RELOAD_NO_URL_ERR: &str = "window reload unavailable: no URL is stored for this window"
+
+/// One line the helper writes.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Event {
+    /// The main window is up and the page is loading.
+    Ready
+    /// A window closed. `window` is its label.
+    Closed { window: String }
+    /// The user asked to close a window. The package reports a close only
+    /// once it has happened -- there is no `windowShouldClose:` veto -- so
+    /// this event is informational and always followed by `closed`.
+    CloseRequested { window: String }
+    /// A drag moved over a page: `kind` is `enter`, `over` or `leave`.
+    Drag {
+        window: String
+        kind: String
+        x: i32
+        y: i32
+    }
+    /// The user dropped files on a window, at `(x, y)` in the page's
+    /// coordinates.
+    Drop {
+        window: String
+        paths: Vec<String>
+        x: i32
+        y: i32
+    }
+    /// A navigation or a popup was refused, and nothing opened.
+    Blocked {
+        window: String
+        url: String
+    }
+}
+
+/// One line the host writes.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Cmd {
+    /// Bring a window forward.
+    Focus { window: String }
+    /// Stop the run loop and exit.
+    Quit
+    /// Create a window, navigate it to `url`, and answer by `id`.
+    WindowOpen {
+        id: u64
+        label: String
+        url: String
+    }
+    /// Close a window if it exists. Fire and forget.
+    WindowClose { window: String }
+    /// Reload a window's page. Fire and forget.
+    WindowReload { window: String }
+    /// Retitle a window.
+    WindowSetTitle {
+        window: String
+        title: String
+    }
+    /// Native open panel. `options` is the host's JSON object verbatim
+    /// (`title`, `directory`, `multiple`, `defaultPath`, `filters`).
+    DialogOpen {
+        id: u64
+        options: std::json::Value
+    }
+    /// Native save panel; `options` as for `DialogOpen`.
+    DialogSave {
+        id: u64
+        options: std::json::Value
+    }
+    /// Native alert. `default_index` is the wire `default` (the button
+    /// Enter presses; `-1` when the host sent none). `decline` is the wire
+    /// `decline`: the label answered when the alert is dismissed with no
+    /// button (`""` when the host sent none).
+    DialogAlert {
+        id: u64
+        title: String
+        message: String
+        kind: String
+        buttons: Vec<String>
+        default_index: i64
+        decline: String
+    }
+    /// The clipboard's image, as PNG bytes (base64 on the reply).
+    ClipboardReadImage { id: u64 }
+    /// A command this build does not know, named in `name`. Answered with
+    /// `unknown cmd: <name>` when it carried an `id`, ignored otherwise.
+    Unknown {
+        name: String
+        id: Option<u64>
+    }
+}
+
+/// The `id` a command was sent with, or `None` for a fire-and-forget one.
+pub fn cmd_id(cmd: &Cmd) -> Option<u64> {
+    match cmd {
+        Cmd::Focus { .. } => None
+        Cmd::Quit => None
+        Cmd::WindowOpen { id, .. } => Some(*id)
+        Cmd::WindowClose { .. } => None
+        Cmd::WindowReload { .. } => None
+        Cmd::WindowSetTitle { .. } => None
+        Cmd::DialogOpen { id, .. } => Some(*id)
+        Cmd::DialogSave { id, .. } => Some(*id)
+        Cmd::DialogAlert { id, .. } => Some(*id)
+        Cmd::ClipboardReadImage { id } => Some(*id)
+        Cmd::Unknown { id, .. } => *id
+    }
+}
+
+/// Decode one line from the host, or `None` for anything that is not a command
+/// object: a blank line, malformed JSON, or a line with no `cmd` string is
+/// ignored rather than fatal -- the window is more useful than the protocol
+/// is strict. A known command missing a field it needs is `Unknown` under its
+/// own name, so a request still gets the `unknown cmd:` refusal the host is
+/// waiting on instead of silence.
+pub fn decode_cmd(text: &str) -> Option<Cmd> {
+    let line = text.trim()
+    if line.is_empty() {
+        return None
+    }
+    let value = std::json::parse(line).ok()?
+    let name = String::from(value.get_str("cmd")?)
+    let id = value.get_u64("id")
+    match name.as_str() {
+        "focus" => Some(Cmd::Focus { window: label_or(&value, "main") })
+        "quit" => Some(Cmd::Quit)
+        "window.open" => match (id, value.get_str("label"), value.get_str("url")) {
+            (Some(id), Some(label), Some(url)) => {
+                Some(
+                    Cmd::WindowOpen {
+                        id,
+                        label: String::from(label),
+                        url: String::from(url),
+                    },
+                )
+            }
+            _ => Some(unknown(&name, id))
+        }
+        "window.close" => Some(Cmd::WindowClose { window: label_or(&value, "main") })
+        "window.reload" => Some(Cmd::WindowReload { window: label_or(&value, "main") })
+        "window.set_title" => match value.get_str("title") {
+            Some(title) => Some(
+                Cmd::WindowSetTitle {
+                    window: label_or(&value, "main"),
+                    title: String::from(title),
+                },
+            )
+            None => Some(unknown(&name, id))
+        }
+        "dialog.open" => match id {
+            Some(id) => Some(
+                Cmd::DialogOpen {
+                    id,
+                    options: value.get("options").cloned().unwrap_or(std::json::Value::Null),
+                },
+            )
+            None => Some(unknown(&name, id))
+        }
+        "dialog.save" => match id {
+            Some(id) => Some(
+                Cmd::DialogSave {
+                    id,
+                    options: value.get("options").cloned().unwrap_or(std::json::Value::Null),
+                },
+            )
+            None => Some(unknown(&name, id))
+        }
+        "dialog.alert" => match (id, value.get_str("message")) {
+            (Some(id), Some(message)) => Some(
+                Cmd::DialogAlert {
+                    id,
+                    title: String::from(value.get_str("title").unwrap_or("")),
+                    message: String::from(message),
+                    kind: String::from(value.get_str("kind").unwrap_or("info")),
+                    buttons: string_list(&value, "buttons"),
+                    default_index: value.get_i64("default").unwrap_or(-1),
+                    decline: String::from(value.get_str("decline").unwrap_or("")),
+                },
+            )
+            _ => Some(unknown(&name, id))
+        }
+        "clipboard.read_image" => match id {
+            Some(id) => Some(Cmd::ClipboardReadImage { id })
+            None => Some(unknown(&name, id))
+        }
+        other => Some(unknown(other, id))
+    }
+}
+
+fn unknown(name: &str, id: Option<u64>) -> Cmd {
+    Cmd::Unknown { name: String::from(name), id }
+}
+
+/// A command's `window` label, defaulting to the main window when the host
+/// omits it (shibacode's `focus` carried no label at all).
+fn label_or(value: &std::json::Value, default: &str) -> String {
+    match value.get_str("window") {
+        Some(label) => String::from(label)
+        None => String::from(default)
+    }
+}
+
+/// A JSON string array field as strings, dropping any non-string member.
+fn string_list(value: &std::json::Value, key: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new()
+    if let Some(items) = value.get_array(key) {
+        for item in items.iter() {
+            if let Some(text) = item.as_str() {
+                out.push(String::from(text))
+            }
+        }
+    }
+    out
+}
+
+/// `{"cmd":"focus","window":…}` -- what the host writes; kept next to the
+/// decoder so the two sides of the shape stay in one file.
+pub fn encode_focus(window: &str) -> String {
+    let mut out = std::json::Object::new()
+    let _ = out.insert("cmd".to_string(), std::json::Value::text("focus"))
+    let _ = out.insert("window".to_string(), std::json::Value::text(window))
+    std::json::to_string(&std::json::Value::object(out))
+}
+
+/// `{"cmd":"quit"}`.
+pub fn encode_quit() -> String {
+    cmd_only("quit")
+}
+
+/// `{"event":"ready"}`.
+pub fn encode_ready() -> String {
+    event_only("ready")
+}
+
+/// `{"event":"closed","window":…}`.
+pub fn encode_closed(window: &str) -> String {
+    with_window("closed", window)
+}
+
+/// `{"event":"close_requested","window":…}`.
+pub fn encode_close_requested(window: &str) -> String {
+    with_window("close_requested", window)
+}
+
+/// `{"event":"drag","window":…,"type":…,"x":…,"y":…}`.
+pub fn encode_drag(window: &str, kind: &str, x: i32, y: i32) -> String {
+    let mut out = std::json::Object::new()
+    let _ = out.insert("event".to_string(), std::json::Value::text("drag"))
+    let _ = out.insert("window".to_string(), std::json::Value::text(window))
+    let _ = out.insert("type".to_string(), std::json::Value::text(kind))
+    let _ = out.insert("x".to_string(), x.to_json())
+    let _ = out.insert("y".to_string(), y.to_json())
+    std::json::to_string(&std::json::Value::object(out))
+}
+
+/// `{"event":"drop","window":…,"paths":[…],"x":…,"y":…}`.
+pub fn encode_drop(window: &str, paths: &[String], x: i32, y: i32) -> String {
+    let mut listed: Vec<std::json::Value> = Vec::new()
+    for path in paths.iter() {
+        listed.push(std::json::Value::text(path))
+    }
+    let mut out = std::json::Object::new()
+    let _ = out.insert("event".to_string(), std::json::Value::text("drop"))
+    let _ = out.insert("window".to_string(), std::json::Value::text(window))
+    let _ = out.insert("paths".to_string(), std::json::Value::array(listed))
+    let _ = out.insert("x".to_string(), x.to_json())
+    let _ = out.insert("y".to_string(), y.to_json())
+    std::json::to_string(&std::json::Value::object(out))
+}
+
+/// `{"event":"blocked","window":…,"url":…}`.
+pub fn encode_blocked(window: &str, url: &str) -> String {
+    let mut out = std::json::Object::new()
+    let _ = out.insert("event".to_string(), std::json::Value::text("blocked"))
+    let _ = out.insert("window".to_string(), std::json::Value::text(window))
+    let _ = out.insert("url".to_string(), std::json::Value::text(url))
+    std::json::to_string(&std::json::Value::object(out))
+}
+
+/// `{"event":"menu","id":…}` -- a click on a custom-menu item, emitted
+/// by the handler the bin installs (see `wv::menu_spec` for the tree).
+pub fn encode_menu(id: &str) -> String {
+    let mut out = std::json::Object::new()
+    let _ = out.insert("event".to_string(), std::json::Value::text("menu"))
+    let _ = out.insert("id".to_string(), std::json::Value::text(id))
+    std::json::to_string(&std::json::Value::object(out))
+}
+
+/// `{"event":"reply","id":…,"ok":…}`.
+///
+/// Exactly one of `ok`/`err` is written: a reply carrying both would leave the host's reader to pick,
+/// and the two sides would eventually disagree about which.
+pub fn encode_reply_ok(id: u64, ok: std::json::Value) -> String {
+    let mut out = std::json::Object::new()
+    let _ = out.insert("event".to_string(), std::json::Value::text("reply"))
+    let _ = out.insert("id".to_string(), id.to_json())
+    let _ = out.insert("ok".to_string(), ok)
+    std::json::to_string(&std::json::Value::object(out))
+}
+
+/// `{"event":"reply","id":…,"err":…}`.
+pub fn encode_reply_err(id: u64, err: &str) -> String {
+    let mut out = std::json::Object::new()
+    let _ = out.insert("event".to_string(), std::json::Value::text("reply"))
+    let _ = out.insert("id".to_string(), id.to_json())
+    let _ = out.insert("err".to_string(), std::json::Value::text(err))
+    std::json::to_string(&std::json::Value::object(out))
+}
+
+fn event_only(name: &str) -> String {
+    let mut out = std::json::Object::new()
+    let _ = out.insert("event".to_string(), std::json::Value::text(name))
+    std::json::to_string(&std::json::Value::object(out))
+}
+
+fn with_window(name: &str, window: &str) -> String {
+    let mut out = std::json::Object::new()
+    let _ = out.insert("event".to_string(), std::json::Value::text(name))
+    let _ = out.insert("window".to_string(), std::json::Value::text(window))
+    std::json::to_string(&std::json::Value::object(out))
+}
+
+fn cmd_only(name: &str) -> String {
+    let mut out = std::json::Object::new()
+    let _ = out.insert("cmd".to_string(), std::json::Value::text(name))
+    std::json::to_string(&std::json::Value::object(out))
+}
+
+/// Decode one line the helper writes. A line this build does not know -- a
+/// future helper's new event, or a page's stray write to stdout -- is `None`
+/// rather than a fatal error: the window is more useful than the protocol is
+/// strict. Kept here (the host reads the same shape from its own copy of the
+/// protocol, and a round-trip test is the only proof the two agree).
+pub fn decode(text: &str) -> Option<Event> {
+    let line = text.trim()
+    if line.is_empty() {
+        return None
+    }
+    let value = std::json::parse(line).ok()?
+    let name = value.get_str("event")?
+    match name {
+        "ready" => Some(Event::Ready)
+        "closed" => Some(Event::Closed { window: String::from(value.get_str("window")?) })
+        "close_requested" => {
+            Some(Event::CloseRequested { window: String::from(value.get_str("window")?) })
+        }
+        "drag" => {
+            let kind = value.get_str("type")?
+            let x = value.get_i64("x")?
+            let y = value.get_i64("y")?
+            Some(
+                Event::Drag {
+                    window: String::from(value.get_str("window")?),
+                    kind: String::from(kind),
+                    x: i32::saturating_from(x),
+                    y: i32::saturating_from(y),
+                },
+            )
+        }
+        "drop" => {
+            let mut paths: Vec<String> = Vec::new()
+            for item in value.get_array("paths")?.iter() {
+                paths.push(String::from(item.as_str()?))
+            }
+            let x = value.get_i64("x")?
+            let y = value.get_i64("y")?
+            Some(
+                Event::Drop {
+                    window: String::from(value.get_str("window")?),
+                    paths,
+                    x: i32::saturating_from(x),
+                    y: i32::saturating_from(y),
+                },
+            )
+        }
+        "blocked" => Some(
+            Event::Blocked {
+                window: String::from(value.get_str("window")?),
+                url: String::from(value.get_str("url")?),
+            },
+        )
+        _ => None
+    }
+}

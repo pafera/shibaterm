@@ -1,0 +1,28 @@
+//! `-framework Cocoa -framework WebKit`, and only for a macOS target.
+//!
+//! The C side is AppKit and WebKit through the Objective-C runtime, and those two
+//! frameworks exist on macOS alone. The `webview` package carries the same script
+//! for its own builds, but a dependency's build script does not contribute link
+//! directives to the binary that links it, so this package -- the one with the
+//! `[[bin]]` -- names them too. An entry in `shiba.toml`'s `link` would be passed
+//! to every target's link instead, which is what failed on Linux.
+use std::env
+
+/// Whether `target` is one AppKit and WebKit are linked for.
+fn links_appkit(target: &str) -> bool {
+    target.contains("apple") || target.contains("darwin") || target.contains("macos")
+}
+
+fn main() {
+    // A build that names no target is the host's, which is a Mac when AppKit
+    // and WebKit are there to link at all.
+    let macos = match env::var("SHIBA_TARGET") {
+        Ok(target) => links_appkit(&target),
+        Err(_) => true
+    }
+    if !macos {
+        return
+    }
+    println("shiba:link-lib=-framework Cocoa")
+    println("shiba:link-lib=-framework WebKit")
+}

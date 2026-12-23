@@ -1,0 +1,1706 @@
+//! Tests for `schema.shiba`.
+//!
+//! Fixture DBs are copied to a TempDir before opening, never mutated (WAL
+//! sidecars).
+use std::fs
+use std::path::{Path, PathBuf}
+use std::sync::atomic::{AtomicU64, Ordering}
+use std::sync::{mpsc, Arc, Mutex}
+use std::time::Duration
+
+use pkg::db::schema::query_all
+use pkg::db::schema::{Database, Pool, PooledConn, SCHEMA_MIGRATIONS, SCHEMA_VERSION, WideCache, backfill_model_usage_cache_write_1h, canonicalise_tool_column, ensure_auto_accept_column, ensure_cache_write_1h_columns, ensure_cache_write_column, ensure_delete_cascades, ensure_external_id_column, ensure_fan_out_group_column, ensure_git_context_columns, ensure_last_active_indexes, ensure_mcp_requests_table, ensure_parent_session_column, ensure_parent_session_id_index, ensure_pending_approval_column, ensure_project_grouping_columns, ensure_project_name_not_unique, ensure_project_notifications_column, ensure_project_transcripts_column, ensure_prompt_templates_table, ensure_remote_host_column, ensure_reported_cost_column, ensure_response_usage_table, ensure_session_auto_accept_column, ensure_session_events_table, ensure_session_model_spend_view, ensure_session_model_usage_table, ensure_session_presets_table, ensure_session_tags_column, ensure_session_title_owner_column, ensure_session_usage_samples_bucket_index, ensure_session_usage_samples_per_model_pk, ensure_session_usage_samples_pricing_columns, ensure_session_usage_samples_session_index, ensure_session_usage_samples_table, ensure_subagent_tokens_column, ensure_tab_position_column, ensure_terminal_theme_column, ensure_title_column, ensure_token_usage_columns, ensure_transcript_missing_column, ensure_usage_daily_table, has_column, meta_get, meta_set, orphan_session_child_tables, query_plan, run_migrations, timed, user_version}
+use pkg::db::test_support::{create_session_fixture_for_tests, upsert_project_for_tests}
+
+fn count(conn: &sqlite::Connection, sql: &str) -> i64 {
+    conn.query_row(sql, &[], fn(r) { Ok(r.i64(0)) }).unwrap()
+}
+
+fn mem_conn() -> sqlite::Connection {
+    let c = sqlite::Connection::open_in_memory().unwrap()
+    c.set_statement_cache_capacity(64)
+    c.exec("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;").unwrap()
+    c
+}
+
+fn fingerprint(conn: &sqlite::Connection) -> Vec<String> {
+    query_all(
+        conn,
+        "SELECT type || ' ' || name || ' ' || COALESCE(sql, '') FROM sqlite_master ORDER BY 1",
+        &[],
+        fn(r) { r.text(0) },
+    ).unwrap()
+}
+
+fn text1(conn: &sqlite::Connection, sql: &str) -> String {
+    conn.query_row(sql, &[], fn(r) { Ok(r.text_lossy(0)) }).unwrap()
+}
+
+fn int1(conn: &sqlite::Connection, sql: &str) -> i64 {
+    count(conn, sql)
+}
+
+fn id_query(db: &Database, sql: &str) -> i64 {
+    let conn = db.conn().unwrap()
+    let n = conn.query_row(sql, &[], fn(r) { Ok(r.i64(0)) }).unwrap()
+    db.pool.put(conn)
+    n
+}
+
+fn legacy_db() -> sqlite::Connection {
+    let conn = mem_conn()
+    conn.exec(
+        "CREATE TABLE projects (
+             id   INTEGER PRIMARY KEY AUTOINCREMENT,
+             name TEXT NOT NULL,
+             path TEXT NOT NULL UNIQUE
+         );
+         CREATE TABLE sessions (
+             id          INTEGER PRIMARY KEY AUTOINCREMENT,
+             project_id  INTEGER NOT NULL REFERENCES projects(id),
+             tool        TEXT NOT NULL,
+             cwd         TEXT NOT NULL,
+             started_at  TEXT NOT NULL DEFAULT (datetime('now')),
+             status      TEXT NOT NULL DEFAULT 'active'
+                         CHECK(status IN ('active', 'waiting', 'ended', 'crashed')),
+             title       TEXT
+         );
+         CREATE TABLE supporting_terminals (
+             id          INTEGER PRIMARY KEY AUTOINCREMENT,
+             session_id  INTEGER NOT NULL REFERENCES sessions(id),
+             tmux_window TEXT NOT NULL,
+             label       TEXT NOT NULL,
+             created_at  TEXT NOT NULL DEFAULT (datetime('now'))
+         );
+         CREATE TABLE active_panes (
+             pane_id     INTEGER PRIMARY KEY,
+             project_id  INTEGER REFERENCES projects(id),
+             session_id  INTEGER REFERENCES sessions(id),
+             tab_id      INTEGER,
+             cwd         TEXT,
+             updated_at  TEXT NOT NULL DEFAULT (datetime('now'))
+         );
+         INSERT INTO projects (id, name, path) VALUES (1, 'proj', '/tmp/proj');
+         INSERT INTO sessions (id, project_id, tool, cwd, title)
+             VALUES (1, 1, 'claude', '/tmp/proj', 'the session title');
+         INSERT INTO supporting_terminals (session_id, tmux_window, label)
+             VALUES (1, 'w1', 'build');
+         INSERT INTO active_panes (pane_id, project_id, session_id, cwd)
+             VALUES (7, 1, 1, '/tmp/proj');",
+    ).unwrap()
+    conn
+}
+
+fn samples_old_shape_db() -> sqlite::Connection {
+    let conn = mem_conn()
+    conn.exec(
+        "CREATE TABLE session_usage_samples (
+             session_id   INTEGER NOT NULL,
+             bucket_start INTEGER NOT NULL,
+             tokens       INTEGER NOT NULL DEFAULT 0,
+             PRIMARY KEY (session_id, bucket_start)
+         );
+         INSERT INTO session_usage_samples (session_id, bucket_start, tokens)
+             VALUES (1, 300, 42);",
+    ).unwrap()
+    conn
+}
+
+fn samples_pk_db() -> sqlite::Connection {
+    let conn = mem_conn()
+    conn.exec(
+        "CREATE TABLE sessions (id INTEGER PRIMARY KEY);
+         CREATE TABLE session_usage_samples (
+             session_id   INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+             bucket_start INTEGER NOT NULL,
+             tokens       INTEGER NOT NULL DEFAULT 0,
+             model        TEXT,
+             input        INTEGER NOT NULL DEFAULT 0,
+             output       INTEGER NOT NULL DEFAULT 0,
+             cached       INTEGER NOT NULL DEFAULT 0,
+             cache_write  INTEGER NOT NULL DEFAULT 0,
+             cache_write_1h INTEGER NOT NULL DEFAULT 0,
+             PRIMARY KEY (session_id, bucket_start)
+         );
+         CREATE INDEX idx_session_usage_samples_bucket
+             ON session_usage_samples(bucket_start);
+         INSERT INTO sessions (id) VALUES (1), (2);
+         INSERT INTO session_usage_samples
+             (session_id, bucket_start, tokens, model, input)
+         VALUES (1, 300, 42, 'claude-opus-4-6', 42),
+                (2, 600, 7, NULL, 7);",
+    ).unwrap()
+    conn
+}
+
+fn cost_old_shape_db() -> sqlite::Connection {
+    let conn = mem_conn()
+    conn.exec(
+        "CREATE TABLE sessions (
+             id          INTEGER PRIMARY KEY AUTOINCREMENT,
+             project_id  INTEGER NOT NULL,
+             tool        TEXT NOT NULL,
+             cwd         TEXT NOT NULL,
+             status      TEXT NOT NULL DEFAULT 'active'
+         );
+         INSERT INTO sessions (id, project_id, tool, cwd) VALUES (1, 1, 'shibacode', '/p');",
+    ).unwrap()
+    conn
+}
+
+fn model_pk(conn: &sqlite::Connection) -> i64 {
+    conn.query_row(
+        "SELECT pk FROM pragma_table_info('session_usage_samples') WHERE name = 'model'",
+        &[],
+        fn(r) { Ok(r.i64(0)) },
+    ).unwrap()
+}
+
+fn mig_pos(name: &str) -> usize {
+    for i in 0..SCHEMA_MIGRATIONS.len() {
+        if SCHEMA_MIGRATIONS[i].name == name {
+            return i
+        }
+    }
+    let msg = format("missing migration {name}")
+    std::panic::panic(&msg)
+}
+
+fn migrated_copy(src: Path, dir: &fs::TempDir) -> (Database, PathBuf) {
+    let dest = dir.path().join("sessions.db")
+    // A fixture with an uncheckpointed WAL would silently lose rows if only
+    // the main file were copied; refuse that shape loudly.
+    assert(
+        !Path::new(&format("{}-wal", src.display())).exists(),
+        "fixture has a WAL sidecar; checkpoint it before copying",
+    )
+    assert(
+        !Path::new(&format("{}-shm", src.display())).exists(),
+        "fixture has a SHM sidecar; checkpoint it before copying",
+    )
+    fs::copy(src, &dest).unwrap()
+    let db = Database::open(&dest).unwrap()
+    (db, dest)
+}
+
+// ---------------------------------------------------------------------------
+// Registry (migration_registry_tests)
+// ---------------------------------------------------------------------------
+#[test]
+fn schema_version_is_the_registry_length() {
+    // Structural now — this test just documents it.
+    assert_eq(SCHEMA_VERSION, SCHEMA_MIGRATIONS.len() as i64)
+    assert(SCHEMA_VERSION > 0, "there is at least one migration")
+}
+
+#[test]
+fn migration_names_are_unique() {
+    let mut seen: Vec<String> = Vec::new()
+    for m in SCHEMA_MIGRATIONS.iter() {
+        let name = m.name.to_string()
+        let mut dup = false
+        for s in seen.iter() {
+            if *s == name {
+                dup = true
+            }
+        }
+        assert(!dup, format("duplicate migration name: {name}"))
+        seen.push(name)
+    }
+}
+
+#[test]
+fn terminal_theme_runs_after_the_projects_rebuild() {
+    // The rebuild recreates `projects` without `terminal_theme` on legacy
+    // DBs, so re-adding the column must come after it.
+    assert(
+        mig_pos("projects.name-not-unique-rebuild") < mig_pos("projects.terminal_theme"),
+        "terminal_theme must be re-added after the rebuild that drops it",
+    )
+}
+
+#[test]
+fn the_token_and_git_columns_land_on_a_database_that_predates_them() {
+    let db = Database::open_in_memory().unwrap()
+    let conn = db.conn().unwrap()
+    let columns = vec![
+        "input_tokens",
+        "output_tokens",
+        "cached_tokens",
+        "model",
+        "git_branch",
+        "git_head_start",
+    ]
+    for column in columns.iter() {
+        assert(has_column(&conn, "sessions", column), format("missing {column}"))
+    }
+    db.pool.put(conn)
+}
+
+#[test]
+fn the_token_counters_default_to_zero_so_arithmetic_needs_no_coalesce() {
+    let db = Database::open_in_memory().unwrap()
+    let project = upsert_project_for_tests(&db, "p", "/tmp/p", None, false).unwrap()
+    let sid = create_session_fixture_for_tests(
+        &db,
+        project,
+        "claude-code",
+        None,
+        None,
+        "/tmp/p",
+    ).unwrap()
+    let conn = db.conn().unwrap()
+    let input = int1(&conn, &format("SELECT input_tokens FROM sessions WHERE id = {sid}"))
+    let out_tok = int1(&conn, &format("SELECT output_tokens FROM sessions WHERE id = {sid}"))
+    let cached = int1(&conn, &format("SELECT cached_tokens FROM sessions WHERE id = {sid}"))
+    let cache_write = int1(
+        &conn,
+        &format("SELECT cache_write_tokens FROM sessions WHERE id = {sid}"),
+    )
+    let model_is_null = count(
+        &conn,
+        &format("SELECT COUNT(*) FROM sessions WHERE id = {sid} AND model IS NULL"),
+    )
+    let git_is_null = count(
+        &conn,
+        &format("SELECT COUNT(*) FROM sessions WHERE id = {sid} AND git_branch IS NULL"),
+    )
+    db.pool.put(conn)
+    assert_eq(input, 0)
+    assert_eq(out_tok, 0)
+    assert_eq(cached, 0)
+    assert_eq(cache_write, 0)
+    assert_eq(model_is_null, 1)
+    assert_eq(git_is_null, 1)
+}
+
+#[test]
+fn a_rebuilt_sessions_table_keeps_the_sortable_timestamp_encoding() {
+    let db = Database::open_in_memory().unwrap()
+    let project = upsert_project_for_tests(&db, "/code/x", "x", None, false).unwrap()
+    {
+        let conn = db.conn().unwrap()
+        ensure_delete_cascades(&conn).unwrap()
+        db.pool.put(conn)
+    }
+    let id = create_session_fixture_for_tests(
+        &db,
+        project,
+        "claude-code",
+        None,
+        None,
+        "/code/x",
+    ).unwrap()
+    let conn = db.conn().unwrap()
+    let stored = text1(&conn, &format("SELECT started_at FROM sessions WHERE id = {id}"))
+    db.pool.put(conn)
+    assert(
+        !stored.contains(' '),
+        format(
+            "a space-separated timestamp sorts before every ISO-8601 value of the same day: {stored}",
+        ),
+    )
+    assert(stored.ends_with('Z'), stored.clone())
+    assert(parse_db_timestamp(&stored).is_some(), stored.clone())
+}
+
+#[test]
+fn the_tool_column_is_canonicalised_and_stays_that_way() {
+    let db = Database::open_in_memory().unwrap()
+    let project = upsert_project_for_tests(&db, "/code/x", "x", None, false).unwrap()
+    {
+        let conn = db.conn().unwrap()
+        let spellings = vec!["Claude Code", "claude", "claude-code", "GitHub Copilot"]
+        for spelling in spellings.iter() {
+            conn.execute(
+                "INSERT INTO sessions (project_id, tool, cwd, started_at, status)
+                 VALUES (?1, ?2, '/code/x', datetime('now'), 'ended')",
+                &[sqlite::Value::Integer(project), sqlite::Value::Text(spelling.to_string())],
+            ).unwrap()
+        }
+        canonicalise_tool_column(&conn).unwrap()
+        db.pool.put(conn)
+    }
+    let v = db.non_canonical_tool_spellings().unwrap()
+    assert(v.is_empty(), "every stored spelling must be canonical")
+    let claude = id_query(&db, "SELECT COUNT(*) FROM sessions WHERE tool = 'claude-code'")
+    assert_eq(claude, 3, "all three spellings must land in one bucket")
+    // Idempotent: a second pass has nothing left to rewrite.
+    let conn = db.conn().unwrap()
+    canonicalise_tool_column(&conn).unwrap()
+    db.pool.put(conn)
+    let v = db.non_canonical_tool_spellings().unwrap()
+    assert(v.is_empty(), "a second pass must leave no non-canonical spellings")
+}
+
+/// RFC 3339 first, then the naive space-separated form.
+fn parse_db_timestamp(s: &str) -> Option<std::time::DateTime> {
+    match pkg::base::types::datetime_json::from_json(&std::json::Value::text(s)) {
+        Ok(d) => Some(d)
+        Err(_) => None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cascade rebuild (cascade_migration_tests)
+// ---------------------------------------------------------------------------
+#[test]
+fn the_rebuild_preserves_every_row_and_value() {
+    let conn = legacy_db()
+    ensure_delete_cascades(&conn).unwrap()
+    let id = int1(&conn, "SELECT id FROM sessions")
+    let title = text1(&conn, "SELECT title FROM sessions")
+    let project_id = int1(&conn, "SELECT project_id FROM sessions")
+    assert_eq(id, 1)
+    assert_eq(title, String::from("the session title"))
+    assert_eq(project_id, 1)
+    assert_eq(text1(&conn, "SELECT label FROM supporting_terminals"), String::from("build"))
+    assert_eq(int1(&conn, "SELECT pane_id FROM active_panes"), 7)
+}
+
+#[test]
+fn deleting_a_project_takes_its_children_with_it() {
+    let conn = legacy_db()
+    ensure_delete_cascades(&conn).unwrap()
+    conn.execute("DELETE FROM projects WHERE id = 1", &[]).unwrap()
+    let tables = vec!["sessions", "supporting_terminals", "active_panes"]
+    for table in tables.iter() {
+        let n = count(&conn, &format("SELECT COUNT(*) FROM {table}"))
+        assert_eq(n, 0, format("{table} should have cascaded away"))
+    }
+}
+
+#[test]
+fn deleting_a_session_takes_its_terminals_with_it() {
+    let conn = legacy_db()
+    ensure_delete_cascades(&conn).unwrap()
+    conn.execute("DELETE FROM sessions WHERE id = 1", &[]).unwrap()
+    assert_eq(count(&conn, "SELECT COUNT(*) FROM supporting_terminals"), 0)
+    // The project itself is a parent, not a child, and must survive.
+    assert_eq(count(&conn, "SELECT COUNT(*) FROM projects"), 1)
+}
+
+#[test]
+fn the_rebuild_is_idempotent() {
+    let conn = legacy_db()
+    ensure_delete_cascades(&conn).unwrap()
+    ensure_delete_cascades(&conn).unwrap()
+    ensure_delete_cascades(&conn).unwrap()
+    assert_eq(count(&conn, "SELECT COUNT(*) FROM sessions"), 1, "rows survive a replayed migration")
+    let conn = samples_pk_db()
+    ensure_session_usage_samples_per_model_pk(&conn).unwrap()
+    ensure_session_usage_samples_per_model_pk(&conn).unwrap()
+    assert_eq(
+        count(&conn, "SELECT COUNT(*) FROM session_usage_samples"),
+        2,
+        "rows survive a replayed migration",
+    )
+}
+
+#[test]
+fn the_rebuild_restores_the_indexes_it_dropped() {
+    let db = Database::open_in_memory().unwrap()
+    let conn = db.conn().unwrap()
+    let indexes = vec![
+        "idx_sessions_project",
+        "idx_sessions_status",
+        "idx_sessions_started",
+        "idx_sessions_pid",
+        "idx_sessions_external_id",
+        "idx_supporting_terminals_session",
+    ]
+    for index in indexes.iter() {
+        let found = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name=?1",
+            &[sqlite::Value::Text(index.to_string())],
+            fn(r) { Ok(r.i64(0)) },
+        ).unwrap()
+        assert_eq(found, 1, format("{index} must exist after migrations"))
+    }
+    db.pool.put(conn)
+}
+
+#[test]
+fn a_fresh_database_declares_the_cascades_without_a_rebuild() {
+    let db = Database::open_in_memory().unwrap()
+    let conn = db.conn().unwrap()
+    let pairs = vec![
+        ("sessions", "projects"),
+        ("supporting_terminals", "sessions"),
+        ("active_panes", "sessions"),
+        ("active_panes", "projects"),
+    ]
+    for (table, parent) in pairs.iter() {
+        let cascades = conn.query_row(
+            "SELECT COUNT(*) FROM pragma_foreign_key_list(?1) WHERE \"table\" = ?2 AND \"on_delete\" = 'CASCADE'",
+            &[sqlite::Value::Text(table.to_string()), sqlite::Value::Text(parent.to_string())],
+            fn(r) { Ok(r.i64(0)) },
+        ).unwrap()
+        assert_eq(cascades, 1, format("{table} -> {parent} must cascade"))
+    }
+    db.pool.put(conn)
+}
+
+// ---------------------------------------------------------------------------
+// session_usage_samples pricing-columns (both copies of the idempotent test)
+// ---------------------------------------------------------------------------
+#[test]
+fn the_migration_adds_model_and_the_token_components() {
+    let conn = samples_old_shape_db()
+    ensure_session_usage_samples_pricing_columns(&conn).unwrap()
+    let columns = vec!["model", "input", "output", "cached", "cache_write", "cache_write_1h"]
+    for column in columns.iter() {
+        assert(
+            has_column(&conn, "session_usage_samples", column),
+            format("{column} must exist after the migration"),
+        )
+    }
+    // The pre-migration row survives, with the new columns defaulted.
+    let tokens = int1(&conn, "SELECT tokens FROM session_usage_samples WHERE session_id = 1")
+    let input = int1(&conn, "SELECT input FROM session_usage_samples WHERE session_id = 1")
+    assert_eq(tokens, 42, "the existing bucket is untouched")
+    assert_eq(input, 0, "a pre-migration bucket has no per-component split")
+}
+
+#[test]
+fn the_migration_is_idempotent() {
+    // Covers pricing-columns x3 and reported_cost_cents x3.
+    let conn = samples_old_shape_db()
+    ensure_session_usage_samples_pricing_columns(&conn).unwrap()
+    ensure_session_usage_samples_pricing_columns(&conn).unwrap()
+    ensure_session_usage_samples_pricing_columns(&conn).unwrap()
+    assert_eq(
+        count(&conn, "SELECT COUNT(*) FROM session_usage_samples"),
+        1,
+        "the row survives a replayed migration",
+    )
+    let conn = cost_old_shape_db()
+    ensure_reported_cost_column(&conn).unwrap()
+    ensure_reported_cost_column(&conn).unwrap()
+    ensure_reported_cost_column(&conn).unwrap()
+    assert_eq(
+        count(&conn, "SELECT COUNT(*) FROM sessions"),
+        1,
+        "the row survives a replayed migration",
+    )
+}
+
+#[test]
+fn the_migration_adds_the_column_defaulted_to_zero() {
+    let conn = cost_old_shape_db()
+    ensure_reported_cost_column(&conn).unwrap()
+    assert(has_column(&conn, "sessions", "reported_cost_cents"))
+    let cents = int1(&conn, "SELECT reported_cost_cents FROM sessions WHERE id = 1")
+    assert_eq(cents, 0, "a pre-migration session has never reported a cost")
+}
+
+// ---------------------------------------------------------------------------
+// per-model-pk rebuild
+// ---------------------------------------------------------------------------
+#[test]
+fn the_rebuild_puts_model_in_the_key_and_keeps_every_row() {
+    let conn = samples_pk_db()
+    ensure_session_usage_samples_per_model_pk(&conn).unwrap()
+    assert_eq(model_pk(&conn), 3, "model must be the third key column")
+    let rows = query_all(
+        &conn,
+        "SELECT session_id || '|' || model || '|' || tokens FROM session_usage_samples ORDER BY session_id",
+        &[],
+        fn(r) { r.text(0) },
+    ).unwrap()
+    assert_eq(rows, vec!["1|claude-opus-4-6|42".to_string(), "2||7".to_string()])
+    // The rebuild drops the table the bucket index lived on; it must come back.
+    let indexed = count(
+        &conn,
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_session_usage_samples_bucket'",
+    )
+    assert_eq(indexed, 1, "the bucket index must survive the rebuild")
+}
+
+#[test]
+fn after_the_rebuild_one_bucket_holds_one_row_per_model() {
+    let conn = samples_pk_db()
+    ensure_session_usage_samples_per_model_pk(&conn).unwrap()
+    conn.execute(
+        "INSERT INTO session_usage_samples (session_id, bucket_start, model, tokens, input)
+         VALUES (1, 300, 'claude-haiku-4-5', 5, 5)",
+        &[],
+    ).unwrap()
+    let err = conn.execute(
+        "INSERT INTO session_usage_samples (session_id, bucket_start, model, tokens, input)
+         VALUES (1, 300, 'claude-opus-4-6', 9, 9)",
+        &[],
+    )
+    assert(err.is_err(), "the same triple must still conflict")
+    let n = count(
+        &conn,
+        "SELECT COUNT(*) FROM session_usage_samples WHERE session_id = 1 AND bucket_start = 300",
+    )
+    assert_eq(n, 2, "one row per model in the bucket")
+}
+
+// ---------------------------------------------------------------------------
+// Pool pragmas / WideCache / checkpoint
+// ---------------------------------------------------------------------------
+#[test]
+fn every_pooled_connection_carries_the_pragmas_init_connection_sets() {
+    let tmp = fs::TempDir::new().unwrap()
+    let db = Database::open(&tmp.path().join("sessions.db")).unwrap()
+    // Two acquisitions, because the first is the one migrations already touched.
+    for round in 0..2 {
+        let conn = db.conn().unwrap()
+        let journal = text1(&conn, "PRAGMA journal_mode").to_lowercase()
+        let fks = int1(&conn, "PRAGMA foreign_keys")
+        let sync = int1(&conn, "PRAGMA synchronous")
+        let busy = int1(&conn, "PRAGMA busy_timeout")
+        let cache = int1(&conn, "PRAGMA cache_size")
+        db.pool.put(conn)
+        assert_eq(journal, String::from("wal"), format("round {round}"))
+        assert_eq(fks, 1, format("foreign keys must be on, round {round}"))
+        assert_eq(sync, 1, format("synchronous must be NORMAL, round {round}"))
+        assert_eq(busy, 5000, format("round {round}"))
+        assert_eq(
+            cache,
+            -2048,
+            format("cache budget must survive a fresh pool connection, round {round}"),
+        )
+    }
+}
+
+#[test]
+fn a_wide_query_hands_its_cache_budget_back() {
+    let tmp = fs::TempDir::new().unwrap()
+    let db = Database::open(&tmp.path().join("sessions.db")).unwrap()
+    let conn = db.conn().unwrap()
+    assert_eq(int1(&conn, "PRAGMA cache_size"), -2048, "pool default")
+    db.pool.put(conn)
+    {
+        let wide = WideCache::raise(&db).unwrap()
+        assert_eq(int1(wide.conn(), "PRAGMA cache_size"), -16384, "raised")
+    }
+    let conn = db.conn().unwrap()
+    assert_eq(int1(&conn, "PRAGMA cache_size"), -2048, "restored on drop")
+    db.pool.put(conn)
+}
+
+#[test]
+fn checkpointing_truncates_the_write_ahead_log() {
+    let tmp = fs::TempDir::new().unwrap()
+    let path = tmp.path().join("sessions.db")
+    let wal = tmp.path().join("sessions.db-wal")
+    let db = Database::open(&path).unwrap()
+    let project = upsert_project_for_tests(&db, "p", "/tmp/p", None, false).unwrap()
+    for i in 0..500 {
+        create_session_fixture_for_tests(&db, project, "claude-code", None, None, "/tmp/p").unwrap()
+    }
+    let before = fs::metadata(&wal).map(fn(m) { m.len() }).unwrap_or(0)
+    assert(before > 0, "the writes above should have produced a WAL")
+    db.checkpoint_wal().unwrap()
+    let after = fs::metadata(&wal).map(fn(m) { m.len() }).unwrap_or(0)
+    assert(after < before, format("TRUNCATE must reclaim the log: {before} -> {after}"))
+}
+
+#[test]
+fn checkpointing_an_already_empty_log_is_not_an_error() {
+    let tmp = fs::TempDir::new().unwrap()
+    let db = Database::open(&tmp.path().join("sessions.db")).unwrap()
+    db.checkpoint_wal().unwrap()
+    db.checkpoint_wal().unwrap()
+}
+
+// ---------------------------------------------------------------------------
+// Orphan tables / response ledger / stamps
+// ---------------------------------------------------------------------------
+#[test]
+fn a_legacy_child_table_is_dropped_and_stops_blocking_deletes() {
+    let tmp = fs::TempDir::new().unwrap()
+    let path = tmp.path().join("sessions.db")
+    {
+        let db = Database::open(&path).unwrap()
+        let project = upsert_project_for_tests(&db, "p", "/tmp/p", None, false).unwrap()
+        let session = create_session_fixture_for_tests(
+            &db,
+            project,
+            "claude-code",
+            None,
+            None,
+            "/tmp/p",
+        ).unwrap()
+        let conn = db.conn().unwrap()
+        // Exactly the shape found in the wild: no ON DELETE clause.
+        conn.exec(
+            "CREATE TABLE session_output (
+                 id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                 session_id INTEGER NOT NULL REFERENCES sessions(id),
+                 data       TEXT
+             );",
+        ).unwrap()
+        conn.execute(
+            "INSERT INTO session_output (session_id, data) VALUES (?1, 'x')",
+            &[sqlite::Value::Integer(session)],
+        ).unwrap()
+        let blocked = conn.execute(
+            "DELETE FROM sessions WHERE id = ?1",
+            &[sqlite::Value::Integer(session)],
+        )
+        assert(
+            blocked.is_err(),
+            "the legacy row is what makes this fail — otherwise there is nothing for the migration to fix",
+        )
+        // Force the replay: the stamp is what makes the next open skip it.
+        conn.exec("PRAGMA user_version = 0;").unwrap()
+        db.pool.put(conn)
+    }
+    let db = Database::open(&path).unwrap()
+    let conn = db.conn().unwrap()
+    let orphans = orphan_session_child_tables(&conn).unwrap()
+    db.pool.put(conn)
+    assert(orphans.is_empty(), "the orphan table must be gone")
+    let conn = db.conn().unwrap()
+    let sid = int1(&conn, "SELECT id FROM sessions ORDER BY id LIMIT 1")
+    let deleted = conn.execute("DELETE FROM sessions WHERE id = ?1", &[sqlite::Value::Integer(sid)])
+    db.pool.put(conn)
+    assert(deleted.is_ok(), "delete must succeed once the orphan table is dropped")
+}
+
+#[test]
+fn every_table_this_build_creates_is_in_the_known_list() {
+    let db = Database::open_in_memory().unwrap()
+    let conn = db.conn().unwrap()
+    let orphans = orphan_session_child_tables(&conn).unwrap()
+    db.pool.put(conn)
+    assert(orphans.is_empty(), "a table missing from KNOWN_TABLES would be dropped as an orphan")
+}
+
+#[test]
+fn the_response_ledger_carries_over_the_old_claude_response_ids() {
+    let db = Database::open_in_memory().unwrap()
+    let proj = upsert_project_for_tests(&db, "p", "/p", None, false).unwrap()
+    let sid = create_session_fixture_for_tests(&db, proj, "claude-code", None, None, "/p").unwrap()
+    let conn = db.conn().unwrap()
+    conn.exec(
+        "CREATE TABLE claude_response_ids (
+             message_id TEXT PRIMARY KEY,
+             session_id INTEGER NOT NULL
+         );",
+    ).unwrap()
+    conn.execute(
+        "INSERT INTO claude_response_ids (message_id, session_id) VALUES ('msg_A', ?1)",
+        &[sqlite::Value::Integer(sid)],
+    ).unwrap()
+    conn.execute(
+        "INSERT INTO claude_response_ids (message_id, session_id) VALUES ('msg_gone', 999999)",
+        &[],
+    ).unwrap()
+    conn.exec("PRAGMA user_version = 0;").unwrap()
+    db.pool.put(conn)
+    let conn = db.conn().unwrap()
+    run_migrations(&conn).unwrap()
+    let carried = count(&conn, "SELECT COUNT(*) FROM response_usage WHERE message_id = 'msg_A'")
+    let stale = count(&conn, "SELECT COUNT(*) FROM response_usage WHERE message_id = 'msg_gone'")
+    let old = count(&conn, "SELECT COUNT(*) FROM sqlite_master WHERE name = 'claude_response_ids'")
+    db.pool.put(conn)
+    assert_eq(carried, 1, "an id already banked must stay banked")
+    assert_eq(stale, 0, "a row whose session is gone cannot carry its FK")
+    assert_eq(old, 0, "the old table is dropped once carried over")
+}
+
+#[test]
+fn the_response_ledger_migration_is_idempotent() {
+    let db = Database::open_in_memory().unwrap()
+    let conn = db.conn().unwrap()
+    for i in 0..3 {
+        conn.exec("PRAGMA user_version = 0;").unwrap()
+        run_migrations(&conn).unwrap()
+    }
+    let has = has_column(&conn, "response_usage", "message_id")
+    let version = user_version(&conn).unwrap()
+    db.pool.put(conn)
+    assert(has)
+    assert_eq(version, SCHEMA_VERSION)
+}
+
+#[test]
+fn a_fresh_database_records_the_current_schema_version() {
+    let db = Database::open_in_memory().unwrap()
+    let conn = db.conn().unwrap()
+    let version = user_version(&conn).unwrap()
+    db.pool.put(conn)
+    assert_eq(version, SCHEMA_VERSION)
+}
+
+#[test]
+fn migrations_are_idempotent_across_repeated_runs() {
+    let db = Database::open_in_memory().unwrap()
+    let conn = db.conn().unwrap()
+    for i in 0..3 {
+        conn.exec("PRAGMA user_version = 0;").unwrap()
+        run_migrations(&conn).unwrap()
+    }
+    let version = user_version(&conn).unwrap()
+    let cols = count(
+        &conn,
+        "SELECT COUNT(*) FROM pragma_table_info('sessions') WHERE name IN ('external_id','title','tab_position')",
+    )
+    db.pool.put(conn)
+    assert_eq(version, SCHEMA_VERSION)
+    assert_eq(cols, 3)
+}
+
+#[test]
+fn an_interrupted_migration_run_converges_on_the_next_open() {
+    let clean = Database::open_in_memory().unwrap()
+    let clean_conn = clean.conn().unwrap()
+    let want = fingerprint(&clean_conn)
+    clean.pool.put(clean_conn)
+    // A database left mid-list, as a crash would: base schema plus a prefix
+    // of the migrations, and no stamp.
+    let conn = mem_conn()
+    conn.exec(pkg::db::schema::base_migrations_sql()).unwrap()
+    let mut i = 0
+    let half = SCHEMA_MIGRATIONS.len() / 2
+    while i < half {
+        (SCHEMA_MIGRATIONS[i].apply)(&conn).unwrap()
+        i += 1
+    }
+    assert_eq(user_version(&conn).unwrap(), 0)
+    run_migrations(&conn).unwrap()
+    assert_eq(user_version(&conn).unwrap(), SCHEMA_VERSION)
+    assert_eq(
+        fingerprint(&conn),
+        want,
+        "an interrupted run must converge on the same schema, since nothing rolls the partial one back",
+    )
+}
+
+#[test]
+fn a_database_stamped_newer_than_this_build_is_refused() {
+    let db = Database::open_in_memory().unwrap()
+    let conn = db.conn().unwrap()
+    conn.exec(&format("PRAGMA user_version = {};", SCHEMA_VERSION + 1)).unwrap()
+    let err = run_migrations(&conn).unwrap_err()
+    let message = err.message.clone()
+    let _ = message
+    let version = user_version(&conn).unwrap()
+    db.pool.put(conn)
+    assert(
+        message.contains("newer version of ShibaTerm"),
+        format("the refusal has to name the cause: {message}"),
+    )
+    // And it must not have rewritten the stamp on its way out.
+    assert_eq(version, SCHEMA_VERSION + 1)
+}
+
+#[test]
+fn an_already_current_database_skips_the_replay() {
+    let db = Database::open_in_memory().unwrap()
+    let conn = db.conn().unwrap()
+    assert_eq(user_version(&conn).unwrap(), SCHEMA_VERSION)
+    conn.exec("ALTER TABLE sessions DROP COLUMN title;").unwrap()
+    run_migrations(&conn).unwrap()
+    assert(
+        !has_column(&conn, "sessions", "title"),
+        "a database stamped current must not pay for the probes again",
+    )
+    // Clearing the stamp is what a pre-stamp database looks like, and that
+    // one still converges.
+    conn.exec("PRAGMA user_version = 0;").unwrap()
+    run_migrations(&conn).unwrap()
+    let has = has_column(&conn, "sessions", "title")
+    db.pool.put(conn)
+    assert(has)
+}
+
+#[test]
+fn a_pre_stamp_database_converges_on_the_next_open() {
+    let db = Database::open_in_memory().unwrap()
+    let conn = db.conn().unwrap()
+    conn.exec("PRAGMA user_version = 0;").unwrap()
+    assert_eq(user_version(&conn).unwrap(), 0)
+    run_migrations(&conn).unwrap()
+    let version = user_version(&conn).unwrap()
+    db.pool.put(conn)
+    assert_eq(version, SCHEMA_VERSION)
+}
+
+#[test]
+fn a_newer_database_asks_the_reader_to_update_not_the_app() {
+    let dir = fs::TempDir::new().unwrap()
+    let path = dir.path().join("sessions.db")
+    {
+        let db = Database::open(&path).unwrap()
+    }
+    {
+        let conn = sqlite::Connection::open(
+            &path.to_string_lossy(),
+            sqlite::Flags::create(),
+        ).unwrap()
+        conn.exec(&format("PRAGMA user_version = {};", SCHEMA_VERSION + 1)).unwrap()
+    }
+    let Err(e) = Database::open_existing(&path) else {
+        panic("a database from a newer build must not open")
+    }
+    let err = e.message.clone()
+    assert(err.contains("Update"), err.clone())
+    assert(
+        !err.contains("Open the ShibaTerm app once to migrate"),
+        format("the advice points at the wrong side: {err}"),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Plain tests module (test_schema_creation &c.)
+// ---------------------------------------------------------------------------
+#[test]
+fn test_schema_creation() {
+    let db = Database::open_in_memory().unwrap()
+    let conn = db.conn().unwrap()
+    let n = count(
+        &conn,
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('projects','sessions','active_panes','supporting_terminals','project_favorites')",
+    )
+    db.pool.put(conn)
+    assert_eq(n, 5, "all 5 tables should exist")
+}
+
+#[test]
+fn query_plan_returns_the_planners_own_text() {
+    let db = Database::open_in_memory().unwrap()
+    let conn = db.conn().unwrap()
+    let plan = query_plan(&conn, "SELECT * FROM sessions WHERE id = 1").unwrap()
+    db.pool.put(conn)
+    assert(!plan.is_empty(), "a plan has at least one line")
+    let mut any = false
+    for line in plan.iter() {
+        if line.contains("sessions") {
+            any = true
+        }
+    }
+    assert(any, format("the plan names the table it reads: {plan:?}"))
+}
+
+#[test]
+fn timed_returns_the_wrapped_querys_value() {
+    let db = Database::open_in_memory().unwrap()
+    let conn = db.conn().unwrap()
+    let n = timed(
+        &conn,
+        "SELECT COUNT(*) FROM sessions",
+        fn() { conn.query_row("SELECT COUNT(*) FROM sessions", &[], fn(r) { Ok(r.i64(0)) }) },
+    ).unwrap()
+    db.pool.put(conn)
+    assert_eq(n, 0)
+}
+
+#[test]
+fn test_external_id_column_exists() {
+    let db = Database::open_in_memory().unwrap()
+    let conn = db.conn().unwrap()
+    let has = has_column(&conn, "sessions", "external_id")
+    db.pool.put(conn)
+    assert(has, "sessions.external_id column should exist")
+}
+
+fn bare_sessions_db() -> sqlite::Connection {
+    let conn = mem_conn()
+    conn.exec(
+        "CREATE TABLE sessions (
+            id INTEGER PRIMARY KEY,
+            project_id INTEGER NOT NULL,
+            tool TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'active'
+        );",
+    ).unwrap()
+    conn
+}
+
+fn bare_projects_db() -> sqlite::Connection {
+    let conn = mem_conn()
+    conn.exec(
+        "CREATE TABLE projects (
+            id INTEGER PRIMARY KEY,
+            name TEXT NOT NULL,
+            path TEXT NOT NULL
+        );",
+    ).unwrap()
+    conn
+}
+
+#[test]
+fn test_ensure_title_column_migration() {
+    let conn = bare_sessions_db()
+    assert(
+        !has_column(&conn, "sessions", "title"),
+        "title column should not exist before migration",
+    )
+    ensure_title_column(&conn).unwrap()
+    assert(has_column(&conn, "sessions", "title"), "title column should exist after migration")
+    ensure_title_column(&conn).unwrap()
+}
+
+#[test]
+fn test_ensure_tab_position_column_migration() {
+    let conn = bare_sessions_db()
+    assert(
+        !has_column(&conn, "sessions", "tab_position"),
+        "tab_position column should not exist before migration",
+    )
+    ensure_tab_position_column(&conn).unwrap()
+    assert(
+        has_column(&conn, "sessions", "tab_position"),
+        "tab_position column should exist after migration",
+    )
+    ensure_tab_position_column(&conn).unwrap()
+}
+
+#[test]
+fn test_ensure_external_id_column_migration() {
+    let conn = bare_sessions_db()
+    assert(
+        !has_column(&conn, "sessions", "external_id"),
+        "should not have external_id before migration",
+    )
+    ensure_external_id_column(&conn).unwrap()
+    assert(
+        has_column(&conn, "sessions", "external_id"),
+        "external_id column should exist after migration",
+    )
+    ensure_external_id_column(&conn).unwrap()
+}
+
+#[test]
+fn test_ensure_auto_accept_column_migration() {
+    let conn = bare_projects_db()
+    assert(
+        !has_column(&conn, "projects", "auto_accept"),
+        "auto_accept column should not exist before migration",
+    )
+    ensure_auto_accept_column(&conn).unwrap()
+    assert(
+        has_column(&conn, "projects", "auto_accept"),
+        "auto_accept column should exist after migration",
+    )
+    ensure_auto_accept_column(&conn).unwrap()
+}
+
+#[test]
+fn test_ensure_project_name_not_unique_migration() {
+    let conn = mem_conn()
+    conn.exec(
+        "CREATE TABLE projects (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL UNIQUE,
+            path TEXT NOT NULL UNIQUE,
+            bg_color TEXT,
+            discovered INTEGER NOT NULL DEFAULT 1,
+            auto_accept INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        INSERT INTO projects (name, path) VALUES ('starling', '/work/starling');",
+    ).unwrap()
+    let result = conn.execute(
+        "INSERT INTO projects (name, path) VALUES ('starling', '/personal/starling')",
+        &[],
+    )
+    assert(result.is_err(), "duplicate name should fail before migration")
+    ensure_project_name_not_unique(&conn).unwrap()
+    conn.execute(
+        "INSERT INTO projects (name, path) VALUES ('starling', '/personal/starling')",
+        &[],
+    ).unwrap()
+    let n = count(&conn, "SELECT COUNT(*) FROM projects WHERE name='starling'")
+    assert_eq(n, 2, "both starling projects should exist after migration")
+    ensure_project_name_not_unique(&conn).unwrap()
+}
+
+#[test]
+fn test_run_migrations_yields_expected_schema() {
+    let db = Database::open_in_memory().unwrap()
+    let conn = db.conn().unwrap()
+    let expected: Vec<(&str, Vec<&str>)> = vec![
+        (
+            "projects",
+            vec![
+                "id",
+                "name",
+                "path",
+                "bg_color",
+                "terminal_theme",
+                "discovered",
+                "auto_accept",
+                "created_at",
+                "updated_at",
+            ],
+        ),
+        (
+            "sessions",
+            vec![
+                "id",
+                "project_id",
+                "tool",
+                "pane_id",
+                "pid",
+                "cwd",
+                "bg_color",
+                "started_at",
+                "ended_at",
+                "exit_code",
+                "status",
+                "external_id",
+                "title",
+                "tab_position",
+            ],
+        ),
+        ("supporting_terminals", vec!["id", "session_id", "tmux_window", "label", "created_at"]),
+        ("project_favorites", vec!["id", "project_id", "created_at"]),
+        (
+            "active_panes",
+            vec!["pane_id", "project_id", "session_id", "tab_id", "cwd", "updated_at"],
+        ),
+        ("deleted_external_ids", vec!["external_id", "deleted_at"]),
+    ]
+    for (table, cols) in expected.iter() {
+        for col in cols.iter() {
+            let present = count(
+                &conn,
+                &format("SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name='{col}'"),
+            )
+            assert_eq(
+                present,
+                1,
+                format(
+                    "expected column '{table}.{col}' missing after run_migrations — did a migration get reordered or removed?",
+                ),
+            )
+        }
+    }
+    db.pool.put(conn)
+}
+
+#[test]
+fn test_idx_sessions_pid_exists() {
+    let db = Database::open_in_memory().unwrap()
+    let conn = db.conn().unwrap()
+    let present = count(
+        &conn,
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_sessions_pid'",
+    )
+    db.pool.put(conn)
+    assert_eq(present, 1, "idx_sessions_pid index should exist after migrations")
+}
+
+#[test]
+fn test_auto_accept_default_is_zero() {
+    let db = Database::open_in_memory().unwrap()
+    let conn = db.conn().unwrap()
+    conn.execute("INSERT INTO projects (name, path) VALUES ('p', '/p')", &[]).unwrap()
+    let val = int1(&conn, "SELECT auto_accept FROM projects WHERE path='/p'")
+    db.pool.put(conn)
+    assert_eq(val, 0, "auto_accept should default to 0")
+}
+
+// ---------------------------------------------------------------------------
+// Transaction idiom + concurrency
+// ---------------------------------------------------------------------------
+#[test]
+fn with_tx_is_the_only_transaction_opener() {
+    // Count opener spellings in
+    // `src/db/*.shiba` code lines (comments excluded). The needles are
+    // assembled from fragments so this test's own lines are not matches.
+    let b = "B".to_string() + "EGIN"
+    let needles: Vec<String> = vec![
+        format("{b}{}", " IMMEDIATE"),
+        format("{b}{}", " DEFERRED"),
+        format("{b}{}", " EXCLUSIVE"),
+        format("{b}{}", ";"),
+        format("{b}{}", "\""),
+        format("{}{b}", "execute_batch(\""),
+    ]
+    let dir = PathBuf::from("src").join("db")
+    // Every non-test `src/db/*.shiba` file (test files stage their own
+    // fixture SQL strings, `BEGIN;` included, and are not production
+    // transaction openers). Exclude this test's own lines: the assembled
+    // needle fragments below still contain the bare word, so skip any
+    // line mentioning needles.
+    let mut offenders: Vec<String> = Vec::new()
+    let mut schema_openers = 0
+    let mut files: Vec<String> = Vec::new()
+    let entries = fs::read_dir(&dir).unwrap()
+    for entry in entries {
+        let entry = entry.unwrap()
+        let name = entry.file_name().to_string_lossy()
+        if name.ends_with(".shiba") && !name.ends_with("_tests.shiba") {
+            files.push(name)
+        }
+    }
+    files.sort()
+    for name in files.iter() {
+        let path = dir.join(name)
+        let text = fs::read_to_string(&path).unwrap_or_default()
+        let mut i = 0
+        for line in text.lines() {
+            let trimmed = line.trim_start()
+            if !trimmed.starts_with("//") {
+                let mut hit = false
+                for n in needles.iter() {
+                    if trimmed.contains(n.as_str()) {
+                        hit = true
+                    }
+                }
+                if hit {
+                    offenders.push(format("{}:{}", path.display(), i + 1))
+                    if *name == "schema.shiba" {
+                        schema_openers += 1
+                    }
+                }
+            }
+            i += 1
+        }
+    }
+    // Every opener lives in schema.shiba, at the documented exception sites:
+    // with_tx, with_read_tx, and the two rebuild migrations (each split
+    // `BEGIN` + COMMIT/ROLLBACK pairs count once per BEGIN line).
+    let mut unaccounted: Vec<String> = Vec::new()
+    for o in offenders.iter() {
+        if !o.contains("schema.shiba") {
+            unaccounted.push(o.clone())
+        }
+    }
+    unaccounted.sort()
+    assert(
+        unaccounted.is_empty(),
+        format(
+            "transactions must be opened only by schema's with_tx/with_read_tx/migration rebuilds; found: {unaccounted:?}",
+        ),
+    )
+    assert_eq(
+        schema_openers,
+        5,
+        format("schema.shiba must contain exactly 5 transaction opener(s); found: {offenders:?}"),
+    )
+}
+
+#[test]
+fn concurrent_read_then_write_transactions_both_commit() {
+    // File-backed on purpose: an in-memory database has no WAL, so it can't
+    // reproduce the snapshot conflict. `BEGIN IMMEDIATE` must serialize the
+    // two read-then-write transactions instead of failing one with
+    // SQLITE_BUSY_SNAPSHOT. Rendezvous over channels (no Barrier in shiba std).
+    let tmp = fs::TempDir::new().unwrap()
+    let db = Arc::new(Database::open(&tmp.path().join("sessions.db")).unwrap())
+    let project = upsert_project_for_tests(&db, "p", "/tmp/p", None, false).unwrap()
+    let (ready_tx, ready_rx) = mpsc::channel::<()>()
+    let (go_tx, go_rx) = mpsc::channel::<()>()
+    let go_rx = Arc::new(Mutex::new(go_rx))
+    let mut handles: Vec<std::thread::JoinHandle<Result<(), String>>> = Vec::new()
+    for ti in 0..2 {
+        let db_slot = db.clone()
+        let ready_slot = ready_tx.clone()
+        let go_slot = go_rx.clone()
+        let tag = format("t{ti}")
+        handles.push(
+            std::thread::spawn(
+                move fn() {
+                    ready_slot.send(()).unwrap()
+                    let _ = go_slot.lock().recv()
+                    match db_slot.with_tx(
+                        fn(conn) -> Result<(), sqlite::Error> {
+                            let n: i64 = conn.query_row(
+                                "SELECT COUNT(*) FROM sessions WHERE project_id = ?1",
+                                &[sqlite::Value::Integer(project)],
+                                fn(r) { Ok(r.i64(0)) },
+                            )?
+                            conn.execute(
+                                "INSERT INTO sessions (project_id, tool, status, cwd, started_at)
+                             VALUES (?1, ?2, 'active', '/tmp/p', datetime('now'))",
+                                &[
+                                    sqlite::Value::Integer(project),
+                                    sqlite::Value::Text(format("{tag}-{n}")),
+                                ],
+                            )?
+                            Ok(())
+                        },
+                    ) {
+                        Ok(()) => Ok(())
+                        Err(e) => Err(e.message.clone())
+                    }
+                },
+            ),
+        )
+    }
+    ready_rx.recv().unwrap()
+    ready_rx.recv().unwrap()
+    go_tx.send(()).unwrap()
+    go_tx.send(()).unwrap()
+    let mut hi = 0
+    for w in handles.into_iter() {
+        let joined = w.join()
+        match joined {
+            Ok(Ok(())) => {}
+            other => {
+                let msg = format(
+                    "transaction {hi} failed instead of waiting for the write lock: {other:?}",
+                )
+                std::panic::panic(&msg)
+            }
+        }
+        hi += 1
+    }
+    let conn = db.conn().unwrap()
+    let rows = count(&conn, "SELECT COUNT(*) FROM sessions")
+    db.pool.put(conn)
+    assert_eq(rows, 2, "both transactions should have committed a row")
+}
+
+// ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+#[test]
+fn meta_round_trip_and_watermark_prefixes() {
+    let db = Database::open_in_memory().unwrap()
+    let conn = db.conn().unwrap()
+    meta_set(&conn, "discovery_watermark::claude", "2026").unwrap()
+    meta_set(&conn, "discovery_import_cursor::claude", "offset").unwrap()
+    meta_set(&conn, "other_key", "keep").unwrap()
+    let got = meta_get(&conn, "discovery_watermark::claude").unwrap()
+    let missing = meta_get(&conn, "nope").unwrap()
+    db.pool.put(conn)
+    assert_eq(got, Some(String::from("2026")))
+    assert_eq(missing, None)
+    db.reset_discovery_watermarks().unwrap()
+    let conn = db.conn().unwrap()
+    let gone1 = meta_get(&conn, "discovery_watermark::claude").unwrap()
+    let gone2 = meta_get(&conn, "discovery_import_cursor::claude").unwrap()
+    let kept = meta_get(&conn, "other_key").unwrap()
+    db.pool.put(conn)
+    assert_eq(gone1, None)
+    assert_eq(gone2, None)
+    assert_eq(kept, Some(String::from("keep")))
+}
+
+#[test]
+fn truncate_all_user_data_clears_and_resets() {
+    let db = Database::open_in_memory().unwrap()
+    let project = upsert_project_for_tests(&db, "p", "/tmp/p", None, false).unwrap()
+    let sid = create_session_fixture_for_tests(
+        &db,
+        project,
+        "claude-code",
+        None,
+        None,
+        "/tmp/p",
+    ).unwrap()
+    db.upsert_active_pane(7, project, Some(sid), "/tmp/p").unwrap()
+    db.truncate_all_user_data().unwrap()
+    let conn = db.conn().unwrap()
+    let sessions = count(&conn, "SELECT COUNT(*) FROM sessions")
+    let projects = count(&conn, "SELECT COUNT(*) FROM projects")
+    let panes = count(&conn, "SELECT COUNT(*) FROM active_panes")
+    db.pool.put(conn)
+    assert_eq(sessions, 0)
+    assert_eq(projects, 0)
+    assert_eq(panes, 0)
+    // AUTOINCREMENT counters were reset: the next session gets id 1 again.
+    let project2 = upsert_project_for_tests(&db, "p2", "/tmp/p2", None, false).unwrap()
+    let sid2 = create_session_fixture_for_tests(
+        &db,
+        project2,
+        "claude-code",
+        None,
+        None,
+        "/tmp/p2",
+    ).unwrap()
+    assert_eq(sid2, 1)
+    db.remove_active_pane(7).unwrap()
+}
+
+#[test]
+fn pool_get_put_round_trips_and_caps_at_eight() {
+    let pool = Pool::open_memory("file:pooltest?mode=memory&cache=shared").unwrap()
+    let mut held: Vec<PooledConn> = Vec::new()
+    for i in 0..8 {
+        held.push(pool.get().unwrap())
+    }
+    assert_eq(held.len(), 8)
+    // The 9th checkout must block until a put. Gate on the worker having
+    // started (channel) so the blocked assert cannot pass vacuously on a loaded
+    // runner where it never ran.
+    let acquired = Arc::new(AtomicU64::new(0))
+    let acquired_slot = Arc::clone(&acquired)
+    let pool_slot = pool.clone()
+    let (started_tx, started_rx) = mpsc::channel::<()>()
+    let handle = std::thread::spawn(
+        move fn() {
+            started_tx.send(()).unwrap()
+            let conn = pool_slot.get().unwrap()
+            acquired_slot.store(1)
+            pool_slot.put(conn)
+        },
+    )
+    started_rx.recv().unwrap()
+    std::thread::sleep(Duration::from_millis(300))
+    assert_eq(acquired.load(), 0, "a 9th checkout must block while 8 are live")
+    let first = held.remove(0)
+    pool.put(first)
+    handle.join().unwrap()
+    assert_eq(acquired.load(), 1, "the blocked checkout must proceed after a put")
+    for c in held.into_iter() {
+        pool.put(c)
+    }
+    // Round-trip: all 8 slots are reusable after the puts above.
+    let mut again: Vec<PooledConn> = Vec::new()
+    for j in 0..8 {
+        again.push(pool.get().unwrap())
+    }
+    assert_eq(again.len(), 8)
+    for c in again.into_iter() {
+        pool.put(c)
+    }
+}
+
+#[test]
+fn open_existing_missing_file_names_the_path() {
+    let tmp = fs::TempDir::new().unwrap()
+    let path = tmp.path().join("nope.db")
+    let Err(err) = Database::open_existing(&path) else {
+        panic("a missing database must not open")
+    }
+    assert(err.message.contains("no ShibaTerm database at "), err.message.clone())
+    assert(err.message.contains("Start the ShibaTerm app once to create it"), err.message.clone())
+}
+
+#[test]
+fn open_existing_accepts_zero_stamp_and_refuses_older() {
+    let tmp = fs::TempDir::new().unwrap()
+    let path = tmp.path().join("sessions.db")
+    {
+        let db = Database::open(&path).unwrap()
+        let conn = db.conn().unwrap()
+        conn.exec("PRAGMA user_version = 5;").unwrap()
+        db.pool.put(conn)
+        let _held = db.pool.get().unwrap()
+        let Err(e) = Database::open_existing(&path) else {
+            panic("an older-stamped database must not open")
+        }
+        assert(e.message.contains("this database is at schema 5"), e.message.clone())
+        assert(e.message.contains("Open the ShibaTerm app once to migrate it"), e.message.clone())
+    }
+    {
+        let conn = sqlite::Connection::open(
+            &path.to_string_lossy(),
+            sqlite::Flags::create(),
+        ).unwrap()
+        conn.exec("PRAGMA user_version = 0;").unwrap()
+    }
+    let db = Database::open_existing(&path).unwrap()
+    let conn = db.conn().unwrap()
+    let version = user_version(&conn).unwrap()
+    db.pool.put(conn)
+    assert_eq(version, 0)
+}
+
+#[test]
+fn every_migration_apply_is_idempotent_on_fresh_db() {
+    // Replay the whole registry twice more over a migrated database.
+    let db = Database::open_in_memory().unwrap()
+    let conn = db.conn().unwrap()
+    for m in SCHEMA_MIGRATIONS.iter() {
+        (m.apply)(&conn).unwrap()
+    }
+    for m in SCHEMA_MIGRATIONS.iter() {
+        (m.apply)(&conn).unwrap()
+    }
+    let version_probe = count(
+        &conn,
+        "SELECT COUNT(*) FROM pragma_table_info('sessions') WHERE name='external_id'",
+    )
+    db.pool.put(conn)
+    assert_eq(version_probe, 1)
+}
+
+#[test]
+fn helpers_week_key_spend_and_view() {
+    assert_eq(
+        pkg::db::schema::week_key_sql(
+            "datetime(COALESCE(s.ended_at, s.started_at))",
+            "'localtime'",
+        ),
+        String::from(
+            "date(datetime(COALESCE(s.ended_at, s.started_at)), 'localtime', 'weekday 0', '-6 days')",
+        ),
+    )
+    let src = pkg::db::schema::spend_source("s.project_id = ?1")
+    assert(src.starts_with("WITH scoped_sessions AS ("), src.clone())
+    assert(src.contains("session_model_spend AS ("), src.clone())
+    let db = Database::open_in_memory().unwrap()
+    let conn = db.conn().unwrap()
+    ensure_session_model_spend_view(&conn).unwrap()
+    let n = count(&conn, "SELECT COUNT(*) FROM session_model_spend")
+    db.pool.put(conn)
+    assert_eq(n, 0)
+}
+
+#[test]
+fn ensure_tables_and_columns_smoke() {
+    // Direct calls for the ensure_* fns the named tests only reach via replay.
+    let conn = mem_conn()
+    conn.exec(&pkg::db::schema::base_migrations_sql()).unwrap()
+    ensure_session_events_table(&conn).unwrap()
+    ensure_session_presets_table(&conn).unwrap()
+    ensure_mcp_requests_table(&conn).unwrap()
+    ensure_prompt_templates_table(&conn).unwrap()
+    ensure_response_usage_table(&conn).unwrap()
+    ensure_usage_daily_table(&conn).unwrap()
+    // token columns first: the model-usage seed reads `s.model` and
+    // `s.cache_write_tokens`.
+    ensure_token_usage_columns(&conn).unwrap()
+    ensure_cache_write_column(&conn).unwrap()
+    ensure_session_model_usage_table(&conn).unwrap()
+    ensure_session_usage_samples_table(&conn).unwrap()
+    ensure_session_usage_samples_pricing_columns(&conn).unwrap()
+    ensure_session_usage_samples_bucket_index(&conn).unwrap()
+    ensure_session_usage_samples_session_index(&conn).unwrap()
+    ensure_cache_write_1h_columns(&conn).unwrap()
+    ensure_subagent_tokens_column(&conn).unwrap()
+    ensure_transcript_missing_column(&conn).unwrap()
+    ensure_pending_approval_column(&conn).unwrap()
+    ensure_fan_out_group_column(&conn).unwrap()
+    ensure_session_tags_column(&conn).unwrap()
+    ensure_parent_session_column(&conn).unwrap()
+    ensure_parent_session_id_index(&conn).unwrap()
+    ensure_remote_host_column(&conn).unwrap()
+    ensure_project_grouping_columns(&conn).unwrap()
+    ensure_project_transcripts_column(&conn).unwrap()
+    ensure_project_notifications_column(&conn).unwrap()
+    ensure_session_title_owner_column(&conn).unwrap()
+    ensure_session_auto_accept_column(&conn).unwrap()
+    ensure_terminal_theme_column(&conn).unwrap()
+    ensure_git_context_columns(&conn).unwrap()
+    ensure_last_active_indexes(&conn).unwrap()
+    backfill_model_usage_cache_write_1h(&conn).unwrap()
+    assert(has_table(&conn, "session_events"))
+    assert(has_table(&conn, "session_presets"))
+    assert(has_table(&conn, "mcp_requests"))
+    assert(has_table(&conn, "prompt_templates"))
+    assert(has_table(&conn, "response_usage"))
+    assert(has_table(&conn, "usage_daily"))
+    assert(has_table(&conn, "session_model_usage"))
+    assert(has_table(&conn, "session_usage_samples"))
+}
+
+fn has_table(conn: &sqlite::Connection, name: &str) -> bool {
+    count(
+        conn,
+        &format("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='{name}'"),
+    ) > 0
+}
+
+// ---------------------------------------------------------------------------
+// A fresh DB and every fixture version 0..=42 (+ the
+// seeded v42 `sessions.db`) must reach the identical `.schema` fingerprint.
+// Fixtures are COPIED to a TempDir first — never opened in place.
+// ---------------------------------------------------------------------------
+// Structural fingerprint: per table, `pragma_table_info` rows in cid
+// (column-declaration) order, the full FK list (including on_update), index
+// definitions with their stored SQL, and view/trigger bodies. Raw
+// `sqlite_master.sql` for *tables* cannot be compared across fixture vintages —
+// ALTER-appended columns change the stored text even when the resulting schema
+// is identical — so tables compare through the pragma views, while
+// views/triggers/indexes, whose SQL is recreated verbatim by the migrations,
+// compare in full.
+/// Collapse whitespace runs outside string literals; literal contents
+/// (including their spaces) compare verbatim. Views/triggers are pushed
+/// through this too, so normalization is consistent across object kinds.
+fn normalize_sql(sql: &str) -> String {
+    let mut out = String::new()
+    let mut spaced = false
+    let mut in_quote = false
+    for ch in sql.chars() {
+        if in_quote {
+            out.push(ch)
+            if ch == '\'' {
+                in_quote = false
+            }
+            continue
+        }
+        if ch == '\'' {
+            if spaced && !out.is_empty() {
+                out.push(' ')
+            }
+            spaced = false
+            in_quote = true
+            out.push(ch)
+        } else if ch.is_whitespace() {
+            spaced = true
+        } else {
+            if spaced && !out.is_empty() {
+                out.push(' ')
+            }
+            spaced = false
+            out.push(ch)
+        }
+    }
+    out
+}
+
+fn structural_fingerprint(conn: &sqlite::Connection) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new()
+    let tables = query_all(
+        conn,
+        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+        &[],
+        fn(r) { r.text(0) },
+    ).unwrap()
+    for table in tables.iter() {
+        let cols = query_all(
+            conn,
+            &format(
+                "SELECT name || '|' || type || '|' || notnull || '|' || COALESCE(dflt_value,'') || '|' || pk FROM pragma_table_info('{table}') ORDER BY cid",
+            ),
+            &[],
+            fn(r) { r.text(0) },
+        ).unwrap_or_default()
+        for c in cols.iter() {
+            out.push(format("table {table} col {c}"))
+        }
+        let fks = query_all(
+            conn,
+            &format(
+                "SELECT \"table\" || '|' || \"from\" || '|' || \"to\" || '|' || on_delete || '|' || on_update FROM pragma_foreign_key_list('{table}') ORDER BY 1",
+            ),
+            &[],
+            fn(r) { r.text(0) },
+        ).unwrap_or_default()
+        for f in fks.iter() {
+            out.push(format("table {table} fk {f}"))
+        }
+    }
+    // Index SQL is whitespace-normalized: a fixture vintage that already
+    // carries an index keeps that build's stored formatting forever
+    // (`CREATE INDEX IF NOT EXISTS` never recreates it), so raw text
+    // differs between vintages even when the index is identical.
+    let indexes = query_all(
+        conn,
+        "SELECT name, tbl_name, sql FROM sqlite_master WHERE type='index' ORDER BY name",
+        &[],
+        fn(r) {
+            Ok(
+                (
+                    r.text_lossy(0),
+                    r.text_lossy(1),
+                    if r.is_null(2) {
+                        String::new()
+                    } else {
+                        r.text_lossy(2)
+                    },
+                ),
+            )
+        },
+    ).unwrap_or_default()
+    for (name, tbl, sql) in indexes.iter() {
+        out.push(format("index {name}|{tbl}|{}", normalize_sql(sql)))
+    }
+    let index_flags = query_all(
+        conn,
+        "SELECT name FROM sqlite_master WHERE type='index' AND sql IS NOT NULL ORDER BY name",
+        &[],
+        fn(r) { r.text(0) },
+    ).unwrap_or_default()
+    for index in index_flags.iter() {
+        let cols = query_all(
+            conn,
+            &format("SELECT name FROM pragma_index_info('{index}')"),
+            &[],
+            fn(r) { r.text(0) },
+        ).unwrap_or_default()
+        out.push(format("index {index} ({})", cols.join(",")))
+    }
+    let views = query_all(
+        conn,
+        "SELECT name || '|' || COALESCE(sql,'') FROM sqlite_master WHERE type='view' ORDER BY name",
+        &[],
+        fn(r) { r.text(0) },
+    ).unwrap_or_default()
+    for v in views.iter() {
+        out.push(format("view {}", normalize_sql(v)))
+    }
+    let triggers = query_all(
+        conn,
+        "SELECT name || '|' || tbl_name || '|' || COALESCE(sql,'') FROM sqlite_master WHERE type='trigger' ORDER BY name",
+        &[],
+        fn(r) { r.text(0) },
+    ).unwrap_or_default()
+    for t in triggers.iter() {
+        out.push(format("trigger {}", normalize_sql(t)))
+    }
+    // No sort: every query above carries its own ORDER BY (cid for columns),
+    // and sorting here would destroy the column order the fingerprint
+    // exists to compare.
+    out
+}
+
+#[test]
+fn fixture_databases_converge_to_fresh_schema() {
+    let fresh = Database::open_in_memory().unwrap()
+    let fconn = fresh.conn().unwrap()
+    let want = structural_fingerprint(&fconn)
+    fresh.pool.put(fconn)
+    let cwd = std::env::current_dir().unwrap()
+    let mut failures: Vec<String> = Vec::new()
+    let mut i = 0
+    while i <= 42 {
+        let src = cwd.join(format("tests/data/db/sessions-v{i}.db"))
+        let tmp = fs::TempDir::new().unwrap()
+        let (db, _dest) = migrated_copy(&src, &tmp)
+        let conn = db.conn().unwrap()
+        let version = user_version(&conn).unwrap()
+        let got = structural_fingerprint(&conn)
+        let projects = count(&conn, "SELECT COUNT(*) FROM projects")
+        let sessions = count(&conn, "SELECT COUNT(*) FROM sessions")
+        db.pool.put(conn)
+        let (want_projects, want_sessions) = if i == 42 {
+            (1, 3)
+        } else {
+            (0, 0)
+        }
+        if projects != want_projects || sessions != want_sessions {
+            failures.push(
+                format(
+                    "v{i}: seeded rows {projects} projects/{sessions} sessions, want {want_projects}/{want_sessions}",
+                ),
+            )
+        }
+        if version != SCHEMA_VERSION {
+            failures.push(format("v{i}: user_version {version}, want {SCHEMA_VERSION}"))
+        }
+        if got != want {
+            failures.push(
+                format("v{i}: schema diverges from fresh ({} vs {} rows)", got.len(), want.len()),
+            )
+        }
+        i += 1
+    }
+    // The seeded current-version fixture converges trivially (skip-replay path).
+    let src = cwd.join("tests/data/db/sessions.db")
+    let tmp = fs::TempDir::new().unwrap()
+    let (db, _dest) = migrated_copy(&src, &tmp)
+    let conn = db.conn().unwrap()
+    let got = structural_fingerprint(&conn)
+    let seeded_projects = count(&conn, "SELECT COUNT(*) FROM projects")
+    let seeded_sessions = count(&conn, "SELECT COUNT(*) FROM sessions")
+    db.pool.put(conn)
+    if seeded_projects != 1 || seeded_sessions != 3 {
+        failures.push(
+            format(
+                "sessions.db (seeded v42): seeded rows {seeded_projects} projects/{seeded_sessions} sessions, want 1/3",
+            ),
+        )
+    }
+    if got != want {
+        failures.push("sessions.db (seeded v42): schema diverges from fresh")
+    }
+    assert(
+        failures.is_empty(),
+        format("fixture convergence failures ({}): {}", failures.len(), failures.join("; ")),
+    )
+}

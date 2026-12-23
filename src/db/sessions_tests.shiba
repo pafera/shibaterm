@@ -1,0 +1,1076 @@
+//! Tests for `sessions.shiba`.
+use std::time::{DateTime, Duration, SystemTime}
+
+use pkg::base::types::{SessionStatus, Tool, datetime_eq}
+use pkg::db::schema::query_all
+use pkg::db::schema::{Database, ensure_fan_out_group_column, ensure_parent_session_id_index, ensure_session_model_spend_view, ensure_session_tags_column, normalise_session_timestamps, spend_source}
+use pkg::db::sessions::{PURGEABLE_SESSION_IDS, SessionLabelFilters, explain_plan, recent_session_labels_sql, status_str}
+use pkg::db::test_support::{session_fixture, setup, upsert_project_for_tests}
+
+fn exec(db: &Database, sql: &str, params: &[sqlite::Value]) {
+    let conn = db.conn().unwrap()
+    let result = conn.execute(sql, params)
+    db.pool.put(conn)
+    let _ = result.unwrap()
+}
+
+fn scalar(db: &Database, sql: &str) -> i64 {
+    let conn = db.conn().unwrap()
+    let result = conn.query_row(sql, &[], fn(r) { Ok(r.i64(0)) })
+    db.pool.put(conn)
+    result.unwrap()
+}
+
+fn days_ago(secs: i64) -> DateTime {
+    let now = DateTime::from_system_time_utc(SystemTime::now())
+    DateTime::from_unix(now.unix_seconds() - secs, now.nanosecond())
+}
+
+fn insert_scan_row(db: &Database, proj: i64, cwd: &str, ext_id: &str) {
+    exec(
+        db,
+        "INSERT INTO sessions (project_id, tool, cwd, started_at, status, external_id) VALUES (?1, 'claude-code', ?2, strftime('%Y-%m-%dT%H:%M:%fZ','now'), 'ended', ?3)",
+        &[
+            sqlite::Value::Integer(proj),
+            sqlite::Value::Text(cwd.to_string()),
+            sqlite::Value::Text(ext_id.to_string()),
+        ],
+    )
+}
+
+#[test]
+fn a_six_figure_id_list_is_read_in_chunks() {
+    let (db, proj) = setup().unwrap()
+    for i in 0..3 {
+        db.create_session(proj, "claude-code", None, None, &format("/code/p{i}")).unwrap()
+    }
+    let ids: Vec<i64> = (1..=40000).collect()
+    let found = db.get_sessions_by_ids(&ids).unwrap()
+    assert_eq(found.len(), 3)
+}
+
+#[test]
+fn reported_cost_cents_accumulates_across_calls() {
+    let (db, sid) = session_fixture().unwrap()
+    db.add_session_reported_cost_cents(sid, 3).unwrap()
+    db.add_session_reported_cost_cents(sid, 4).unwrap()
+    let conn = db.conn().unwrap()
+    let result = conn.query_row(
+        "SELECT reported_cost_cents FROM sessions WHERE id = ?1",
+        &[sqlite::Value::Integer(sid)],
+        fn(r) { Ok(r.i64(0)) },
+    )
+    db.pool.put(conn)
+    assert_eq(result.unwrap(), 7)
+}
+
+#[test]
+fn update_tab_positions_uses_idx_sessions_tab_position() {
+    let db = Database::open_in_memory().unwrap()
+    let plan = explain_plan(
+        &db,
+        "UPDATE sessions SET tab_position = NULL WHERE tab_position IS NOT NULL",
+    ).unwrap()
+    assert(
+        plan.contains("idx_sessions_tab_position"),
+        format("the reorder UPDATE must use the partial index; plan was:\n{plan}"),
+    )
+}
+
+#[test]
+fn hoisted_indexes_land_on_a_database_that_already_had_the_column() {
+    let conn = sqlite::Connection::open_in_memory().unwrap()
+    conn.exec(
+        "CREATE TABLE projects (id INTEGER PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL);\n             CREATE TABLE sessions (\n                 id INTEGER PRIMARY KEY,\n                 project_id INTEGER NOT NULL,\n                 tool TEXT NOT NULL,\n                 fan_out_group TEXT,\n                 tags TEXT\n             );",
+    ).unwrap()
+    ensure_fan_out_group_column(&conn).unwrap()
+    ensure_session_tags_column(&conn).unwrap()
+    for idx in ["idx_sessions_fan_out_group", "idx_sessions_tags"] {
+        let count = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name=?1",
+            &[sqlite::Value::Text(idx.to_string())],
+            fn(r) { Ok(r.i64(0)) },
+        ).unwrap()
+        assert_eq(count, 1)
+    }
+}
+
+#[test]
+fn list_session_children_returns_only_direct_children_in_creation_order() {
+    let db = Database::open_in_memory().unwrap()
+    let proj = upsert_project_for_tests(&db, "proj", "/tmp", None, false).unwrap()
+    let parent = db.create_session(proj, "claude-code", None, None, "/tmp").unwrap()
+    let unrelated = db.create_session(proj, "claude-code", None, None, "/tmp").unwrap()
+    let _ = unrelated
+    let child_a = db.create_session(proj, "claude-code", None, None, "/tmp").unwrap()
+    db.set_session_parent(child_a, parent).unwrap()
+    std::thread::sleep(Duration::from_millis(2))
+    let child_b = db.create_session(proj, "claude-code", None, None, "/tmp").unwrap()
+    db.set_session_parent(child_b, parent).unwrap()
+    let grandchild = db.create_session(proj, "claude-code", None, None, "/tmp").unwrap()
+    db.set_session_parent(grandchild, child_a).unwrap()
+    let children = db.list_session_children(parent).unwrap()
+    let ids: Vec<i64> = children.iter().map(fn(s) { s.id }).collect()
+    assert_eq(ids, vec![child_a, child_b])
+}
+
+#[test]
+fn list_session_children_is_empty_for_a_childless_session() {
+    let (db, sid) = session_fixture().unwrap()
+    assert(db.list_session_children(sid).unwrap().is_empty())
+}
+
+#[test]
+fn list_session_children_uses_the_partial_index() {
+    let db = Database::open_in_memory().unwrap()
+    let plan = explain_plan(
+        &db,
+        "SELECT id FROM sessions WHERE parent_session_id = ?1 ORDER BY started_at ASC, id ASC",
+    ).unwrap()
+    assert(
+        plan.contains("idx_sessions_parent_session_id"),
+        format("the children lookup must use the partial index; plan was:\n{plan}"),
+    )
+}
+
+#[test]
+fn parent_session_id_index_lands_on_a_database_that_already_had_the_column() {
+    let conn = sqlite::Connection::open_in_memory().unwrap()
+    conn.exec(
+        "CREATE TABLE projects (id INTEGER PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL);\n             CREATE TABLE sessions (\n                 id INTEGER PRIMARY KEY,\n                 project_id INTEGER NOT NULL,\n                 tool TEXT NOT NULL,\n                 parent_session_id INTEGER\n             );",
+    ).unwrap()
+    ensure_parent_session_id_index(&conn).unwrap()
+    let count = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_sessions_parent_session_id'",
+        &[],
+        fn(r) { Ok(r.i64(0)) },
+    ).unwrap()
+    assert_eq(count, 1)
+}
+
+#[test]
+fn started_at_sorts_lex_and_uses_idx_sessions_started() {
+    let db = Database::open_in_memory().unwrap()
+    let proj = upsert_project_for_tests(&db, "proj", "/tmp", None, false).unwrap()
+    let s1 = db.create_session(proj, "claude", None, Some(1), "/tmp").unwrap()
+    std::thread::sleep(Duration::from_millis(2))
+    let s2 = db.create_session(proj, "claude", None, Some(2), "/tmp").unwrap()
+    {
+        let conn = db.conn().unwrap()
+        conn.execute(
+            "UPDATE sessions SET started_at = '2020-01-01T00:00:00+00:00' WHERE id = ?1",
+            &[sqlite::Value::Integer(s1)],
+        ).unwrap()
+        conn.execute(
+            "UPDATE sessions SET started_at = '2019-12-31 23:59:59' WHERE id = ?1",
+            &[sqlite::Value::Integer(s2)],
+        ).unwrap()
+        normalise_session_timestamps(&conn).unwrap()
+        db.pool.put(conn)
+    }
+    let plan = explain_plan(
+        &db,
+        "SELECT id FROM sessions WHERE fan_out_group IS NOT NULL ORDER BY started_at ASC, id ASC",
+    ).unwrap()
+    assert(
+        plan.contains("idx_sessions_started"),
+        format(
+            "a plain sort must use the started_at index once values are normalised; plan was:\n{plan}",
+        ),
+    )
+    let conn = db.conn().unwrap()
+    let sorted = query_all(
+        &conn,
+        "SELECT id FROM sessions ORDER BY started_at ASC",
+        &[],
+        fn(r) { Ok::<i64, sqlite::Error>(r.i64(0)) },
+    ).unwrap()
+    db.pool.put(conn)
+    assert_eq(sorted.first().copied(), Some(s2))
+    assert_eq(sorted.get(1).copied(), Some(s1))
+}
+
+#[test]
+fn query_plans_use_the_last_active_indexes() {
+    let db = Database::open_in_memory().unwrap()
+    let (labels_sql, _) = recent_session_labels_sql(5000, &SessionLabelFilters::default())
+    let plan = explain_plan(&db, &labels_sql).unwrap()
+    assert(
+        plan.contains("idx_sessions_last_active"),
+        format("session-label listing must use the last-active index; plan was:\n{plan}"),
+    )
+    assert(
+        !plan.contains("TEMP B-TREE"),
+        format("and must not sort — the index supplies the order; plan was:\n{plan}"),
+    )
+    let plan = explain_plan(&db, PURGEABLE_SESSION_IDS).unwrap()
+    assert(
+        plan.contains("idx_sessions_last_active"),
+        format("purge eligibility must use the last-active index; plan was:\n{plan}"),
+    )
+    let plan = explain_plan(
+        &db,
+        "SELECT p.id FROM projects p JOIN sessions s ON s.id = (\n                 SELECT s2.id FROM sessions s2\n                 WHERE s2.project_id = p.id AND s2.tool != 'shell'\n                 ORDER BY datetime(COALESCE(s2.ended_at, s2.started_at)) DESC, s2.id DESC\n                 LIMIT 1)",
+    ).unwrap()
+    assert(
+        plan.contains("idx_sessions_project_last_active"),
+        format("the per-project subquery must seek rather than scan; plan was:\n{plan}"),
+    )
+}
+
+#[test]
+fn query_plans_scope_the_spend_source() {
+    let db = Database::open_in_memory().unwrap()
+    let scanning = "SELECT COUNT(*) FROM sessions WHERE (?1 IS NULL OR project_id = ?1)"
+    let plan = explain_plan(&db, scanning).unwrap()
+    assert(
+        plan.contains("SCAN"),
+        format(
+            "the pattern this test exists to keep out of the codebase must still be a scan, or the assertion below proves nothing; plan was:\n{plan}",
+        ),
+    )
+    let plan = explain_plan(&db, "SELECT COUNT(*) FROM sessions WHERE project_id = ?1").unwrap()
+    assert(
+        plan.contains("idx_sessions_project") && !plan.contains("SCAN sessions"),
+        format("a project-scoped metrics query must seek, not scan; plan was:\n{plan}"),
+    )
+    let scope = "s.project_id = ?1"
+    let sql = format(
+        "{}\n                 SELECT sp.model, COUNT(DISTINCT sp.session_id)\n                 FROM session_model_spend sp\n                 JOIN sessions s ON s.id = sp.session_id\n                 WHERE {scope}\n                 GROUP BY sp.model",
+        spend_source(scope),
+    )
+    let plan = explain_plan(&db, &sql).unwrap()
+    let mut bad_scan = false
+    for line in plan.lines() {
+        if line.starts_with("SCAN sessions") || line.starts_with("SCAN s ") {
+            bad_scan = true
+        }
+    }
+    assert(
+        !bad_scan,
+        format(
+            "every `sessions` read must seek — both arms of the spend union and the outer join; plan was:\n{plan}",
+        ),
+    )
+    let seek_count = plan.matches("idx_sessions_project").count()
+    assert(
+        seek_count >= 3,
+        format(
+            "the scope must reach both spend arms and the outer join, not just one of them; plan was:\n{plan}",
+        ),
+    )
+    assert(
+        plan.contains("idx_session_model_usage_spend"),
+        format("the ledger aggregate must use the covering index; plan was:\n{plan}"),
+    )
+}
+
+#[test]
+fn sessions_by_ids_returns_the_rows_that_exist_and_omits_the_rest() {
+    let (db, proj) = setup().unwrap()
+    let a = db.create_session(proj, "claude-code", None, None, "/code/testproj").unwrap()
+    let b = db.create_session(proj, "codex", None, None, "/code/testproj").unwrap()
+    let found = db.get_sessions_by_ids(&[a, b, 999999]).unwrap()
+    assert_eq(found.len(), 2)
+    assert_eq(found.get(&a).unwrap().tool, Tool::from("claude-code"))
+    assert_eq(found.get(&b).unwrap().tool, Tool::from("codex"))
+    assert(found.get(&999999).is_none())
+    assert(db.get_sessions_by_ids(&[]).unwrap().is_empty())
+}
+
+#[test]
+fn recent_session_labels_come_back_newest_first_with_project_names() {
+    let (db, proj) = setup().unwrap()
+    let older = db.create_session(proj, "claude-code", None, None, "/code/testproj").unwrap()
+    exec(
+        &db,
+        "UPDATE sessions SET started_at = datetime('now','-3 days') WHERE id = ?1",
+        &[sqlite::Value::Integer(older)],
+    )
+    let newer = db.create_session(proj, "codex", None, None, "/code/testproj").unwrap()
+    let labels = db.list_recent_session_labels(10, &SessionLabelFilters::default()).unwrap()
+    let ids: Vec<i64> = labels.iter().map(fn(l) { l.id }).collect()
+    assert_eq(ids, vec![newer, older])
+    assert_eq(labels[0].project_name, "testproj")
+    assert_eq(labels[0].tool, "codex")
+}
+
+#[test]
+fn list_failed_sessions_excludes_clean_and_unmeasured() {
+    let (db, proj) = setup().unwrap()
+    fn seed(db: &Database, proj: i64, status: &str, exit_code: Option<i32>) -> i64 {
+        let id = db.create_session(proj, "claude-code", None, None, "/code/testproj").unwrap()
+        exec(
+            db,
+            "UPDATE sessions SET status = ?1, exit_code = ?2 WHERE id = ?3",
+            &[
+                sqlite::Value::Text(status.to_string()),
+                match exit_code {
+                    Some(v) => sqlite::Value::Integer(v as i64)
+                    None => sqlite::Value::Null
+                },
+                sqlite::Value::Integer(id),
+            ],
+        )
+        id
+    }
+    seed(&db, proj, "ended", Some(0))
+    seed(&db, proj, "ended", None)
+    let failed_exit = seed(&db, proj, "ended", Some(1))
+    let crashed = seed(&db, proj, "crashed", None)
+    let since = days_ago(86400)
+    let mut ids: Vec<i64> = db.list_failed_sessions(since, 10).unwrap().iter().map(
+        fn(l) { l.id },
+    ).collect()
+    ids.sort()
+    let mut expected = vec![failed_exit, crashed]
+    expected.sort()
+    assert_eq(ids, expected)
+}
+
+#[test]
+fn test_create_and_end_session() {
+    let (db, proj_id) = setup().unwrap()
+    let sess_id = db.create_session(
+        proj_id,
+        "claude",
+        Some(1),
+        Some(1234),
+        "/code/testproj",
+    ).unwrap()
+    assert(sess_id > 0)
+    let active = db.get_active_sessions().unwrap()
+    assert_eq(active.len(), 1)
+    assert_eq(active[0].status, SessionStatus::WaitingForInput)
+    assert_eq(active[0].tool, Tool::ClaudeCode)
+    db.end_session(sess_id, Some(0)).unwrap()
+    let active_after = db.get_active_sessions().unwrap()
+    assert_eq(active_after.len(), 0)
+}
+
+#[test]
+fn test_create_session_shell_defaults_to_active() {
+    let (db, proj_id) = setup().unwrap()
+    let _ = db.create_session(proj_id, "shell", None, None, "/code/testproj").unwrap()
+    let active = db.get_active_sessions().unwrap()
+    assert_eq(active.len(), 1)
+    assert_eq(active[0].status, SessionStatus::Active)
+    assert_eq(active[0].tool, Tool::Shell)
+}
+
+#[test]
+fn end_session_only_once() {
+    let (db, proj_id) = setup().unwrap()
+    let sid = db.create_session(proj_id, "claude", None, Some(1234), "/code").unwrap()
+    assert_eq(db.get_session(sid).unwrap().status, SessionStatus::WaitingForInput)
+    assert(db.end_session(sid, Some(0)).unwrap())
+    assert_eq(db.get_session(sid).unwrap().status, SessionStatus::Ended)
+    let ended_at_first = db.get_session(sid).unwrap().ended_at
+    assert(!db.end_session(sid, Some(137)).unwrap())
+    let row = db.get_session(sid).unwrap()
+    assert_eq(row.status, SessionStatus::Ended)
+    assert_eq(row.exit_code, Some(0))
+    let same_end = match (&row.ended_at, &ended_at_first) {
+        (Some(a), Some(b)) => datetime_eq(a, b)
+        (None, None) => true
+        _ => false
+    }
+    assert(same_end)
+}
+
+#[test]
+fn test_end_session_maps_exit_code_to_status() {
+    let (db, proj_id) = setup().unwrap()
+    let s0 = db.create_session(proj_id, "claude", None, Some(1), "/code").unwrap()
+    db.end_session(s0, Some(0)).unwrap()
+    assert_eq(db.get_session(s0).unwrap().status, SessionStatus::Ended)
+    let s1 = db.create_session(proj_id, "claude", None, Some(2), "/code").unwrap()
+    db.end_session(s1, Some(137)).unwrap()
+    assert_eq(db.get_session(s1).unwrap().status, SessionStatus::Crashed)
+    let s2 = db.create_session(proj_id, "claude", None, Some(3), "/code").unwrap()
+    db.end_session(s2, None).unwrap()
+    assert_eq(db.get_session(s2).unwrap().status, SessionStatus::Crashed)
+}
+
+#[test]
+fn test_end_sessions_interrupted_by_shutdown_records_ended_not_crashed() {
+    let (db, proj_id) = setup().unwrap()
+    let active = db.create_session(proj_id, "shell", None, Some(1), "/code").unwrap()
+    let waiting = db.create_session(proj_id, "claude", None, Some(2), "/code").unwrap()
+    assert_eq(db.get_session(active).unwrap().status, SessionStatus::Active)
+    assert_eq(db.get_session(waiting).unwrap().status, SessionStatus::WaitingForInput)
+    assert_eq(db.end_sessions_interrupted_by_shutdown().unwrap(), 2)
+    for id in [active, waiting] {
+        let s = db.get_session(id).unwrap()
+        assert_eq(s.status, SessionStatus::Ended)
+        assert(s.ended_at.is_some())
+        assert_eq(s.exit_code, None)
+    }
+}
+
+#[test]
+fn test_end_sessions_interrupted_by_shutdown_leaves_finished_sessions_alone() {
+    let (db, proj_id) = setup().unwrap()
+    let crashed = db.create_session(proj_id, "claude", None, Some(1), "/code").unwrap()
+    db.end_session(crashed, Some(137)).unwrap()
+    let ended = db.create_session(proj_id, "shell", None, Some(2), "/code").unwrap()
+    db.end_session(ended, Some(0)).unwrap()
+    let ended_at_before = db.get_session(ended).unwrap().ended_at
+    assert_eq(db.end_sessions_interrupted_by_shutdown().unwrap(), 0)
+    assert_eq(db.get_session(crashed).unwrap().status, SessionStatus::Crashed)
+    let ended_after = db.get_session(ended).unwrap()
+    assert_eq(ended_after.status, SessionStatus::Ended)
+    let same_end = match (&ended_after.ended_at, &ended_at_before) {
+        (Some(a), Some(b)) => datetime_eq(a, b)
+        (None, None) => true
+        _ => false
+    }
+    assert(same_end)
+    assert_eq(ended_after.exit_code, Some(0))
+}
+
+#[test]
+fn test_list_sessions_for_project() {
+    let (db, proj_id) = setup().unwrap()
+    let s1 = db.create_session(proj_id, "claude", None, None, "/code/testproj").unwrap()
+    let s2 = db.create_session(proj_id, "cursor", None, None, "/code/testproj").unwrap()
+    db.end_session(s1, Some(0)).unwrap()
+    let live = db.list_sessions_for_project(proj_id, false, 100).unwrap()
+    assert_eq(live.len(), 1)
+    assert_eq(live[0].id, s2)
+    let all = db.list_sessions_for_project(proj_id, true, 100).unwrap()
+    assert_eq(all.len(), 2)
+}
+
+#[test]
+fn test_set_session_status() {
+    let (db, proj_id) = setup().unwrap()
+    let sess_id = db.create_session(proj_id, "claude", None, None, "/code").unwrap()
+    db.set_session_status(sess_id, &SessionStatus::WaitingForInput).unwrap()
+    let active = db.get_active_sessions().unwrap()
+    assert_eq(active.len(), 1)
+    assert_eq(active[0].status, SessionStatus::WaitingForInput)
+}
+
+#[test]
+fn test_mark_session_resumed_restores_live_state_and_pid() {
+    let (db, proj_id) = setup().unwrap()
+    let sess_id = db.create_session(proj_id, "claude", None, Some(1234), "/code").unwrap()
+    db.end_session(sess_id, Some(0)).unwrap()
+    assert(db.get_active_session_for_project(proj_id, "claude").unwrap().is_none())
+    db.mark_session_resumed(sess_id, Some(9999)).unwrap()
+    let resumed = db.get_active_session_for_project(proj_id, "claude").unwrap().unwrap()
+    assert_eq(resumed.id, sess_id)
+    assert_eq(resumed.status, SessionStatus::WaitingForInput)
+    assert_eq(resumed.pid, Some(9999))
+    assert(resumed.ended_at.is_none())
+}
+
+#[test]
+fn test_mark_session_resumed_shell_returns_to_active() {
+    let (db, proj_id) = setup().unwrap()
+    let sess_id = db.create_session(proj_id, "shell", None, Some(1234), "/code").unwrap()
+    db.end_session(sess_id, Some(0)).unwrap()
+    db.mark_session_resumed(sess_id, Some(9999)).unwrap()
+    let resumed = db.get_active_session_for_project(proj_id, "shell").unwrap().unwrap()
+    assert_eq(resumed.status, SessionStatus::Active)
+}
+
+#[test]
+fn test_get_active_session_for_pid_dedupes_across_tool_names() {
+    let (db, proj_id) = setup().unwrap()
+    let sid = db.create_session(proj_id, "claude", None, Some(31415), "/code").unwrap()
+    assert(db.get_active_session_for_project(proj_id, "Claude Code").unwrap().is_none())
+    let hit = db.get_active_session_for_pid(31415).unwrap().unwrap()
+    assert_eq(hit.id, sid)
+    db.end_session(sid, Some(0)).unwrap()
+    assert(db.get_active_session_for_pid(31415).unwrap().is_none())
+}
+
+#[test]
+fn unrecognised_status_reads_as_unknown_and_writes_back_unchanged() {
+    let db = Database::open_in_memory().unwrap()
+    let proj_id = upsert_project_for_tests(&db, "p", "/p", None, false).unwrap()
+    let conn = db.conn().unwrap()
+    conn.exec(
+        "DROP VIEW IF EXISTS session_model_spend;\n             PRAGMA foreign_keys=OFF;\n             BEGIN;\n             CREATE TABLE sessions_next (\n                 id          INTEGER PRIMARY KEY AUTOINCREMENT,\n                 project_id  INTEGER NOT NULL REFERENCES projects(id),\n                 tool        TEXT NOT NULL,\n                 pane_id     INTEGER,\n                 pid         INTEGER,\n                 cwd         TEXT NOT NULL,\n                 bg_color    TEXT,\n                 started_at  TEXT NOT NULL DEFAULT (datetime('now')),\n                 ended_at    TEXT,\n                 exit_code   INTEGER,\n                 status      TEXT NOT NULL DEFAULT 'active'\n                             CHECK(status IN ('active','waiting','ended','crashed','paused')),\n                 external_id TEXT,\n                 title       TEXT,\n                 tab_position INTEGER,\n                 auto_accept INTEGER NOT NULL DEFAULT 0,\n                 input_tokens  INTEGER NOT NULL DEFAULT 0,\n                 output_tokens INTEGER NOT NULL DEFAULT 0,\n                 cached_tokens INTEGER NOT NULL DEFAULT 0,\n                 cache_write_tokens INTEGER NOT NULL DEFAULT 0,\n                 subagent_tokens INTEGER NOT NULL DEFAULT 0,\n                 model         TEXT,\n                 git_branch     TEXT,\n                 git_head_start TEXT,\n                 parent_session_id INTEGER REFERENCES sessions(id) ON DELETE SET NULL,\n                 remote_host TEXT,\n                 fan_out_group TEXT,\n                 tags TEXT,\n                 transcript_missing INTEGER NOT NULL DEFAULT 0,\n                 pending_approval TEXT\n             );\n             DROP TABLE sessions;\n             ALTER TABLE sessions_next RENAME TO sessions;\n             COMMIT;\n             PRAGMA foreign_keys=ON;",
+    ).unwrap()
+    ensure_session_model_spend_view(&conn).unwrap()
+    conn.execute(
+        "INSERT INTO sessions (project_id, tool, cwd, started_at, status)\n             VALUES (?1, 'Claude Code', '/p', datetime('now'), 'paused')",
+        &[sqlite::Value::Integer(proj_id)],
+    ).unwrap()
+    db.pool.put(conn)
+    let sessions = db.list_sessions_for_project(proj_id, true, 10).unwrap()
+    assert_eq(sessions.len(), 1)
+    assert_eq(sessions[0].status, SessionStatus::Unknown("paused".to_string()))
+    assert_eq(status_str(&sessions[0].status), "paused")
+}
+
+#[test]
+fn test_set_session_title() {
+    let (db, proj_id) = setup().unwrap()
+    let sess_id = db.create_session(proj_id, "claude", None, None, "/code").unwrap()
+    db.set_session_title(sess_id, "refactor the auth middleware").unwrap()
+    let sessions = db.list_sessions_for_project(proj_id, true, 10).unwrap()
+    assert_eq(sessions.len(), 1)
+    assert_eq(sessions[0].title, Some("refactor the auth middleware".to_string()))
+}
+
+#[test]
+fn the_title_watcher_cannot_overwrite_a_name_the_user_chose() {
+    let (db, proj_id) = setup().unwrap()
+    let sid = db.create_session(proj_id, "claude", None, None, "/code").unwrap()
+    db.set_session_title(sid, "refactor the auth middleware").unwrap()
+    db.rename_session(sid, Some("  Auth rewrite  ")).unwrap()
+    assert_eq(db.get_session(sid).unwrap().title.as_deref(), Some("Auth rewrite"))
+    db.set_session_title(sid, "some later tool summary").unwrap()
+    assert_eq(db.get_session(sid).unwrap().title.as_deref(), Some("Auth rewrite"))
+}
+
+#[test]
+fn clearing_a_user_set_name_hands_the_session_back_to_the_watcher() {
+    let (db, proj_id) = setup().unwrap()
+    let sid = db.create_session(proj_id, "claude", None, None, "/code").unwrap()
+    db.rename_session(sid, Some("Auth rewrite")).unwrap()
+    for cleared in [Some("   "), None] {
+        db.rename_session(sid, cleared).unwrap()
+        assert_eq(db.get_session(sid).unwrap().title, None)
+        db.set_session_title(sid, "tool summary").unwrap()
+        assert_eq(db.get_session(sid).unwrap().title.as_deref(), Some("tool summary"))
+        db.rename_session(sid, Some("Auth rewrite")).unwrap()
+    }
+}
+
+#[test]
+fn test_delete_session_cascades_children() {
+    let (db, proj_id) = setup().unwrap()
+    let sess_id = db.create_session(proj_id, "claude", None, None, "/code").unwrap()
+    exec(
+        &db,
+        "INSERT INTO supporting_terminals (session_id, tmux_window, label) VALUES (?1, 't1', 'terminal 1')",
+        &[sqlite::Value::Integer(sess_id)],
+    )
+    exec(
+        &db,
+        "INSERT INTO supporting_terminals (session_id, tmux_window, label) VALUES (?1, 't2', 'terminal 2')",
+        &[sqlite::Value::Integer(sess_id)],
+    )
+    exec(
+        &db,
+        "INSERT INTO active_panes (pane_id, project_id, session_id, cwd) VALUES (7, ?1, ?2, '/code')",
+        &[sqlite::Value::Integer(proj_id), sqlite::Value::Integer(sess_id)],
+    )
+    db.delete_session(sess_id).unwrap()
+    let conn = db.conn().unwrap()
+    let pane_count = conn.query_row(
+        "SELECT COUNT(*) FROM active_panes WHERE session_id = ?1",
+        &[sqlite::Value::Integer(sess_id)],
+        fn(r) { Ok(r.i64(0)) },
+    ).unwrap()
+    let sess_count = conn.query_row(
+        "SELECT COUNT(*) FROM sessions WHERE id = ?1",
+        &[sqlite::Value::Integer(sess_id)],
+        fn(r) { Ok(r.i64(0)) },
+    ).unwrap()
+    let term_count = conn.query_row(
+        "SELECT COUNT(*) FROM supporting_terminals WHERE session_id = ?1",
+        &[sqlite::Value::Integer(sess_id)],
+        fn(r) { Ok(r.i64(0)) },
+    ).unwrap()
+    db.pool.put(conn)
+    assert_eq(term_count, 0)
+    assert_eq(pane_count, 0)
+    assert_eq(sess_count, 0)
+}
+
+#[test]
+fn test_delete_session_idempotent() {
+    let (db, proj_id) = setup().unwrap()
+    let sess_id = db.create_session(proj_id, "claude", None, None, "/code").unwrap()
+    db.delete_session(sess_id).unwrap()
+    db.delete_session(sess_id).unwrap()
+}
+
+#[test]
+fn test_delete_external_session_blocks_reimport() {
+    let db = Database::open_in_memory().unwrap()
+    let proj = upsert_project_for_tests(&db, "myproject", "/code/myproject", None, false).unwrap()
+    let ext_id = "claude-code::blocked-uuid"
+    insert_scan_row(&db, proj, "/code/myproject", ext_id)
+    let sessions = db.list_sessions_for_project(proj, true, 10).unwrap()
+    assert_eq(sessions.len(), 1)
+    let sess_id = sessions[0].id
+    db.delete_session(sess_id).unwrap()
+    // Re-import attempt should be blocked: the tombstone row exists.
+    let tombstoned = scalar(
+        &db,
+        "SELECT COUNT(*) FROM deleted_external_ids WHERE external_id = 'claude-code::blocked-uuid'",
+    )
+    assert_eq(tombstoned, 1)
+    let sessions_after = db.list_sessions_for_project(proj, true, 10).unwrap()
+    assert(sessions_after.is_empty())
+}
+
+#[test]
+fn test_delete_internal_session_does_not_populate_blocklist() {
+    let (db, proj_id) = setup().unwrap()
+    let sess_id = db.create_session(proj_id, "claude", None, None, "/code").unwrap()
+    db.delete_session(sess_id).unwrap()
+    let count = scalar(&db, "SELECT COUNT(*) FROM deleted_external_ids")
+    assert_eq(count, 0)
+}
+
+#[test]
+fn test_list_recent_projects_excludes_shell_only_projects() {
+    let db = Database::open_in_memory().unwrap()
+    let ai_proj = upsert_project_for_tests(&db, "ai-proj", "/code/ai", None, true).unwrap()
+    let shell_proj = upsert_project_for_tests(&db, "shell-proj", "/code/shell", None, true).unwrap()
+    db.create_session(ai_proj, "claude", None, None, "/code/ai").unwrap()
+    db.create_session(shell_proj, "shell", None, None, "/code/shell").unwrap()
+    let recents = db.list_recent_projects(10).unwrap()
+    assert_eq(recents.len(), 1)
+    assert_eq(recents[0].project.id, ai_proj)
+    assert_eq(recents[0].latest_session.tool, Tool::ClaudeCode)
+}
+
+#[test]
+fn test_list_recent_projects_uses_ended_at_when_present() {
+    let db = Database::open_in_memory().unwrap()
+    let a = upsert_project_for_tests(&db, "a", "/code/a", None, true).unwrap()
+    let b = upsert_project_for_tests(&db, "b", "/code/b", None, true).unwrap()
+    let b_sess = db.create_session(b, "claude", None, None, "/code/b").unwrap()
+    std::thread::sleep(Duration::from_millis(10))
+    db.create_session(a, "claude", None, None, "/code/a").unwrap()
+    std::thread::sleep(Duration::from_millis(10))
+    db.end_session(b_sess, Some(0)).unwrap()
+    let recents = db.list_recent_projects(10).unwrap()
+    assert_eq(recents.len(), 2)
+    assert_eq(recents[0].project.id, b)
+    assert_eq(recents[1].project.id, a)
+}
+
+#[test]
+fn test_list_recent_projects_one_row_per_project() {
+    let db = Database::open_in_memory().unwrap()
+    let proj = upsert_project_for_tests(&db, "p", "/code/p", None, true).unwrap()
+    let s1 = db.create_session(proj, "claude", None, None, "/code/p").unwrap()
+    std::thread::sleep(Duration::from_millis(5))
+    let s2 = db.create_session(proj, "opencode", None, None, "/code/p").unwrap()
+    db.end_session(s1, Some(0)).unwrap()
+    let recents = db.list_recent_projects(10).unwrap()
+    assert_eq(recents.len(), 1)
+    assert_eq(recents[0].latest_session.id, s2)
+}
+
+#[test]
+fn test_list_recent_projects_respects_limit() {
+    let db = Database::open_in_memory().unwrap()
+    for i in 0..5 {
+        let pid = upsert_project_for_tests(
+            &db,
+            &format("p{i}"),
+            &format("/code/p{i}"),
+            None,
+            true,
+        ).unwrap()
+        db.create_session(pid, "claude", None, None, &format("/code/p{i}")).unwrap()
+    }
+    let recents = db.list_recent_projects(3).unwrap()
+    assert_eq(recents.len(), 3)
+}
+
+#[test]
+fn test_list_recent_projects_empty_when_no_ai_sessions() {
+    let db = Database::open_in_memory().unwrap()
+    let proj = upsert_project_for_tests(&db, "p", "/code/p", None, true).unwrap()
+    let empty = db.list_recent_projects(10).unwrap()
+    assert(empty.is_empty())
+    db.create_session(proj, "shell", None, None, "/code/p").unwrap()
+    let still_empty = db.list_recent_projects(10).unwrap()
+    assert(still_empty.is_empty())
+}
+
+#[test]
+fn test_get_active_sessions_orders_by_project_name_then_parent_dir() {
+    let db = Database::open_in_memory().unwrap()
+    let alpha = upsert_project_for_tests(&db, "alpha", "/code/work/alpha", None, true).unwrap()
+    let bravo_a = upsert_project_for_tests(
+        &db,
+        "bravo",
+        "/code/personal/bravo",
+        None,
+        true,
+    ).unwrap()
+    let bravo_b = upsert_project_for_tests(&db, "bravo", "/code/work/bravo", None, true).unwrap()
+    let s_alpha = db.create_session(alpha, "claude", None, None, "/code/work/alpha").unwrap()
+    let s_bravo_a = db.create_session(
+        bravo_a,
+        "claude",
+        None,
+        None,
+        "/code/personal/bravo",
+    ).unwrap()
+    let s_bravo_b = db.create_session(bravo_b, "claude", None, None, "/code/work/bravo").unwrap()
+    let active = db.get_active_sessions().unwrap()
+    assert_eq(active.len(), 3)
+    assert_eq(active[0].id, s_alpha)
+    assert_eq(active[1].id, s_bravo_a)
+    assert_eq(active[2].id, s_bravo_b)
+}
+
+#[test]
+fn test_get_active_sessions_case_insensitive_project_name() {
+    let db = Database::open_in_memory().unwrap()
+    let zebra = upsert_project_for_tests(&db, "Zebra", "/code/Zebra", None, true).unwrap()
+    let alpha = upsert_project_for_tests(&db, "alpha", "/code/alpha", None, true).unwrap()
+    let s_zebra = db.create_session(zebra, "claude", None, None, "/code/Zebra").unwrap()
+    let s_alpha = db.create_session(alpha, "claude", None, None, "/code/alpha").unwrap()
+    let active = db.get_active_sessions().unwrap()
+    assert_eq(active.len(), 2)
+    assert_eq(active[0].id, s_alpha)
+    assert_eq(active[1].id, s_zebra)
+}
+
+#[test]
+fn test_get_active_sessions_projects_with_same_name_and_parent() {
+    let db = Database::open_in_memory().unwrap()
+    let p1 = upsert_project_for_tests(&db, "duplicate", "/code/x/dup1", None, true).unwrap()
+    let p2 = upsert_project_for_tests(&db, "duplicate", "/code/x/dup2", None, true).unwrap()
+    let s1 = db.create_session(p1, "claude", None, None, "/code/x/dup1").unwrap()
+    let s2 = db.create_session(p2, "claude", None, None, "/code/x/dup2").unwrap()
+    let active = db.get_active_sessions().unwrap()
+    assert_eq(active.len(), 2)
+    assert_eq(active[0].id, s1)
+    assert_eq(active[1].id, s2)
+}
+
+#[test]
+fn test_update_tab_positions_overwrites_existing() {
+    let (db, proj_id) = setup().unwrap()
+    let s1 = db.create_session(proj_id, "claude", None, None, "/code").unwrap()
+    let s2 = db.create_session(proj_id, "opencode", None, None, "/code").unwrap()
+    fn positions(db: &Database, s1: i64, s2: i64) -> (Option<i32>, Option<i32>) {
+        let conn = db.conn().unwrap()
+        let rows = query_all(
+            &conn,
+            "SELECT id, tab_position FROM sessions WHERE id IN (?1, ?2)",
+            &[sqlite::Value::Integer(s1), sqlite::Value::Integer(s2)],
+            fn(r) -> Result<(i64, Option<i32>), sqlite::Error> {
+                let pos = match r.value(1) {
+                    Ok(sqlite::Value::Integer(v)) => Some(i32::saturating_from(v))
+                    _ => None
+                }
+                Ok((r.i64(0), pos))
+            },
+        ).unwrap()
+        db.pool.put(conn)
+        assert_eq(rows.len(), 2)
+        let mut p1: Option<i32> = None
+        let mut p2: Option<i32> = None
+        for (id, pos) in rows {
+            if id == s1 {
+                p1 = pos
+            }
+            if id == s2 {
+                p2 = pos
+            }
+        }
+        (p1, p2)
+    }
+    db.update_tab_positions(&[(s1, 0), (s2, 1)]).unwrap()
+    let (p1, p2) = positions(&db, s1, s2)
+    assert_eq(p1, Some(0))
+    assert_eq(p2, Some(1))
+    db.update_tab_positions(&[(s2, 0), (s1, 1)]).unwrap()
+    let (p1_2, p2_2) = positions(&db, s1, s2)
+    assert_eq(p1_2, Some(1))
+    assert_eq(p2_2, Some(0))
+}
+
+#[test]
+fn test_list_open_tab_sessions_returns_in_position_order() {
+    let (db, proj_id) = setup().unwrap()
+    let s1 = db.create_session(proj_id, "claude", None, None, "/code").unwrap()
+    let s2 = db.create_session(proj_id, "opencode", None, None, "/code").unwrap()
+    db.update_tab_positions(&[(s2, 0), (s1, 1)]).unwrap()
+    db.set_session_status(s1, &SessionStatus::Crashed).unwrap()
+    let open = db.list_open_tab_sessions().unwrap()
+    assert_eq(open.len(), 2)
+    assert_eq(open[0].id, s2)
+    assert_eq(open[1].id, s1)
+    assert_eq(open[1].status, SessionStatus::Crashed)
+}
+
+#[test]
+fn test_update_tab_positions_clears_omitted_sessions() {
+    let (db, proj_id) = setup().unwrap()
+    let s1 = db.create_session(proj_id, "claude", None, None, "/code").unwrap()
+    let s2 = db.create_session(proj_id, "opencode", None, None, "/code").unwrap()
+    db.update_tab_positions(&[(s1, 0), (s2, 1)]).unwrap()
+    db.update_tab_positions(&[(s1, 0)]).unwrap()
+    let conn = db.conn().unwrap()
+    let rows = query_all(
+        &conn,
+        "SELECT id, tab_position FROM sessions WHERE id IN (?1, ?2)",
+        &[sqlite::Value::Integer(s1), sqlite::Value::Integer(s2)],
+        fn(r) -> Result<(i64, Option<i32>), sqlite::Error> {
+            let pos = match r.value(1) {
+                Ok(sqlite::Value::Integer(v)) => Some(i32::saturating_from(v))
+                _ => None
+            }
+            Ok((r.i64(0), pos))
+        },
+    ).unwrap()
+    db.pool.put(conn)
+    let mut p1: Option<i32> = None
+    let mut p2: Option<Option<i32>> = None
+    for (id, pos) in rows {
+        if id == s1 {
+            p1 = pos
+        }
+        if id == s2 {
+            p2 = Some(pos)
+        }
+    }
+    assert_eq(p1, Some(0))
+    assert_eq(p2, Some(None))
+}
+
+#[test]
+fn binding_an_external_id_absorbs_the_scan_row_for_the_same_transcript() {
+    let (db, proj_id) = setup().unwrap()
+    let live = db.create_session(proj_id, "claude", None, None, "/code").unwrap()
+    insert_scan_row(&db, proj_id, "/code", "claude-code::-code::new-stem")
+    let scanned = db.list_session_external_ids().unwrap().get(
+        &"claude-code::-code::new-stem".to_string(),
+    ).copied().unwrap()
+    assert(db.bind_session_external_id(live, "claude-code::-code::new-stem").unwrap())
+    assert_eq(
+        db.get_session(live).unwrap().external_id.as_deref(),
+        Some("claude-code::-code::new-stem"),
+    )
+    assert(db.get_session(scanned).is_err())
+}
+
+#[test]
+fn binding_does_not_blocklist_the_transcript_it_absorbs() {
+    let (db, proj_id) = setup().unwrap()
+    let live = db.create_session(proj_id, "claude", None, None, "/code").unwrap()
+    insert_scan_row(&db, proj_id, "/code", "claude-code::-code::stem")
+    db.bind_session_external_id(live, "claude-code::-code::stem").unwrap()
+    let tombstoned = scalar(
+        &db,
+        "SELECT COUNT(*) FROM deleted_external_ids WHERE external_id = 'claude-code::-code::stem'",
+    )
+    assert_eq(tombstoned, 0)
+}
+
+#[test]
+fn binding_refuses_an_id_held_by_a_session_the_user_can_see() {
+    let (db, proj_id) = setup().unwrap()
+    let live = db.create_session(proj_id, "claude", None, None, "/code").unwrap()
+    let other = db.create_session(proj_id, "claude", None, None, "/code").unwrap()
+    exec(
+        &db,
+        "UPDATE sessions SET external_id = 'claude-code::-code::stem', tab_position = 0 WHERE id = ?1",
+        &[sqlite::Value::Integer(other)],
+    )
+    assert(!db.bind_session_external_id(live, "claude-code::-code::stem").unwrap())
+    assert_eq(db.get_session(live).unwrap().external_id, None)
+    assert_eq(
+        db.get_session(other).unwrap().external_id.as_deref(),
+        Some("claude-code::-code::stem"),
+    )
+}
+
+#[test]
+fn binding_refuses_an_id_held_by_a_session_that_ran_here() {
+    let (db, proj_id) = setup().unwrap()
+    let live = db.create_session(proj_id, "claude", None, None, "/code").unwrap()
+    let previous = db.create_session(proj_id, "claude", None, None, "/code").unwrap()
+    db.bind_session_external_id(previous, "claude-code::-code::stem").unwrap()
+    db.end_session(previous, None).unwrap()
+    exec(
+        &db,
+        "UPDATE sessions SET input_tokens = 10, output_tokens = 20 WHERE id = ?1",
+        &[sqlite::Value::Integer(previous)],
+    )
+    assert(!db.bind_session_external_id(live, "claude-code::-code::stem").unwrap())
+    assert(db.get_session(previous).is_ok())
+}
+
+#[test]
+fn rebinding_a_session_replaces_the_id_it_used_to_hold() {
+    let (db, proj_id) = setup().unwrap()
+    let live = db.create_session(proj_id, "claude", None, None, "/code").unwrap()
+    db.bind_session_external_id(live, "claude-code::-code::before").unwrap()
+    db.bind_session_external_id(live, "claude-code::-code::after").unwrap()
+    assert_eq(
+        db.get_session(live).unwrap().external_id.as_deref(),
+        Some("claude-code::-code::after"),
+    )
+}
+
+#[test]
+fn test_list_session_external_ids_returns_only_sessions_with_external_id() {
+    let (db, proj_id) = setup().unwrap()
+    let plain_id = db.create_session(proj_id, "claude", None, None, "/code").unwrap()
+    insert_scan_row(&db, proj_id, "/code/testproj", "claude-code::abc")
+    insert_scan_row(&db, proj_id, "/code/testproj", "claude-code::xyz")
+    let map = db.list_session_external_ids().unwrap()
+    let mut plain_seen = false
+    for (_, sess_id) in map.iter() {
+        if *sess_id == plain_id {
+            plain_seen = true
+        }
+    }
+    assert(!plain_seen)
+    assert_eq(map.len(), 2)
+    assert(map.contains_key(&"claude-code::abc".to_string()))
+    assert(map.contains_key(&"claude-code::xyz".to_string()))
+    for (ext_id, sess_id) in map.iter() {
+        let sess = db.get_session(*sess_id).unwrap()
+        assert_eq(sess.external_id.as_deref(), Some(ext_id.as_str()))
+    }
+}
+
+#[test]
+fn test_list_recent_projects_orders_correctly_across_timestamp_formats() {
+    let db = Database::open_in_memory().unwrap()
+    let internal = upsert_project_for_tests(&db, "internal", "/code/internal", None, true).unwrap()
+    let internal_sess = db.create_session(internal, "claude", None, None, "/code/internal").unwrap()
+    db.end_session(internal_sess, Some(0)).unwrap()
+    let external = upsert_project_for_tests(&db, "external", "/code/external", None, true).unwrap()
+    let one_hour_ago = days_ago(3600)
+    let ext_id = "claude-code::regression-fixture"
+    exec(
+        &db,
+        "INSERT INTO sessions (project_id, tool, cwd, started_at, status, external_id) VALUES (?1, 'claude-code', '/code/external', ?2, 'ended', ?3)",
+        &[
+            sqlite::Value::Integer(external),
+            sqlite::Value::Text(one_hour_ago.to_rfc3339()),
+            sqlite::Value::Text(ext_id.to_string()),
+        ],
+    )
+    let recents = db.list_recent_projects(10).unwrap()
+    assert_eq(recents.len(), 2)
+    assert_eq(recents[0].project.id, internal)
+}
+
+#[test]
+fn test_list_recent_projects_returns_actual_db_timestamp_not_now() {
+    let db = Database::open_in_memory().unwrap()
+    let pid = upsert_project_for_tests(&db, "p", "/code/p", None, true).unwrap()
+    let sid = db.create_session(pid, "claude", None, None, "/code/p").unwrap()
+    let fixed = "2026-04-01 12:34:56"
+    exec(
+        &db,
+        "UPDATE sessions SET started_at = ?1, ended_at = ?1, status = 'ended' WHERE id = ?2",
+        &[sqlite::Value::Text(fixed.to_string()), sqlite::Value::Integer(sid)],
+    )
+    let recents = db.list_recent_projects(10).unwrap()
+    assert_eq(recents.len(), 1)
+    let entry = &recents[0]
+    let expected = DateTime::from_parts(2026, 4, 1, 12, 34, 56, Some(0)).unwrap()
+    assert(datetime_eq(&entry.last_active_at, &expected))
+    assert(datetime_eq(&entry.latest_session.started_at, &expected))
+    assert_eq(
+        entry.latest_session.ended_at.is_some() &&
+            datetime_eq(entry.latest_session.ended_at.as_ref().unwrap(), &expected),
+        true,
+    )
+}
+
+#[test]
+fn test_list_recent_projects_deterministic_tiebreak() {
+    let db = Database::open_in_memory().unwrap()
+    let p_low = upsert_project_for_tests(&db, "alpha", "/code/alpha", None, true).unwrap()
+    let p_high = upsert_project_for_tests(&db, "beta", "/code/beta", None, true).unwrap()
+    let s_low = db.create_session(p_low, "claude", None, None, "/code/alpha").unwrap()
+    let s_high = db.create_session(p_high, "claude", None, None, "/code/beta").unwrap()
+    let ts = "2026-04-24T10:00:00Z"
+    exec(
+        &db,
+        "UPDATE sessions SET started_at = ?1 WHERE id IN (?2, ?3)",
+        &[
+            sqlite::Value::Text(ts.to_string()),
+            sqlite::Value::Integer(s_low),
+            sqlite::Value::Integer(s_high),
+        ],
+    )
+    let recents = db.list_recent_projects(10).unwrap()
+    assert_eq(recents.len(), 2)
+    assert_eq(recents[0].project.id, p_high)
+    assert_eq(recents[1].project.id, p_low)
+}
+
+#[test]
+fn set_session_git_start_is_write_once() {
+    let (db, sid) = session_fixture().unwrap()
+    let first = "0123456789abcdef0123456789abcdef01234567"
+    db.set_session_git_start(sid, Some("main"), Some(first)).unwrap()
+    db.set_session_git_start(
+        sid,
+        Some("later"),
+        Some("ffffffffffffffffffffffffffffffffffffffff"),
+    ).unwrap()
+    let s = db.get_session(sid).unwrap()
+    assert_eq(s.git_branch.as_deref(), Some("main"))
+    assert_eq(s.git_head_start.as_deref(), Some(first))
+}
+
+#[test]
+fn set_session_git_start_still_fills_a_column_the_first_call_could_not() {
+    let (db, sid) = session_fixture().unwrap()
+    db.set_session_git_start(sid, Some("main"), None).unwrap()
+    let sha = "0123456789abcdef0123456789abcdef01234567"
+    db.set_session_git_start(sid, Some("main"), Some(sha)).unwrap()
+    let s = db.get_session(sid).unwrap()
+    assert_eq(s.git_head_start.as_deref(), Some(sha))
+}
+
+#[test]
+fn list_sessions_by_branch_matches_exactly_and_case_sensitively() {
+    let (db, proj) = setup().unwrap()
+    let on_main = db.create_session(proj, "claude-code", None, None, "/code/testproj").unwrap()
+    db.set_session_git_start(on_main, Some("main"), None).unwrap()
+    let on_capital = db.create_session(proj, "claude-code", None, None, "/code/testproj").unwrap()
+    db.set_session_git_start(on_capital, Some("Main"), None).unwrap()
+    let untracked = db.create_session(proj, "claude-code", None, None, "/code/testproj").unwrap()
+    let _ = untracked
+    let hits = db.list_sessions_by_branch("main", 10).unwrap()
+    let ids: Vec<i64> = hits.iter().map(fn(l) { l.id }).collect()
+    assert_eq(ids, vec![on_main])
+}
+
+#[test]
+fn list_sessions_by_branch_on_an_empty_branch_finds_nothing() {
+    let (db, proj) = setup().unwrap()
+    db.create_session(proj, "claude-code", None, None, "/code/testproj").unwrap()
+    assert(db.list_sessions_by_branch("", 10).unwrap().is_empty())
+}
+
+#[test]
+fn deleting_a_session_removes_its_spend_from_the_daily_rollup() {
+    let db = Database::open_in_memory().unwrap()
+    let pid = upsert_project_for_tests(&db, "p", "/tmp/p", None, false).unwrap()
+    let sid = db.create_session(pid, "claude-code", None, None, "/tmp/p").unwrap()
+    let now = SystemTime::now()
+    let b = now.unix_seconds() - 3 * 86400
+    exec(
+        &db,
+        "INSERT INTO session_usage_samples\n                     (session_id, bucket_start, model, tokens,\n                      input, output, cached, cache_write, cache_write_1h)\n                 VALUES (?1, ?2, 'm', 2, 1, 1, 0, 0, 0)",
+        &[sqlite::Value::Integer(sid), sqlite::Value::Integer(b)],
+    )
+    exec(
+        &db,
+        "INSERT INTO usage_daily\n                     (day, project_id, branch, model,\n                      input, output, cached, cache_write, cache_write_1h, sessions)\n                 SELECT date(u.bucket_start, 'unixepoch'), s.project_id, COALESCE(s.git_branch, ''), u.model,\n                        COALESCE(SUM(u.input), 0), COALESCE(SUM(u.output), 0),\n                        COALESCE(SUM(u.cached), 0), COALESCE(SUM(u.cache_write), 0),\n                        COALESCE(SUM(u.cache_write_1h), 0), COUNT(DISTINCT u.session_id)\n                   FROM session_usage_samples u JOIN sessions s ON s.id = u.session_id\n                  GROUP BY 1, 2, 3, 4",
+        &[],
+    )
+    let before = scalar(&db, "SELECT COUNT(*) FROM usage_daily")
+    assert(before > 0)
+    db.delete_session(sid).unwrap()
+    let after = scalar(&db, "SELECT COUNT(*) FROM usage_daily")
+    assert_eq(after, 0)
+}

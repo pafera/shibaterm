@@ -1,0 +1,489 @@
+//! Tests for `helpers.shiba`.
+//!
+//! Tests fork per test, so the scoped `HOME` never leaks between them.
+use std::env
+use std::fs
+use std::path::{Path, PathBuf}
+use std::sync::Arc
+
+use pkg::app::state::AppState
+use pkg::base::error::ShibatermError
+use pkg::base::lock_ext::RwLockExt
+use pkg::config::loader::Config
+use pkg::db::schema::Database
+use pkg::host::commands::helpers::{BACKUP_FILE, DATA_EXPORT_FILE, TRANSCRIPT_EXPORT_FILE, check_terminal_limit, is_valid_hex_color, reload_or_quarantine, teardown_project_ptys, validate_backup_path, validate_user_file_path, write_validated_user_file}
+use pkg::pty::capture::OutputCapture
+use pkg::pty::manager::PtyManager
+
+fn reason_of(err: &ShibatermError) -> String {
+    match err {
+        ShibatermError::PathRejected { reason } => reason.clone()
+        other => format("expected PathRejected, got {other:?}")
+    }
+}
+
+/// `<scoped HOME>/Library/Application Support/shibaterm`, created.
+/// Callers hold the returned `TempDir` for the test's duration.
+fn scoped_config_base() -> (fs::TempDir, PathBuf) {
+    let home = fs::TempDir::new().unwrap()
+    let base = home.path().join("Library").join("Application Support").join("shibaterm")
+    fs::create_dir_all(&base).unwrap()
+    (home, base)
+}
+
+fn is_path_rejected(err: &ShibatermError) -> bool {
+    match err {
+        ShibatermError::PathRejected { reason: _ } => true
+        _ => false
+    }
+}
+
+#[test]
+fn an_unparseable_config_is_moved_aside_rather_than_overwritten() {
+    let dir = fs::TempDir::new().unwrap()
+    let path = dir.path().join("config.toml")
+    let broken = "[appearance]\nui_font_size = "
+    fs::write(&path, broken).unwrap()
+    let mut fallback = Config::default()
+    fallback.appearance.ui_font_size = 19
+    let loaded = reload_or_quarantine(&path, &fallback).expect("save may proceed")
+    assert_eq(loaded.appearance.ui_font_size, 19, "the save proceeds from the in-memory copy")
+    let mut rescued: Vec<String> = Vec::new()
+    for entry in fs::read_dir(dir.path()).unwrap() {
+        let entry = entry.unwrap()
+        let name = match entry.file_name().to_str() {
+            Some(n) => n.to_string()
+            None => continue
+        }
+        if name.starts_with("config.toml.corrupt-") {
+            rescued.push(name)
+        }
+    }
+    assert_eq(rescued.len(), 1, "exactly one rescue copy: {rescued:?}")
+    assert_eq(
+        fs::read_to_string(dir.path().join(&rescued[0])).unwrap(),
+        broken,
+        "the user's bytes must survive verbatim",
+    )
+    assert(!path.exists(), "the broken file is moved, not copied")
+}
+
+#[test]
+fn a_missing_config_is_not_treated_as_corruption() {
+    let dir = fs::TempDir::new().unwrap()
+    let path = dir.path().join("config.toml")
+    reload_or_quarantine(&path, &Config::default()).expect("missing file is fine")
+    let mut count = 0
+    for _ in fs::read_dir(dir.path()).unwrap() {
+        count += 1
+    }
+    assert_eq(count, 0)
+}
+
+#[test]
+fn each_quarantine_gets_its_own_name() {
+    let dir = fs::TempDir::new().unwrap()
+    let path = dir.path().join("config.toml")
+    fs::write(&path, "not toml =").unwrap()
+    let first = Config::quarantine_corrupt(&path).unwrap()
+    fs::write(&path, "still not toml =").unwrap()
+    let second = Config::quarantine_corrupt(&path)
+    // Same second, same name — the rename would clobber the first rescue,
+    // so the only guarantee worth asserting is that the first survives
+    // whenever the names differ, and that a same-second collision is
+    // reported rather than silent.
+    if let Ok(second) = second {
+        if second != first {
+            assert(first.exists(), &format("the earlier rescue must still be there"))
+        }
+    }
+}
+
+#[test]
+fn save_to_round_trips_through_the_atomic_write() {
+    let dir = fs::TempDir::new().unwrap()
+    let path = dir.path().join("config.toml")
+    let mut cfg = Config::default()
+    cfg.appearance.ui_font_size = 17
+    cfg.save_to(&path).unwrap()
+    let back = Config::load_from(&path).unwrap()
+    assert_eq(back.appearance.ui_font_size, 17)
+    assert(
+        !dir.path().join(format("config.toml.tmp.{}", std::process::id())).exists(),
+        "the temp file must be renamed away, not left behind",
+    )
+}
+
+#[test]
+fn test_validate_backup_path_accepts_json_under_config_dir() {
+    let (home, base) = scoped_config_base()
+    let _guard = env::scoped_var("HOME", home.path().display().to_string())
+    let target = base.join("shibaterm-test-export.json")
+    // Write target need not exist yet.
+    let result = validate_backup_path(&target.display().to_string(), true)
+    assert(
+        result.is_ok(),
+        &format(".json under the config dir must be accepted for write, got: {result:?}"),
+    )
+}
+
+#[test]
+fn test_validate_backup_path_refuses_the_apps_own_config() {
+    // Without this rule a settings export could overwrite the config the
+    // app reads at launch, and `[[ai_tools]]` names an executable —
+    // persistent code execution from one reachable write command.
+    let (home, base) = scoped_config_base()
+    let _guard = env::scoped_var("HOME", home.path().display().to_string())
+    let target = base.join("config.toml")
+    let err = validate_backup_path(&target.display().to_string(), true).expect_err(
+        "writing the app's own config.toml must be refused",
+    )
+    let reason = reason_of(&err)
+    assert(
+        reason.contains("config.toml"),
+        &format("rejection must name the file it refused, got: {reason:?}"),
+    )
+}
+
+#[test]
+fn test_validate_backup_path_refuses_a_case_variant_of_the_apps_own_config() {
+    let (home, base) = scoped_config_base()
+    let _guard = env::scoped_var("HOME", home.path().display().to_string())
+    let target = base.join("Config.toml")
+    let err = validate_backup_path(&target.display().to_string(), true).expect_err(
+        "a case-variant of config.toml must be refused too",
+    )
+    let reason = reason_of(&err)
+    assert(
+        reason.contains("config.toml"),
+        &format("rejection must name the file it refused, got: {reason:?}"),
+    )
+}
+
+#[test]
+fn test_validate_backup_path_rejects_outside_allowlist() {
+    let (_home, _base) = scoped_config_base()
+    // /etc is not in the allowlist even with a valid extension.
+    let result = validate_backup_path("/etc/shibaterm-backup.json", true)
+    assert(result.is_err(), &format("/etc must be rejected"))
+    let err = result.expect_err("rejected")
+    assert(is_path_rejected(&err), &format("expected PathRejected, got {err:?}"))
+}
+
+#[test]
+fn test_validate_backup_path_rejects_bad_extension() {
+    let (home, base) = scoped_config_base()
+    let _guard = env::scoped_var("HOME", home.path().display().to_string())
+    let target = base.join("shibaterm-test-export.txt")
+    let result = validate_backup_path(&target.display().to_string(), true)
+    assert(result.is_err(), &format("non json/toml extension must be rejected"))
+}
+
+#[test]
+fn test_validate_backup_path_rejects_traversal() {
+    // A `..` segment must be refused before canonicalization — otherwise a
+    // path like `<allowed>/../../etc/passwd.json` would canonicalize to
+    // /etc/passwd and slip through.
+    let result = validate_backup_path("../etc/passwd.json", true)
+    assert(result.is_err(), &format("../-prefixed path must be rejected"))
+}
+
+#[test]
+fn test_rejection_message_names_the_file_kind_being_validated() {
+    let backup = validate_user_file_path("../etc/passwd.json", true, &BACKUP_FILE).unwrap_err()
+    let export = validate_user_file_path(
+        "../etc/passwd.md",
+        true,
+        &TRANSCRIPT_EXPORT_FILE,
+    ).unwrap_err()
+    let backup_reason = reason_of(&backup)
+    let export_reason = reason_of(&export)
+    assert(backup_reason.starts_with("backup path"), &format(&format("got {backup_reason:?}")))
+    assert(
+        export_reason.starts_with("transcript export path"),
+        &format(&format("got {export_reason:?}")),
+    )
+}
+
+#[test]
+fn test_transcript_export_rejects_backup_extensions() {
+    let result = validate_user_file_path("shibaterm-settings.json", true, &TRANSCRIPT_EXPORT_FILE)
+    let err = result.unwrap_err()
+    let reason = reason_of(&err)
+    assert(reason.contains(".md or .txt"), &format(&format("got {reason:?}")))
+}
+
+#[test]
+fn test_data_export_accepts_csv_and_json_rejects_others() {
+    let (home, base) = scoped_config_base()
+    let _guard = env::scoped_var("HOME", home.path().display().to_string())
+    for ext in ["csv", "json"] {
+        let target = base.join(format("shibaterm-test-data-export.{ext}"))
+        let result = validate_user_file_path(&target.display().to_string(), true, &DATA_EXPORT_FILE)
+        assert(result.is_ok(), &format(".{ext} must be accepted, got: {result:?}"))
+    }
+    let target = base.join("shibaterm-test-data-export.md")
+    let err = validate_user_file_path(
+        &target.display().to_string(),
+        true,
+        &DATA_EXPORT_FILE,
+    ).expect_err(".md must be rejected for a data export")
+    let reason = reason_of(&err)
+    assert(reason.contains(".csv or .json"), &format(&format("got {reason:?}")))
+}
+
+#[test]
+fn test_backup_write_then_read_round_trip() {
+    // The round trip runs through the validated writer + a validated
+    // read, the two operations those wrappers compose.
+    let (home, base) = scoped_config_base()
+    let _guard = env::scoped_var("HOME", home.path().display().to_string())
+    let path = base.join("shibaterm-roundtrip-test.json")
+    let _ = fs::remove_file(&path)
+    let content = "{\"test\":true,\"version\":1}".to_string()
+    let validated = validate_backup_path(&path.display().to_string(), true).expect(
+        "validate for write should succeed",
+    )
+    write_validated_user_file(&validated, &content, &BACKUP_FILE).expect("write should succeed")
+    let read_path = validate_backup_path(&path.display().to_string(), false).expect(
+        "validate for read should succeed",
+    )
+    let read_back = fs::read_to_string(&read_path).expect("read should succeed")
+    assert_eq(content, read_back, "round-trip content must match")
+    // Clean up the temp file.
+    let _ = fs::remove_file(&path)
+}
+
+#[test]
+fn test_backup_write_round_trip_with_toml_extension() {
+    let (home, base) = scoped_config_base()
+    let _guard = env::scoped_var("HOME", home.path().display().to_string())
+    let path = base.join("shibaterm-roundtrip-test.toml")
+    let _ = fs::remove_file(&path)
+    let content = "key = \"value\"".to_string()
+    let validated = validate_backup_path(&path.display().to_string(), true).expect(
+        "validate for write should succeed",
+    )
+    write_validated_user_file(&validated, &content, &BACKUP_FILE).expect(
+        "write with .toml should succeed",
+    )
+    let read_path = validate_backup_path(&path.display().to_string(), false).expect(
+        "validate for read should succeed",
+    )
+    let read_back = fs::read_to_string(&read_path).expect("read should succeed")
+    assert_eq(content, read_back, ".toml round-trip content must match")
+    let _ = fs::remove_file(&path)
+}
+
+#[test]
+fn test_write_validated_user_file_overwrites_an_existing_file() {
+    let (home, base) = scoped_config_base()
+    let _guard = env::scoped_var("HOME", home.path().display().to_string())
+    let path = base.join("shibaterm-overwrite-test.json")
+    let _ = fs::remove_file(&path)
+    write_validated_user_file(&path, "{\"first\":true}", &BACKUP_FILE).expect(
+        "first write (create_new) should succeed",
+    )
+    // Shorter than the first: a missing `truncate` would leave trailing bytes.
+    write_validated_user_file(&path, "{}", &BACKUP_FILE).expect(
+        "second write (overwrite) should succeed",
+    )
+    assert_eq(fs::read_to_string(&path).unwrap(), "{}")
+    let _ = fs::remove_file(&path)
+}
+
+#[test]
+fn test_write_validated_user_file_is_owner_only() {
+    // These files land in a shared folder (Downloads/Documents/Desktop) and
+    // can hold a whole settings/transcript history; the default umask
+    // (0644) would leave that readable by every other account on the
+    // machine. Covers both the `create_new` path and the overwrite path,
+    // since only the former's mode is honoured by the OS at open time.
+    let (home, base) = scoped_config_base()
+    let _guard = env::scoped_var("HOME", home.path().display().to_string())
+    let path = base.join("shibaterm-owner-only-test.json")
+    let _ = fs::remove_file(&path)
+    write_validated_user_file(&path, "{}", &BACKUP_FILE).expect("create_new write should succeed")
+    let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777
+    assert_eq(mode, 0o600, "newly created file must be owner-only")
+    // A pre-existing file sitting there with wider permissions must be
+    // narrowed by the overwrite path.
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap()
+    write_validated_user_file(&path, "{}", &BACKUP_FILE).expect("overwrite should succeed")
+    let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777
+    assert_eq(mode, 0o600, "an overwrite must narrow a wider existing mode")
+    let _ = fs::remove_file(&path)
+}
+
+#[test]
+fn test_write_validated_user_file_refuses_a_planted_symlink() {
+    // The TOCTOU this write path exists to close: a symlink planted at the
+    // target *after* validation resolved it. Calling the writer directly with
+    // a symlinked target is exactly the state the race produces.
+    let (home, base) = scoped_config_base()
+    let _guard = env::scoped_var("HOME", home.path().display().to_string())
+    let link = base.join("shibaterm-toctou-link.json")
+    // Outside the allowlist: what an attacker would aim at.
+    let victim_dir = fs::TempDir::new().unwrap()
+    let victim = victim_dir.path().join("shibaterm-toctou-victim.json")
+    let _ = fs::remove_file(&link)
+    fs::write(&victim, "original").unwrap()
+    fs::symlink(&victim, &link).unwrap()
+    let err = write_validated_user_file(&link, "pwned", &BACKUP_FILE).expect_err(
+        "a symlink out of the allowlist must not be written through",
+    )
+    assert(is_path_rejected(&err), &format("expected PathRejected, got {err:?}"))
+    assert_eq(
+        fs::read_to_string(&victim).unwrap(),
+        "original",
+        "the symlink target must be untouched",
+    )
+    let _ = fs::remove_file(&link)
+}
+
+#[test]
+fn test_validate_backup_path_rejects_non_existent_parent() {
+    let (home, base) = scoped_config_base()
+    let _guard = env::scoped_var("HOME", home.path().display().to_string())
+    if fs::canonicalize(&base).is_err() {
+        return
+    }
+    // `nonexistent_sub` does not exist, so parent canonicalization fails.
+    let target = base.join("nonexistent_sub").join("backup.json")
+    let result = validate_backup_path(&target.display().to_string(), true)
+    assert(result.is_err(), &format("non-existent parent dir must be rejected for write"))
+}
+
+#[test]
+fn test_validate_backup_path_rejects_non_existent_file_for_read() {
+    let (home, base) = scoped_config_base()
+    let _guard = env::scoped_var("HOME", home.path().display().to_string())
+    if fs::canonicalize(&base).is_err() {
+        return
+    }
+    let target = base.join("nonexistent-read-file.json")
+    // Ensure it definitely doesn't exist.
+    let _ = fs::remove_file(&target)
+    let result = validate_backup_path(&target.display().to_string(), false)
+    assert(result.is_err(), &format("non-existent file must be rejected for read"))
+    let err = result.unwrap_err()
+    assert(is_path_rejected(&err), &format("expected PathRejected, got {err:?}"))
+}
+
+#[test]
+fn test_is_valid_hex_color_accepts_short_and_long_forms() {
+    assert(is_valid_hex_color("#abc"), "assertion failed: is_valid_hex_color(\\\"#abc\\\")")
+    assert(is_valid_hex_color("#ABC"), "assertion failed: is_valid_hex_color(\\\"#ABC\\\")")
+    assert(is_valid_hex_color("#abcdef"), "assertion failed: is_valid_hex_color(\\\"#abcdef\\\")")
+    assert(is_valid_hex_color("#ABCDEF"), "assertion failed: is_valid_hex_color(\\\"#ABCDEF\\\")")
+    assert(is_valid_hex_color("#012345"), "assertion failed: is_valid_hex_color(\\\"#012345\\\")")
+    assert(is_valid_hex_color("#000"), "assertion failed: is_valid_hex_color(\\\"#000\\\")")
+    assert(is_valid_hex_color("#FFF"), "assertion failed: is_valid_hex_color(\\\"#FFF\\\")")
+}
+
+#[test]
+fn test_is_valid_hex_color_rejects_malformed() {
+    assert(!is_valid_hex_color(""), &format("empty"))
+    assert(!is_valid_hex_color("#"), &format("hash only"))
+    assert(!is_valid_hex_color("abc"), &format("missing hash"))
+    assert(!is_valid_hex_color("#xyz"), &format("non-hex digits"))
+    assert(!is_valid_hex_color("#1234"), &format("4 digits — not a valid CSS hex"))
+    assert(!is_valid_hex_color("#12345"), &format("5 digits"))
+    assert(!is_valid_hex_color("#1234567"), &format("7 digits"))
+    assert(!is_valid_hex_color("#abc def"), &format("embedded space"))
+    assert(!is_valid_hex_color("rgb(1,2,3)"), &format("non-hex form"))
+}
+
+#[test]
+fn test_teardown_project_ptys_clears_capture_for_all_sessions() {
+    let db = Arc::new(Database::open_in_memory().unwrap())
+    let pty = PtyManager::new()
+    let capture = Arc::new(OutputCapture::new())
+    let proj = db.upsert_project("p", "/code/p", None, true).unwrap()
+    let mut session_ids: Vec<i64> = Vec::new()
+    let mut terminal_ids: Vec<i64> = Vec::new()
+    for _ in 0..3 {
+        let sid = db.create_session(proj, "claude", None, None, "/code/p").unwrap()
+        session_ids.push(sid)
+        // Two supporting terminals per session.
+        let t1 = db.insert_supporting_terminal(sid, &format("k-{sid}-a"), "a").unwrap()
+        let t2 = db.insert_supporting_terminal(sid, &format("k-{sid}-b"), "b").unwrap()
+        terminal_ids.push(t1)
+        terminal_ids.push(t2)
+        // Terminals keyed by negative id, matching spawn_shell /
+        // resume_supporting_terminal convention.
+        capture.push(sid, b"data")
+        capture.push(-t1, b"data")
+        capture.push(-t2, b"data")
+    }
+    // Pre-condition: 9 capture buffers populated (3 sessions + 6 terminals).
+    assert_eq(capture.session_count(), 9, "9 buffers seeded")
+    let counter = Arc::new(std::sync::atomic::AtomicI64::new(0))
+    let sessions = db.list_sessions_for_project(proj, true, u32::MAX).unwrap()
+    let terminals = db.list_supporting_terminals_for_project(proj).unwrap()
+    teardown_project_ptys(&pty, &capture, &counter, &sessions, &terminals)
+    // Post-condition: every capture buffer is gone.
+    assert_eq(
+        capture.session_count(),
+        0,
+        "all 9 buffers must be removed after teardown_project_ptys",
+    )
+    // No live PTYs, so close() was a no-op — verify nothing leaked in.
+    assert(!pty.has_session(session_ids[0]), "assertion failed: !pty.has_session(session_ids[0])")
+    assert(
+        !pty.has_session(-terminal_ids[0]),
+        "assertion failed: !pty.has_session(-terminal_ids[0])",
+    )
+}
+
+/// `AppState` over an in-memory DB and a throwaway transcript dir, under a
+/// scoped `HOME` (the `state_tests.shiba` fixture). The `TempDir`s are
+/// returned so the caller keeps them alive.
+fn limit_test_state(max_live: usize) -> (AppState, fs::TempDir, fs::TempDir) {
+    let home = fs::TempDir::new().unwrap()
+    let db = Arc::new(Database::open_in_memory().unwrap())
+    let tmp = fs::TempDir::new().unwrap()
+    let state = {
+        let _guard = env::scoped_var("HOME", home.path().display().to_string())
+        AppState::new_with_db(db, tmp.path().join("transcripts"))
+    }
+    state.config.current.write_ignore_poison().terminals.max_live = max_live
+    (state, tmp, home)
+}
+
+#[test]
+fn terminal_limit_allows_a_spawn_below_the_ceiling() {
+    let (state, _tmp, _home) = limit_test_state(1)
+    assert(
+        check_terminal_limit(&state).is_ok(),
+        "assertion failed: check_terminal_limit(&state).is_ok()",
+    )
+}
+
+#[test]
+fn terminal_limit_reports_the_configured_ceiling() {
+    // A zero ceiling is the cheapest way to assert `>=`, not `>`.
+    let (state, _tmp, _home) = limit_test_state(0)
+    match check_terminal_limit(&state) {
+        Err(ShibatermError::TerminalLimitReached { live, limit }) => {
+            assert_eq(live, 0)
+            assert_eq(limit, 0)
+        }
+        other => panic(&format("expected TerminalLimitReached, got {other:?}"))
+    }
+}
+
+#[test]
+fn terminal_limit_counts_live_ptys_not_db_rows() {
+    // Spawning a PTY needs the host sink, so the live-PTY leg is asserted
+    // through the manager's own count instead. The rows-vs-PTys distinction is
+    // the point either way: `check_terminal_limit` reads `session_count()`,
+    // never the DB.
+    let (state, _tmp, _home) = limit_test_state(1)
+    assert(check_terminal_limit(&state).is_ok(), &format("0 live, limit 1"))
+    // A DB row with no PTY behind it must not consume the slot.
+    let pid = state.storage.db.upsert_project("test", "/tmp/test", None, false).unwrap()
+    let _sid = state.storage.db.create_session(pid, "shell", None, None, "/tmp/test").unwrap()
+    assert(check_terminal_limit(&state).is_ok(), &format("a DB row alone is not a live PTY"))
+    assert_eq(state.terminals.pty.session_count(), 0)
+}

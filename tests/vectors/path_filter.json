@@ -1,0 +1,108 @@
+{
+  "family": "path_filter",
+  "count": 17,
+  "cases": [
+    {
+      "name": "bench:/Users/alice/projects/shibacode/bench/results/run-1/workspace",
+      "input": "/Users/alice/projects/shibacode/bench/results/run-1/workspace",
+      "output": true
+    },
+    {
+      "name": "bench:/Users/alice/bench/myproj",
+      "input": "/Users/alice/bench/myproj",
+      "output": true
+    },
+    {
+      "name": "bench:bench/proj",
+      "input": "bench/proj",
+      "output": true
+    },
+    {
+      "name": "bench:/Users/alice/projects/shibaterm",
+      "input": "/Users/alice/projects/shibaterm",
+      "output": false
+    },
+    {
+      "name": "bench:/Users/alice/projects/bench",
+      "input": "/Users/alice/projects/bench",
+      "output": false
+    },
+    {
+      "name": "bench:/home/benchmarks/x/proj",
+      "input": "/home/benchmarks/x/proj",
+      "output": false
+    },
+    {
+      "name": "bench:/home/bench-old/x/proj",
+      "input": "/home/bench-old/x/proj",
+      "output": false
+    },
+    {
+      "name": "bench:/a/bench/p",
+      "input": "/a/bench/p",
+      "output": true
+    },
+    {
+      "name": "bench:/a/work/p",
+      "input": "/a/work/p",
+      "output": false
+    },
+    {
+      "name": "bench:",
+      "input": "",
+      "output": false
+    },
+    {
+      "name": "bench:relative/path/proj",
+      "input": "relative/path/proj",
+      "output": false
+    },
+    {
+      "name": "ign:/home/me/scratch/thing:[\"scratch\"]",
+      "input": "/home/me/scratch/thing",
+      "components": [
+        "scratch"
+      ],
+      "output": true
+    },
+    {
+      "name": "ign:/home/me/bench/thing:[\"scratch\"]",
+      "input": "/home/me/bench/thing",
+      "components": [
+        "scratch"
+      ],
+      "output": false
+    },
+    {
+      "name": "ign:/a/bench/p:[\"bench\", \"tmp\"]",
+      "input": "/a/bench/p",
+      "components": [
+        "bench",
+        "tmp"
+      ],
+      "output": true
+    },
+    {
+      "name": "ign:/a/tmp/p:[\"bench\", \"tmp\"]",
+      "input": "/a/tmp/p",
+      "components": [
+        "bench",
+        "tmp"
+      ],
+      "output": true
+    },
+    {
+      "name": "ign:/a/bench/p:[]",
+      "input": "/a/bench/p",
+      "components": [],
+      "output": false
+    },
+    {
+      "name": "defaults",
+      "output": [
+        "bench"
+      ],
+      "bench_dir": "bench"
+    }
+  ]
+}

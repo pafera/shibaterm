@@ -1,0 +1,349 @@
+//! Reversible deletes: a short window during which `delete_session`/
+//! `delete_project` can be undone.
+//!
+//! Deferred commit, not a `deleted_at` column: DB rows are deleted
+//! immediately (so every query stays correct with no soft-delete filter)
+//! while their contents sit in memory for verbatim re-insert on undo.
+//! Filesystem work — transcript files, the tool's own session dir — is
+//! deferred until the window expires, since restoring rows whose files
+//! were already shredded would be a hollow undo.
+//!
+//! Trash is in-memory only: a crash mid-window loses undo-ability but not
+//! data — the deferred filesystem work simply never runs, leaving
+//! orphaned transcripts that the transcript store's startup sweep
+//! collects. Durable trash would mean a second source of truth for user
+//! data.
+//!
+//! `commit_with` takes the filesystem work as function parameters, and the
+//! `SessionLedgers` shape is declared here, so `base` never imports upward.
+use std::fs
+use std::path::{Path, PathBuf}
+use std::sync::atomic::AtomicU64
+use std::sync::{Condvar, Mutex}
+use std::time::{Duration, Instant}
+
+use pkg::base::types::{Project, Session, SupportingTerminal}
+
+/// How long a delete stays reversible.
+///
+/// Long enough to notice a mis-click and reach the banner, short enough
+/// that the deferred filesystem work isn't perceived as "delete didn't
+/// work". The frontend banner counts down against the same value.
+pub const UNDO_WINDOW: Duration = Duration::from_secs(10)
+
+/// One `response_usage` row.
+#[derive(Clone, PartialEq, Eq, Default)]
+pub struct ResponseRow {
+    pub message_id: String
+    pub session_id: i64
+    pub ts: Option<i64>
+    pub model: Option<String>
+    pub input: i64
+    pub output: i64
+    pub cached: i64
+    pub cache_write: i64
+    pub cache_write_1h: i64
+}
+
+/// The per-session ledger rows an `ON DELETE CASCADE` takes with it.
+///
+/// Captured before the delete and re-inserted on undo, because the flat
+/// counters on `sessions` are a *total* whose breakdown lives here:
+/// restoring the totals alone leaves a session that spent money on no
+/// model, which is the state the ledger-sum invariant exists to forbid.
+#[derive(Clone, Default)]
+pub struct SessionLedgers {
+    /// `session_model_usage`: (session_id, model, input, output, cached,
+    /// cache_write, cache_write_1h).
+    pub model_usage: Vec<(i64, String, i64, i64, i64, i64, i64)>
+    /// `session_events`: (id, session_id, kind, detail, at).
+    pub events: Vec<(i64, i64, String, Option<String>, String)>
+    /// `session_usage_samples`: (session_id, bucket_start, model, tokens,
+    /// input, output, cached, cache_write, cache_write_1h).
+    pub usage_samples: Vec<(i64, i64, String, i64, i64, i64, i64, i64, i64)>
+    /// `response_usage`: the per-response dedupe ledger. Without it an
+    /// undo returns a session whose next transcript rescan banks every
+    /// response again — the ids are what says a response was already
+    /// charged.
+    pub responses: Vec<ResponseRow>
+    pub extras: Vec<(i64, i64, i64)>
+}
+
+/// Everything needed to put a delete back, plus the filesystem work that
+/// was deliberately *not* done yet.
+pub struct TrashEntry {
+    pub token: u64
+    /// Human-readable subject for the undo banner, e.g. `project
+    /// "shibaterm"`.
+    pub label: String
+    pub projects: Vec<Project>
+    pub favorites: Vec<i64>
+    pub sessions: Vec<Session>
+    pub terminals: Vec<SupportingTerminal>
+    /// The `session_model_usage` / `session_events` /
+    /// `session_usage_samples` rows the delete cascaded away. Held here
+    /// because a session restored with its totals but not its per-model
+    /// breakdown reports spend against no model at all.
+    pub ledgers: SessionLedgers
+    /// Transcript files to delete on commit. Deferred because a restored
+    /// session with no transcript is only half-restored.
+    pub transcript_ids: Vec<i64>
+    /// The tool's own session directory to remove on commit, with the
+    /// root it must stay inside. See `ToolDir` for why the root travels
+    /// with it.
+    pub tool_dir: Option<ToolDir>
+    /// Monotonic expiry.
+    pub expires_at: Instant
+}
+
+/// A directory the trash may prune, paired with the root that makes that
+/// safe and the project whose files within it may be removed.
+///
+/// A symlink swapped in during the window could re-point `dir`
+/// elsewhere; carrying `root` lets `TrashEntry::commit_with`
+/// re-validate containment without knowing where AI tools keep their
+/// sessions. `dir` is never removed wholesale: Claude Code's name
+/// encoding collides across distinct paths (`/a/foo-bar` and
+/// `/a/foo/bar` both encode to `-a-foo-bar`), so the directory can hold
+/// another project's transcripts too.
+#[derive(Clone)]
+pub struct ToolDir {
+    /// Canonical directory to prune.
+    pub dir: PathBuf
+    /// Canonical parent it must still resolve inside.
+    pub root: PathBuf
+    /// This project's own path, matched against each transcript's
+    /// recorded `cwd` so only its files are removed from a directory
+    /// another project may share.
+    pub project_path: String
+}
+
+impl ToolDir {
+    /// Validate `dir` against `root`, canonicalizing both. `None` when
+    /// either cannot be resolved, when `dir` escapes, or when `dir` *is*
+    /// `root` — the removal is best-effort, so an unverifiable path is
+    /// simply not removed.
+    ///
+    /// `starts_with` alone is satisfied by `dir == root`: an encoded
+    /// name of `""`, `"."` or `".."` all canonicalize to the root
+    /// itself, and this root is `~/.claude/projects` — the whole session
+    /// store, not one project's slice of it.
+    pub fn contained(dir: Path, root: Path, project_path: &str) -> Option<Self> {
+        let Ok(dir) = fs::canonicalize(dir) else {
+            return None
+        }
+        let Ok(root) = fs::canonicalize(root) else {
+            return None
+        }
+        if dir != root && dir.starts_with(&root) {
+            Some(
+                ToolDir {
+                    dir,
+                    root,
+                    project_path: String::from(project_path),
+                },
+            )
+        } else {
+            None
+        }
+    }
+}
+
+/// Deletes transcript rows/files for `ids`.
+pub type DeleteManyFn = fn(&[i64])
+
+/// Reads a transcript file's recorded `cwd`.
+pub type CwdOfFn = fn(Path) -> Option<String>
+
+impl TrashEntry {
+    /// Run the deletions that were held back. Best-effort and never
+    /// fatal: the DB rows are already gone, so a failure here leaves
+    /// stray files, not an inconsistent database.
+    pub fn commit_with(&self, delete_many: DeleteManyFn, cwd_of: CwdOfFn) {
+        delete_many(&self.transcript_ids)
+        let Some(tool_dir) = &self.tool_dir else {
+            return
+        }
+        // Re-validate: the tree could have changed during the window.
+        let Some(checked) = ToolDir::contained(
+            &tool_dir.dir,
+            &tool_dir.root,
+            &tool_dir.project_path,
+        ) else {
+            eprintln(
+                "[trash] not removing {} — no longer resolves inside {}",
+                tool_dir.dir.display(),
+                tool_dir.root.display(),
+            )
+            return
+        }
+        // Only the `.jsonl` files this project actually wrote, re-checked
+        // against each transcript's own `cwd` at commit time (not the
+        // list staged at delete time) — a directory two projects share
+        // must lose only the deleted one's files.
+        if let Ok(entries) = fs::read_dir(&checked.dir) {
+            for entry in entries {
+                let Ok(entry) = entry else {
+                    continue
+                }
+                let path = entry.path()
+                if path.extension() != Some("jsonl") {
+                    continue
+                }
+                let cwd = cwd_of(&path)
+                let is_own = match &cwd {
+                    Some(s) => s.as_str() == checked.project_path.as_str()
+                    None => false
+                }
+                if is_own {
+                    if let Err(e) = fs::remove_file(&path) {
+                        eprintln("[trash] removing {} failed: {e}", path.display())
+                    }
+                }
+            }
+        }
+        // Only removes an empty directory: a sibling project's files
+        // left behind are exactly what must keep this directory alive.
+        let _ = fs::remove_dir(&checked.dir)
+    }
+}
+
+/// Pending reversible deletes, newest last.
+pub struct Trash {
+    entries: Mutex<Vec<TrashEntry>>
+    next_token: AtomicU64
+    /// Raised by `put` so the sweeper waits on the next expiry instead
+    /// of polling; see `next_expiry`.
+    wake: Condvar
+}
+
+impl Trash {
+    pub fn new() -> Self {
+        Trash {
+            entries: Mutex::new(Vec::new()),
+            next_token: AtomicU64::new(0),
+            wake: Condvar::new(),
+        }
+    }
+    /// Stage a delete and return the token the frontend passes to
+    /// `undo_delete`.
+    pub fn put(
+        &self,
+        label: String,
+        projects: Vec<Project>,
+        favorites: Vec<i64>,
+        sessions: Vec<Session>,
+        terminals: Vec<SupportingTerminal>,
+        ledgers: SessionLedgers,
+        transcript_ids: Vec<i64>,
+        tool_dir: Option<ToolDir>,
+    ) -> u64 {
+        // Starts at 1 so 0 is never a valid token — a frontend that sends
+        // a default-initialised id gets a clean "expired" rather than a
+        // hit.
+        let token = self.next_token.fetch_add(1) + 1
+        {
+            let mut guard = self.entries.lock()
+            guard.push(
+                TrashEntry {
+                    token,
+                    label,
+                    projects,
+                    favorites,
+                    sessions,
+                    terminals,
+                    ledgers,
+                    transcript_ids,
+                    tool_dir,
+                    expires_at: Instant::now() + UNDO_WINDOW,
+                },
+            )
+        }
+        // `notify_one` on the condvar: wakes a sweeper parked in
+        // `staged` so a delete staged mid-sleep doesn't wait for the
+        // next wake.
+        self.wake.notify_one()
+        token
+    }
+    /// How long until the soonest pending expiry, or `None` when nothing
+    /// is staged.
+    ///
+    /// The sweeper's schedule; it has no timer of its own since each
+    /// deadline is known the moment it's staged, avoiding a
+    /// once-a-second poll.
+    pub fn next_expiry(&self, now: Instant) -> Option<Duration> {
+        let guard = self.entries.lock()
+        let mut best: Option<Duration> = None
+        for entry in guard.iter() {
+            let d = entry.expires_at.saturating_duration_since(now)
+            match best {
+                None => best = Some(d)
+                Some(b) => {
+                    if d < b {
+                        best = Some(d)
+                    }
+                }
+            }
+        }
+        best
+    }
+    /// Wait until something is staged. Paired with `put`.
+    ///
+    /// Unlike `Notify`, a `put` that lands before the wait is not remembered —
+    /// the predicate (a non-empty stage) is what is waited on, so a sweeper
+    /// that drains and re-parks still observes the next `put`.
+    pub fn staged(&self) {
+        let mut guard = self.entries.lock()
+        while guard.is_empty() {
+            self.wake.wait(&mut guard)
+        }
+    }
+    /// Remove and return the entry for `token`, if it hasn't been
+    /// committed. Taking it out is what guarantees the sweeper can't
+    /// also commit it.
+    pub fn take(&self, token: u64) -> Option<TrashEntry> {
+        let mut guard = self.entries.lock()
+        let entries = &mut *guard
+        let mut idx: Option<usize> = None
+        for (i, entry) in entries.iter().enumerate() {
+            if entry.token == token {
+                idx = Some(i)
+                break
+            }
+        }
+        match idx {
+            Some(i) => Some(entries.remove(i))
+            None => None
+        }
+    }
+    /// Remove and return every entry whose window has closed.
+    pub fn take_expired(&self, now: Instant) -> Vec<TrashEntry> {
+        let mut guard = self.entries.lock()
+        let entries = &mut *guard
+        let old = std::mem::take(entries)
+        let mut expired: Vec<TrashEntry> = Vec::new()
+        let mut live: Vec<TrashEntry> = Vec::new()
+        for entry in old {
+            if entry.expires_at <= now {
+                expired.push(entry)
+            } else {
+                live.push(entry)
+            }
+        }
+        *entries = live
+        expired
+    }
+    /// Drain everything, expired or not. Used at shutdown so a delete
+    /// the user walked away from still takes effect rather than
+    /// lingering as orphaned files until the next startup sweep.
+    pub fn take_all(&self) -> Vec<TrashEntry> {
+        let mut guard = self.entries.lock()
+        std::mem::take(&mut *guard)
+    }
+}
+
+impl Default for Trash {
+    fn default() -> Self {
+        Trash::new()
+    }
+}

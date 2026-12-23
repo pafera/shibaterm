@@ -1,0 +1,461 @@
+//! Turning the CLI's rows into text, as pure functions.
+//!
+//! Everything here is arithmetic over widths and durations. Nothing reads
+//! the database or the clock — a row carries its own age in seconds,
+//! computed once by the caller against a single `now`.
+//!
+//! Two number formats: the desktop panels abbreviate; the digest prints
+//! grouped integers. A CLI is *piped*, so it does neither — `--json`
+//! carries exact values, the table carries abbreviated ones.
+use std::collections::{Map, Set}
+use std::json::Serialize
+
+use pkg::base::fmt::group_digits
+use pkg::monitor::title_helpers::strip_untrusted_text
+use pkg::monitor::transcript::TranscriptSnippet
+
+/// One line of `shibaterm ls`. Flat and owned: the JSON form is this struct.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct LsRow {
+    pub id: i64
+    pub status: String
+    pub tool: String
+    pub project: String
+    /// The project's filesystem path — carried so `--json` can tell apart
+    /// two projects that share a name, and so the table can too.
+    pub path: String
+    /// The session's title, or its working directory when it never got one.
+    pub label: String
+    /// Seconds since the session was last active, at the caller's single `now`.
+    pub age_secs: i64
+}
+
+/// One line of `shibaterm cost`.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct CostRow {
+    pub project: String
+    /// See [`LsRow::path`] — same reason, same fix.
+    pub path: String
+    pub sessions: i64
+    pub tokens: i64
+    pub usd: f64
+    /// Sessions this project ran on a model the price table does not cover.
+    pub unpriced_sessions: i64
+}
+
+/// One hit of `shibaterm search`.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct SearchRow {
+    pub id: i64
+    pub tool: String
+    pub project: String
+    /// See [`LsRow::path`] — same reason, same fix.
+    pub path: String
+    /// The session's title, or its working directory when it never got one.
+    pub label: String
+    /// Total matching lines, which can exceed `snippets.len()`.
+    pub match_count: usize
+    pub snippets: Vec<TranscriptSnippet>
+}
+
+/// Header row version of the `--json` shape below: bumped whenever a
+/// field's meaning changes or a field is removed.
+pub const JSON_SCHEMA_VERSION: u32 = 1
+
+/// Wraps every `--json` output. `since` is the window's start, RFC 3339, for
+/// a command that reports over one (`cost`); omitted — not serialized as
+/// `null` — for a command a window doesn't apply to.
+#[derive(Clone, Debug, Serialize)]
+pub struct JsonEnvelope<T> where T: Serialize {
+    pub version: u32
+    #[json(default, skip_if_none)]
+    pub since: Option<String>
+    pub rows: T
+}
+
+impl<T> JsonEnvelope<T> where T: Serialize {
+    pub fn new(rows: T) -> Self {
+        JsonEnvelope {
+            version: JSON_SCHEMA_VERSION,
+            since: None,
+            rows,
+        }
+    }
+    pub fn since(rows: T, since: String) -> Self {
+        JsonEnvelope {
+            version: JSON_SCHEMA_VERSION,
+            since: Some(since),
+            rows,
+        }
+    }
+}
+
+/// Column alignment. Numbers right, text left.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Align {
+    Left
+    Right
+}
+
+/// Lay `rows` out under `headers`, two spaces between columns. Trailing
+/// whitespace trimmed. A row shorter than `headers` is padded, not dropped.
+pub fn table(headers: &[&str], align: &[Align], rows: &[Vec<String>]) -> String {
+    let cols = headers.len()
+    let mut widths: Vec<usize> = Vec::new()
+    for h in headers.iter() {
+        widths.push(display_width(h))
+    }
+    for row in rows.iter() {
+        for (i, cell) in row.iter().enumerate() {
+            if i < cols {
+                let w = display_width(cell)
+                if w > widths[i] {
+                    widths[i] = w
+                }
+            }
+        }
+    }
+    let mut out = String::new()
+    let header_cells: Vec<String> = headers.iter().map(fn(h) { (*h).to_string() }).collect()
+    push_row(&mut out, &header_cells, &widths, align)
+    for row in rows.iter() {
+        let mut cells: Vec<String> = Vec::new()
+        for i in 0..cols {
+            cells.push(row.get(i).cloned().unwrap_or_default())
+        }
+        push_row(&mut out, &cells, &widths, align)
+    }
+    out
+}
+
+fn push_row(out: &mut String, cells: &[String], widths: &[usize], align: &[Align]) {
+    let mut line = String::new()
+    for (i, cell) in cells.iter().enumerate() {
+        if i > 0 {
+            line.push_str("  ")
+        }
+        let pad = widths[i].saturating_sub(display_width(cell))
+        let a = align.get(i).copied().unwrap_or(Align::Left)
+        match a {
+            Align::Left => {
+                line.push_str(cell)
+                line.push_str(&" ".repeat(pad))
+            }
+            Align::Right => {
+                line.push_str(&" ".repeat(pad))
+                line.push_str(cell)
+            }
+        }
+    }
+    let trimmed = line.trim_end().to_string()
+    out.push_str(&trimmed)
+    out.push('\n')
+}
+
+/// Terminal columns, not characters.
+pub fn display_width(s: &str) -> usize {
+    unicode_width::str_width(s)
+}
+
+/// Widest a `LABEL` cell gets before it is cut (with an ellipsis).
+pub const LABEL_CHAR_CAP: usize = 60
+
+/// Widest a `PROJECT` cell gets before it is cut. Shorter than a label.
+pub const PROJECT_CHAR_CAP: usize = 40
+
+/// Collapse `s` onto one line and cut it to `max` characters. Bidi and
+/// zero-width codepoints are stripped first, then control characters are
+/// replaced with a space.
+pub fn one_line(s: &str, max: usize) -> String {
+    let s = strip_untrusted_text(s)
+    let mut out = String::new()
+    let mut last_was_space = false
+    for c in s.chars() {
+        let c = if c.is_control() || c as u32 == 0x7f {
+            ' '
+        } else {
+            c
+        }
+        if c == ' ' {
+            if last_was_space || out.is_empty() {
+                continue
+            }
+            last_was_space = true
+        } else {
+            last_was_space = false
+        }
+        if out.chars().count() == max {
+            while out.ends_with(' ') {
+                out.pop()
+            }
+            out.push('\u{2026}')
+            return out
+        }
+        out.push(c)
+    }
+    while out.ends_with(' ') {
+        out.pop()
+    }
+    out
+}
+
+/// `just now`, `14m`, `3h 20m`, `6d`. Never three units.
+pub fn format_age(secs: i64) -> String {
+    let s = secs.max(0)
+    if s < 60 {
+        return "just now".to_string()
+    }
+    if s < 3_600 {
+        return format("{}m", s / 60)
+    }
+    if s < 86_400 {
+        let h = s / 3_600
+        let m = s % 3_600 / 60
+        if m == 0 {
+            return format("{h}h")
+        }
+        return format("{h}h {m}m")
+    }
+    let d = s / 86_400
+    let h = s % 86_400 / 3_600
+    if d >= 7 || h == 0 {
+        return format("{d}d")
+    }
+    format("{d}d {h}h")
+}
+
+/// `847`, `12.4k`, `1.83M` — the same scale the desktop panels use.
+pub fn format_tokens(n: i64) -> String {
+    if n < 0 {
+        return "—".to_string()
+    }
+    if n < 1_000 {
+        return n.to_string()
+    }
+    if n < 1_000_000 {
+        let k = n as f64 / 1_000.0
+        if k < 10.0 {
+            return format("{k:.1}k")
+        }
+        return format("{k:.0}k")
+    }
+    // Tiers keep going past a million: `25772.9M` isn't parseable at a glance.
+    let tiers: [(f64, char); 3] = [(1e9, 'M'), (1e12, 'B'), (1e15, 'T')]
+    for (limit, suffix) in tiers {
+        if (n as f64) < limit {
+            let scaled = n as f64 / (limit / 1_000.0)
+            if scaled < 10.0 {
+                return format("{scaled:.2}{suffix}")
+            }
+            return format("{scaled:.1}{suffix}")
+        }
+    }
+    format("{:.1}T", n as f64 / 1e12)
+}
+
+/// `$0.004`, `$0.83`, `$14.20`, `$1,402` — precision matched to magnitude.
+pub fn format_usd(usd: f64) -> String {
+    if !usd.is_finite() || usd < 0.0 {
+        return "—".to_string()
+    }
+    if usd == 0.0 {
+        return "—".to_string()
+    }
+    if usd < 0.001 {
+        return "<$0.001".to_string()
+    }
+    if usd < 1.0 {
+        return format("${usd:.3}")
+    }
+    if usd < 100.0 {
+        return format("${usd:.2}")
+    }
+    format("${}", group_digits(usd.round() as i64))
+}
+
+/// Disambiguate `(project, path)` pairs for display: a name that maps to
+/// more than one distinct path gets its last two path components appended.
+/// Both fields are run through [`one_line`] first.
+fn disambiguate_projects(rows: Vec<(String, String)>) -> Vec<String> {
+    let mut cleaned: Vec<(String, String)> = Vec::new()
+    for (name, path) in rows.iter() {
+        cleaned.push((one_line(name, PROJECT_CHAR_CAP), one_line(path, PROJECT_CHAR_CAP)))
+    }
+    let mut paths_by_name: Map<String, Set<String>> = Map::new()
+    for (name, path) in cleaned.iter() {
+        match paths_by_name.get_mut(name.as_str()) {
+            Some(set) => {
+                set.insert(path.clone())
+            }
+            None => {
+                let mut set: Set<String> = Set::new()
+                set.insert(path.clone())
+                paths_by_name.insert(name.clone(), set)
+            }
+        }
+    }
+    let mut out: Vec<String> = Vec::new()
+    for (name, path) in cleaned.iter() {
+        let ambiguous = match paths_by_name.get(name.as_str()) {
+            Some(set) => set.len() > 1
+            None => false
+        }
+        if ambiguous && !path.is_empty() {
+            out.push(format("{name} ({})", short_path(path)))
+        } else {
+            out.push(name.clone())
+        }
+    }
+    out
+}
+
+/// The last one or two components of `path`.
+pub fn short_path(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new()
+    for p in path.split('/') {
+        if !p.is_empty() {
+            parts.push(p)
+        }
+    }
+    let start = parts.len().saturating_sub(2)
+    parts[start..].join("/")
+}
+
+/// The `ls` table.
+pub fn ls_table(rows: &[LsRow]) -> String {
+    let mut pairs: Vec<(String, String)> = Vec::new()
+    for r in rows.iter() {
+        pairs.push((r.project.clone(), r.path.clone()))
+    }
+    let projects = disambiguate_projects(pairs)
+    let mut cells: Vec<Vec<String>> = Vec::new()
+    for (i, r) in rows.iter().enumerate() {
+        cells.push(
+            vec![
+                r.id.to_string(),
+                r.status.clone(),
+                one_line(&r.tool, PROJECT_CHAR_CAP),
+                projects[i].clone(),
+                one_line(&r.label, LABEL_CHAR_CAP),
+                format_age(r.age_secs),
+            ],
+        )
+    }
+    table(
+        &["ID", "STATUS", "TOOL", "PROJECT", "LABEL", "LAST ACTIVE"],
+        &[Align::Right, Align::Left, Align::Left, Align::Left, Align::Left, Align::Right],
+        &cells,
+    )
+}
+
+/// The `search` results: a header line per hit, then its snippets indented
+/// under it.
+pub fn search_results(rows: &[SearchRow]) -> String {
+    let mut pairs: Vec<(String, String)> = Vec::new()
+    for r in rows.iter() {
+        pairs.push((r.project.clone(), r.path.clone()))
+    }
+    let projects = disambiguate_projects(pairs)
+    let mut out = String::new()
+    for (i, row) in rows.iter().enumerate() {
+        let more = row.match_count.saturating_sub(row.snippets.len())
+        let plural = if row.match_count == 1 {
+            ""
+        } else {
+            "es"
+        }
+        out.push_str(
+            &format(
+                "{}  {}  {}  ({} match{plural})\n",
+                row.id,
+                row.tool,
+                projects[i],
+                row.match_count,
+            ),
+        )
+        if !row.label.is_empty() {
+            out.push_str(&format("    {}\n", one_line(&row.label, LABEL_CHAR_CAP)))
+        }
+        for snippet in row.snippets.iter() {
+            out.push_str(&format("    {:>6}: {}\n", snippet.line, sanitise_line(&snippet.text)))
+        }
+        if more > 0 {
+            let plural = if more == 1 {
+                ""
+            } else {
+                "s"
+            }
+            out.push_str(&format("    … {more} more line{plural}\n"))
+        }
+        out.push('\n')
+    }
+    out
+}
+
+/// Replace control characters with a space, leaving tab alone.
+pub fn sanitise_line(text: &str) -> String {
+    let mut out = String::new()
+    for c in text.chars() {
+        if c == '\t' || !c.is_control() {
+            out.push(c)
+        } else {
+            out.push(' ')
+        }
+    }
+    out
+}
+
+/// The `cost` table, plus a TOTAL line when there is more than one row.
+pub fn cost_table(rows: &[CostRow]) -> String {
+    let mut pairs: Vec<(String, String)> = Vec::new()
+    for r in rows.iter() {
+        pairs.push((r.project.clone(), r.path.clone()))
+    }
+    let projects = disambiguate_projects(pairs)
+    let mut cells: Vec<Vec<String>> = Vec::new()
+    let mut total_sessions: i64 = 0
+    let mut total_tokens: i64 = 0
+    let mut total_usd: f64 = 0.0
+    let mut total_unpriced: i64 = 0
+    for (i, r) in rows.iter().enumerate() {
+        total_sessions = total_sessions.saturating_add(r.sessions)
+        total_tokens = total_tokens.saturating_add(r.tokens)
+        total_usd += r.usd
+        total_unpriced = total_unpriced.saturating_add(r.unpriced_sessions)
+        let unpriced = if r.unpriced_sessions == 0 {
+            String::new()
+        } else {
+            r.unpriced_sessions.to_string()
+        }
+        cells.push(
+            vec![
+                projects[i].clone(),
+                r.sessions.to_string(),
+                format_tokens(r.tokens),
+                format_usd(r.usd),
+                unpriced,
+            ],
+        )
+    }
+    if rows.len() > 1 {
+        let unpriced = if total_unpriced == 0 {
+            String::new()
+        } else {
+            total_unpriced.to_string()
+        }
+        cells.push(
+            vec![
+                "TOTAL".to_string(),
+                total_sessions.to_string(),
+                format_tokens(total_tokens),
+                format_usd(total_usd),
+                unpriced,
+            ],
+        )
+    }
+    table(
+        &["PROJECT", "SESSIONS", "TOKENS", "COST", "UNPRICED"],
+        &[Align::Left, Align::Right, Align::Right, Align::Right, Align::Right],
+        &cells,
+    )
+}

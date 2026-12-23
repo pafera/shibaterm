@@ -1,0 +1,152 @@
+//! Tests for `shutdown.shiba`.
+//!
+//! Its allow line stays.
+//!
+//! See the module doc of `shutdown.shiba`.
+use std::sync::atomic::AtomicUsize
+use std::sync::{Arc, Once}
+use std::thread
+use std::time::{Duration, Instant}
+
+use pkg::app::shutdown::{join_with_deadline, quit_confirmation_message, quit_dialog_buttons, quit_was_accepted, run_once, should_hold_close, should_prompt, DialogButtons, DialogResult, MidTurnSession, CANCEL_LABEL, QUIT_LABEL, SHUTDOWN_DRAIN_DEADLINE}
+
+static DRAIN_RUNS: AtomicUsize = AtomicUsize::new(0)
+
+/// The drain runs on a worker thread with a deadline. When the worker
+/// refuses to exit (simulated: sleeping past the deadline), the main
+/// thread must return within the deadline anyway, or the OS kills the app.
+#[test]
+fn shutdown_returns_within_the_deadline_when_the_drain_wedges() {
+    let handle = thread::spawn(
+        move fn() {
+            // Longer than the deadline — the shutdown code must not wait
+            // for this to finish.
+            thread::sleep(SHUTDOWN_DRAIN_DEADLINE + Duration::from_secs(2))
+        },
+    )
+    let start = Instant::now()
+    let finished = join_with_deadline(handle, SHUTDOWN_DRAIN_DEADLINE)
+    let elapsed = start.elapsed()
+    assert(!finished, "the wedged drain must not report finished")
+    // Small slack for scheduler noise, but well under the wedged
+    // sleep duration.
+    assert(
+        elapsed < SHUTDOWN_DRAIN_DEADLINE + Duration::from_millis(200),
+        &format("main thread waited too long: {elapsed:?}"),
+    )
+}
+
+/// The happy path: a fast drain returns true well inside the deadline.
+#[test]
+fn shutdown_returns_true_when_the_drain_finishes_in_time() {
+    let handle = thread::spawn(move fn() { thread::sleep(Duration::from_millis(10)) })
+    assert(join_with_deadline(handle, SHUTDOWN_DRAIN_DEADLINE))
+}
+
+/// Every exit path funnels through the drain guard; whichever arrives first
+/// runs the drain, the rest are no-ops. Tested on the pure guard so the
+/// Cmd+Q-races-window-close case needs no `AppHandle`.
+#[test]
+fn the_drain_runs_once_however_many_exit_paths_reach_it() {
+    // A counter local to this call: a process-global static would already
+    // hold 1 if the suite ever ran this test twice in one process.
+    let runs = Arc::new(AtomicUsize::new(0))
+    let counter = runs.clone()
+    let guard = Once::new()
+    for _ in 0..4 {
+        run_once(
+            &guard,
+            fn() {
+                let _ = counter.fetch_add(1)
+            },
+        )
+    }
+    assert(runs.load() == 1, "the drain must run exactly once across all exit paths")
+}
+
+/// A quit the user confirmed must not prompt again, and a quit with nothing
+/// in flight must not be held at all — otherwise a stray Cmd+Q on an idle
+/// app would nag, or a confirmed quit would loop on its own `app.exit`.
+#[test]
+fn only_an_unconfirmed_quit_with_sessions_mid_turn_prompts() {
+    assert(should_prompt(false, 3))
+    assert(should_prompt(false, 1))
+    assert(!should_prompt(true, 3), "a confirmed quit must not prompt again")
+    assert(!should_prompt(false, 0), "an idle quit must not be held")
+    assert(!should_prompt(true, 0))
+}
+
+/// Only the last window, only unconfirmed, only with work in flight.
+#[test]
+fn only_the_last_window_with_mid_turn_work_holds_its_close() {
+    assert(should_hold_close(1, false, 2))
+    assert(!should_hold_close(2, false, 2), "closing one of several windows ends no session")
+    assert(!should_hold_close(1, true, 2))
+    assert(!should_hold_close(1, false, 0))
+}
+
+/// Draining in the window handler kills the PTYs before `ExitRequested`
+/// can ask about them, so the dialog describes sessions that are already
+/// dead. Guard the ordering at the source level.
+#[test]
+fn the_window_handler_never_drains() {
+    let src = std::fs::read_to_string("src/app/shutdown.shiba").unwrap()
+    let start = src.find("pub fn on_window_event").unwrap()
+    let end = src.find("pub fn drain_once").unwrap()
+    let handler = src.slice_range(start, end)
+    assert(
+        !handler.contains("drain_once("),
+        "draining before ExitRequested kills sessions the dialog then asks about",
+    )
+    // The drain itself, not just its once-guarded wrapper: calling `drain` or
+    // `drain_with_deadline` from the handler would kill the sessions too.
+    assert(!handler.contains("drain("), "the window handler must not drain")
+    assert(!handler.contains("drain_with_deadline("), "the window handler must not drain")
+}
+
+/// The dialog says how many sessions are mid-turn and names them — the
+/// whole point of the warning.
+#[test]
+fn the_quit_dialog_counts_and_names_the_mid_turn_sessions() {
+    let mid = vec![
+        MidTurnSession { session_id: 1, label: "fix the reaper", shell_command: None },
+        MidTurnSession { session_id: 2, label: "api work", shell_command: None },
+        MidTurnSession { session_id: 7, label: "shell 7", shell_command: Some("cargo test") },
+    ]
+    let msg = quit_confirmation_message(&mid)
+    assert(msg.contains("3 sessions are mid-turn"), msg.as_str())
+    assert(msg.contains("fix the reaper"), msg.as_str())
+    assert(msg.contains("cargo test"), msg.as_str())
+    // The bytes, not just the gist: the header, the blank lines and the two
+    // bullet shapes are what the user reads.
+    assert(
+        msg.as_str() == "3 sessions are mid-turn.\n\nQuitting now ends them and the work in progress.\n\n• fix the reaper\n• api work\n• shell tab 7: cargo test\n",
+        msg.as_str(),
+    )
+}
+
+/// One session reads in the singular.
+#[test]
+fn the_quit_dialog_says_one_session_in_the_singular() {
+    let mid = vec![MidTurnSession { session_id: 1, label: "solo", shell_command: None }]
+    let msg = quit_confirmation_message(&mid)
+    assert(msg.contains("1 session is mid-turn"), msg.as_str())
+}
+
+/// A dialog that appears mid-keystroke must default to the safe choice.
+#[test]
+fn keeping_running_is_the_quit_dialogs_default_button() {
+    match quit_dialog_buttons() {
+        DialogButtons::OkCancelCustom(first, _) => {
+            assert(first.as_str() == CANCEL_LABEL, "the default button must keep running")
+        }
+    }
+}
+
+/// Only the quit button quits; anything else leaves the app running.
+#[test]
+fn only_the_quit_button_confirms_the_quit() {
+    assert(quit_was_accepted(&DialogResult::Custom(String::from(QUIT_LABEL))))
+    assert(!quit_was_accepted(&DialogResult::Custom(String::from(CANCEL_LABEL))))
+    assert(!quit_was_accepted(&DialogResult::Cancel))
+}

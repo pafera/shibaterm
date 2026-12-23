@@ -1,0 +1,289 @@
+//! The dist is read from disk, never embedded. Every path is resolved
+//! against the dist root and refused when it leaves it, which is the whole
+//! security surface of this module: `..`, `%2e%2e` and a dotfile all answer 404,
+//! the same as a file that is not there, so a probe learns nothing.
+use std::fs
+use std::path::Path
+use std::path::PathBuf
+
+use http::server::Response
+
+/// One file, ready to answer with.
+pub struct Asset {
+    pub bytes: Vec<u8>
+    pub content_type: &'static str
+}
+
+/// The content type a path's extension implies. Only the extensions a vite build
+/// emits are listed; anything else is served as bytes.
+pub fn content_type(path: &str) -> &'static str {
+    let lower = path.to_lowercase()
+    if lower.ends_with(".html") {
+        return "text/html; charset=utf-8"
+    }
+    if lower.ends_with(".js") || lower.ends_with(".mjs") {
+        return "text/javascript; charset=utf-8"
+    }
+    if lower.ends_with(".css") {
+        return "text/css; charset=utf-8"
+    }
+    if lower.ends_with(".json") {
+        return "application/json"
+    }
+    if lower.ends_with(".svg") {
+        return "image/svg+xml"
+    }
+    if lower.ends_with(".png") {
+        return "image/png"
+    }
+    if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        return "image/jpeg"
+    }
+    if lower.ends_with(".webp") {
+        return "image/webp"
+    }
+    if lower.ends_with(".gif") {
+        return "image/gif"
+    }
+    if lower.ends_with(".woff2") {
+        return "font/woff2"
+    }
+    if lower.ends_with(".woff") {
+        return "font/woff"
+    }
+    if lower.ends_with(".ttf") {
+        return "font/ttf"
+    }
+    if lower.ends_with(".wasm") {
+        return "application/wasm"
+    }
+    if lower.ends_with(".map") {
+        return "application/json"
+    }
+    if lower.ends_with(".ico") {
+        return "image/x-icon"
+    }
+    if lower.ends_with(".txt") || lower.ends_with(".md") {
+        return "text/plain; charset=utf-8"
+    }
+    "application/octet-stream"
+}
+
+/// Percent-decode a path, or `None` when it is malformed.
+///
+/// A `%00` is refused outright: a NUL in a path is never legitimate and is the
+/// classic way to truncate a check while a later layer sees the rest.
+pub fn percent_decode(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes()
+    let mut out: Vec<u8> = Vec::new()
+    let mut at = 0
+    while at < bytes.len() {
+        if bytes[at] == b'%' {
+            if at + 2 >= bytes.len() {
+                return None
+            }
+            let hi = hex_digit(bytes[at + 1])?
+            let lo = hex_digit(bytes[at + 2])?
+            let value = hi * 16 + lo
+            if value == 0 {
+                return None
+            }
+            out.push(value)
+            at += 3
+        } else {
+            out.push(bytes[at])
+            at += 1
+        }
+    }
+    Some(String::from_utf8_lossy(&out))
+}
+
+fn hex_digit(b: u8) -> Option<u8> {
+    if b >= b'0' && b <= b'9' {
+        return Some(b - b'0')
+    }
+    if b >= b'a' && b <= b'f' {
+        return Some(b - b'a' + 10)
+    }
+    if b >= b'A' && b <= b'F' {
+        return Some(b - b'A' + 10)
+    }
+    None
+}
+
+/// Whether a decoded path may be served: relative, no `..`, no dotfile.
+///
+/// `/` is the index. Every segment is checked, because `a/../b` and `a/./b`
+/// both reach outside what a static server should expose even though neither
+/// starts with `..`.
+pub fn allowed(decoded: &str) -> bool {
+    let trimmed = decoded.trim_start_matches('/')
+    if trimmed.is_empty() {
+        return true
+    }
+    for segment in trimmed.split('/') {
+        if segment == ".." || segment == "." {
+            return false
+        }
+        // A dotfile is never part of a vite build.
+        if segment.starts_with('.') && segment.len() > 1 {
+            return false
+        }
+        // A backslash is a separator on Windows and never a name here.
+        if segment.contains('\\') {
+            return false
+        }
+    }
+    true
+}
+
+/// Read the asset `path` names, or `None` when it may not be served or is not a
+/// file. A directory is never served: `/` maps to `index.html` first.
+pub fn read(dist: Path, path: &str) -> Option<Asset> {
+    // No symlink component anywhere in the dist path is served through: the
+    // final component, an intermediate component, and spellings like `link/` or
+    // `link/.` (lstat follows those to the target) all refuse. Checked segment
+    // by segment on the spelling.
+    {
+        let raw = dist.to_string_lossy()
+        let mut prefix = if raw.starts_with('/') {
+            "/".to_string()
+        } else {
+            String::new()
+        }
+        for segment in raw.split('/') {
+            if segment.is_empty() {
+                continue
+            }
+            if !prefix.is_empty() && !prefix.ends_with('/') {
+                prefix.push('/')
+            }
+            prefix.push_str(segment)
+            // Standard macOS system prefixes (/var -> /private/var etc.)
+            // are not bundle-controlled components: skipping them when
+            // more path follows keeps tempdir dists servable, while a
+            // dist rooted AT one of them is still refused below.
+            if prefix == "/var" || prefix == "/tmp" || prefix == "/etc" || prefix == "/home" {
+                let rest = raw[prefix.len()..].trim_start_matches('/')
+                if !rest.is_empty() {
+                    continue
+                }
+            }
+            if let Ok(meta) = fs::symlink_metadata(&PathBuf::from(&prefix)) {
+                if meta.file_type().is_symlink() {
+                    return None
+                }
+            }
+        }
+    }
+    let decoded = percent_decode(path)?
+    let decoded = percent_decode(path)?
+    if !allowed(&decoded) {
+        return None
+    }
+    let mut trimmed = decoded.trim_start_matches('/').to_string()
+    if trimmed.is_empty() {
+        trimmed = "index.html".to_string()
+    }
+    let mut full = dist.to_path_buf()
+    for segment in trimmed.split('/') {
+        full.push(segment)
+    }
+    let Ok(meta) = fs::metadata(&full) else {
+        return None
+    }
+    if meta.is_dir() {
+        return None
+    }
+    // A symlink inside the dist must not smuggle a file from outside it:
+    // canonicalize both sides and require the target to stay under the
+    // canonical dist root.
+    let Ok(real_dist) = fs::canonicalize(dist) else {
+        return None
+    }
+    let Ok(real_full) = fs::canonicalize(&full) else {
+        return None
+    }
+    let root = real_dist.to_string_lossy()
+    let target = real_full.to_string_lossy()
+    let prefix = format("{root}/")
+    if target != root && !target.starts_with(prefix.as_str()) {
+        return None
+    }
+    let Ok(bytes) = fs::read(&real_full) else {
+        return None
+    }
+    Some(Asset { bytes, content_type: content_type(&trimmed) })
+}
+
+/// Where the built front end is.
+///
+/// `$SHIBATERM_GUI_DIST` wins when set; then `<exe dir>/../Resources/gui-dist/`
+/// (the .app bundle layout, checked first so a stray packaged copy cannot
+/// shadow the sealed resources); then `<exe dir>/gui-dist/`; then `<exe
+/// dir>/../share/shibaterm/gui-dist/`; then a walk up from the exe dir looking
+/// for `gui/dist/index.html` (a dev build). A candidate counts only when its
+/// `index.html` is a regular file. `None` means the launch must fail with the
+/// message in `missing_text`.
+pub fn locate(exe_dir: Path) -> Option<PathBuf> {
+    match std::env::var("SHIBATERM_GUI_DIST") {
+        Ok(set) if !set.is_empty() => {
+            let trimmed = set.trim()
+            if trimmed.is_empty() {
+                return None
+            }
+            let candidate = PathBuf::from(trimmed)
+            if candidate.join("index.html").is_file() {
+                return Some(candidate)
+            }
+            return None
+        }
+        Ok(_) => {}
+        Err(_) => {
+            if std::env::var_os("SHIBATERM_GUI_DIST").is_some() {
+                return None
+            }
+        }
+    }
+    let resources = exe_dir.join("..").join("Resources").join("gui-dist")
+    if resources.join("index.html").is_file() {
+        return Some(resources)
+    }
+    let packaged = exe_dir.join("gui-dist")
+    if packaged.join("index.html").is_file() {
+        return Some(packaged)
+    }
+    let shared = exe_dir.join("..").join("share").join("shibaterm").join("gui-dist")
+    if shared.join("index.html").is_file() {
+        return Some(shared)
+    }
+    let mut at = exe_dir.to_path_buf()
+    for _ in 0..8 {
+        let candidate = at.join("gui").join("dist")
+        if candidate.join("index.html").is_file() {
+            return Some(candidate)
+        }
+        let Some(parent) = at.parent() else {
+            break
+        }
+        at = parent.to_path_buf()
+    }
+    None
+}
+
+/// The launch's failure text when no dist is found.
+pub fn missing_text() -> &'static str {
+    "GUI assets not found: build them with `npm --prefix gui run build` or set SHIBATERM_GUI_DIST"
+}
+
+/// The `404` every refusal answers with, so a probe cannot tell "forbidden"
+/// from "absent".
+///
+/// `Response::text` is hardcoded to `200`, so the status is set first: a body of
+/// "not found" with a 200 told a browser the missing file was served.
+pub fn not_found() -> Response {
+    let mut response = Response::new(404)
+    response.headers.add("Content-Type", "text/plain; charset=utf-8")
+    response.body = "not found".as_bytes().to_vec()
+    response
+}

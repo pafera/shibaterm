@@ -1,0 +1,362 @@
+//! Soft spending ceilings, and the rules for when one is allowed to fire.
+//!
+//! Soft only: crossing a budget sends one notification, nothing stops or kills
+//! anything. The estimate is a floor over what the price table covers, and
+//! acting destructively on a number the app itself calls incomplete is not
+//! defensible.
+use std::collections::Map
+use std::path::PathBuf
+
+use pkg::base::paths::resolved_home
+use pkg::config::pricing::PricingConfig
+
+fn float_text(v: f64) -> String {
+    if v.is_nan() {
+        return "NaN".to_string()
+    }
+    if v.is_infinite() {
+        return if v > 0.0 {
+            "inf".to_string()
+        } else {
+            "-inf".to_string()
+        }
+    }
+    if v == 0.0 {
+        return if v.is_sign_negative() {
+            "-0".to_string()
+        } else {
+            "0".to_string()
+        }
+    }
+    if v == v.trunc() && v.abs() < 9007199254740992.0 {
+        return format("{}", v as i64)
+    }
+    format("{v}")
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Non-object / non-numeric rows are dropped, as the hand-written impl did.
+pub mod sorted_f64_map {
+    use std::collections::Map
+    use std::json::{JsonError, Value}
+
+    pub fn to_json(map: &Map<String, f64>) -> Value {
+        let mut keys = Vec::new()
+        for k in map.keys() {
+            keys.push(k.clone())
+        }
+        keys.sort()
+        let mut obj = std::json::Object::new()
+        for k in keys {
+            if let Some(v) = map.get(&k) {
+                obj.insert(k, Value::float(*v))
+            }
+        }
+        Value::object(obj)
+    }
+
+    pub fn from_json(v: &Value) -> Result<Map<String, f64>, JsonError> {
+        let Some(obj) = v.as_object() else {
+            return Err(JsonError::of("expected a map"))
+        }
+        let mut out = Map::new()
+        for (key, row) in obj.iter() {
+            let Some(f) = row.as_f64() else {
+                return Err(JsonError::of("invalid type, expected f64"))
+            }
+            out.insert(key.clone(), f)
+        }
+        Ok(out)
+    }
+}
+
+/// `Option<i64>` codec: an integer token ceiling only; a float is a type error
+/// (the TOML load path rejects it too).
+pub mod opt_i64_json {
+    use std::json::{JsonError, Value}
+
+    pub fn to_json(v: &Option<i64>) -> Value {
+        match v {
+            Some(i) => i.to_json()
+            None => Value::Null
+        }
+    }
+
+    pub fn from_json(v: &Value) -> Result<Option<i64>, JsonError> {
+        if v.is_null() {
+            return Ok(None)
+        }
+        match v.as_i64() {
+            Some(i) => Ok(Some(i))
+            None => Err(JsonError::of("invalid type, expected i64"))
+        }
+    }
+}
+
+/// Spending ceilings, all optional and all off by default.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BudgetsConfig {
+    /// Ceiling on what a *single session* is estimated to have spent, in USD.
+    #[json(default, skip_if_none)]
+    pub session_usd: Option<f64>
+    /// Ceiling on a *project's* estimated spend for the current calendar month.
+    #[json(default, skip_if_none)]
+    pub monthly_usd: Option<f64>
+    /// Ceiling on estimated spend across **every** project for the current
+    /// local day, in USD.
+    #[json(default, skip_if_none)]
+    pub daily_usd: Option<f64>
+    /// Per-project overrides of `monthly_usd`, keyed by the project's absolute
+    /// path. A leading `~/` is expanded. Replaces `monthly_usd` for that
+    /// project rather than adding to it.
+    #[json(default, with = "sorted_f64_map")]
+    pub projects: Map<String, f64>
+    /// Ceiling on the tokens a *single session* may spend.
+    #[json(default, skip_if_none, with = "opt_i64_json")]
+    pub session_tokens: Option<i64>
+    /// Warn when a session's token rate spikes far above its own baseline.
+    /// On by default, and the only field that is.
+    #[json(default = "default_true")]
+    pub rate_alerts: bool
+}
+
+impl Default for BudgetsConfig {
+    fn default() -> Self {
+        BudgetsConfig {
+            session_usd: None,
+            monthly_usd: None,
+            daily_usd: None,
+            projects: Map::new(),
+            session_tokens: None,
+            rate_alerts: true,
+        }
+    }
+}
+
+/// Replace a leading `~/` with the user's home directory.
+///
+/// `home` is a parameter, not an `env::home_dir()` call inside, so expansion
+/// is testable without touching process-global environment.
+pub fn expand_tilde(path: &str, home: &Option<PathBuf>) -> String {
+    if let Some(rest) = path.strip_prefix("~/") {
+        if let Some(home) = home {
+            return home.join(rest).to_string_lossy()
+        }
+    }
+    path.to_string()
+}
+
+fn check_positive(out: &mut Vec<String>, field: &str, value: Option<f64>) {
+    if let Some(v) = value {
+        if !v.is_finite() {
+            out.push(
+                format(
+                    "budgets.{field} is not a usable number — no budget is being enforced for it.",
+                ),
+            )
+        } else if v <= 0.0 {
+            out.push(
+                format(
+                    "budgets.{field} = {} is not a spending limit — a budget must be greater than zero, so nothing is being enforced for it.",
+                    float_text(v),
+                ),
+            )
+        }
+    }
+}
+
+impl BudgetsConfig {
+    /// Is any check enabled at all — a dollar/token ceiling, or `rate_alerts`?
+    pub fn is_active(&self) -> bool {
+        self.session_usd.is_some() || self.monthly_usd.is_some() || self.daily_usd.is_some() ||
+            self.session_tokens.is_some() ||
+            !self.projects.is_empty() ||
+            self.rate_alerts
+    }
+    /// Is any *dollar* ceiling set?
+    pub fn has_usd_ceiling(&self) -> bool {
+        self.session_usd.is_some() || self.monthly_usd.is_some() || self.daily_usd.is_some() ||
+            !self.projects.is_empty()
+    }
+    /// The single-session token ceiling, if one is usable. Zero and negative
+    /// mean "off", matching the dollar ceilings.
+    pub fn session_token_ceiling(&self) -> Option<i64> {
+        if let Some(t) = self.session_tokens {
+            if t > 0 {
+                return Some(t)
+            }
+        }
+        None
+    }
+    /// The monthly ceiling that applies to `project_path`, if any. A
+    /// per-project entry wins over the global default. Non-positive disables
+    /// the budget for that project rather than firing on every session.
+    pub fn monthly_for(&self, project_path: &str) -> Option<f64> {
+        let home = resolved_home()
+        let mut explicit: Option<f64> = None
+        for (key, usd) in self.projects.iter() {
+            if explicit.is_none() && expand_tilde(key, &home) == project_path {
+                explicit = Some(*usd)
+            }
+        }
+        if let Some(v) = explicit.or(self.monthly_usd) {
+            if v > 0.0 {
+                return Some(v)
+            }
+        }
+        None
+    }
+    /// The single-session ceiling, if one is usable.
+    pub fn session_ceiling(&self) -> Option<f64> {
+        if let Some(v) = self.session_usd {
+            if v > 0.0 {
+                return Some(v)
+            }
+        }
+        None
+    }
+    /// The all-projects daily ceiling, if one is usable.
+    pub fn daily_ceiling(&self) -> Option<f64> {
+        if let Some(v) = self.daily_usd {
+            if v > 0.0 {
+                return Some(v)
+            }
+        }
+        None
+    }
+    /// Complaints about values that are valid TOML but will never do anything.
+    pub fn warnings(&self, pricing: &PricingConfig) -> Vec<String> {
+        let mut out = Vec::new()
+        check_positive(&mut out, "session_usd", self.session_usd)
+        check_positive(&mut out, "monthly_usd", self.monthly_usd)
+        check_positive(&mut out, "daily_usd", self.daily_usd)
+        if let Some(t) = self.session_tokens {
+            if t <= 0 {
+                out.push(
+                    format(
+                        "budgets.session_tokens = {t} is not a limit — a token budget must be greater than zero, so nothing is being enforced for it.",
+                    ),
+                )
+            }
+        }
+        let mut keys = Vec::new()
+        for key in self.projects.keys() {
+            keys.push(key.clone())
+        }
+        keys.sort()
+        for path in &keys {
+            if let Some(usd) = self.projects.get(path) {
+                if !usd.is_finite() || *usd <= 0.0 {
+                    out.push(
+                        format(
+                            "budgets.projects.\"{path}\" = {} is not a spending limit — that project has no budget.",
+                            float_text(*usd),
+                        ),
+                    )
+                }
+            }
+        }
+        // A dollar budget is arithmetic over the price table; an empty table
+        // makes every session unpriced, so a set budget can never fire.
+        if self.has_usd_ceiling() && pricing.models.is_empty() {
+            out.push(
+                "a budget is set but [pricing.models] is empty — every session is unpriced, so no budget can ever be reached.".to_string(),
+            )
+        }
+        // A dollar ceiling on a flat-fee plan measures a number the user
+        // doesn't pay: crossed almost immediately and permanently.
+        if self.has_usd_ceiling() && !pricing.billing_mode.dollars_are_billed() &&
+            self.session_token_ceiling().is_none() {
+            out.push(
+                "a dollar budget is set but pricing.billing_mode is \"subscription\" — those figures are what the tokens would have cost at list price, not what you are billed, so the ceiling will be crossed and stay crossed. Set budgets.session_tokens instead to keep the runaway-session alert.".to_string(),
+            )
+        }
+        out
+    }
+}
+
+/// Where month-to-date spend is headed against a monthly ceiling.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BudgetForecast {
+    /// At the current burn rate, the ceiling is crossed this many days from now.
+    WillCross { days_from_now: i64 }
+    /// Month-to-date spend has already reached or passed the ceiling.
+    AlreadyOver
+    /// Nothing has been spent yet, or too little of the month has elapsed to
+    /// have a rate — a rate over zero days is not a rate.
+    NoBurn
+    /// No monthly ceiling is configured to forecast against.
+    NoBudget
+}
+
+impl std::json::Serialize for BudgetForecast {
+    fn to_json(&self) -> std::json::Value {
+        let mut obj = std::json::Object::new()
+        match self {
+            BudgetForecast::WillCross { days_from_now } => {
+                obj.insert("kind".to_string(), std::json::Value::text("will_cross"))
+                obj.insert("days_from_now".to_string(), (*days_from_now).to_json())
+            }
+            BudgetForecast::AlreadyOver => {
+                obj.insert("kind".to_string(), std::json::Value::text("already_over"))
+            }
+            BudgetForecast::NoBurn => {
+                obj.insert("kind".to_string(), std::json::Value::text("no_burn"))
+            }
+            BudgetForecast::NoBudget => {
+                obj.insert("kind".to_string(), std::json::Value::text("no_budget"))
+            }
+        }
+        std::json::Value::object(obj)
+    }
+}
+
+impl std::json::Deserialize for BudgetForecast {
+    fn from_json(value: &std::json::Value) -> Result<Self, std::json::JsonError> {
+        match value.get_str("kind") {
+            Some("will_cross") => Ok(
+                BudgetForecast::WillCross { days_from_now: value.get_i64("days_from_now").unwrap_or(
+                    0,
+                ) },
+            )
+            Some("already_over") => Ok(BudgetForecast::AlreadyOver)
+            Some("no_burn") => Ok(BudgetForecast::NoBurn)
+            Some("no_budget") => Ok(BudgetForecast::NoBudget)
+            Some(other) => Err(
+                std::json::JsonError::of(&format("unknown budget forecast kind `{other}`")),
+            )
+            None => Err(std::json::JsonError::of("expected a `kind` for budget forecast"))
+        }
+    }
+}
+
+/// Linear burn-rate projection: month-to-date spend divided by days elapsed,
+/// projected forward to the ceiling — but only up to the window's own reset,
+/// because the meter restarts at zero there.
+pub fn forecast_crossing(
+    month_to_date_usd: f64,
+    days_elapsed: f64,
+    days_remaining_in_window: f64,
+    limit_usd: Option<f64>,
+) -> BudgetForecast {
+    let Some(limit) = limit_usd else {
+        return BudgetForecast::NoBudget
+    }
+    if month_to_date_usd >= limit {
+        return BudgetForecast::AlreadyOver
+    }
+    if month_to_date_usd == 0.0 || days_elapsed <= 0.0 {
+        return BudgetForecast::NoBurn
+    }
+    let burn_rate = month_to_date_usd / days_elapsed
+    let days_to_cross = (limit - month_to_date_usd) / burn_rate
+    // The projection horizon is the window itself: at the reset the meter
+    // starts over from zero, so a crossing past it is not a crossing at all.
+    if days_to_cross > days_remaining_in_window {
+        return BudgetForecast::NoBurn
+    }
+    BudgetForecast::WillCross { days_from_now: days_to_cross.round() as i64 }
+}

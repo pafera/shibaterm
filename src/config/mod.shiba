@@ -1,0 +1,4 @@
+//! config: user configuration (config.toml), pricing, budgets. Layering: shares
+//! the layer above `redact` with `registry`. Module files are auto-discovered
+//! as `pkg::config::<stem>` (the `base/` precedent: `mod.shiba` carries no `pub
+//! mod` lines).

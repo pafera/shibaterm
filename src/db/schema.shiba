@@ -1,0 +1,2171 @@
+//! Schema, migrations, pool and the `Database` handle. Layering: db sits above
+//! `(config, registry)`.
+//!
+//! Coordinator contract: `Pool` pops/opens up to 8 stored connections lazily,
+//! each carrying `init_connection`'s pragmas; in-memory databases use one
+//! shared-cache URI plus a held anchor connection; `with_tx` / `with_read_tx`
+//! are the only transaction openers outside the migration rebuilds that must
+//! toggle `foreign_keys` outside a transaction.
+//!
+//! Notes:
+//! - `conn()` returns a `PooledConn` guard (owned checkout, live-capped at
+//!   8 : `get` blocks on a condvar when 8 are out); drop returns
+//!   it to the pool, and `pool.put(guard)` hands it back explicitly.
+//! - `Pool` wraps its state in `Arc` so `WideCache`'s `Drop` can hand its
+//!   connection back; `WideCache::raise(&Database)` / `raise_with(Connection)`.
+use std::fs
+use std::io
+use std::ops::Deref
+use std::path::{Path, PathBuf}
+use std::random
+use std::sync::atomic::AtomicU64
+use std::sync::{Arc, Condvar, Mutex, RwLock}
+use std::time::{DateTime, Duration, Instant}
+
+use sqlite::Connection
+
+use pkg::base::lock_ext::{MutexExt, RwLockExt}
+use pkg::base::path_filter::DEFAULT_IGNORED_COMPONENTS
+use pkg::base::paths::database_path
+use pkg::base::types::Tool
+
+pub fn db_err(message: &str) -> sqlite::Error {
+    sqlite::Error {
+        code: 21,
+        extended_code: 21,
+        message: message.to_string(),
+    }
+}
+
+/// The friendly missing-database error `open_existing` raises for a path that
+/// is not there.
+fn missing_db_error(path: &str) -> sqlite::Error {
+    db_err(
+        &format(
+            "no ShibaTerm database at {path}. Start the ShibaTerm app once to create it, or set SHIBATERM_DATA_DIR to another data directory.",
+        ),
+    )
+}
+
+/// Map a CANTOPEN on a now-missing file to the friendly missing-database
+/// error: a database deleted between `open_existing`'s existence check
+/// and the pool open must read as "no database", never as a raw
+/// `unable to open database file`.
+fn existing_open_error(e: sqlite::Error, path_text: &str) -> sqlite::Error {
+    let cantopen = e.code == 14 || (e.extended_code & 0xff) == 14
+    if cantopen && !Path::new(path_text).exists() {
+        missing_db_error(path_text)
+    } else {
+        e
+    }
+}
+
+/// Chrono's `DateTime<Utc>` `to_rfc3339` spelling (`+00:00`, never `Z`).
+/// Shiba's `to_rfc3339` emits `Z` at UTC, which sorts after `+` at the same
+/// second.
+///
+/// Whole-second rows — every stored site here — sort identically.
+pub fn chrono_rfc3339(t: &DateTime) -> String {
+    let s = t.to_utc().to_rfc3339()
+    if s.ends_with('Z') {
+        format("{}+00:00", &s[..s.len() - 1])
+    } else {
+        s
+    }
+}
+
+fn debug_str(s: &str) -> String {
+    let mut out = String::from("\"")
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\"")
+            '\\' => out.push_str("\\\\")
+            '\n' => out.push_str("\\n")
+            '\r' => out.push_str("\\r")
+            '\t' => out.push_str("\\t")
+            _ => {
+                if c == '\'' {
+                    out.push(c)
+                } else {
+                    for escaped in c.escape_debug() {
+                        out.push(escaped)
+                    }
+                }
+            }
+        }
+    }
+    out.push('"')
+    out
+}
+
+/// One schema migration: a stable name and the function that applies it.
+///
+/// Every migration must be idempotent — `run_migrations` replays the whole
+/// list on every open that is not already stamped current, and the
+/// `PRAGMA user_version` stamp is a record of what ran, not a gate that
+/// skips it.
+pub type MigrationFn = fn(&sqlite::Connection) -> Result<(), sqlite::Error>
+
+pub struct Migration {
+    pub name: &'static str
+    pub apply: MigrationFn
+}
+
+/// The ordered migration registry. **Order is the contract** — append only,
+/// never reorder or remove, because [`SCHEMA_VERSION`] is this list's length
+/// and existing databases carry that number in `PRAGMA user_version`.
+///
+/// `ensure_terminal_theme_column` must stay after
+/// `ensure_project_name_not_unique`: that rebuild recreates `projects`
+/// without `terminal_theme` on legacy databases, so the column has to be
+/// re-added afterwards.
+pub const SCHEMA_MIGRATIONS: &[Migration] = &[
+    Migration { name: "sessions.external_id", apply: ensure_external_id_column },
+    Migration { name: "sessions.title", apply: ensure_title_column },
+    Migration { name: "sessions.tab_position", apply: ensure_tab_position_column },
+    Migration { name: "projects.auto_accept", apply: ensure_auto_accept_column },
+    Migration { name: "projects.name-not-unique-rebuild", apply: ensure_project_name_not_unique },
+    Migration { name: "projects.terminal_theme", apply: ensure_terminal_theme_column },
+    Migration { name: "sessions.auto_accept", apply: ensure_session_auto_accept_column },
+    Migration { name: "sessions.token_usage", apply: ensure_token_usage_columns },
+    Migration { name: "sessions.git_context", apply: ensure_git_context_columns },
+    // Must stay last among the `sessions` migrations that add columns: the
+    // rebuild copies whatever columns exist when it runs.
+    Migration { name: "fk.on-delete-cascade-rebuild", apply: ensure_delete_cascades },
+    // After the rebuild, which only copies `sessions`.
+    Migration { name: "projects.transcripts_enabled", apply: ensure_project_transcripts_column },
+    Migration { name: "sessions.title_is_user_set", apply: ensure_session_title_owner_column },
+    Migration { name: "projects.notifications_mode", apply: ensure_project_notifications_column },
+    // After `fk.on-delete-cascade-rebuild`, which drops and recreates
+    // `sessions` and would take these indexes with it.
+    Migration { name: "sessions.last-active-indexes", apply: ensure_last_active_indexes },
+    Migration { name: "sessions.parent_session_id", apply: ensure_parent_session_column },
+    Migration { name: "session_events", apply: ensure_session_events_table },
+    Migration { name: "sessions.remote_host", apply: ensure_remote_host_column },
+    Migration { name: "sessions.cache_write_tokens", apply: ensure_cache_write_column },
+    Migration { name: "session_model_usage", apply: ensure_session_model_usage_table },
+    Migration { name: "session_usage_samples", apply: ensure_session_usage_samples_table },
+    Migration { name: "sessions.fan_out_group", apply: ensure_fan_out_group_column },
+    Migration { name: "projects.workspace_and_archived", apply: ensure_project_grouping_columns },
+    Migration { name: "sessions.tags", apply: ensure_session_tags_column },
+    Migration { name: "session_presets", apply: ensure_session_presets_table },
+    Migration { name: "drop-orphan-session-children", apply: drop_orphan_session_children },
+    Migration { name: "sessions.normalise-timestamps", apply: normalise_session_timestamps },
+    Migration { name: "sessions.subagent_tokens", apply: ensure_subagent_tokens_column },
+    Migration { name: "mcp_requests", apply: ensure_mcp_requests_table },
+    Migration { name: "sessions.transcript_missing", apply: ensure_transcript_missing_column },
+    Migration { name: "sessions.canonical-tool-ids", apply: canonicalise_tool_column },
+    Migration {
+        name: "session_usage_samples.pricing-columns",
+        apply: ensure_session_usage_samples_pricing_columns,
+    },
+    Migration { name: "sessions.reported_cost_cents", apply: ensure_reported_cost_column },
+    Migration {
+        name: "session_usage_samples.bucket_start-index",
+        apply: ensure_session_usage_samples_bucket_index,
+    },
+    Migration { name: "sessions.parent_session_id_index", apply: ensure_parent_session_id_index },
+    // After `session_usage_samples.pricing-columns`: the rebuild copies the
+    // `model` column that migration adds.
+    Migration {
+        name: "session_usage_samples.per-model-pk",
+        apply: ensure_session_usage_samples_per_model_pk,
+    },
+    // After `per-model-pk`: that rebuild recreates the table, which drops
+    // every index on it.
+    Migration {
+        name: "session_usage_samples.bucket-model-session-index",
+        apply: ensure_session_usage_samples_session_index,
+    },
+    Migration { name: "sessions.pending_approval", apply: ensure_pending_approval_column },
+    Migration { name: "prompt_templates", apply: ensure_prompt_templates_table },
+    Migration { name: "cache_write_1h", apply: ensure_cache_write_1h_columns },
+    Migration { name: "response_usage", apply: ensure_response_usage_table },
+    Migration { name: "usage_daily", apply: ensure_usage_daily_table },
+    Migration {
+        name: "session_model_usage.cache_write_1h-backfill",
+        apply: backfill_model_usage_cache_write_1h,
+    },
+]
+
+/// The schema version this build understands. It must equal
+/// [`SCHEMA_MIGRATIONS`]' length (42 today) so bumping the registry bumps the
+/// version; kept as a literal, with `schema_tests` asserting the equality so
+/// the two cannot drift.
+pub const SCHEMA_VERSION: i64 = 42
+
+/// Per-connection page-cache budget, in kibibytes. Paid eight times over
+/// for the pool's life, so it stays at SQLite's own default; the two queries
+/// that want more raise their own connection instead, see
+/// [`WIDE_QUERY_CACHE_SIZE_KIB`].
+pub const CACHE_SIZE_KIB: i64 = 2048
+
+/// The budget a deliberately wide query raises its own connection to, for
+/// the duration of that query only.
+pub const WIDE_QUERY_CACHE_SIZE_KIB: i64 = 16384
+
+/// Every row through `f`, or the first error.
+pub fn query_all<T, F>(
+    conn: &sqlite::Connection,
+    sql: &str,
+    params: &[sqlite::Value],
+    f: F,
+) -> Result<Vec<T>, sqlite::Error> where F: FnMut(&sqlite::Row) -> Result<T, sqlite::Error> {
+    conn.query_map_rows(sql, params, f).into_iter().collect()
+}
+
+/// Run `query`, timing it and logging its query plan when it took at least 50
+/// ms. The stopwatch wraps the query itself and nothing else; the plan is read
+/// afterwards, on the same connection, so the instrument cannot perturb the
+/// measurement it reports.
+pub fn timed<T, F>(conn: &sqlite::Connection, sql: &str, f: F) -> Result<
+    T,
+    sqlite::Error,
+> where F: FnOnce() -> Result<T, sqlite::Error> {
+    let started = Instant::now()
+    let out = f()
+    if started.elapsed().as_millis() >= pkg::base::limits::SLOW_QUERY_MS as u128 {
+        log_query_plan(conn, sql, started.elapsed())
+    }
+    out
+}
+
+/// The `EXPLAIN QUERY PLAN` rows for `sql`, as the planner's own text.
+/// Column 3 is the plan line (`SEARCH … USING INDEX …` / `SCAN …`).
+pub fn query_plan(conn: &sqlite::Connection, sql: &str) -> Result<Vec<String>, sqlite::Error> {
+    query_all(conn, &format("EXPLAIN QUERY PLAN {sql}"), &[], fn(r) { r.text(3) })
+}
+
+/// Write a slow query's plan to stderr, tagged with how long the query took
+/// and how long reading the plan took.
+fn log_query_plan(conn: &sqlite::Connection, sql: &str, elapsed: std::time::Duration) {
+    let started = Instant::now()
+    match query_plan(conn, sql) {
+        Ok(lines) => eprintln(
+            "[db] slow query {elapsed:?} (explain {:?}): {sql}\n      {}",
+            started.elapsed(),
+            lines.join("\n      "),
+        )
+        Err(e) => eprintln("[db] slow query {elapsed:?}: could not explain: {e}")
+    }
+}
+
+const MIGRATIONS: &str = "
+CREATE TABLE IF NOT EXISTS projects (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    name           TEXT NOT NULL,
+    path           TEXT NOT NULL UNIQUE,
+    bg_color       TEXT,
+    terminal_theme TEXT,
+    discovered     INTEGER NOT NULL DEFAULT 1,
+    auto_accept    INTEGER NOT NULL DEFAULT 0,
+    -- NULL = inherit `[transcripts] enabled`; see ensure_project_transcripts_column.
+    transcripts_enabled INTEGER,
+    notifications_mode TEXT,
+    created_at     TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at     TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id  INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    tool        TEXT NOT NULL,
+    pane_id     INTEGER,
+    pid         INTEGER,
+    cwd         TEXT NOT NULL,
+    bg_color    TEXT,
+    -- ISO 8601 UTC to sort lexicographically without a datetime() wrapper
+    -- around every sort or comparison, which used to defeat idx_sessions_started.
+    -- See the sessions.normalise-timestamps migration for the backfill.
+    started_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    ended_at    TEXT,
+    exit_code   INTEGER,
+    status      TEXT NOT NULL DEFAULT 'active'
+                CHECK(status IN ('active', 'waiting', 'ended', 'crashed')),
+    external_id TEXT,
+    auto_accept INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_sessions_project ON sessions(project_id);
+CREATE INDEX IF NOT EXISTS idx_sessions_status ON sessions(status);
+CREATE INDEX IF NOT EXISTS idx_sessions_started ON sessions(started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_sessions_pid ON sessions(pid);
+
+CREATE TABLE IF NOT EXISTS active_panes (
+    pane_id     INTEGER PRIMARY KEY,
+    project_id  INTEGER REFERENCES projects(id) ON DELETE CASCADE,
+    session_id  INTEGER REFERENCES sessions(id) ON DELETE CASCADE,
+    tab_id      INTEGER,
+    cwd         TEXT,
+    updated_at  TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS supporting_terminals (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id  INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    tmux_window TEXT    NOT NULL,
+    label       TEXT    NOT NULL,
+    created_at  TEXT    NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_supporting_terminals_session
+    ON supporting_terminals(session_id);
+
+CREATE TABLE IF NOT EXISTS project_favorites (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id INTEGER NOT NULL UNIQUE,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- Tombstones for externally-imported sessions the user deleted. Deliberately
+-- has no retention policy: it is the only thing stopping discovery from
+-- re-importing a deleted session, the tool's own on-disk file lives forever,
+-- discovery applies no age filter, and `reset_discovery_watermarks` makes
+-- already-scanned files eligible again after any bulk delete. Aging rows out
+-- would resurrect deletions. It is bounded anyway — `INSERT OR IGNORE` on the
+-- primary key means one ~60-byte row per distinct external session ever
+-- deleted, against a tool session directory that spends kilobytes on each.
+CREATE TABLE IF NOT EXISTS deleted_external_ids (
+    external_id TEXT PRIMARY KEY,
+    deleted_at  TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS app_meta (
+    key        TEXT PRIMARY KEY,
+    value      TEXT NOT NULL,
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+"
+
+/// The base-schema DDL batch, for tests that must build a pre-migration
+/// database by hand.
+pub fn base_migrations_sql() -> &'static str {
+    MIGRATIONS
+}
+
+/// Every session's spend attributed to a model, plus what could not be, over
+/// whichever relation supplies the session rows — `sessions` for the view,
+/// a scoped CTE for [`spend_source`]. One definition, because the two arms
+/// have to describe the same set of sessions.
+pub fn spend_union(sessions: &str) -> String {
+    // The LEFT JOIN aggregate is scoped by an EXISTS predicate on `sessions`.
+    // Without it, the subquery grouped over EVERY row in
+    // `session_model_usage` on every rollup; with the sessions relation
+    // typically a small window, the planner now uses
+    // `idx_session_model_usage_session` to seek to the matching rows only.
+    format(
+        "SELECT m.session_id, m.model, m.input, m.output, m.cached, m.cache_write, m.cache_write_1h
+           FROM session_model_usage m
+           JOIN {sessions} s ON s.id = m.session_id
+         UNION ALL
+         SELECT s.id, NULL,
+                s.input_tokens       - COALESCE(l.input, 0),
+                s.output_tokens      - COALESCE(l.output, 0),
+                s.cached_tokens      - COALESCE(l.cached, 0),
+                s.cache_write_tokens - COALESCE(l.cache_write, 0),
+                -- The flat columns carry the 5-minute product only, so
+                -- whatever the ledger does not account for is 5-minute too.
+                0
+           FROM {sessions} s
+           LEFT JOIN (SELECT u.session_id,
+                             SUM(u.input)       AS input,
+                             SUM(u.output)      AS output,
+                             SUM(u.cached)      AS cached,
+                             SUM(u.cache_write) AS cache_write
+                        FROM session_model_usage u
+                       WHERE u.session_id IN (SELECT id FROM {sessions})
+                       GROUP BY u.session_id) l ON l.session_id = s.id
+          WHERE (s.input_tokens       - COALESCE(l.input, 0)) > 0
+             OR (s.output_tokens      - COALESCE(l.output, 0)) > 0
+             OR (s.cached_tokens      - COALESCE(l.cached, 0)) > 0
+             OR (s.cache_write_tokens - COALESCE(l.cache_write, 0)) > 0",
+    )
+}
+
+/// The week-bucket key both `session_metrics.by_week` and `project_week_usage`
+/// group on — one expression so a session lands in the same Monday-anchored
+/// week whichever view reads it. `weekday 0` walks to Sunday, so backing up
+/// six days lands on the Monday that starts the local week.
+pub fn week_key_sql(active_at_expr: &str, tz_modifier: &str) -> String {
+    format("date({active_at_expr}, {tz_modifier}, 'weekday 0', '-6 days')")
+}
+
+/// A `WITH` prefix defining `session_model_spend` over only the sessions
+/// matching `scope` — the caller's own predicate, written against a
+/// `sessions` row aliased `s`. Prepend this to a query that already reads
+/// `session_model_spend` and nothing else changes: a CTE shadows the
+/// same-named view, and the caller's bind parameters keep their numbers
+/// because the predicate reuses them.
+pub fn spend_source(scope: &str) -> String {
+    format(
+        "WITH scoped_sessions AS (
+             SELECT s.id, s.input_tokens, s.output_tokens,
+                    s.cached_tokens, s.cache_write_tokens
+               FROM sessions s
+              WHERE {scope}
+         ),
+         session_model_spend AS ({})",
+        spend_union("scoped_sessions"),
+    )
+}
+
+/// True when `table` already has a column named `column`.
+///
+/// The `pub` bool wrapper is kept for existing callers/tests; on a real
+/// query error it logs loudly and reports `false` ("absent"), so a
+/// migration's `ALTER` surfaces the underlying error. Migrations
+/// themselves use `has_column_checked`, which propagates instead of
+/// guessing — a false "absent" would trigger a duplicate-column `ALTER`
+/// and mask a corrupt/locked DB.
+pub fn has_column(conn: &sqlite::Connection, table: &str, column: &str) -> bool {
+    match has_column_checked(conn, table, column) {
+        Ok(v) => v
+        Err(e) => {
+            eprintln("[db] has_column({table}.{column}) failed: {e}; reporting absent")
+            false
+        }
+    }
+}
+
+fn has_column_checked(conn: &sqlite::Connection, table: &str, column: &str) -> Result<
+    bool,
+    sqlite::Error,
+> {
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2",
+        &[sqlite::Value::Text(table.to_string()), sqlite::Value::Text(column.to_string())],
+        fn(r) { Ok(r.i64(0)) },
+    )?
+    Ok(count > 0)
+}
+
+/// Column names of `table`, in declaration order.
+pub fn column_names(conn: &sqlite::Connection, table: &str) -> Result<Vec<String>, sqlite::Error> {
+    query_all(
+        conn,
+        "SELECT name FROM pragma_table_info(?1)",
+        &[sqlite::Value::Text(table.to_string())],
+        fn(r) { r.text(0) },
+    )
+}
+
+pub fn ensure_external_id_column(conn: &sqlite::Connection) -> Result<(), sqlite::Error> {
+    if !has_column_checked(conn, "sessions", "external_id")? {
+        conn.exec("ALTER TABLE sessions ADD COLUMN external_id TEXT;")?
+    }
+    // Always ensure the index exists (idempotent via IF NOT EXISTS)
+    conn.exec(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_external_id ON sessions(external_id) WHERE external_id IS NOT NULL;",
+    )?
+    Ok(())
+}
+
+/// Removes the UNIQUE constraint on `projects.name` for existing databases.
+/// Two repos in different directories can share the same folder name;
+/// `path` is already the identity key. SQLite cannot drop constraints
+/// directly — a table rebuild is required.
+pub fn ensure_project_name_not_unique(conn: &sqlite::Connection) -> Result<(), sqlite::Error> {
+    // Check whether any implicit UNIQUE index on 'name' still exists.
+    let candidates = query_all(
+        conn,
+        "SELECT il.name FROM pragma_index_list('projects') il WHERE il.origin='u'",
+        &[],
+        fn(r) { r.text(0) },
+    )?
+    let mut unique_index_name: Option<String> = None
+    for idx in candidates.iter() {
+        let has_name: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM pragma_index_info(?1) WHERE name='name'",
+            &[sqlite::Value::Text(idx.clone())],
+            fn(r) { Ok(r.i64(0)) },
+        ).unwrap_or(0)
+        if has_name > 0 {
+            unique_index_name = Some(idx.clone())
+            break
+        }
+    }
+    if unique_index_name.is_none() {
+        return Ok(())
+    }
+    // Rebuild projects without UNIQUE on name.
+    // FK checks must be off before DROP TABLE because other tables reference projects.
+    conn.exec("PRAGMA foreign_keys=OFF;")?
+    // NOTE: intentionally omit terminal_theme here. This rebuild path runs only
+    // on legacy DBs that predate both auto_accept and terminal_theme; we recreate
+    // the minimal schema and rely on ensure_terminal_theme_column (called after
+    // this migration in open/open_in_memory) to add the column back.
+    // Rebuilds run inside one transaction; the exception sites are the
+    // three table rebuilds above plus `with_tx`/`with_read_tx` below.
+    conn.exec("BEGIN")?
+    let rebuild = fn() -> Result<(), sqlite::Error> {
+        conn.exec(
+            "CREATE TABLE projects_new (
+                 id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                 name        TEXT NOT NULL,
+                 path        TEXT NOT NULL UNIQUE,
+                 bg_color    TEXT,
+                 discovered  INTEGER NOT NULL DEFAULT 1,
+                 auto_accept INTEGER NOT NULL DEFAULT 0,
+                 created_at  TEXT NOT NULL DEFAULT (datetime('now')),
+                 updated_at  TEXT NOT NULL DEFAULT (datetime('now'))
+             );",
+        )?
+        conn.exec(
+            "INSERT INTO projects_new
+                 SELECT id, name, path, bg_color, discovered, auto_accept, created_at, updated_at
+                 FROM projects;",
+        )?
+        conn.exec("DROP TABLE projects;")?
+        conn.exec("ALTER TABLE projects_new RENAME TO projects;")?
+        conn.exec("COMMIT;")?
+        Ok(())
+    }
+    let result = rebuild()
+    if result.is_err() {
+        let _ = conn.exec("ROLLBACK;")
+    }
+    // Restore FK enforcement even on failure, and never mask the rebuild
+    // error with a restore error (nor return an FK-off connection as Ok).
+    let fk_result = conn.exec("PRAGMA foreign_keys=ON;")
+    match result {
+        Err(e) => Err(e)
+        Ok(()) => fk_result
+    }
+}
+
+pub fn ensure_auto_accept_column(conn: &sqlite::Connection) -> Result<(), sqlite::Error> {
+    if !has_column_checked(conn, "projects", "auto_accept")? {
+        conn.exec("ALTER TABLE projects ADD COLUMN auto_accept INTEGER NOT NULL DEFAULT 0;")?
+    }
+    Ok(())
+}
+
+/// Records whether *this session's* process was launched with its tool's
+/// auto-accept flag — distinct from `projects.auto_accept` (the setting).
+pub fn ensure_session_auto_accept_column(conn: &sqlite::Connection) -> Result<(), sqlite::Error> {
+    if !has_column_checked(conn, "sessions", "auto_accept")? {
+        conn.exec("ALTER TABLE sessions ADD COLUMN auto_accept INTEGER NOT NULL DEFAULT 0;")?
+    }
+    Ok(())
+}
+
+pub fn ensure_terminal_theme_column(conn: &sqlite::Connection) -> Result<(), sqlite::Error> {
+    if !has_column_checked(conn, "projects", "terminal_theme")? {
+        conn.exec("ALTER TABLE projects ADD COLUMN terminal_theme TEXT;")?
+    }
+    Ok(())
+}
+
+/// `NULL` (the added default) means "inherit `[transcripts] enabled`".
+pub fn ensure_project_transcripts_column(conn: &sqlite::Connection) -> Result<(), sqlite::Error> {
+    if !has_column_checked(conn, "projects", "transcripts_enabled")? {
+        conn.exec("ALTER TABLE projects ADD COLUMN transcripts_enabled INTEGER;")?
+    }
+    Ok(())
+}
+
+/// Per-project notification scope. Nullable, `NULL` = inherit.
+pub fn ensure_project_notifications_column(conn: &sqlite::Connection) -> Result<(), sqlite::Error> {
+    if !has_column_checked(conn, "projects", "notifications_mode")? {
+        conn.exec("ALTER TABLE projects ADD COLUMN notifications_mode TEXT;")?
+    }
+    Ok(())
+}
+
+/// Which session a fork branched from. `ON DELETE SET NULL`, not `CASCADE`.
+pub fn ensure_parent_session_column(conn: &sqlite::Connection) -> Result<(), sqlite::Error> {
+    if !has_column_checked(conn, "sessions", "parent_session_id")? {
+        conn.exec(
+            "ALTER TABLE sessions ADD COLUMN parent_session_id INTEGER REFERENCES sessions(id) ON DELETE SET NULL;",
+        )?
+    }
+    Ok(())
+}
+
+/// `list_session_children` looks up the opposite direction of
+/// `parent_session_id` — a partial index, created unconditionally.
+pub fn ensure_parent_session_id_index(conn: &sqlite::Connection) -> Result<(), sqlite::Error> {
+    conn.exec(
+        "CREATE INDEX IF NOT EXISTS idx_sessions_parent_session_id
+         ON sessions(parent_session_id) WHERE parent_session_id IS NOT NULL;",
+    )
+}
+
+/// The machine a session runs on, when it is not this one.
+pub fn ensure_remote_host_column(conn: &sqlite::Connection) -> Result<(), sqlite::Error> {
+    if !has_column_checked(conn, "sessions", "remote_host")? {
+        conn.exec("ALTER TABLE sessions ADD COLUMN remote_host TEXT;")?
+    }
+    Ok(())
+}
+
+/// Two columns that turn a flat project list into one someone can organise:
+/// `workspace` (free-text tag) and `archived` (hide without deleting).
+pub fn ensure_project_grouping_columns(conn: &sqlite::Connection) -> Result<(), sqlite::Error> {
+    if !has_column_checked(conn, "projects", "workspace")? {
+        conn.exec("ALTER TABLE projects ADD COLUMN workspace TEXT;")?
+    }
+    if !has_column_checked(conn, "projects", "archived")? {
+        conn.exec("ALTER TABLE projects ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;")?
+    }
+    Ok(())
+}
+
+/// Rewrite every `tool` value to `Tool::as_str`'s canonical short id.
+/// Idempotent: a second run finds every row already canonical.
+pub fn canonicalise_tool_column(conn: &sqlite::Connection) -> Result<(), sqlite::Error> {
+    let spellings = query_all(conn, "SELECT DISTINCT tool FROM sessions", &[], fn(r) { r.text(0) })?
+    for stored in spellings.iter() {
+        let canonical = Tool::from(stored.as_str()).as_str().to_string()
+        if canonical == *stored {
+            continue
+        }
+        conn.execute(
+            "UPDATE sessions SET tool = ?1 WHERE tool = ?2",
+            &[sqlite::Value::Text(canonical), sqlite::Value::Text(stored.clone())],
+        )?
+    }
+    Ok(())
+}
+
+/// Whether the transcript a discovered row names is still on disk. Defaults
+/// to false — "not known to be missing".
+pub fn ensure_transcript_missing_column(conn: &sqlite::Connection) -> Result<(), sqlite::Error> {
+    if !has_column_checked(conn, "sessions", "transcript_missing")? {
+        conn.exec(
+            "ALTER TABLE sessions
+             ADD COLUMN transcript_missing INTEGER NOT NULL DEFAULT 0;",
+        )?
+    }
+    Ok(())
+}
+
+/// What a Waiting session is blocked on approving.
+pub fn ensure_pending_approval_column(conn: &sqlite::Connection) -> Result<(), sqlite::Error> {
+    if !has_column_checked(conn, "sessions", "pending_approval")? {
+        conn.exec("ALTER TABLE sessions ADD COLUMN pending_approval TEXT;")?
+    }
+    Ok(())
+}
+
+pub fn ensure_fan_out_group_column(conn: &sqlite::Connection) -> Result<(), sqlite::Error> {
+    if !has_column_checked(conn, "sessions", "fan_out_group")? {
+        conn.exec("ALTER TABLE sessions ADD COLUMN fan_out_group TEXT;")?
+    }
+    // Hoisted out of the has-column guard (see ensure_parent_session_id_index).
+    conn.exec(
+        "CREATE INDEX IF NOT EXISTS idx_sessions_fan_out_group
+         ON sessions(fan_out_group) WHERE fan_out_group IS NOT NULL;",
+    )?
+    Ok(())
+}
+
+/// Free-text labels on a session, comma-joined in one column.
+pub fn ensure_session_tags_column(conn: &sqlite::Connection) -> Result<(), sqlite::Error> {
+    if !has_column_checked(conn, "sessions", "tags")? {
+        conn.exec("ALTER TABLE sessions ADD COLUMN tags TEXT;")?
+    }
+    // Hoisted out of the has-column guard.
+    conn.exec(
+        "CREATE INDEX IF NOT EXISTS idx_sessions_tags
+         ON sessions(tags) WHERE tags IS NOT NULL;",
+    )?
+    Ok(())
+}
+
+/// Remembered new-session and fan-out configurations, most recent first.
+/// No FK to `projects`: a preset is keyed by the *path* typed into the modal.
+pub fn ensure_session_presets_table(conn: &sqlite::Connection) -> Result<(), sqlite::Error> {
+    conn.exec(
+        "CREATE TABLE IF NOT EXISTS session_presets (
+             id          INTEGER PRIMARY KEY AUTOINCREMENT,
+             scope       TEXT NOT NULL,
+             signature   TEXT NOT NULL UNIQUE,
+             path        TEXT NOT NULL,
+             tools       TEXT NOT NULL,
+             branch      TEXT,
+             remote_host TEXT,
+             prompt      TEXT,
+             used_at     TEXT NOT NULL DEFAULT (datetime('now'))
+         );
+         CREATE INDEX IF NOT EXISTS idx_session_presets_scope
+             ON session_presets(scope, used_at DESC);",
+    )
+}
+
+/// Named, reusable prompt bodies with `{{placeholder}}` fields.
+pub fn ensure_prompt_templates_table(conn: &sqlite::Connection) -> Result<(), sqlite::Error> {
+    conn.exec(
+        "CREATE TABLE IF NOT EXISTS prompt_templates (
+             id         INTEGER PRIMARY KEY AUTOINCREMENT,
+             name       TEXT NOT NULL UNIQUE,
+             body       TEXT NOT NULL,
+             created_at TEXT NOT NULL DEFAULT (datetime('now')),
+             updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+         );",
+    )
+}
+
+/// The append-only record of what each session did, and when.
+pub fn ensure_session_events_table(conn: &sqlite::Connection) -> Result<(), sqlite::Error> {
+    conn.exec(
+        "CREATE TABLE IF NOT EXISTS session_events (
+             id          INTEGER PRIMARY KEY AUTOINCREMENT,
+             session_id  INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+             kind        TEXT NOT NULL,
+             detail      TEXT,
+             at          TEXT NOT NULL DEFAULT (datetime('now'))
+         );
+         -- The only access pattern: one session's events, oldest first.
+         CREATE INDEX IF NOT EXISTS idx_session_events_session
+             ON session_events(session_id, id);",
+    )
+}
+
+/// Index the "last active" sort key every session listing orders by.
+pub fn ensure_last_active_indexes(conn: &sqlite::Connection) -> Result<(), sqlite::Error> {
+    conn.exec(
+        "CREATE INDEX IF NOT EXISTS idx_sessions_last_active
+             ON sessions(datetime(COALESCE(ended_at, started_at)));
+         CREATE INDEX IF NOT EXISTS idx_sessions_project_last_active
+             ON sessions(project_id, datetime(COALESCE(ended_at, started_at)));",
+    )
+}
+
+/// Marks a `sessions.title` the user typed, so the title watcher's `UPDATE`
+/// can exclude it.
+pub fn ensure_session_title_owner_column(conn: &sqlite::Connection) -> Result<(), sqlite::Error> {
+    if !has_column_checked(conn, "sessions", "title_is_user_set")? {
+        conn.exec("ALTER TABLE sessions ADD COLUMN title_is_user_set INTEGER NOT NULL DEFAULT 0;")?
+    }
+    Ok(())
+}
+
+pub fn ensure_title_column(conn: &sqlite::Connection) -> Result<(), sqlite::Error> {
+    if !has_column_checked(conn, "sessions", "title")? {
+        conn.exec("ALTER TABLE sessions ADD COLUMN title TEXT;")?
+    }
+    Ok(())
+}
+
+/// Adds the nullable `tab_position` column used to persist user-visible tab
+/// ordering across restarts.
+pub fn ensure_tab_position_column(conn: &sqlite::Connection) -> Result<(), sqlite::Error> {
+    if !has_column_checked(conn, "sessions", "tab_position")? {
+        conn.exec("ALTER TABLE sessions ADD COLUMN tab_position INTEGER;")?
+    }
+    // Partial index for `update_tab_positions`; hoisted out of the guard.
+    conn.exec(
+        "CREATE INDEX IF NOT EXISTS idx_sessions_tab_position
+             ON sessions(tab_position) WHERE tab_position IS NOT NULL;",
+    )?
+    Ok(())
+}
+
+/// Per-session token counters plus the model that produced them.
+/// `NOT NULL DEFAULT 0` so `SUM`/`col + ?` work on pre-migration rows.
+pub fn ensure_token_usage_columns(conn: &sqlite::Connection) -> Result<(), sqlite::Error> {
+    let decls = vec![
+        ("input_tokens", "INTEGER NOT NULL DEFAULT 0"),
+        ("output_tokens", "INTEGER NOT NULL DEFAULT 0"),
+        ("cached_tokens", "INTEGER NOT NULL DEFAULT 0"),
+        ("model", "TEXT"),
+    ]
+    for (column, decl) in decls.iter() {
+        if !has_column_checked(conn, "sessions", column)? {
+            conn.exec(&format("ALTER TABLE sessions ADD COLUMN {column} {decl};"))?
+        }
+    }
+    Ok(())
+}
+
+/// The fourth token counter: tokens written into the prompt cache.
+pub fn ensure_cache_write_column(conn: &sqlite::Connection) -> Result<(), sqlite::Error> {
+    if !has_column_checked(conn, "sessions", "cache_write_tokens")? {
+        conn.exec("ALTER TABLE sessions ADD COLUMN cache_write_tokens INTEGER NOT NULL DEFAULT 0;")?
+    }
+    Ok(())
+}
+
+/// The two cache-write products are billed at different rates, so the
+/// 1-hour half needs a bucket of its own in the two tables a cost is
+/// computed from. Deliberately **not** added to `sessions`' flat columns.
+pub fn ensure_cache_write_1h_columns(conn: &sqlite::Connection) -> Result<(), sqlite::Error> {
+    let tables = vec!["session_model_usage", "session_usage_samples"]
+    for table in tables.iter() {
+        if !has_column_checked(conn, table, "cache_write_1h")? {
+            conn.exec(
+                &format("ALTER TABLE {table} ADD COLUMN cache_write_1h INTEGER NOT NULL DEFAULT 0;"),
+            )?
+        }
+    }
+    Ok(())
+}
+
+/// Backfill the 1-hour cache-write column the import path used to drop.
+pub fn backfill_model_usage_cache_write_1h(conn: &sqlite::Connection) -> Result<(), sqlite::Error> {
+    conn.exec(
+        "UPDATE session_model_usage
+            SET cache_write_1h = (SELECT COALESCE(SUM(u.cache_write_1h), 0)
+                                    FROM session_usage_samples u
+                                   WHERE u.session_id = session_model_usage.session_id
+                                     AND u.model = session_model_usage.model)
+          WHERE cache_write_1h = 0;",
+    )?
+    Ok(())
+}
+
+/// One row per API response, keyed by the globally unique `message.id`.
+/// Ids the old `claude_response_ids` table already held are carried across;
+/// the old table is dropped afterwards.
+pub fn ensure_response_usage_table(conn: &sqlite::Connection) -> Result<(), sqlite::Error> {
+    conn.exec(
+        "CREATE TABLE IF NOT EXISTS response_usage (
+             message_id     TEXT PRIMARY KEY,
+             session_id     INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+             ts             INTEGER,
+             model          TEXT,
+             input          INTEGER NOT NULL DEFAULT 0,
+             output         INTEGER NOT NULL DEFAULT 0,
+             cached         INTEGER NOT NULL DEFAULT 0,
+             cache_write    INTEGER NOT NULL DEFAULT 0,
+             cache_write_1h INTEGER NOT NULL DEFAULT 0
+         );
+         CREATE INDEX IF NOT EXISTS idx_response_usage_session
+             ON response_usage(session_id);",
+    )?
+    let has_old: bool = has_table(conn, "claude_response_ids")?
+    if has_old {
+        // The old table had no foreign key, so a row whose session is gone
+        // is harmless there but would violate this one's — filtered out.
+        conn.exec(
+            "INSERT OR IGNORE INTO response_usage (message_id, session_id)
+                 SELECT message_id, session_id FROM claude_response_ids
+                  WHERE EXISTS (SELECT 1 FROM sessions s WHERE s.id = session_id);
+             DROP TABLE IF EXISTS claude_response_ids;",
+        )?
+    }
+    Ok(())
+}
+
+fn has_table(conn: &sqlite::Connection, name: &str) -> Result<bool, sqlite::Error> {
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+        &[sqlite::Value::Text(name.to_string())],
+        fn(r) { Ok(r.i64(0)) },
+    )?
+    Ok(count > 0)
+}
+
+/// One row per `(UTC day, project, branch, model)` of banked tokens — a
+/// cache over `session_usage_samples`. **The samples are the truth.**
+pub fn ensure_usage_daily_table(conn: &sqlite::Connection) -> Result<(), sqlite::Error> {
+    conn.exec(
+        "CREATE TABLE IF NOT EXISTS usage_daily (
+             day            TEXT    NOT NULL,
+             project_id     INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+             branch         TEXT    NOT NULL DEFAULT '',
+             model          TEXT    NOT NULL DEFAULT '',
+             input          INTEGER NOT NULL DEFAULT 0,
+             output         INTEGER NOT NULL DEFAULT 0,
+             cached         INTEGER NOT NULL DEFAULT 0,
+             cache_write    INTEGER NOT NULL DEFAULT 0,
+             cache_write_1h INTEGER NOT NULL DEFAULT 0,
+             sessions       INTEGER NOT NULL DEFAULT 0,
+             PRIMARY KEY (day, project_id, branch, model)
+         );
+         CREATE INDEX IF NOT EXISTS idx_usage_daily_day ON usage_daily(day);",
+    )
+}
+
+/// A cost a tool names for itself, in integer cents.
+pub fn ensure_reported_cost_column(conn: &sqlite::Connection) -> Result<(), sqlite::Error> {
+    if !has_column_checked(conn, "sessions", "reported_cost_cents")? {
+        conn.exec(
+            "ALTER TABLE sessions ADD COLUMN reported_cost_cents INTEGER NOT NULL DEFAULT 0;",
+        )?
+    }
+    Ok(())
+}
+
+/// The mailbox an out-of-process client writes its intents into.
+/// **No foreign key to `sessions`** — a mailbox must never refuse a delete.
+pub fn ensure_mcp_requests_table(conn: &sqlite::Connection) -> Result<(), sqlite::Error> {
+    conn.exec(
+        "CREATE TABLE IF NOT EXISTS mcp_requests (
+             id         INTEGER PRIMARY KEY AUTOINCREMENT,
+             kind       TEXT NOT NULL,
+             session_id INTEGER NOT NULL,
+             payload    TEXT NOT NULL,
+             created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+         );",
+    )
+}
+
+/// How much of the session's spend went to subagents — a *part of* the four
+/// counters above, never a fifth bucket beside them.
+pub fn ensure_subagent_tokens_column(conn: &sqlite::Connection) -> Result<(), sqlite::Error> {
+    if !has_column_checked(conn, "sessions", "subagent_tokens")? {
+        conn.exec("ALTER TABLE sessions ADD COLUMN subagent_tokens INTEGER NOT NULL DEFAULT 0;")?
+    }
+    Ok(())
+}
+
+/// Tokens per session per time bucket, so spending has a *rate*. No `model`
+/// column at creation; pricing-columns adds one afterward.
+pub fn ensure_session_usage_samples_table(conn: &sqlite::Connection) -> Result<(), sqlite::Error> {
+    conn.exec(
+        "CREATE TABLE IF NOT EXISTS session_usage_samples (
+             session_id   INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+             bucket_start INTEGER NOT NULL,
+             tokens       INTEGER NOT NULL DEFAULT 0,
+             PRIMARY KEY (session_id, bucket_start)
+         );",
+    )
+}
+
+pub fn ensure_session_usage_samples_pricing_columns(conn: &sqlite::Connection) -> Result<
+    (),
+    sqlite::Error,
+> {
+    if !has_column_checked(conn, "session_usage_samples", "model")? {
+        conn.exec("ALTER TABLE session_usage_samples ADD COLUMN model TEXT;")?
+    }
+    let columns = vec!["input", "output", "cached", "cache_write", "cache_write_1h"]
+    for column in columns.iter() {
+        if !has_column_checked(conn, "session_usage_samples", column)? {
+            conn.exec(
+                &format(
+                    "ALTER TABLE session_usage_samples ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0;",
+                ),
+            )?
+        }
+    }
+    Ok(())
+}
+
+/// `bucket_start` alone, so windowed scans across every session can seek.
+pub fn ensure_session_usage_samples_bucket_index(conn: &sqlite::Connection) -> Result<
+    (),
+    sqlite::Error,
+> {
+    conn.exec(
+        "CREATE INDEX IF NOT EXISTS idx_session_usage_samples_bucket
+             ON session_usage_samples(bucket_start);",
+    )
+}
+
+/// `(bucket_start, model, session_id)`, so a windowed spend rollup's
+/// distinct-session count is served from the index.
+pub fn ensure_session_usage_samples_session_index(conn: &sqlite::Connection) -> Result<
+    (),
+    sqlite::Error,
+> {
+    conn.exec(
+        "CREATE INDEX IF NOT EXISTS idx_session_usage_samples_bucket_model_session
+             ON session_usage_samples(bucket_start, model, session_id);",
+    )
+}
+
+/// Rebuild `session_usage_samples` with a primary key that ends in `model`:
+/// one row per (session, bucket, model). `NULL` models become `''`.
+pub fn ensure_session_usage_samples_per_model_pk(conn: &sqlite::Connection) -> Result<
+    (),
+    sqlite::Error,
+> {
+    // `pk` is the column's 1-based position within the primary key, 0 when it
+    // is not part of one. No row at all means the `model` column is missing.
+    let model_pk: i64 = conn.query_row(
+        "SELECT pk FROM pragma_table_info('session_usage_samples') WHERE name = 'model'",
+        &[],
+        fn(r) { Ok(r.i64(0)) },
+    ).unwrap_or(0)
+    if model_pk > 0 {
+        return Ok(())
+    }
+    // One transaction (see ensure_delete_cascades for the opener split).
+    conn.exec("BEGIN")?
+    let rebuild = fn() -> Result<(), sqlite::Error> {
+        conn.exec(
+            "CREATE TABLE session_usage_samples_new (
+                 session_id   INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                 bucket_start INTEGER NOT NULL,
+                 model        TEXT NOT NULL DEFAULT '',
+                 tokens       INTEGER NOT NULL DEFAULT 0,
+                 input        INTEGER NOT NULL DEFAULT 0,
+                 output       INTEGER NOT NULL DEFAULT 0,
+                 cached       INTEGER NOT NULL DEFAULT 0,
+                 cache_write  INTEGER NOT NULL DEFAULT 0,
+                 cache_write_1h INTEGER NOT NULL DEFAULT 0,
+                 PRIMARY KEY (session_id, bucket_start, model)
+             );",
+        )?
+        conn.exec(
+            "INSERT INTO session_usage_samples_new
+                 (session_id, bucket_start, model, tokens,
+                  input, output, cached, cache_write, cache_write_1h)
+             SELECT session_id, bucket_start, COALESCE(model, ''), tokens,
+                    input, output, cached, cache_write, cache_write_1h
+               FROM session_usage_samples;",
+        )?
+        conn.exec("DROP TABLE session_usage_samples;")?
+        conn.exec("ALTER TABLE session_usage_samples_new RENAME TO session_usage_samples;")?
+        conn.exec(
+            "CREATE INDEX IF NOT EXISTS idx_session_usage_samples_bucket
+                 ON session_usage_samples(bucket_start);",
+        )?
+        conn.exec("COMMIT;")?
+        Ok(())
+    }
+    let result = rebuild()
+    if result.is_err() {
+        // Leaving the transaction open would poison every later write on
+        // this connection.
+        let _ = conn.exec("ROLLBACK;")
+    }
+    result
+}
+
+/// Per-session, per-model token ledger. Seeds from the flat columns so
+/// history is not thrown away (`INSERT OR IGNORE` + `NOT EXISTS` guard).
+pub fn ensure_session_model_usage_table(conn: &sqlite::Connection) -> Result<(), sqlite::Error> {
+    conn.exec(
+        "CREATE TABLE IF NOT EXISTS session_model_usage (
+             session_id   INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+             model        TEXT    NOT NULL,
+             input        INTEGER NOT NULL DEFAULT 0,
+             output       INTEGER NOT NULL DEFAULT 0,
+             cached       INTEGER NOT NULL DEFAULT 0,
+             cache_write  INTEGER NOT NULL DEFAULT 0,
+             cache_write_1h INTEGER NOT NULL DEFAULT 0,
+             PRIMARY KEY (session_id, model)
+         );
+         CREATE INDEX IF NOT EXISTS idx_session_model_usage_model
+             ON session_model_usage(model);
+         -- Covering index for `spend_source`'s scoped inner aggregate.
+         CREATE INDEX IF NOT EXISTS idx_session_model_usage_spend
+             ON session_model_usage(session_id, input, output, cached, cache_write);",
+    )?
+    conn.exec(
+        "INSERT OR IGNORE INTO session_model_usage
+             (session_id, model, input, output, cached, cache_write)
+         SELECT s.id, s.model, s.input_tokens, s.output_tokens, s.cached_tokens,
+                s.cache_write_tokens
+           FROM sessions s
+          WHERE s.model IS NOT NULL
+            AND (s.input_tokens > 0 OR s.output_tokens > 0
+                 OR s.cached_tokens > 0 OR s.cache_write_tokens > 0)
+            AND NOT EXISTS (SELECT 1 FROM session_model_usage m
+                             WHERE m.session_id = s.id);",
+    )?
+    ensure_session_model_spend_view(conn)
+}
+
+/// Every session's spend attributed to a model, plus what could not be.
+/// Dropped and recreated, not `CREATE VIEW IF NOT EXISTS`.
+pub fn ensure_session_model_spend_view(conn: &sqlite::Connection) -> Result<(), sqlite::Error> {
+    conn.exec(
+        &format(
+            "DROP VIEW IF EXISTS session_model_spend;
+         CREATE VIEW session_model_spend AS {};",
+            spend_union("sessions"),
+        ),
+    )
+}
+
+/// The two git facts capturable only while a session is starting.
+pub fn ensure_git_context_columns(conn: &sqlite::Connection) -> Result<(), sqlite::Error> {
+    let columns = vec!["git_branch", "git_head_start"]
+    for column in columns.iter() {
+        if !has_column_checked(conn, "sessions", column)? {
+            conn.exec(&format("ALTER TABLE sessions ADD COLUMN {column} TEXT;"))?
+        }
+    }
+    Ok(())
+}
+
+/// Every table this build knows about. The migration below drops anything
+/// else that points at `sessions`, so a table added here without being
+/// added to this list would be deleted on the next open.
+pub const KNOWN_TABLES: &[&str] = &[
+    "projects",
+    "sessions",
+    "active_panes",
+    "supporting_terminals",
+    "project_favorites",
+    "deleted_external_ids",
+    "app_meta",
+    "session_presets",
+    "session_events",
+    "session_usage_samples",
+    "session_model_usage",
+    "prompt_templates",
+    "response_usage",
+    "usage_daily",
+]
+
+/// Drops tables left behind by earlier builds that still hold a foreign key
+/// into `sessions` (e.g. `session_output`).
+pub fn drop_orphan_session_children(conn: &sqlite::Connection) -> Result<(), sqlite::Error> {
+    let orphans = orphan_session_child_tables(conn)?
+    for table in orphans.iter() {
+        // Quoted, not interpolated bare: the name comes from `sqlite_master`.
+        conn.exec(&format("DROP TABLE IF EXISTS \"{}\";", table.replace('"', "\"\"")))?
+    }
+    Ok(())
+}
+
+/// Rewrite every `started_at`/`ended_at` cell into ISO-8601 UTC
+/// (`YYYY-MM-DDTHH:MM:SS.fffZ`). Idempotent; NULLs pass through unchanged.
+pub fn normalise_session_timestamps(conn: &sqlite::Connection) -> Result<(), sqlite::Error> {
+    conn.exec(
+        "UPDATE sessions
+            SET started_at = strftime('%Y-%m-%dT%H:%M:%fZ', started_at)
+          WHERE started_at IS NOT NULL;
+         UPDATE sessions
+            SET ended_at = strftime('%Y-%m-%dT%H:%M:%fZ', ended_at)
+          WHERE ended_at IS NOT NULL;",
+    )?
+    Ok(())
+}
+
+/// Tables that reference `sessions` or `projects` but are not in
+/// [`KNOWN_TABLES`]. Shared by the migration and its test.
+pub fn orphan_session_child_tables(conn: &sqlite::Connection) -> Result<
+    Vec<String>,
+    sqlite::Error,
+> {
+    let names = query_all(
+        conn,
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+        &[],
+        fn(r) { r.text(0) },
+    )?
+    let mut orphans: Vec<String> = Vec::new()
+    for name in names.iter() {
+        let mut known = false
+        for k in KNOWN_TABLES.iter() {
+            if *k == name.as_str() {
+                known = true
+            }
+        }
+        if known {
+            continue
+        }
+        let refs: i64 = conn.query_row(
+            &format(
+                "SELECT COUNT(*) FROM pragma_foreign_key_list(\"{}\") WHERE \"table\" IN ('sessions', 'projects')",
+                name.replace('"', "\"\""),
+            ),
+            &[],
+            fn(r) { Ok(r.i64(0)) },
+        )?
+        if refs > 0 {
+            orphans.push(name.clone())
+        }
+    }
+    Ok(orphans)
+}
+
+/// Adds `ON DELETE CASCADE` to the child foreign keys for existing
+/// databases. SQLite can't add a foreign-key clause in place, so each table
+/// is rebuilt — and since `DROP TABLE` takes indexes with it, every index
+/// is recreated here.
+pub fn ensure_delete_cascades(conn: &sqlite::Connection) -> Result<(), sqlite::Error> {
+    // `pragma_foreign_key_list` reports the clause per FK. `sessions` is the
+    // representative: the three tables are rebuilt together.
+    let already: bool = has_column_cascade(conn)?
+    if already {
+        return Ok(())
+    }
+    // FK enforcement must be off across the rebuild. `foreign_keys` is a
+    // no-op inside a transaction, hence the separate statements around it.
+    conn.exec("PRAGMA foreign_keys=OFF;")?
+    let result = rebuild_cascades(conn)
+    if result.is_err() {
+        // Leaving the transaction open would poison every later write.
+        let _ = conn.exec("ROLLBACK;")
+    }
+    let fk_result = conn.exec("PRAGMA foreign_keys=ON;")
+    match result {
+        Err(e) => Err(e)
+        Ok(()) => fk_result
+    }
+}
+
+fn has_column_cascade(conn: &sqlite::Connection) -> Result<bool, sqlite::Error> {
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_foreign_key_list('sessions') WHERE \"table\" = 'projects' AND \"on_delete\" = 'CASCADE'",
+        &[],
+        fn(r) { Ok(r.i64(0)) },
+    )?
+    Ok(count > 0)
+}
+
+/// Copy by intersection, not a hand-written column list: a column added by
+/// a later migration is re-added afterward; one from an earlier migration
+/// is present in both.
+fn carry_over(conn: &sqlite::Connection, table: &str) -> Result<String, sqlite::Error> {
+    let new_cols = column_names(conn, &format("{table}_new"))?
+    let old_cols = column_names(conn, table)?
+    let mut picked: Vec<String> = Vec::new()
+    for c in new_cols.iter() {
+        let mut present = false
+        for o in old_cols.iter() {
+            if *o == *c {
+                present = true
+            }
+        }
+        if present {
+            picked.push(c.clone())
+        }
+    }
+    Ok(picked.join(", "))
+}
+
+fn rebuild_cascades(conn: &sqlite::Connection) -> Result<(), sqlite::Error> {
+    conn.exec("BEGIN")?
+    let rebuild = fn() -> Result<(), sqlite::Error> {
+        conn.exec(
+            "CREATE TABLE sessions_new (
+                 id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                 project_id  INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                 tool        TEXT NOT NULL,
+                 pane_id     INTEGER,
+                 pid         INTEGER,
+                 cwd         TEXT NOT NULL,
+                 bg_color    TEXT,
+                 -- Same encoding as the live schema. The datetime() form
+                 -- is space-separated, which sorts before every ISO-8601
+                 -- value of the same day under a byte-wise compare, so a
+                 -- rebuild carrying it silently undid the normalisation
+                 -- migration for every row written afterwards.
+                 started_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+                 ended_at    TEXT,
+                 exit_code   INTEGER,
+                 status      TEXT NOT NULL DEFAULT 'active'
+                             CHECK(status IN ('active', 'waiting', 'ended', 'crashed')),
+                 external_id TEXT,
+                 auto_accept INTEGER NOT NULL DEFAULT 0,
+                 title       TEXT,
+                 tab_position   INTEGER,
+                 input_tokens   INTEGER NOT NULL DEFAULT 0,
+                 output_tokens  INTEGER NOT NULL DEFAULT 0,
+                 cached_tokens  INTEGER NOT NULL DEFAULT 0,
+                 model          TEXT,
+                 git_branch     TEXT,
+                 git_head_start TEXT
+             );
+             CREATE TABLE supporting_terminals_new (
+                 id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                 session_id  INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                 tmux_window TEXT    NOT NULL,
+                 label       TEXT    NOT NULL,
+                 created_at  TEXT    NOT NULL DEFAULT (datetime('now'))
+             );
+             CREATE TABLE active_panes_new (
+                 pane_id     INTEGER PRIMARY KEY,
+                 project_id  INTEGER REFERENCES projects(id) ON DELETE CASCADE,
+                 session_id  INTEGER REFERENCES sessions(id) ON DELETE CASCADE,
+                 tab_id      INTEGER,
+                 cwd         TEXT,
+                 updated_at  TEXT NOT NULL DEFAULT (datetime('now'))
+             );",
+        )?
+        let tables = vec!["sessions", "supporting_terminals", "active_panes"]
+        for table in tables.iter() {
+            let cols = carry_over(conn, table)?
+            conn.exec(&format("INSERT INTO {table}_new ({cols}) SELECT {cols} FROM {table};"))?
+            conn.exec(&format("DROP TABLE {table};"))?
+            conn.exec(&format("ALTER TABLE \"{table}_new\" RENAME TO \"{table}\";"))?
+        }
+        // Recreated here because `DROP TABLE` above took them with it.
+        conn.exec(
+            "CREATE INDEX IF NOT EXISTS idx_sessions_project ON sessions(project_id);
+             CREATE INDEX IF NOT EXISTS idx_sessions_started ON sessions(started_at DESC);
+             CREATE INDEX IF NOT EXISTS idx_sessions_pid ON sessions(pid);
+             CREATE INDEX IF NOT EXISTS idx_sessions_status ON sessions(status);
+             CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_external_id
+                 ON sessions(external_id) WHERE external_id IS NOT NULL;
+             CREATE INDEX IF NOT EXISTS idx_supporting_terminals_session
+                 ON supporting_terminals(session_id);",
+        )?
+        conn.exec("COMMIT;")?
+        Ok(())
+    }
+    rebuild()
+}
+
+/// Runs the base schema, then every migration in [`SCHEMA_MIGRATIONS`] order,
+/// then stamps `PRAGMA user_version`. Every migration is replayed on any
+/// open that is not already current; each is individually idempotent.
+///
+/// - **A database written by a newer build is refused, not opened.**
+/// - **An already-current database skips the replay.**
+/// No transaction wraps the loop (rebuild migrations open their own, and
+/// `PRAGMA foreign_keys=OFF` is a no-op inside one), so a run that dies
+/// partway leaves earlier migrations applied with `user_version` unbumped
+/// and the next open replays from the top.
+pub fn run_migrations(conn: &sqlite::Connection) -> Result<(), sqlite::Error> {
+    let stamped = user_version(conn)?
+    if stamped > SCHEMA_VERSION {
+        return Err(
+            db_err(
+                &format(
+                    "this database was written by a newer version of ShibaTerm (schema {stamped}, this build understands {SCHEMA_VERSION}). Update ShibaTerm, or set SHIBATERM_DATA_DIR to another data directory.",
+                ),
+            ),
+        )
+    }
+    if stamped == SCHEMA_VERSION {
+        return Ok(())
+    }
+    conn.exec(MIGRATIONS)?
+    // Retire the derived view before anything else runs. SQLite refuses to
+    // `DROP TABLE sessions` while a view references it.
+    conn.exec("DROP VIEW IF EXISTS session_model_spend;")?
+    for m in SCHEMA_MIGRATIONS.iter() {
+        if let Err(e) = (m.apply)(conn) {
+            // Name the migration that failed.
+            eprintln("[db] migration {} failed: {e}", debug_str(m.name))
+            // The view was retired up front; recreate it so a failed run
+            // does not leave every later open with the view gone.
+            let _ = ensure_session_model_spend_view(conn)
+            return Err(e)
+        }
+    }
+    // `user_version` takes a literal, not a bind parameter.
+    conn.exec(&format("PRAGMA user_version = {SCHEMA_VERSION};"))?
+    Ok(())
+}
+
+/// The schema version recorded in this database file. A database written
+/// before the stamp existed reports 0.
+pub fn user_version(conn: &sqlite::Connection) -> Result<i64, sqlite::Error> {
+    conn.user_version()
+}
+
+/// Read a bookkeeping marker from `app_meta`, or `None` if unset. Takes a
+/// `&Connection` so the read can be enrolled in the caller's transaction.
+pub fn meta_get(conn: &sqlite::Connection, key: &str) -> Result<Option<String>, sqlite::Error> {
+    match conn.query_row(
+        "SELECT value FROM app_meta WHERE key = ?1",
+        &[sqlite::Value::Text(key.to_string())],
+        fn(r) { r.text(0) },
+    ) {
+        Ok(v) => Ok(Some(v))
+        Err(e) => {
+            if e.code == 101 {
+                Ok(None)
+            } else {
+                Err(e)
+            }
+        }
+    }
+}
+
+/// Write (or overwrite) an `app_meta` marker. See [`meta_get`].
+pub fn meta_set(conn: &sqlite::Connection, key: &str, value: &str) -> Result<(), sqlite::Error> {
+    conn.execute(
+        "INSERT INTO app_meta (key, value, updated_at)
+         VALUES (?1, ?2, datetime('now'))
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value,
+                                        updated_at = excluded.updated_at",
+        &[sqlite::Value::Text(key.to_string()), sqlite::Value::Text(value.to_string())],
+    )?
+    Ok(())
+}
+
+/// PRAGMAs that must be re-issued for every new pool connection. WAL mode is
+/// sticky on the file, but `foreign_keys`, `busy_timeout` and `synchronous`
+/// are per-connection.
+fn init_connection(c: &sqlite::Connection) -> Result<(), sqlite::Error> {
+    // Every query goes through the statement cache, sized at 64 statements.
+    c.set_statement_cache_capacity(64)
+    c.exec(
+        &format(
+            "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000; PRAGMA cache_size=-{CACHE_SIZE_KIB};",
+        ),
+    )
+}
+
+/// The in-memory variant: WAL is not supported on `:memory:`; only the
+/// FK/busy_timeout pragmas (plus the 64-statement cache).
+fn init_memory_connection(c: &sqlite::Connection) -> Result<(), sqlite::Error> {
+    c.set_statement_cache_capacity(64)
+    c.exec("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")
+}
+
+fn default_components() -> Vec<String> {
+    let mut out: Vec<String> = Vec::new()
+    for c in DEFAULT_IGNORED_COMPONENTS.iter() {
+        out.push(c.to_string())
+    }
+    out
+}
+
+/// A lazily-filled pool of up to 8 stored connections to one database.
+/// `get` pops a stored connection or opens a new one (with the init
+/// pragmas); `put` returns it, dropping extras beyond 8. For in-memory
+/// databases every connection opens the same shared-cache URI and `anchor`
+/// is held for the pool's life so the database outlives any checkout.
+#[derive(Clone)]
+pub struct Pool { inner: Arc<PoolInner> }
+
+/// Stored checkouts behind a `Send` newtype: connections are only ever
+/// touched while the lock is held (pop/push), never shared.
+pub struct SharedConns { lock: Mutex<Vec<sqlite::Connection>> }
+
+unsafe impl Send for SharedConns {}
+
+unsafe impl Sync for SharedConns {}
+
+struct PoolInner {
+    conns: SharedConns
+    live: Mutex<usize>
+    available: Condvar
+    path: String
+    flags: sqlite::Flags
+    memory: bool
+    anchor: Option<sqlite::Connection>
+    file_identity: Option<(u64, u64)>
+    existing_only: bool
+}
+
+// The anchor is opened once at construction and only held (keeping a
+// shared-cache in-memory database alive); it is never touched again except by
+// `Drop` (close) on whichever thread drops the last `Arc`. Sound only because
+// sqlite connections are used in serialized threading mode and never
+// concurrently; the pool can then move between threads freely. Stored
+// connections are only touched under `conns.lock` (see `SharedConns`).
+unsafe impl Send for PoolInner {}
+
+unsafe impl Sync for PoolInner {}
+
+impl Pool {
+    fn open_with_anchor(
+        path: String,
+        flags: sqlite::Flags,
+        memory: bool,
+        existing_only: bool,
+    ) -> Result<Pool, sqlite::Error> {
+        let (anchor, file_identity) = if memory {
+            let anchor_conn = sqlite::Connection::open(&path, flags)?
+            init_memory_connection(&anchor_conn)?
+            (Some(anchor_conn), None)
+        } else {
+            // File pools open (and validate pragmas on) one connection, then
+            // drop it.
+            let probe = sqlite::Connection::open(&path, flags)?
+            init_connection(&probe)?
+            let identity = match fs::metadata(&path) {
+                Ok(m) => Some((m.dev(), m.ino()))
+                Err(e) => {
+                    if existing_only {
+                        // No identity, no stamp check worth trusting: refuse
+                        // the pool rather than silently running unguarded.
+                        return Err(existing_open_error(db_err(&e.message()), &path))
+                    }
+                    None
+                }
+            }
+            // Existing-only pools keep the probe open as their anchor: the
+            // handle pins the inode, so a delete+recreate race cannot
+            // silently swap the database under the stamp check — `get`
+            // compares the path's identity against this one and refuses
+            // when it differs or is gone (round-A/B review).
+            let held = if existing_only {
+                Some(probe)
+            } else {
+                None
+            }
+            (held, identity)
+        }
+        Ok(
+            Pool { inner: Arc::new(
+                PoolInner {
+                    conns: SharedConns { lock: Mutex::new(Vec::new()) },
+                    live: Mutex::new(0),
+                    available: Condvar::new(),
+                    path,
+                    flags,
+                    memory,
+                    anchor,
+                    file_identity,
+                    existing_only,
+                },
+            ) },
+        )
+    }
+    pub fn open_file(path: &str) -> Result<Pool, sqlite::Error> {
+        Pool::open_with_anchor(path.to_string(), sqlite::Flags::create(), false, false)
+    }
+    /// Open an existing file without `CREATE`: a database deleted between
+    /// the caller's existence check and this open must fail, never be
+    /// silently recreated empty (which then reads as a version-0 stamp).
+    pub fn open_file_existing(path: &str) -> Result<Pool, sqlite::Error> {
+        Pool::open_with_anchor(path.to_string(), sqlite::Flags::read_write(), false, true)
+    }
+    pub fn open_memory(uri: &str) -> Result<Pool, sqlite::Error> {
+        Pool::open_with_anchor(
+            uri.to_string(),
+            sqlite::Flags::create().or(sqlite::Flags::uri()),
+            true,
+            false,
+        )
+    }
+    /// Pop a stored connection, or open a new one with the init pragmas. Blocks
+    /// while 8 checkouts are live, giving up after 30s (the connection
+    /// timeout) instead of hanging forever on a leaked guard or a nested
+    /// transaction on one thread; the returned guard decrements the live count
+    /// when put back or dropped.
+    pub fn get(&self) -> Result<PooledConn, sqlite::Error> {
+        if self.inner.existing_only {
+            let Some((dev, ino)) = self.inner.file_identity else {
+                return Err(missing_db_error(&self.inner.path))
+            }
+            let unchanged = match fs::metadata(&self.inner.path) {
+                Ok(m) => m.dev() == dev && m.ino() == ino
+                Err(e) => {
+                    if e.kind() == io::ErrorKind::NotFound {
+                        return Err(missing_db_error(&self.inner.path))
+                    }
+                    return Err(db_err(&e.message()))
+                }
+            }
+            if !unchanged {
+                return Err(missing_db_error(&self.inner.path))
+            }
+        }
+        let mut timed_out = false
+        let pooled: Option<sqlite::Connection> = {
+            let mut live = self.inner.live.lock_ignore_poison()
+            loop {
+                let popped = {
+                    let mut guard = self.inner.conns.lock.lock_ignore_poison()
+                    guard.pop()
+                }
+                match popped {
+                    Some(c) => {
+                        *live += 1
+                        break Some(c)
+                    }
+                    None => {
+                        if *live < 8 {
+                            *live += 1
+                            break None
+                        }
+                        if self.inner.available.wait_timeout(&mut live, Duration::from_secs(30)) {
+                            timed_out = true
+                            break None
+                        }
+                    }
+                }
+            }
+        }
+        if timed_out {
+            return Err(
+                db_err(
+                    "timed out waiting for a pooled connection (8 checkouts are live; a leaked guard or a nested transaction on one thread deadlocks here)",
+                ),
+            )
+        }
+        let c = match pooled {
+            Some(c) => c
+            None => {
+                let opened = fn() -> Result<sqlite::Connection, sqlite::Error> {
+                    let c = sqlite::Connection::open(&self.inner.path, self.inner.flags)?
+                    if self.inner.memory {
+                        init_memory_connection(&c)?
+                    } else {
+                        init_connection(&c)?
+                    }
+                    Ok(c)
+                }()
+                match opened {
+                    Ok(c) => c
+                    Err(e) => {
+                        self.release_live()
+                        return Err(e)
+                    }
+                }
+            }
+        }
+        Ok(PooledConn { conn: Some(c), pool: self.clone() })
+    }
+    fn release_live(&self) {
+        {
+            let mut live = self.inner.live.lock_ignore_poison()
+            *live = live.saturating_sub(1)
+        }
+        self.inner.available.notify_one()
+    }
+    /// Return a checked-out guard to the pool (cap 8 stored; extras drop).
+    /// Panics on a guard belonging to another pool. Putting an emptied
+    /// guard (its connection taken) frees the live slot; do not also call
+    /// `put_detached` for that connection.
+    pub fn put(&self, mut conn: PooledConn) {
+        if !Arc::ptr_eq(&conn.pool.inner, &self.inner) {
+            panic("PooledConn returned to the wrong pool")
+        }
+        match conn.take_conn() {
+            Some(c) => self.put_detached(c)
+            None => self.release_live()
+        }
+    }
+    /// Return a detached connection whose live slot is still counted
+    /// (WideCache extracted it from its guard): uncount, store, wake one.
+    /// A connection left inside a transaction (e.g. by a panicking
+    /// `with_tx` closure unwinding through guard `Drop`) is rolled back
+    /// before storing; one that cannot be rolled back is closed, never
+    /// pooled, so no pooled slot ever carries an open transaction.
+    pub fn put_detached(&self, c: sqlite::Connection) {
+        let rolled_back = match c.exec("ROLLBACK;") {
+            Ok(()) => true
+            Err(_) => false
+        }
+        let clean = c.is_autocommit() || (rolled_back && c.is_autocommit())
+        {
+            let mut live = self.inner.live.lock_ignore_poison()
+            *live = live.saturating_sub(1)
+            if clean {
+                let _ = c.exec("PRAGMA foreign_keys=ON;")
+                let mut guard = self.inner.conns.lock.lock_ignore_poison()
+                if guard.len() < 8 {
+                    guard.push(c)
+                }
+            }
+        }
+        self.inner.available.notify_one()
+    }
+}
+
+/// One live pool checkout. Derefs to the pooled `sqlite::Connection`; dropping
+/// the guard (or `pool.put(guard)`) returns it and frees a live slot, so at
+/// most 8 connections exist at once.
+pub struct PooledConn {
+    conn: Option<sqlite::Connection>
+    pool: Pool
+}
+
+impl PooledConn {
+    /// Take the connection out without freeing the live slot; the slot is
+    /// freed by `Pool::put_detached` (WideCache) or `pool.put(self)`. The
+    /// caller owns the slot from here: dropping the extracted connection
+    /// without `put_detached` leaks it (a later `get` times out).
+    pub fn take_conn(&mut self) -> Option<sqlite::Connection> {
+        self.conn.take()
+    }
+}
+
+impl Deref for PooledConn {
+    type Target = sqlite::Connection
+    fn deref(&self) -> &sqlite::Connection {
+        let Some(c) = &self.conn else {
+            panic("connection already taken from pooled guard")
+        }
+        c
+    }
+}
+
+impl Drop for PooledConn {
+    fn drop(&mut self) {
+        if let Some(c) = self.conn.take() {
+            self.pool.put_detached(c)
+        }
+    }
+}
+
+/// Raises a connection's page cache to [`WIDE_QUERY_CACHE_SIZE_KIB`] and
+/// puts it back (restored to [`CACHE_SIZE_KIB`]) on drop — a one-way
+/// `PRAGMA cache_size` would leave any connection that ever ran a wide
+/// query holding the wide budget forever.
+///
+/// Shiba shape: owns its checkout. `WideCache::raise(db)` checks one out of
+/// `db`'s pool; failing that, `WideCache::raise_with(conn)` wraps a caller-held
+/// connection and its `Drop` restores the cache size but cannot return the
+/// connection to a pool it does not know — call `finish()` to hand it back
+/// explicitly:
+///
+/// ```text
+/// let wide = WideCache::raise(&db)?;
+/// wide.conn().query_row(...)  // borrowed checkout
+/// // drop restores -2048 and returns the connection to the pool
+/// ```
+pub struct WideCache {
+    conn: Option<sqlite::Connection>
+    pool: Option<Pool>
+}
+
+impl WideCache {
+    /// Check a connection out of `db`'s pool and raise its cache budget.
+    /// A budget that could not be raised costs speed, never correctness.
+    pub fn raise(db: &Database) -> Result<WideCache, sqlite::Error> {
+        let mut guard = db.pool.get()?
+        let Some(conn) = guard.take_conn() else {
+            db.pool.put(guard)
+            return Err(db_err("pool guard held no connection"))
+        }
+        let _ = conn.exec(&format("PRAGMA cache_size=-{WIDE_QUERY_CACHE_SIZE_KIB};"))
+        Ok(
+            WideCache {
+                conn: Some(conn),
+                pool: Some(db.pool.clone()),
+            },
+        )
+    }
+    /// Raise a caller-held connection's cache budget; pair with [`Self::finish`]
+    /// (or let `Drop` restore the budget and close the connection).
+    pub fn raise_with(conn: sqlite::Connection) -> Result<WideCache, sqlite::Error> {
+        let _ = conn.exec(&format("PRAGMA cache_size=-{WIDE_QUERY_CACHE_SIZE_KIB};"))
+        Ok(
+            WideCache {
+                conn: Some(conn),
+                pool: None,
+            },
+        )
+    }
+    /// The raised connection.
+    pub fn conn(&self) -> &sqlite::Connection {
+        let Some(c) = &self.conn else {
+            panic("WideCache::conn after finish")
+        }
+        c
+    }
+    /// Restore the pool cache budget and return the connection to its pool
+    /// (or hand it back to the caller when raised with `raise_with`).
+    pub fn finish(mut self) -> Option<sqlite::Connection> {
+        let conn = self.conn.take()
+        match &self.pool {
+            Some(pool) => {
+                if let Some(c) = conn {
+                    let _ = c.exec(&format("PRAGMA cache_size=-{CACHE_SIZE_KIB};"))
+                    pool.put_detached(c)
+                }
+                None
+            }
+            None => {
+                if let Some(c) = conn {
+                    let _ = c.exec(&format("PRAGMA cache_size=-{CACHE_SIZE_KIB};"))
+                    Some(c)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
+impl Drop for WideCache {
+    fn drop(&mut self) {
+        if let Some(c) = self.conn.take() {
+            let _ = c.exec(&format("PRAGMA cache_size=-{CACHE_SIZE_KIB};"))
+            if let Some(pool) = &self.pool {
+                pool.put_detached(c)
+            }
+        }
+    }
+}
+
+/// `RwLock<Vec<String>>` behind a `Send` newtype: the payload is only ever
+/// touched whole under the lock, so sharing the lock across threads is
+/// sound even though shiba's `Sync` impl wants a `Sync` payload.
+pub struct SharedComponents { lock: RwLock<Vec<String>> }
+
+unsafe impl Send for SharedComponents {}
+
+unsafe impl Sync for SharedComponents {}
+
+pub struct Database {
+    pub pool: Pool
+    /// Monotonic counter bumped whenever a `supporting_terminals` row is
+    /// inserted or deleted.
+    inner: Arc<DatabaseInner>
+}
+
+// `Database` is shared across threads (`Arc<Database>` in the monitor):
+// the pool's checkouts move between threads whole, and the inner state is
+// lock-guarded. `Connection` is `Send` but not `Sync` in the sqlite
+// binding, which otherwise poisons `Arc<Database>: Send`.
+unsafe impl Send for Database {}
+
+unsafe impl Sync for Database {}
+
+struct DatabaseInner {
+    /// Monotonic counter bumped whenever a `supporting_terminals` row is
+    /// inserted or deleted. `PaneTracker`'s cache compares against it and
+    /// rebuilds only when it moved.
+    supporting_terminals_gen: AtomicU64
+    /// Ancestor directory names that disqualify a discovered path. Seeded
+    /// with `DEFAULT_IGNORED_COMPONENTS`, replaced from config at startup.
+    ignored_path_components: SharedComponents
+}
+
+impl Database {
+    fn new(pool: Pool) -> Database {
+        Database {
+            pool,
+            inner: Arc::new(
+                DatabaseInner {
+                    supporting_terminals_gen: AtomicU64::new(0),
+                    ignored_path_components: SharedComponents { lock: RwLock::new(
+                        default_components(),
+                    ) },
+                },
+            ),
+        }
+    }
+}
+
+impl Database {
+    /// Open (creating if needed) the database at `path`, run migrations on
+    /// a borrowed checkout, and stamp `user_version`.
+    pub fn open(path: Path) -> Result<Database, sqlite::Error> {
+        let db = Database::open_pool(path)?
+        // Run migrations once on a borrowed connection. The pool's init has
+        // already set WAL + foreign_keys + synchronous + busy_timeout.
+        let conn = db.pool.get()?
+        let migrated = run_migrations(&conn)
+        db.pool.put(conn)
+        migrated?
+        Ok(db)
+    }
+    /// Open a database that already exists, **without migrating it** — the
+    /// entry point for a second process (the companion CLI) reading the
+    /// database the desktop app owns. Refuses a missing file and a schema
+    /// stamp other than 0 (pre-stamp, accepted) or [`SCHEMA_VERSION`].
+    /// Opened read-write despite being a read-only caller: WAL needs its
+    /// shared-memory index attachable.
+    pub fn open_existing(path: Path) -> Result<Database, sqlite::Error> {
+        if !path.exists() {
+            return Err(
+                db_err(
+                    &format(
+                        "no ShibaTerm database at {}. Start the ShibaTerm app once to create it, or set SHIBATERM_DATA_DIR to another data directory.",
+                        path.display(),
+                    ),
+                ),
+            )
+        }
+        let path_text = path.to_string_lossy()
+        let db = match Database::open_pool_existing(path) {
+            Ok(db) => db
+            Err(e) => return Err(existing_open_error(e, &path_text))
+        }
+        let conn = match db.pool.get() {
+            Ok(c) => c
+            Err(e) => return Err(existing_open_error(e, &path_text))
+        }
+        let stamped = user_version(&conn)
+        db.pool.put(conn)
+        let stamped = stamped?
+        // A database written before the stamp existed reads 0 despite having
+        // the columns, so `0` is accepted.
+        if stamped != 0 && stamped != SCHEMA_VERSION {
+            // Which side is stale decides what the user should do.
+            let advice = if stamped > SCHEMA_VERSION {
+                "Update this tool to the same version as the ShibaTerm app — a read-only tool will not rewrite your schema."
+            } else {
+                "Open the ShibaTerm app once to migrate it — a read-only tool will not rewrite your schema."
+            }
+            return Err(
+                db_err(
+                    &format(
+                        "this database is at schema {stamped} and this build understands {SCHEMA_VERSION}. {advice}",
+                    ),
+                ),
+            )
+        }
+        Ok(db)
+    }
+    /// The pool half of [`Self::open`], without the migration pass.
+    fn open_pool(path: Path) -> Result<Database, sqlite::Error> {
+        if let Some(parent) = path.parent() {
+            if let Err(e) = fs::create_dir_all(parent) {
+                if e.kind() != io::ErrorKind::AlreadyExists {
+                    return Err(db_err(&e.message()))
+                }
+            }
+        }
+        let pool = Pool::open_file(&path.to_string_lossy())?
+        Ok(Database::new(pool))
+    }
+    /// [`Self::open_pool`] without `CREATE` and without creating the parent
+    /// directory: [`Self::open_existing`]'s pool half. A file deleted after
+    /// the existence check fails here instead of being recreated empty.
+    fn open_pool_existing(path: Path) -> Result<Database, sqlite::Error> {
+        let pool = Pool::open_file_existing(&path.to_string_lossy())?
+        Ok(Database::new(pool))
+    }
+    /// An in-memory database all pool clients share, via one
+    /// `file:<uuid>?mode=memory&cache=shared` URI and a held anchor
+    /// connection (mirroring `SqliteConnectionManager::memory()`).
+    pub fn open_in_memory() -> Result<Database, sqlite::Error> {
+        let uuid = format("{:x}{:x}", random::u64(), random::u64())
+        let uri = format("file:{uuid}?mode=memory&cache=shared")
+        let pool = Pool::open_memory(&uri)?
+        let db = Database::new(pool)
+        let conn = db.pool.get()?
+        let migrated = run_migrations(&conn)
+        db.pool.put(conn)
+        migrated?
+        Ok(db)
+    }
+    /// Borrow a pooled connection (owned checkout in shiba; return it via
+    /// `pool.put(conn)`). Pool errors surface as [`db_err`]-carried messages.
+    pub fn conn(&self) -> Result<PooledConn, sqlite::Error> {
+        self.pool.get()
+    }
+    /// A pooled connection for tests to assert against directly.
+    pub fn conn_for_tests(&self) -> Result<PooledConn, sqlite::Error> {
+        self.conn()
+    }
+    /// Run `f` against a single pooled connection inside one transaction:
+    /// commit on `Ok`, roll back on `Err` (explicit exec, never Drop).
+    ///
+    /// **Every multi-statement write goes through here.** Atomicity is
+    /// per-connection: work that must commit together is expressed as
+    /// statements against the one connection handed to `f` — why `f`
+    /// receives the connection, not `&self`. Nesting is unchecked: no `f`
+    /// may call another `db.*` write helper — a nested checkout while 8 are
+    /// live blocks in `get` until its 30s timeout errors. A panic in `f`
+    /// unwinds through the guard's `Drop`, which rolls the transaction
+    /// back before the connection re-enters the pool.
+    ///
+    /// `BEGIN IMMEDIATE`, not deferred: a deferred read-then-write
+    /// transaction takes its snapshot at the first `SELECT` and grabs the
+    /// write lock later, so a concurrent commit answers
+    /// `SQLITE_BUSY_SNAPSHOT` — not routed through the busy handler. Taking
+    /// the write lock up front turns that collision into a wait.
+    pub fn with_tx<T, F>(&self, f: F) -> Result<
+        T,
+        sqlite::Error,
+    > where F: FnOnce(&sqlite::Connection) -> Result<T, sqlite::Error> {
+        let conn = self.conn()?
+        if let Err(e) = conn.exec("BEGIN IMMEDIATE") {
+            self.pool.put(conn)
+            return Err(e)
+        }
+        let out = f(&conn)
+        match out {
+            Ok(value) => {
+                match conn.exec("COMMIT;") {
+                    Ok(()) => {
+                        self.pool.put(conn)
+                        Ok(value)
+                    }
+                    Err(e) => {
+                        let _ = conn.exec("ROLLBACK;")
+                        self.pool.put(conn)
+                        Err(e)
+                    }
+                }
+            }
+            Err(e) => {
+                let _ = conn.exec("ROLLBACK;")
+                self.pool.put(conn)
+                Err(e)
+            }
+        }
+    }
+    /// [`Self::with_tx`] for a closure that only reads: one consistent
+    /// snapshot across several statements, without taking the write lock.
+    /// Deferred is safe here precisely because the closure never writes.
+    pub fn with_read_tx<T, F>(&self, f: F) -> Result<
+        T,
+        sqlite::Error,
+    > where F: FnOnce(&sqlite::Connection) -> Result<T, sqlite::Error> {
+        let conn = self.conn()?
+        if let Err(e) = conn.exec("BEGIN") {
+            self.pool.put(conn)
+            return Err(e)
+        }
+        let out = f(&conn)
+        match out {
+            Ok(value) => {
+                match conn.exec("COMMIT;") {
+                    Ok(()) => {
+                        self.pool.put(conn)
+                        Ok(value)
+                    }
+                    Err(e) => {
+                        let _ = conn.exec("ROLLBACK;")
+                        self.pool.put(conn)
+                        Err(e)
+                    }
+                }
+            }
+            Err(e) => {
+                let _ = conn.exec("ROLLBACK;")
+                self.pool.put(conn)
+                Err(e)
+            }
+        }
+    }
+    /// Truncate the write-ahead log back to nothing. Returns `Ok(())` even
+    /// when SQLite reports the checkpoint busy.
+    pub fn checkpoint_wal(&self) -> Result<(), sqlite::Error> {
+        let conn = self.conn()?
+        let result = conn.exec("PRAGMA wal_checkpoint(TRUNCATE);")
+        self.pool.put(conn)
+        match result {
+            Ok(()) => Ok(())
+            Err(e) => {
+                if e.is_busy() {
+                    Ok(())
+                } else {
+                    Err(e)
+                }
+            }
+        }
+    }
+    /// Replace the discovery path filter with the configured component list.
+    pub fn set_ignored_path_components(&self, components: Vec<String>) {
+        let mut guard = self.inner.ignored_path_components.lock.write_ignore_poison()
+        *guard = components
+    }
+    /// The component list `has_ignored_ancestor` is applied against.
+    pub fn ignored_path_components(&self) -> Vec<String> {
+        let guard = self.inner.ignored_path_components.lock.read_ignore_poison()
+        let mut out: Vec<String> = Vec::new()
+        for s in guard.iter() {
+            out.push(s.clone())
+        }
+        out
+    }
+    /// The configured component list, for the discovery scan's log line.
+    pub fn ignored_path_components_for_report(&self) -> Vec<String> {
+        self.ignored_path_components()
+    }
+    /// True when `path` is disqualified from becoming a project by the
+    /// configured filter.
+    pub fn is_ignored_project_path(&self, path: &str) -> bool {
+        pkg::base::path_filter::has_ignored_ancestor(path, &self.ignored_path_components())
+    }
+    /// Current value of the `supporting_terminals` change counter.
+    pub fn supporting_terminals_generation(&self) -> u64 {
+        self.inner.supporting_terminals_gen.load()
+    }
+    /// Invalidate every cached view of `supporting_terminals`. Called after
+    /// the write has landed.
+    pub fn bump_supporting_terminals_generation(&self) {
+        let _ = self.inner.supporting_terminals_gen.fetch_add(1)
+    }
+    /// Forget every source's incremental-discovery watermark, so the next
+    /// scan re-examines each tool's whole session tree. The prefixes are
+    /// discovery's key spellings, inlined: db must not import discovery.
+    pub fn reset_discovery_watermarks(&self) -> Result<(), sqlite::Error> {
+        let conn = self.conn()?
+        let prefixes = vec!["discovery_watermark::", "discovery_import_cursor::"]
+        let mut result: Result<(), sqlite::Error> = Ok(())
+        for prefix in prefixes.iter() {
+            if let Err(e) = conn.execute(
+                "DELETE FROM app_meta WHERE key LIKE ?1 || '%'",
+                &[sqlite::Value::Text(prefix.to_string())],
+            ) {
+                result = Err(e)
+            }
+        }
+        self.pool.put(conn)
+        result
+    }
+    /// `<data root>/sessions.db`. Fallible because an unresolvable data
+    /// directory is fatal rather than something to guess around.
+    pub fn default_path() -> Result<PathBuf, io::Error> {
+        database_path()
+    }
+    pub fn run_migrations(conn: &sqlite::Connection) -> Result<(), sqlite::Error> {
+        run_migrations(conn)
+    }
+    pub fn user_version(conn: &sqlite::Connection) -> Result<i64, sqlite::Error> {
+        user_version(conn)
+    }
+    pub fn meta_get(conn: &sqlite::Connection, key: &str) -> Result<Option<String>, sqlite::Error> {
+        meta_get(conn, key)
+    }
+    pub fn meta_set(conn: &sqlite::Connection, key: &str, value: &str) -> Result<
+        (),
+        sqlite::Error,
+    > {
+        meta_set(conn, key, value)
+    }
+    /// Truncate all user-data tables in FK-safe order, plus `active_panes`
+    /// and `deleted_external_ids`, wrapped in a transaction. AUTOINCREMENT
+    /// counters are reset via `sqlite_sequence`, and the discovery
+    /// watermarks are cleared in the same transaction, so a failure cannot
+    /// leave truncated data un-rediscoverable.
+    pub fn truncate_all_user_data(&self) -> Result<(), sqlite::Error> {
+        self.with_tx(
+            fn(conn) -> Result<(), sqlite::Error> {
+                conn.execute("DELETE FROM supporting_terminals", &[])?
+                conn.execute("DELETE FROM active_panes", &[])?
+                conn.execute("DELETE FROM sessions", &[])?
+                conn.execute("DELETE FROM project_favorites", &[])?
+                conn.execute("DELETE FROM deleted_external_ids", &[])?
+                conn.execute("DELETE FROM projects", &[])?
+                // Same tx: every external session row is gone, so
+                // discovery must re-offer files (prefixes inlined, db must
+                // not import discovery).
+                conn.execute(
+                    "DELETE FROM app_meta WHERE key LIKE 'discovery_watermark::%' OR key LIKE 'discovery_import_cursor::%'",
+                    &[],
+                )?
+                // `sqlite_sequence` may be absent.
+                let _ = conn.execute("DELETE FROM sqlite_sequence", &[])
+                Ok(())
+            },
+        )?
+        self.bump_supporting_terminals_generation()
+        Ok(())
+    }
+    pub fn upsert_active_pane(
+        &self,
+        pane_id: u32,
+        project_id: i64,
+        session_id: Option<i64>,
+        cwd: &str,
+    ) -> Result<(), sqlite::Error> {
+        let conn = self.conn()?
+        let session_value = match session_id {
+            Some(id) => sqlite::Value::Integer(id)
+            None => sqlite::Value::Null
+        }
+        let result = conn.execute(
+            "INSERT OR REPLACE INTO active_panes (pane_id, project_id, session_id, cwd, updated_at) VALUES (?, ?, ?, ?, datetime('now'))",
+            &[
+                sqlite::Value::Integer(pane_id as i64),
+                sqlite::Value::Integer(project_id),
+                session_value,
+                sqlite::Value::Text(cwd.to_string()),
+            ],
+        )
+        self.pool.put(conn)
+        result?
+        Ok(())
+    }
+    pub fn remove_active_pane(&self, pane_id: u32) -> Result<(), sqlite::Error> {
+        let conn = self.conn()?
+        let result = conn.execute(
+            "DELETE FROM active_panes WHERE pane_id = ?",
+            &[sqlite::Value::Integer(pane_id as i64)],
+        )
+        self.pool.put(conn)
+        result?
+        Ok(())
+    }
+    /// Every `tool` value in the table that is not already canonical. Empty
+    /// is the invariant `canonicalise_tool_column` establishes.
+    pub fn non_canonical_tool_spellings(&self) -> Result<Vec<String>, sqlite::Error> {
+        let conn = self.conn()?
+        let rows = query_all(&conn, "SELECT DISTINCT tool FROM sessions", &[], fn(r) { r.text(0) })
+        self.pool.put(conn)
+        let rows = rows?
+        let mut out: Vec<String> = Vec::new()
+        for stored in rows.iter() {
+            if Tool::from(stored.as_str()).as_str() != stored.as_str() {
+                out.push(stored.clone())
+            }
+        }
+        Ok(out)
+    }
+}

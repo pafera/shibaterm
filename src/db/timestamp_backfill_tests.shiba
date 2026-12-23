@@ -1,0 +1,88 @@
+//! Tests for `timestamp_backfill.shiba`.
+//!
+//! `started_at`/`ended_at` read back through `list_sessions_for_project` and
+//! formatted with `to_rfc3339()`.
+use std::env
+use std::fs
+use std::time::DateTime
+
+use pkg::base::types::datetime_eq
+use pkg::db::schema::Database
+use pkg::db::timestamp_backfill::run
+
+fn insert_imported(db: &Database, path: &str, name: &str, external_id: &str) {
+    let project = db.upsert_project(name, path, None, false).unwrap()
+    let conn = db.conn().unwrap()
+    let result = conn.execute(
+        "INSERT INTO sessions (project_id, tool, cwd, started_at, status, external_id)
+         VALUES (?1, 'claude-code', ?2, strftime('%Y-%m-%dT%H:%M:%fZ','now'), 'waiting', ?3)",
+        &[
+            sqlite::Value::Integer(project),
+            sqlite::Value::Text(path.to_string()),
+            sqlite::Value::Text(external_id.to_string()),
+        ],
+    )
+    db.pool.put(conn)
+    let _ = result.unwrap()
+}
+
+#[test]
+fn an_imported_row_is_redated_from_its_transcript() {
+    let home = fs::TempDir::new().unwrap()
+    let enc = "-code-demo"
+    let dir = home.path().join(".claude").join("projects").join(enc)
+    fs::create_dir_all(&dir).unwrap()
+    fs::write(
+        dir.join("abcd.jsonl"),
+        "{\"timestamp\":\"2026-03-01T09:00:00Z\",\"type\":\"user\"}\n{\"timestamp\":\"2026-03-01T11:30:00Z\",\"type\":\"assistant\"}\n",
+    ).unwrap()
+    let home_text = home.path().to_string_lossy()
+    let _guard = env::scoped_var("HOME", home_text.as_str())
+    let db = Database::open_in_memory().unwrap()
+    // Imported the old way: dated to "now", no end.
+    insert_imported(&db, "/code/demo", "demo", "claude-code::-code-demo::abcd")
+    let tally = run(&db).unwrap()
+    match (&tally.repaired, &1) {
+        (left, right) => {
+            assert(
+                *left == *right,
+                &format(
+                    "assertion `left == right` failed: {}\n  left: {left:?}\n right: {right:?}",
+                    format("{tally:?}"),
+                ),
+            )
+        }
+    }
+    let projects = db.list_projects().unwrap()
+    let sessions = db.list_sessions_for_project(projects[0].id, true, 10).unwrap()
+    // Stored bytes are chrono's RFC 3339 spelling (`+00:00`); assert the
+    // raw column text, then the read-back instant below.
+    let conn = db.conn().unwrap()
+    let raw = conn.query_row(
+        "SELECT started_at, ended_at FROM sessions WHERE id = ?1",
+        &[sqlite::Value::Integer(sessions[0].id)],
+        fn(r) { Ok::<(String, String), sqlite::Error>((r.text(0)?, r.text(1)?)) },
+    ).unwrap()
+    db.pool.put(conn)
+    assert_eq(raw.0, "2026-03-01T09:00:00+00:00")
+    assert_eq(raw.1, "2026-03-01T11:30:00+00:00")
+    let ended = sessions[0].ended_at.clone().unwrap()
+    assert_eq(ended.to_utc().to_rfc3339(), "2026-03-01T11:30:00Z")
+    assert(
+        datetime_eq(
+            &sessions[0].started_at,
+            &DateTime::parse_rfc3339("2026-03-01T09:00:00Z").unwrap(),
+        ),
+        "started_at is the transcript's first record",
+    )
+    assert(run(&db).unwrap().already_done, "must not run twice")
+}
+
+#[test]
+fn a_pruned_transcript_leaves_the_row_alone() {
+    let db = Database::open_in_memory().unwrap()
+    insert_imported(&db, "/code/gone", "gone", "claude-code::-code-gone::missing")
+    let tally = run(&db).unwrap()
+    assert_eq(tally.repaired, 0)
+    assert_eq(tally.unreadable, 1)
+}

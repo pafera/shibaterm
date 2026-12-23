@@ -1,0 +1,525 @@
+//! Token-usage extraction from the session logs the state watchers already
+//! tail.
+//!
+//! Every function here is a pure parser over one line (or OpenCode message
+//! blob) the corresponding `StateSource` was going to read anyway — usage
+//! costs one extra field lookup per line, no extra I/O, no second cursor, no
+//! new failure mode.
+//!
+//! Each parser normalises to `TokenTotals`, whose `input` excludes cached
+//! tokens. Providers disagree about that: Claude Code reports fresh/cached
+//! input separately, Codex and OpenCode report a combined figure plus the
+//! cached subset. Normalising at extraction keeps the subtraction in one place
+//! per format instead of one per consumer.
+use std::collections::Map
+use std::json
+use std::time::DateTime
+
+use pkg::base::types::TokenTotals
+use pkg::config::pricing::{SURCHARGE_FAST_TAG, SURCHARGE_US_TAG}
+
+/// One usage observation: how many tokens, and (when the log says so) which
+/// model spent them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UsageSample {
+    pub tokens: TokenTotals
+    /// Verbatim model id from the log. Never synthesised — a session whose log
+    /// does not name a model gets no cost estimate rather than a guessed one.
+    pub model: Option<String>
+    /// The part of `tokens` a subagent spent, never a figure beside it.
+    ///
+    /// A subagent's tokens are the parent session's spend — one prompt, one
+    /// bill — so they are counted in `tokens` exactly once and recorded here
+    /// as well, to answer "how much of this went to subagents" without
+    /// making the total depend on which of two fields a reader adds up.
+    pub subagent: TokenTotals
+    /// Tokens split by the model that spent them.
+    ///
+    /// Empty on a freshly parsed line — the line's own `model` says whose the
+    /// tokens are. `merge` fills this as samples are folded together, so a
+    /// tick that saw two models attributes each one's tokens to it rather
+    /// than to whichever came last.
+    pub by_model: Map<String, TokenTotals>
+}
+
+impl UsageSample {
+    pub fn is_empty(&self) -> bool {
+        self.tokens.is_empty() && self.model.is_none()
+    }
+    /// Fold `other` in, keeping each model's own tokens under its own name.
+    ///
+    /// `by_model` is the attribution; `model` is only the label the row
+    /// carries when something wants a single one. A tick that saw two models
+    /// used to bank the whole sum under whichever appeared later, so a short
+    /// cheap turn could relabel a long expensive one.
+    pub fn merge(&mut self, other: UsageSample) {
+        self.tokens.add(other.tokens)
+        self.subagent.add(other.subagent)
+        // `other.tokens` is already split across `other.by_model` when that
+        // map is non-empty; crediting it again to `other.model` would double
+        // it under whichever model happened to report last.
+        let other_model = other.model.clone()
+        if other.by_model.is_empty() {
+            if let Some(model) = other_model.clone() {
+                // A model-only sample names a model without spending anything —
+                // a Codex `turn_context` line. Crediting its zero tokens would
+                // create a zero-token ledger row for that model, which then
+                // reads as the whole session's spend under a model that spent
+                // none of it. The name is still carried as the row's label
+                // below; only the attribution is skipped.
+                if !other.tokens.is_empty() {
+                    match self.by_model.get_mut(&model) {
+                        Some(existing) => existing.add(other.tokens)
+                        None => {
+                            self.by_model.insert(model, other.tokens)
+                        }
+                    }
+                }
+            }
+        }
+        for (model, totals) in other.by_model {
+            match self.by_model.get_mut(&model) {
+                Some(existing) => existing.add(totals)
+                None => {
+                    self.by_model.insert(model, totals)
+                }
+            }
+        }
+        // The later model wins.
+        if other_model.is_some() {
+            self.model = other_model
+        }
+    }
+    /// Fold in a delta read from a subagent's own transcript: the parent's
+    /// total and the subagent share both move by it.
+    pub fn merge_subagent(&mut self, other: UsageSample) {
+        let tokens = other.tokens
+        self.merge(other)
+        self.subagent.add(tokens)
+    }
+}
+
+/// Read a JSON field as `i64`, tolerating the float encoding some writers use
+/// for whole numbers. Missing / null / non-numeric reads as 0 so one absent
+/// field cannot discard the rest of a record.
+fn as_i64(value: Option<&json::Value>) -> i64 {
+    match value {
+        Some(v) => v.as_i64().or_else(fn() { v.as_f64().map(fn(f) { f as i64 }) }).unwrap_or(0)
+        None => 0
+    }
+}
+
+/// Negative counts are not a thing any provider emits; treating one as zero
+/// keeps a corrupt record from subtracting from a running total.
+fn non_negative(n: i64) -> i64 {
+    n.max(0)
+}
+
+/// Is this a model id a provider would bill for?
+///
+/// Claude Code writes `<synthetic>` for turns it generated itself — an
+/// interrupt notice, a local error. Those are not an API call and have no
+/// price, so carrying the name into the ledger creates a model that is
+/// permanently "unpriced" and, because the later model id wins within a tick,
+/// relabels whatever real tokens shared that tick with it.
+///
+/// Empty is refused for the same reason a missing field is: a session whose
+/// log does not name a model gets no estimate rather than a guessed one.
+fn is_real_model(id: &str) -> bool {
+    let placeholder = id.starts_with('<') && id.ends_with('>')
+    !id.is_empty() && !placeholder
+}
+
+/// Split a Claude Code usage block's cache writes by TTL.
+///
+/// `cache_creation_input_tokens` is the total; `cache_creation.ephemeral_5m_input_tokens`
+/// and `.ephemeral_1h_input_tokens` are its two products, billed at 1.25x and
+/// 2x fresh input. A writer that records no split (or a corrupt block with
+/// both halves zero) has its whole figure read as the 5-minute product — the
+/// rate it would have been priced at before the two buckets existed.
+fn cache_write_split(usage: &json::Value) -> (i64, i64) {
+    let total = non_negative(as_i64(usage.get("cache_creation_input_tokens")))
+    let creation = usage.get("cache_creation")
+    let five_minute = non_negative(
+        as_i64(creation.and_then(fn(c) { c.get("ephemeral_5m_input_tokens") })),
+    )
+    let one_hour = non_negative(
+        as_i64(creation.and_then(fn(c) { c.get("ephemeral_1h_input_tokens") })),
+    )
+    if five_minute == 0 && one_hour == 0 {
+        (total, 0)
+    } else {
+        (five_minute, one_hour)
+    }
+}
+
+/// The surcharge qualifier a Claude Code usage block names, or `None` for a
+/// request billed at its row's standard rates.
+///
+/// Claude Code writes `usage.speed` (`standard`/`fast`) and
+/// `usage.inference_geo` (`us`/`not_available`); both bill above the row's
+/// standard rates and stack. The tag names which apply — the multiplier is
+/// applied to the row the stripped model id resolves to (pricing's
+/// `cost_of`), so it needs no price row of its own. A missing or unrecognised
+/// value is the standard rate, never guessed into a surcharge.
+fn surcharge_tag(usage: &json::Value) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::new()
+    if usage.get("speed").and_then(fn(v) { v.as_str() }) == Some("fast") {
+        parts.push(SURCHARGE_FAST_TAG)
+    }
+    if usage.get("inference_geo").and_then(fn(v) { v.as_str() }) == Some("us") {
+        parts.push(SURCHARGE_US_TAG)
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("+"))
+    }
+}
+
+/// Claude Code: `{"type":"assistant","message":{"model":…,"usage":{…}}}`.
+///
+/// Returns the line's `message.id` alongside the sample, because there is
+/// **one line per content block**, not one per API response: a response that
+/// thought, answered and called a tool writes three lines, each repeating the
+/// whole `message.usage` under the same id. Summing lines books it three
+/// times. `ResponseCollapse` owns the collapse; this parser stays pure.
+///
+/// The two cache fields go to **different** buckets, neither `input`: cache
+/// *reads* bill at roughly a tenth of fresh-input rate (discounted `cached`
+/// bucket); cache *creation* bills **above** fresh input — 1.25x/2x by TTL
+/// (own `cache_write` bucket). Putting creation in `cached` undercounts it
+/// ~12x; putting it in `input` (the old behavior) still undercounts it,
+/// by 20-50% depending on TTL.
+pub fn claude_code_usage(line: &str) -> Option<(Option<String>, UsageSample)> {
+    let val: json::Value = match json::from_str(line) {
+        Ok(v) => v
+        Err(_) => return None
+    }
+    if val.get("type").and_then(fn(v) { v.as_str() }) != Some("assistant") {
+        return None
+    }
+    let usage = val.pointer("/message/usage")?
+    let (cache_write, cache_write_1h) = cache_write_split(usage)
+    let model = val.pointer("/message/model").and_then(fn(v) { v.as_str() }).and_then(
+        fn(s) {
+            if is_real_model(s) {
+                Some(s)
+            } else {
+                None
+            }
+        },
+    ).map(
+        fn(s) {
+            match surcharge_tag(usage) {
+                Some(tag) => format("{s}#{tag}")
+                None => s.to_string()
+            }
+        },
+    )
+    let sample = UsageSample {
+        tokens: TokenTotals {
+            input: non_negative(as_i64(usage.get("input_tokens"))),
+            output: non_negative(as_i64(usage.get("output_tokens"))),
+            cached: non_negative(as_i64(usage.get("cache_read_input_tokens"))),
+            cache_write,
+            cache_write_1h,
+        },
+        model,
+        subagent: TokenTotals::default(),
+        by_model: Map::new(),
+    }
+    let id = val.pointer("/message/id").and_then(fn(v) { v.as_str() }).and_then(
+        fn(s) {
+            if s.is_empty() {
+                None
+            } else {
+                Some(s.to_string())
+            }
+        },
+    )
+    if sample.is_empty() {
+        None
+    } else {
+        Some((id, sample))
+    }
+}
+
+/// One API response's usage, keyed by the globally unique `message.id` every
+/// Claude Code line carries.
+///
+/// The unit the per-response ledger banks: **one id is one charge**, whichever
+/// transcript, fork or rebind repeats it. `Database::bank_responses` owns the
+/// durable record; this is the value it takes.
+#[derive(Debug, Clone)]
+pub struct ResponseEntry {
+    pub id: String
+    /// The response's finished totals — the maximum across its blocks, never
+    /// their sum.
+    pub totals: TokenTotals
+    /// The model id, with any `#fast`/`#us` surcharge qualifier, or `None`
+    /// where the transcript named none.
+    pub model: Option<String>
+    /// The response's own timestamp, or `None` where the transcript dated it
+    /// not.
+    pub at: Option<DateTime>
+    /// Whether this response came from a subagent transcript. Its tokens are
+    /// already part of `totals`; this only names the subagent share of them.
+    pub subagent: bool
+}
+
+/// Collapses the several lines Claude Code writes per API response — and the
+/// copies a fork subagent repeats — into one finished total per id for a
+/// single poll.
+///
+/// Every content block of a response is its own JSONL line repeating the whole
+/// `message.usage` under one `message.id`; the counts grow as the response is
+/// written, so the rule is the **maximum per id**, not the sum — first-wins
+/// would bank a thinking block's two output tokens and discard the two
+/// thousand the response actually cost.
+///
+/// This only folds the blocks that arrive together. Keeping an id banked
+/// across polls, files, sessions and restarts is the per-response ledger's job
+/// (`Database::bank_responses`), not this one's.
+#[derive(Debug, Default)]
+pub struct ResponseCollapse { seen: Map<String, ResponseEntry> }
+
+impl ResponseCollapse {
+    /// Fold one parsed line into the running maximum for its response.
+    pub fn accept(
+        &mut self,
+        id: &str,
+        totals: TokenTotals,
+        model: Option<String>,
+        at: Option<DateTime>,
+    ) {
+        let entry = match self.seen.get_mut(id) {
+            Some(e) => e
+            None => {
+                self.seen.insert(
+                    id.to_string(),
+                    ResponseEntry {
+                        id: id.to_string(),
+                        totals: TokenTotals::default(),
+                        model: None,
+                        at,
+                        subagent: false,
+                    },
+                )
+                self.seen.get_mut(id).unwrap()
+            }
+        }
+        entry.totals = TokenTotals {
+            input: entry.totals.input.max(totals.input),
+            output: entry.totals.output.max(totals.output),
+            cached: entry.totals.cached.max(totals.cached),
+            cache_write: entry.totals.cache_write.max(totals.cache_write),
+            cache_write_1h: entry.totals.cache_write_1h.max(totals.cache_write_1h),
+        }
+        // The model id rides along even on a zero-token repeat: it is a label
+        // for the response, not a second charge.
+        if entry.model.is_none() {
+            entry.model = model
+        }
+    }
+    /// The folded responses, tagged with whether they came from a subagent
+    /// transcript. Empty-token entries are dropped — nothing to bank.
+    pub fn into_entries(mut self, subagent: bool) -> Vec<ResponseEntry> {
+        let mut out = Vec::new()
+        for (_, mut e) in self.seen {
+            if e.totals.is_empty() {
+                continue
+            }
+            e.subagent = subagent
+            out.push(e)
+        }
+        out
+    }
+}
+
+/// Codex rollout JSONL, which reports usage two different ways on two
+/// different line types:
+///
+/// - `{"type":"event_msg","payload":{"type":"token_count","info":{…}}}` carries
+///   `total_token_usage`, a **cumulative** figure for the whole session.
+/// - `{"type":"turn_context","payload":{"model":…}}` (and the `session_meta`
+///   line) name the model.
+///
+/// Returns the cumulative total, not a delta — see `CumulativeUsageTracker`,
+/// which owns the differencing. The sibling `last_token_usage` field would
+/// look simpler and be wrong: it repeats across the several `token_count`
+/// events per turn, so summing it double-counts.
+///
+/// `input_tokens` there **includes** `cached_input_tokens`, so fresh input is
+/// the difference.
+pub fn codex_usage(line: &str) -> Option<UsageSample> {
+    let val: json::Value = match json::from_str(line) {
+        Ok(v) => v
+        Err(_) => return None
+    }
+    let model = val.pointer("/payload/model").and_then(fn(v) { v.as_str() }).and_then(
+        fn(s) {
+            if s.is_empty() {
+                None
+            } else {
+                Some(s.to_string())
+            }
+        },
+    )
+    let info = val.pointer("/payload/info/total_token_usage")
+    let tokens = match info {
+        Some(u) => {
+            let combined_input = as_i64(u.get("input_tokens"))
+            let cached = as_i64(u.get("cached_input_tokens"))
+            TokenTotals {
+                // Saturating at zero: a log reporting more cached than total
+                // input is corrupt, and a negative "fresh input" would
+                // subtract from the running total on the next difference.
+                input: non_negative(combined_input.saturating_sub(cached)),
+                output: non_negative(as_i64(u.get("output_tokens"))),
+                cached: non_negative(cached),
+                // Codex names no cache-*write* figure. Left at zero rather
+                // than guessed — an invented figure would be priced at the
+                // premium rate and inflate what the user reads as money.
+                cache_write_1h: 0,
+                cache_write: 0,
+            }
+        }
+        None => TokenTotals::default()
+    }
+    let sample = UsageSample {
+        tokens,
+        model,
+        subagent: TokenTotals::default(),
+        by_model: Map::new(),
+    }
+    if sample.is_empty() {
+        None
+    } else {
+        Some(sample)
+    }
+}
+
+/// Turns a counter that only ever grows into the per-poll deltas the DB wants.
+///
+/// Holds the highest total seen and emits the increase. A repeated or
+/// regressed total yields nothing — covers both re-emitted events and a
+/// rotated log whose counters restart, undercounting the new log's first
+/// reading rather than adding a spurious jump (the safe direction for money).
+///
+/// Codex's `total_token_usage` is cumulative and re-emitted per turn.
+/// OpenCode's per-message block is re-read as `time_updated` moves during
+/// streaming, so each message gets its own tracker, re-armed (`rearm`)
+/// when the source moves to the next one.
+#[derive(Debug, Default)]
+pub struct CumulativeUsageTracker { seen: TokenTotals }
+
+impl CumulativeUsageTracker {
+    /// Feed one cumulative sample; get back what is new since the last one.
+    pub fn advance(&mut self, sample: UsageSample) -> Option<UsageSample> {
+        let delta = TokenTotals {
+            input: (sample.tokens.input - self.seen.input).max(0),
+            output: (sample.tokens.output - self.seen.output).max(0),
+            cached: (sample.tokens.cached - self.seen.cached).max(0),
+            cache_write: (sample.tokens.cache_write - self.seen.cache_write).max(0),
+            cache_write_1h: (sample.tokens.cache_write_1h - self.seen.cache_write_1h).max(0),
+        }
+        self.seen = TokenTotals {
+            input: self.seen.input.max(sample.tokens.input),
+            output: self.seen.output.max(sample.tokens.output),
+            cached: self.seen.cached.max(sample.tokens.cached),
+            cache_write: self.seen.cache_write.max(sample.tokens.cache_write),
+            cache_write_1h: self.seen.cache_write_1h.max(sample.tokens.cache_write_1h),
+        }
+        let out = UsageSample {
+            tokens: delta,
+            model: sample.model,
+            subagent: TokenTotals::default(),
+            by_model: Map::new(),
+        }
+        if out.is_empty() {
+            None
+        } else {
+            Some(out)
+        }
+    }
+    /// Forget the cumulative baseline. Called when the source rotates onto a
+    /// different rollout file whose counters restart from zero.
+    pub fn rearm(&mut self) {
+        self.seen = TokenTotals::default()
+    }
+    /// Set the baseline directly, e.g. from a scan of the file content a
+    /// seek-to-EOF tail skipped. Without this, the tail's first line after
+    /// attach — which for a cumulative counter already includes everything
+    /// written before attach — is credited in full as new.
+    pub fn seed(&mut self, totals: TokenTotals) {
+        self.seen = totals
+    }
+}
+
+/// OpenCode message blob (the `data` column of its `message` table):
+/// `{"role":"assistant","tokens":{"input":…,"output":…,"reasoning":…,
+///   "cache":{"read":…,"write":…}},"modelID":…,"time":{"created":…}}`.
+///
+/// Per-message, not cumulative. `reasoning` folds into `output`: OpenCode
+/// reports it separately but every provider bills it as output, so omitting
+/// it understates the charge. `cache.write`/`cache.read` go to the two cache
+/// buckets — see `claude_code_usage`.
+///
+/// Returns the message's `time.created` alongside the sample so the caller
+/// can tell a genuinely new message from a re-read of one it already
+/// counted — OpenCode re-reads the newest row whenever `time_updated` moves
+/// while a response streams.
+pub fn opencode_usage(data: &str) -> Option<(i64, UsageSample)> {
+    let val: json::Value = match json::from_str(data) {
+        Ok(v) => v
+        Err(_) => return None
+    }
+    if val.get("role").and_then(fn(v) { v.as_str() }) != Some("assistant") {
+        return None
+    }
+    let tokens_obj = val.get("tokens")?
+    let created = as_i64(val.pointer("/time/created"))
+    let sample = UsageSample {
+        tokens: TokenTotals {
+            input: non_negative(as_i64(tokens_obj.get("input"))),
+            output: non_negative(
+                as_i64(tokens_obj.get("output")).saturating_add(as_i64(tokens_obj.get("reasoning"))),
+            ),
+            cached: non_negative(as_i64(tokens_obj.pointer("/cache/read"))),
+            cache_write_1h: 0,
+            cache_write: non_negative(as_i64(tokens_obj.pointer("/cache/write"))),
+        },
+        model: val.get("modelID").and_then(fn(v) { v.as_str() }).and_then(
+            fn(s) {
+                if s.is_empty() {
+                    None
+                } else {
+                    Some(s.to_string())
+                }
+            },
+        ),
+        subagent: TokenTotals::default(),
+        by_model: Map::new(),
+    }
+    if sample.is_empty() {
+        None
+    } else {
+        Some((created, sample))
+    }
+}
+
+/// The cost OpenCode recorded for one assistant message, in integer cents.
+///
+/// OpenCode writes `cost` in US dollars (a float); this is evidence of what
+/// the tool itself charged, not a figure to bill from — see
+/// `Database::reported_cost_by_model`. Rounded to the nearest cent, and
+/// negative values (a corrupt record) read as zero rather than subtracting.
+pub fn opencode_cost_cents(data: &str) -> Option<i64> {
+    let val: json::Value = match json::from_str(data) {
+        Ok(v) => v
+        Err(_) => return None
+    }
+    let dollars = val.get("cost").and_then(fn(v) { v.as_f64() })?
+    Some((dollars * 100.0).round().max(0.0) as i64)
+}

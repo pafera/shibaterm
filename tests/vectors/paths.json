@@ -1,0 +1,40 @@
+{
+  "family": "paths",
+  "count": 5,
+  "cases": [
+    {
+      "name": "home-only",
+      "data_root": "/oracle/home/Library/Application Support/shibaterm",
+      "database_path": "/oracle/home/Library/Application Support/shibaterm/sessions.db",
+      "transcripts_dir": "/oracle/home/Library/Application Support/shibaterm/transcripts",
+      "log_dir": "/oracle/home/Library/Logs/ShibaTerm"
+    },
+    {
+      "name": "with-override",
+      "data_root": "/oracle/data",
+      "database_path": "/oracle/data/sessions.db",
+      "transcripts_dir": "/oracle/data/transcripts",
+      "log_dir": "/oracle/home/Library/Logs/ShibaTerm"
+    },
+    {
+      "name": "empty-override",
+      "data_root": "/oracle/home/Library/Application Support/shibaterm",
+      "database_path": "/oracle/home/Library/Application Support/shibaterm/sessions.db",
+      "transcripts_dir": "/oracle/home/Library/Application Support/shibaterm/transcripts",
+      "log_dir": "/oracle/home/Library/Logs/ShibaTerm"
+    },
+    {
+      "name": "modes",
+      "private_dir_mode": 448,
+      "private_file_mode": 384
+    },
+    {
+      "name": "private-io",
+      "ensure_dir": "ok",
+      "dir_mode": 448,
+      "create_file": "ok",
+      "file_mode": 384,
+      "harden_missing": "ok"
+    }
+  ]
+}

@@ -1,0 +1,260 @@
+//! External-session discovery: the one-shot benchmark-project purge, the
+//! startup scan, and the wake-driven rescan watcher.
+//!
+//! The scan body itself (`run_scan`, `import_failure_title`, `filtered_notice`)
+//! lives in `pkg::discovery`: this module does not duplicate it. See its module
+//! header).
+//!
+//! Notes:
+//!
+//! * `scan_now` waits out an in-flight scan with a 25 ms poll loop
+//!   ([`pause_between_polls`]), because its contract is "return once imports
+//!   landed". `commands::discovery`'s version is a no-op on collision instead:
+//!   it is called where waiting is wrong.
+//! * Each rescan pass runs on a worker thread joined by the watcher
+//!   ([`run_scan_supervised`]); a panic degrades to a default tally instead of
+//!   killing the watcher.
+use std::json::{Object, Value}
+use std::sync::Arc
+use std::thread
+use std::time::{Duration, Instant}
+
+use pkg::app::notifications::NotificationSink
+use pkg::app::state::AppState
+use pkg::base::lock_ext::RwLockExt
+use pkg::discovery::{ScanTally, import_failure_title, run_scan}
+
+/// How many purged project paths the banner lists before collapsing the rest
+/// into a "+N more" line. The full list always goes to the log.
+pub const PURGE_NOTICE_MAX_PATHS: usize = 8
+
+/// Debounce window for `spawn_rescan_watcher` — a burst of file events on
+/// one JSONL append should collapse into one scan, not one per event.
+pub const RESCAN_DEBOUNCE: Duration = Duration::from_millis(400)
+
+/// Shortest gap between two scans once a scan has stopped finding work.
+///
+/// The debounce alone bounds the rate to one scan per 400 ms, and a tool
+/// streaming a response into its JSONL holds it at exactly that floor for as
+/// long as the response runs — a full six-source tree walk, twice a second,
+/// to discover nothing, because a session already imported cannot be
+/// imported again. A scan that imports something keeps the fast cadence; one
+/// that imports nothing means the interesting event has already been
+/// answered, and the next appends from the same file will say nothing new.
+pub const RESCAN_IDLE_INTERVAL: Duration = Duration::from_secs(30)
+
+/// Timer backstop for discovery.
+///
+/// Every gate above this — the sidecar filter in `fs_wake`, the debounce,
+/// the idle interval — can only delay a scan, never skip one, because this
+/// runs regardless. Without it a filter that turns out to be too broad would
+/// strand a whole tool's sessions until the next launch.
+pub const RESCAN_BACKSTOP: Duration = Duration::from_secs(300)
+
+/// Body text for the banner shown after the benchmark-project sweep removes
+/// something. Names every project it can — the deletion isn't undoable from
+/// the UI, and the paths are what the user needs to reopen them by hand.
+/// Pure helper for testable wording/truncation.
+pub fn purge_notice_body(paths: &[String]) -> String {
+    let mut lines: Vec<String> = Vec::new()
+    for p in paths.iter().take(PURGE_NOTICE_MAX_PATHS) {
+        lines.push(format("\u{2022} {p}"))
+    }
+    if let Some(extra) = paths.len().checked_sub(PURGE_NOTICE_MAX_PATHS) && extra > 0 {
+        lines.push(format("\u{2026}and {extra} more"))
+    }
+    lines.push(
+        "Their session history was deleted too. This sweep is enabled by [session_discovery] purge_bench_projects and runs only once per database \u{2014} it will not run again.".to_string(),
+    )
+    lines.join("\n")
+}
+
+/// Should a scan run now?
+///
+/// Pure so the pacing rule is testable without a filesystem, a clock or a
+/// database. `last_idle_scan` is when the most recent scan that imported
+/// nothing finished; `None` means the last scan found work (or none has run).
+pub fn rescan_allowed(last_idle_scan: Option<Instant>, now: Instant) -> bool {
+    match last_idle_scan {
+        None => true
+        Some(prev) => now.duration_since(prev) >= RESCAN_IDLE_INTERVAL
+    }
+}
+
+fn banner_payload(title: String, body: String) -> Value {
+    let mut o = Object::new()
+    o.insert("kind".to_string(), Value::text("error"))
+    o.insert("title".to_string(), Value::text(&title))
+    o.insert("body".to_string(), Value::text(&body))
+    o.insert("session_id".to_string(), Value::int(0))
+    o.insert("pane_id".to_string(), Value::Null)
+    Value::object(o)
+}
+
+fn run_scan_and_emit(state: &AppState, label: &str, sink: &dyn NotificationSink) -> ScanTally {
+    let tally = run_scan(&state.storage.db, &state.discovery.in_progress, label)
+    if tally.imported > 0 {
+        if let Err(e) = sink.emit("recent_projects_updated", Value::Null) {
+            eprintln("[discovery] emit recent_projects_updated failed: {e}")
+        }
+    }
+    if tally.failed > 0 {
+        let payload = banner_payload(
+            import_failure_title(tally.failed),
+            "See the ShibaTerm log for the reason for each. The most common cause is two project directories resolving to the same name.".to_string(),
+        )
+        if let Err(e) = sink.emit("app_notification", payload) {
+            eprintln("[discovery] emit import-failure notice failed: {e}")
+        }
+    }
+    tally
+}
+
+/// One scan on a joined worker thread: a panicking scan surfaces here as a
+/// default tally and a log line, never as a dead watcher. `label` is the call
+/// site's own ("rescan" / "startup"); the startup scan runs through the same
+/// supervision so a panic there cannot strand the single-flight flag or
+/// silently end discovery for the process.
+fn run_scan_supervised(
+    state: Arc<AppState>,
+    sink: Arc<dyn NotificationSink>,
+    label: &'static str,
+) -> ScanTally {
+    let worker = thread::spawn(move fn() { run_scan_and_emit(&state, label, sink.as_ref()) })
+    match worker.join() {
+        Ok(tally) => tally
+        Err(e) => {
+            eprintln("[discovery] {label} scan panicked, continuing: {}", e.message())
+            ScanTally::default()
+        }
+    }
+}
+
+/// Opt-in one-shot cleanup: drop leftover benchmark "workspace" projects
+/// (paths under a `bench/` tree) imported before the discovery filter
+/// existed.
+///
+/// Off by default, gated on `[session_discovery] purge_bench_projects`: it
+/// deletes real rows on a directory-name match, and `bench` is an ordinary
+/// name. Independent of `session_discovery.enabled` — stale rows already
+/// exist regardless of whether scanning is on. The DB persists a marker so
+/// this runs once; anything removed is reported in a sticky banner, not just
+/// a log line, since the deletion is permanent.
+pub fn spawn_bench_purge(state: Arc<AppState>, sink: Arc<dyn NotificationSink>) {
+    let enabled = state.config.current.read_ignore_poison().session_discovery.purge_bench_projects
+    if !enabled {
+        return
+    }
+    let db = state.storage.db.clone()
+    let _ = thread::spawn(
+        move fn() {
+            match db.purge_bench_projects() {
+                // Marker already present — the sweep is spent.
+                Ok(None) => {}
+                // Ran, matched nothing: nothing to announce or refresh.
+                Ok(Some(ref paths)) if paths.is_empty() => {}
+                Ok(Some(paths)) => {
+                    eprintln(
+                        "[discovery] purged {} benchmark project(s): {}",
+                        paths.len(),
+                        paths.join(", "),
+                    )
+                    if let Err(e) = sink.emit("recent_projects_updated", Value::Null) {
+                        eprintln("[discovery] emit recent_projects_updated failed: {e}")
+                    }
+                    let payload = banner_payload(
+                        format("Removed {} benchmark project(s)", paths.len()),
+                        purge_notice_body(&paths),
+                    )
+                    if let Err(e) = sink.emit("app_notification", payload) {
+                        eprintln("[discovery] emit purge notice failed: {e}")
+                    }
+                }
+                Err(e) => eprintln("[discovery] purge_bench_projects failed: {e}")
+            }
+        },
+    )
+}
+
+/// Scan for external AI-tool sessions on disk, once at startup.
+///
+/// Backgrounded on its own thread: six full-tree walks under $HOME must
+/// not sit between process start and first paint. On completion it emits
+/// `recent_projects_updated` so the frontend re-fetches project/session
+/// lists and picks up newly-imported sessions.
+///
+/// Import *failures* must reach the user, not just the log: a session that
+/// never appeared is otherwise indistinguishable from one correctly skipped as
+/// already-imported.
+pub fn spawn_startup_scan(state: Arc<AppState>, sink: Arc<dyn NotificationSink>) {
+    let enabled = state.config.current.read_ignore_poison().session_discovery.enabled
+    if !enabled {
+        eprintln("[discovery] startup scan skipped (config: session_discovery.enabled = false)")
+        return
+    }
+    let _ = thread::spawn(
+        move fn() {
+            let _ = run_scan_supervised(state, sink, "startup")
+        },
+    )
+}
+
+/// One poll of `scan_now`'s wait for an in-flight scan. Named so the loop
+/// reads as waiting, not busy-spinning (the `shutdown::join_with_deadline`
+/// poll pattern).
+fn pause_between_polls() {
+    thread::sleep(Duration::from_millis(25))
+}
+
+/// Run one scan on the caller's thread and return once the DB reflects disk.
+///
+/// Waits out a scan already in flight rather than skipping, so the caller
+/// never reads the session list before this scan's imports land. Unlike
+/// `commands::discovery::scan_external_sessions_now_blocking` (which is a
+/// logged no-op on collision — see its module header for why it cannot
+/// wait), this is only called where waiting is the contract.
+pub fn scan_now(state: &AppState, sink: &dyn NotificationSink) {
+    let enabled = state.config.current.read_ignore_poison().session_discovery.enabled
+    if !enabled {
+        return
+    }
+    while state.discovery.in_progress.load() {
+        pause_between_polls()
+    }
+    let _ = run_scan_and_emit(state, "on-demand", sink)
+}
+
+/// Watch `discovery.wake` and run a scan every time it fires, coalescing
+/// bursts. `Notify` stores at most one permit, so N concurrent notifies
+/// produce at most one follow-up scan after the current one ends. The
+/// `in_progress` flag makes the single-flight guarantee visible to tests.
+pub fn spawn_rescan_watcher(state: Arc<AppState>, sink: Arc<dyn NotificationSink>) {
+    let enabled = state.config.current.read_ignore_poison().session_discovery.enabled
+    if !enabled {
+        return
+    }
+    let _ = thread::spawn(
+        move fn() {
+            // When the last scan found nothing, the clock it must clear before
+            // the next one runs. See `RESCAN_IDLE_INTERVAL`.
+            let mut last_idle_scan: Option<Instant> = None
+            loop {
+                // The backstop fires on its own when no event arrives, so a
+                // dropped or filtered event costs latency, never a session.
+                let woken = state.discovery.wake.notified_timeout(RESCAN_BACKSTOP)
+                if woken {
+                    thread::sleep(RESCAN_DEBOUNCE)
+                    if !rescan_allowed(last_idle_scan, Instant::now()) {
+                        continue
+                    }
+                }
+                let tally = run_scan_supervised(state.clone(), sink.clone(), "rescan")
+                last_idle_scan = if tally.imported == 0 {
+                    Some(Instant::now())
+                } else {
+                    None
+                }
+            }
+        },
+    )
+}

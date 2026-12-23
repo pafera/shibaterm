@@ -1,0 +1,20 @@
+//! Favorite-project IPC handlers. Storage is one row per favourite in the DB;
+//! these are thin pass-through wrappers.
+use pkg::app::state::AppState
+use pkg::base::error::ShibatermError
+use pkg::host::commands::helpers::db_error
+
+/// Wire args: none.
+pub fn list_favorites(state: &AppState) -> Result<Vec<i64>, ShibatermError> {
+    Ok(state.storage.db.list_favorites().map_err(db_error)?)
+}
+
+/// Wire args: `projectId`.
+pub fn add_favorite(state: &AppState, project_id: i64) -> Result<(), ShibatermError> {
+    state.storage.db.add_favorite(project_id).map_err(db_error)
+}
+
+/// Wire args: `projectId`.
+pub fn remove_favorite(state: &AppState, project_id: i64) -> Result<(), ShibatermError> {
+    state.storage.db.remove_favorite(project_id).map_err(db_error)
+}

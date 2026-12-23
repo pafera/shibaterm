@@ -1,0 +1,804 @@
+//! `seams_for` mints the per-invoke `HostSeams`: the frame- injected values
+//! (this window's label, now, the open-window count, the notify sink, the tab
+//! routes) are filled here.
+//!
+//! The HTTP/WS server and the socket loop live in `server`/`ws_conn`; this
+//! module is only the shared state and its registries.
+use std::collections::Map
+use std::io::Write
+use std::json::Value
+use std::sync::Arc
+use std::sync::Mutex
+use std::sync::atomic::{AtomicBool, AtomicU64}
+use std::time::{Duration, Instant}
+
+use pkg::app::notifications::{NotificationKind, NotificationSink}
+use pkg::app::shutdown::{DialogButtons, DialogResult}
+use pkg::app::state::AppState
+use pkg::base::error::ShibatermError
+use pkg::base::limits::{GUI_HELPER_SENT_CAP, GUI_HELPER_TIMEOUT_SECS, GUI_TOKEN_BYTES}
+use pkg::base::lock_ext::MutexExt
+use pkg::host::commands::appearance::{now_ms, FontsFn, RevealFn}
+use pkg::host::commands::sessions::{EmitTagsFn, EmitTitleFn, ImportedToolDialog, ShowDialogFn}
+use pkg::host::commands::window::OpenWindowFn
+use pkg::host::emit::{Emitter, WsSink}
+use pkg::host::plugins::{run_os_helper, run_os_helper_with}
+use pkg::host::router::HostSeams
+use pkg::pty::reader::ChunkSink
+use pkg::pty::routes::{PtySink, TabRoutes}
+
+/// How a `plugin:*`/`host:*` command runs: the command name, the source window
+/// label, and the (channel-stripped) args map in, the invoke result out.
+pub type PluginDispatchFn = Arc<dyn Fn(&str, &str, &Map<String, Value>) -> Result<
+    Value,
+    ShibatermError,
+> + Send + Sync>
+
+/// Builds the `PtySink` for one window's channel marker.
+pub type PtySinkFactory = Arc<dyn Fn(&str, u32) -> PtySink + Send + Sync>
+
+/// Bring the main window to the front, as a plain fn the host can install once
+/// the helper exists; until then the notifier writes the helper's `focus`
+/// command instead.
+pub type FocusMainFn = fn()
+
+/// Called by the helper pump when a window's `closed` event empties the
+/// registry (`was_last` true) or leaves survivors (false).
+pub type LastWindowFn = fn(&GuiCtx, &str, bool)
+
+/// Called by the helper pump at EOF (the helper process is gone).
+pub type HelperExitFn = fn(&GuiCtx)
+
+/// Called by the helper pump when the native menu fires an item
+/// (`{"event":"menu","id":…}`): the id routes in
+/// `wiring::handle_menu_command`.
+pub type MenuFn = fn(&GuiCtx, &str)
+
+/// Quote a string as an AppleScript string literal (backslash and double
+/// quote escaped; the osascript fallback dialogs/notifications interpolate
+/// only through here, never raw).
+fn apple_literal(text: &str) -> String {
+    let escaped = text.replace('\\', "\\\\").replace('"', "\\\"")
+    format("\"{escaped}\"")
+}
+
+/// Why a helper request produced no reply.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HelperError {
+    /// The helper is alive but said nothing within the deadline.
+    TimedOut
+    /// No helper is attached, or its pipe is gone.
+    Gone
+    /// The helper answered with an error.
+    Failed(String)
+}
+
+/// The native helper window's link: the pipe to `shibaterm-webview`.
+///
+/// Every field sits behind one shared inner so a clone made before `attach`
+/// (the notifier's, say) sees the pipe once the helper starts: the pump, the
+/// notifier and the plugin dispatch must all write to the same child.
+#[derive(Clone)]
+pub struct HelperLink { inner: Arc<HelperInner> }
+
+struct HelperInner {
+    /// Every line this link was asked to send, oldest first, attached or not:
+    /// the record a test reads, and what the real pipe writes.
+    sent: Mutex<Vec<String>>
+    /// The writer thread's queue: `write_line` only enqueues here, so a helper
+    /// that stopped draining stdin can never block a caller on the pipe lock. A
+    /// full queue answers `false` at once — the request fails Gone and the
+    /// osascript fallback runs.
+    writer: Mutex<Option<std::sync::mpsc::SyncSender<String>>>
+    /// Whether a writer thread is attached (the cheap half of `attached`,
+    /// no lock taken).
+    has_pipe: AtomicBool
+    /// The helper's stdout, kept alive purely so its descriptor stays open
+    /// for the pump thread (dropping the owner would close the fd under it).
+    out: Mutex<Option<std::process::ChildStdout>>
+    /// Replies waiting for the request that sent them, by id.
+    pending: Mutex<Map<u64, std::sync::Sender<Result<Value, String>>>>
+    /// The next request id. Never reused within a process: a reply to a
+    /// timed-out request must not be able to satisfy a later one.
+    next_id: AtomicU64
+    /// Set once the pump has seen EOF: the helper is gone and will answer
+    /// nothing more, so a request registering afterwards fails at once
+    /// instead of waiting out its deadline.
+    gone: AtomicBool
+    /// Set when the helper reports `ready`; cleared on attach/abandon so a
+    /// socket attaching late can be replayed `host:ready`.
+    ready: AtomicBool
+}
+
+impl HelperLink {
+    /// A link with no helper process behind it.
+    pub fn detached() -> HelperLink {
+        HelperLink { inner: Arc::new(
+            HelperInner {
+                sent: Mutex::new(Vec::new()),
+                writer: Mutex::new(None),
+                has_pipe: AtomicBool::new(false),
+                out: Mutex::new(None),
+                pending: Mutex::new(Map::new()),
+                next_id: AtomicU64::new(1),
+                gone: AtomicBool::new(false),
+                ready: AtomicBool::new(false),
+            },
+        ) }
+    }
+    /// A link that records instead of writing, for a test with no helper.
+    pub fn fake() -> HelperLink {
+        HelperLink::detached()
+    }
+    /// Attach a spawned helper's pipes. Every clone of this link (the ctx's,
+    /// the notifier's, the dialog seam's) writes to the same child from here.
+    pub fn attach(&self, pipe: std::process::ChildStdin, out: std::process::ChildStdout) {
+        // Dropping the old sender ends the old writer thread.
+        self.inner.has_pipe.store(false)
+        self.inner.gone.store(true)
+        self.inner.ready.store(false)
+        {
+            let mut held = self.inner.writer.lock()
+            *held = None
+        }
+        {
+            let mut held = self.inner.out.lock()
+            *held = Some(out)
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel::<String>(64)
+        std::thread::spawn(
+            move fn() {
+                let mut pipe = pipe
+                while let Ok(line) = rx.recv() {
+                    if pipe.write_all(format("{line}\n").as_bytes()).is_err() {
+                        break
+                    }
+                    if pipe.flush().is_err() {
+                        break
+                    }
+                }
+            },
+        )
+        {
+            let mut held = self.inner.writer.lock()
+            *held = Some(tx)
+        }
+        self.inner.gone.store(false)
+        self.inner.has_pipe.store(true)
+    }
+    /// Send one fire-and-forget command: `{"cmd":"<cmd>"}`, built through the
+    /// JSON object API so a value carrying a quote cannot break the line.
+    pub fn send(&self, cmd: &str) {
+        let mut payload = std::json::Object::new()
+        let _ = payload.insert("cmd".to_string(), Value::text(cmd))
+        self.send_object(payload)
+    }
+    /// Send one already-built command object as a single line.
+    pub fn send_object(&self, payload: std::json::Object) {
+        let line = std::json::to_string(&Value::object(payload))
+        let _ = self.write_line(&line)
+    }
+    /// `{"cmd":"focus","window":<label>}`.
+    pub fn send_focus(&self, window: &str) {
+        let mut payload = std::json::Object::new()
+        let _ = payload.insert("cmd".to_string(), Value::text("focus"))
+        let _ = payload.insert("window".to_string(), Value::text(window))
+        self.send_object(payload)
+    }
+    /// Record and queue one line. `false` when no writer is attached or its
+    /// queue is full (the helper stopped draining): the caller fails Gone at
+    /// once instead of blocking on the pipe.
+    pub fn write_line(&self, line: &str) -> bool {
+        {
+            let mut held = self.inner.sent.lock()
+            while held.len() >= GUI_HELPER_SENT_CAP {
+                let _ = held.remove(0)
+            }
+            held.push(line.to_string())
+        }
+        let tx = self.inner.writer.lock().clone()
+        match tx {
+            Some(tx) => tx.try_send(line.to_string()).is_ok()
+            None => false
+        }
+    }
+    /// The lines this link was asked to send, for a test.
+    pub fn sent(&self) -> Vec<String> {
+        self.inner.sent.lock().clone()
+    }
+    /// Whether a helper process is actually attached and still answering.
+    pub fn attached(&self) -> bool {
+        self.inner.has_pipe.load() && !self.inner.gone.load()
+    }
+    /// Record the helper's `ready` report.
+    pub fn mark_ready(&self) {
+        self.inner.ready.store(true)
+    }
+    /// Whether the helper has reported `ready` since attach.
+    pub fn helper_ready(&self) -> bool {
+        self.inner.ready.load() && !self.inner.gone.load()
+    }
+    /// The descriptor the pump thread reads, while the owning `ChildStdout`
+    /// stays alive in this link.
+    pub fn reader(&self) -> Option<i32> {
+        self.inner.out.lock().as_ref().map(fn(o) { o.fd() })
+    }
+    /// How many requests are still waiting for a reply, for a test.
+    pub fn pending_len(&self) -> usize {
+        self.inner.pending.lock().len()
+    }
+    /// Send one command and wait for its reply.
+    ///
+    /// The id is registered *before* the write, so a helper fast enough to
+    /// answer before this call reaches `recv_timeout` still finds its sender.
+    /// On timeout the id is removed: leaving it would leak one entry per
+    /// timed-out call and let a late reply satisfy a later request.
+    pub fn request(&self, cmd: &str, fields: std::json::Object, timeout: Duration) -> Result<
+        Value,
+        HelperError,
+    > {
+        self.request_within(cmd, fields, Some(timeout))
+    }
+    /// `request` for a human-paced panel: no deadline. A helper that dies
+    /// still wakes the caller with `Gone` (`abandon`).
+    pub fn request_human(&self, cmd: &str, fields: std::json::Object) -> Result<
+        Value,
+        HelperError,
+    > {
+        self.request_within(cmd, fields, None)
+    }
+    fn request_within(
+        &self,
+        cmd: &str,
+        fields: std::json::Object,
+        timeout: Option<Duration>,
+    ) -> Result<Value, HelperError> {
+        if !self.attached() {
+            return Err(HelperError::Gone)
+        }
+        let id = self.inner.next_id.fetch_add(1)
+        let (tx, rx) = std::sync::sync_channel::<Result<Value, String>>(1)
+        {
+            let mut held = self.inner.pending.lock()
+            // Re-check under the pending lock: abandon() stores `gone`
+            // before taking this lock, so a request registering after
+            // abandon either sees `gone` here or is cleared by abandon
+            // (and wakes Disconnected) — never an orphaned full wait.
+            if self.inner.gone.load() {
+                return Err(HelperError::Gone)
+            }
+            held.insert(id, tx)
+        }
+        let mut payload = fields
+        let _ = payload.insert("cmd".to_string(), Value::text(cmd))
+        let _ = payload.insert("id".to_string(), id.to_json())
+        let text = std::json::to_string(&Value::object(payload))
+        if !self.write_line(&text) {
+            let mut held = self.inner.pending.lock()
+            held.remove(&id)
+            return Err(HelperError::Gone)
+        }
+        let answer = match timeout {
+            Some(limit) => rx.recv_timeout(limit)
+            None => rx.recv().map_err(fn(_) { std::sync::mpsc::RecvTimeoutError::Disconnected })
+        }
+        let outcome = match answer {
+            Ok(Ok(v)) => Ok(v)
+            Ok(Err(e)) => Err(HelperError::Failed(e))
+            // `Disconnected` means the pump dropped the sender (EOF/abandon):
+            // the helper went away, so the answer is Gone, not a timeout.
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(HelperError::Gone)
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(HelperError::TimedOut)
+        }
+        {
+            let mut held = self.inner.pending.lock()
+            held.remove(&id)
+        }
+        outcome
+    }
+    /// Fail every request still waiting, because the helper is gone. The pump
+    /// calls this at EOF, so no waiter waits out its deadline for a process
+    /// that will never answer.
+    pub fn abandon(&self) {
+        self.inner.gone.store(true)
+        self.inner.ready.store(false)
+        self.inner.has_pipe.store(false)
+        {
+            // Drop the stored sender: the writer thread's recv fails and it
+            // exits (closing the child's stdin) instead of parking on the queue
+            // for the process's life.
+            let mut held = self.inner.writer.lock()
+            *held = None
+        }
+        let mut held = self.inner.pending.lock()
+        held.clear()
+    }
+    /// Hand one line to the pending requests. `true` when the line was a
+    /// reply (even one nobody waits for any more: a late reply after a
+    /// timeout is dropped, not an error); `false` for anything else, so the
+    /// pump can fall through to the window-event decoder.
+    pub fn deliver(&self, line: &str) -> bool {
+        let text = line.trim()
+        if text.is_empty() {
+            return false
+        }
+        let Ok(v) = std::json::parse(text) else {
+            return false
+        }
+        if v.get_str("event") != Some("reply") {
+            return false
+        }
+        let Some(id) = v.get_u64("id") else {
+            return false
+        }
+        let answer = match v.get("ok") {
+            Some(ok) => Ok(ok.clone())
+            None => match v.get("err") {
+                Some(e) => Err(
+                    e.as_str().map(fn(s) { s.to_string() }).unwrap_or_else(
+                        fn() { std::json::to_string(e) },
+                    ),
+                )
+                None => Err("helper reply carried neither ok nor err".to_string())
+            }
+        }
+        let tx = {
+            let mut held = self.inner.pending.lock()
+            held.remove(&id)
+        }
+        if let Some(t) = tx {
+            // Capacity 1 and exactly one reply per id, so this cannot block.
+            let _ = t.send(answer)
+        }
+        true
+    }
+}
+
+/// The host's modal-dialog seam (quit confirmation, imported-tool launch, MCP
+/// prompts): either the installed fn or the osascript fallback in `show`.
+pub struct DialogSeam { pub show_dialog: Option<ShowDialogFn> }
+
+impl DialogSeam {
+    pub fn new() -> DialogSeam {
+        DialogSeam { show_dialog: None }
+    }
+    /// Show `dialog` and report the button pressed. Installed fn first;
+    /// otherwise the osascript `display dialog` fallback, whose failure is
+    /// always the decline answer (`Cancel`) -- never the destructive
+    /// default -- and is logged.
+    pub fn show(&self, dialog: &ImportedToolDialog) -> DialogResult {
+        if let Some(show) = self.show_dialog {
+            return show(dialog)
+        }
+        osascript_dialog(dialog)
+    }
+}
+
+/// Ceiling for the osascript dialog fallback: none, it waits for the
+/// human. Pinned by
+/// `ctx_tests::the_ctx_fallback_timeouts_are_the_pinned_ceilings`.
+pub fn osascript_dialog_ceiling() -> Option<Duration> {
+    None
+}
+
+/// Ceiling for the osascript notification fallback (best-effort, short).
+pub const OSASCRIPT_NOTIFICATION_TIMEOUT_SECS: u64 = GUI_HELPER_TIMEOUT_SECS
+
+/// The osascript `display dialog` script for `dialog`: the decline button is
+/// first and the default, so a stray Return dismisses rather than confirms.
+/// Pure, so a test pins the shape without opening a real modal.
+pub fn osascript_dialog_script(dialog: &ImportedToolDialog) -> String {
+    let (ok_label, cancel_label) = match &dialog.buttons {
+        DialogButtons::OkCancelCustom(ok, cancel) => (ok.clone(), cancel.clone())
+    }
+    format(
+        "display dialog {} with title {} buttons {{{}, {}}} default button {}",
+        apple_literal(&dialog.message),
+        apple_literal(dialog.title),
+        apple_literal(&cancel_label),
+        apple_literal(&ok_label),
+        apple_literal(&cancel_label),
+    )
+}
+
+/// The osascript fallback, run through `plugins::run_os_helper_with`
+/// (env-scrubbed, no ceiling: the modal waits for the human). Any
+/// failure -- spawn error, non-zero exit -- is the decline answer (`Cancel`) and is
+/// logged; never the destructive default.
+fn osascript_dialog(dialog: &ImportedToolDialog) -> DialogResult {
+    let (ok_label, cancel_label) = match &dialog.buttons {
+        DialogButtons::OkCancelCustom(ok, cancel) => (ok.clone(), cancel.clone())
+    }
+    let argv = vec![
+        "/usr/bin/osascript".to_string(),
+        "-e".to_string(),
+        osascript_dialog_script(dialog),
+    ]
+    match run_os_helper_with(argv, None, osascript_dialog_ceiling()) {
+        Ok(stdout) => {
+            let clicked = stdout.trim().strip_prefix("button returned:").unwrap_or("").trim()
+            if clicked == ok_label.as_str() {
+                return DialogResult::Custom(ok_label)
+            }
+            if clicked == cancel_label.as_str() {
+                return DialogResult::Custom(cancel_label)
+            }
+            DialogResult::Cancel
+        }
+        Err(e) => {
+            eprintln("[gui] dialog fallback failed: {e}")
+            DialogResult::Cancel
+        }
+    }
+}
+
+/// The `display notification` script. Pure, so a test pins the shape
+/// (and the literal escaping) without running osascript.
+pub fn osascript_notification_script(summary: &str, body: &str) -> String {
+    format("display notification {} with title {}", apple_literal(body), apple_literal(summary))
+}
+
+/// The `NotificationSink` the host hands the app: events go to every window
+/// over the emitter, and bringing the main window forward is the helper `focus`
+/// command.
+pub struct HostNotifier {
+    emitter: Emitter
+    helper: HelperLink
+    focus_main: Mutex<Option<FocusMainFn>>
+}
+
+impl HostNotifier {
+    pub fn new(emitter: Emitter, helper: HelperLink) -> HostNotifier {
+        HostNotifier { emitter, helper, focus_main: Mutex::new(None) }
+    }
+    /// Install the focus fn. Wins over the helper `focus` command while
+    /// installed.
+    pub fn set_focus_main(&self, focus: FocusMainFn) {
+        let mut held = self.focus_main.lock()
+        *held = Some(focus)
+    }
+    fn focus_fn(&self) -> Option<FocusMainFn> {
+        *self.focus_main.lock()
+    }
+}
+
+impl NotificationSink for HostNotifier {
+    fn emit(&self, event: &str, payload: Value) -> Result<(), String> {
+        self.emitter.emit(event, payload)
+        Ok(())
+    }
+    fn bring_main_window_to_front(&self) {
+        match self.focus_fn() {
+            Some(focus) => focus()
+            None => self.helper.send_focus("main")
+        }
+    }
+    fn notify_desktop(
+        &self,
+        summary: &str,
+        body: &str,
+        _session_id: i64,
+        _kind: NotificationKind,
+    ) -> Result<(), String> {
+        // A failure is the caller's to log, so it comes back as the Err
+        // message. Bounded through `run_os_helper` (env-scrubbed,
+        // `GUI_HELPER_TIMEOUT_SECS` ceiling) so a stuck osascript cannot hang
+        // the caller.
+        let argv = vec![
+            "/usr/bin/osascript".to_string(),
+            "-e".to_string(),
+            osascript_notification_script(summary, body),
+        ]
+        match run_os_helper(argv, None, Duration::from_secs(OSASCRIPT_NOTIFICATION_TIMEOUT_SECS)) {
+            Ok(_) => Ok(())
+            Err(e) => Err(e)
+        }
+    }
+    fn handle(&self) -> Arc<dyn NotificationSink> {
+        Arc::new(
+            HostNotifier {
+                emitter: self.emitter.clone(),
+                helper: self.helper.clone(),
+                focus_main: Mutex::new(self.focus_fn()),
+            },
+        )
+    }
+}
+
+/// Everything the loopback server and every command module may touch.
+pub struct GuiCtx {
+    pub state: Arc<AppState>
+    pub events: Emitter
+    pub routes: Arc<TabRoutes>
+    pub helper: HelperLink
+    pub notifier: Arc<HostNotifier>
+    pub notify_sink: Arc<dyn NotificationSink>
+    pub dialog: DialogSeam
+    pub started_at: Instant
+    pub sink: Option<Arc<dyn ChunkSink>>
+    /// The title/tags emit seams statics cannot hold (router `emit_title`/
+    /// `emit_tags`).
+    pub emit_title: Option<EmitTitleFn>
+    pub emit_tags: Option<EmitTagsFn>
+    pub fonts: Option<FontsFn>
+    pub reveal: Option<RevealFn>
+    pub open_window: Option<OpenWindowFn>
+    sockets: Arc<Mutex<Map<String, Arc<dyn WsSink + Send + Sync>>>>
+    /// Serializes the generation check with the claim it guards, so a stale
+    /// socket cannot land its claim after a reload's fresh one.
+    pty_claim_lock: Arc<Mutex<()>>
+    /// Bumped on every `register_socket`: a claim dispatched by a socket whose
+    /// generation no longer matches is stale (its page reloaded) and must not
+    /// replace the fresh claim.
+    socket_gens: Arc<Mutex<Map<String, u64>>>
+    windows: Arc<Mutex<Vec<String>>>
+    window_tokens: Arc<Mutex<Map<String, String>>>
+    plugin_dispatch: Arc<Mutex<Option<PluginDispatchFn>>>
+    pty_sink_factory: Arc<Mutex<Option<PtySinkFactory>>>
+    last_closed_hook: Arc<Mutex<Option<LastWindowFn>>>
+    helper_exit_hook: Arc<Mutex<Option<HelperExitFn>>>
+    menu_hook: Arc<Mutex<Option<MenuFn>>>
+}
+
+impl GuiCtx {
+    pub fn new(state: Arc<AppState>) -> GuiCtx {
+        let events = Emitter::new()
+        let helper = HelperLink::detached()
+        let notifier = Arc::new(HostNotifier::new(events.clone(), helper.clone()))
+        let notify_sink: Arc<dyn NotificationSink> = notifier.clone()
+        GuiCtx {
+            state,
+            events,
+            routes: Arc::new(TabRoutes::default()),
+            helper,
+            notifier,
+            notify_sink,
+            dialog: DialogSeam::new(),
+            started_at: Instant::now(),
+            sink: None,
+            emit_title: None,
+            emit_tags: None,
+            fonts: None,
+            reveal: None,
+            open_window: None,
+            sockets: Arc::new(Mutex::new(Map::new())),
+            pty_claim_lock: Arc::new(Mutex::new(())),
+            socket_gens: Arc::new(Mutex::new(Map::new())),
+            windows: Arc::new(Mutex::new(vec!["main".to_string()])),
+            window_tokens: Arc::new(Mutex::new(Map::new())),
+            plugin_dispatch: Arc::new(Mutex::new(None)),
+            pty_sink_factory: Arc::new(Mutex::new(None)),
+            last_closed_hook: Arc::new(Mutex::new(None)),
+            helper_exit_hook: Arc::new(Mutex::new(None)),
+            menu_hook: Arc::new(Mutex::new(None)),
+        }
+    }
+    /// Register the socket serving `label` (one per window label; a reload's
+    /// fresh socket replaces the old entry). Returns the new generation.
+    pub fn register_socket(&self, label: &str, sink: Arc<dyn WsSink + Send + Sync>) -> u64 {
+        // A reload registering now cannot bump the generation between a stale
+        // claim's check and its landing. Poison- recovering: a panicking claim
+        // must not brick subscriptions.
+        let claim_lock = self.pty_claim_lock.clone()
+        let _claim = claim_lock.lock_ignore_poison()
+        let mut gens = self.socket_gens.lock_ignore_poison()
+        let next = gens.get(label).cloned().unwrap_or(0) + 1
+        let _ = gens.insert(label.to_string(), next)
+        let replaced = {
+            let mut held = self.sockets.lock_ignore_poison()
+            held.insert(label.to_string(), sink)
+        }
+        drop(gens)
+        if replaced.is_some() {
+            // A replacement socket is a new page generation: claims and
+            // channel sinks recorded for the dead page must not keep
+            // routing chunks to its revoked JS channel.
+            self.routes.forget(label)
+        }
+        next
+    }
+    /// The current socket generation for `label` (0 = never registered).
+    pub fn socket_generation(&self, label: &str) -> u64 {
+        self.socket_gens.lock_ignore_poison().get(label).cloned().unwrap_or(0)
+    }
+    /// Forget `label`'s socket (its serve loop ended).
+    pub fn unregister_socket(&self, label: &str) {
+        let removed = {
+            let mut held = self.sockets.lock_ignore_poison()
+            held.remove(label).is_some()
+        }
+        if removed {
+            self.routes.forget(label)
+        }
+    }
+    /// Forget `label`'s socket only if it is still `sink` (a reload's fresh
+    /// socket may already have replaced it; never drop the replacement).
+    pub fn unregister_if(&self, label: &str, sink: &Arc<dyn WsSink + Send + Sync>) -> bool {
+        let removed = {
+            let mut held = self.sockets.lock_ignore_poison()
+            match held.get(label) {
+                Some(current) if Arc::ptr_eq(current, sink) => {
+                    held.remove(label)
+                    true
+                }
+                _ => false
+            }
+        }
+        if removed {
+            self.routes.forget(label)
+        }
+        removed
+    }
+    /// The socket registry handle itself, for a sink that must look a
+    /// window's socket up without holding the ctx (`pty_channel`).
+    pub fn sockets_handle(&self) -> Arc<Mutex<Map<String, Arc<dyn WsSink + Send + Sync>>>> {
+        self.sockets.clone()
+    }
+    /// The per-window token `label`'s page must present (secondary windows
+    /// only; `main` presents the server token). `None` for a window this
+    /// host never minted a token for.
+    pub fn window_token(&self, label: &str) -> Option<String> {
+        self.window_tokens.lock().get(label).cloned()
+    }
+    /// Record the token a secondary window must present.
+    pub fn set_window_token(&self, label: &str, token: &str) {
+        let _ = self.window_tokens.lock().insert(label.to_string(), token.to_string())
+    }
+    /// Mint and record a fresh per-window token for `label`.
+    pub fn mint_window_token(&self, label: &str) -> String {
+        let mut bytes = [0u8; GUI_TOKEN_BYTES]
+        std::random::fill(&mut bytes)
+        let mut out = String::with_capacity(GUI_TOKEN_BYTES * 2)
+        for b in bytes.iter() {
+            out.push_str(&format("{:02x}", *b))
+        }
+        self.set_window_token(label, &out)
+        out
+    }
+    /// Forget `label`'s per-window token (its window failed to open).
+    pub fn forget_window_token(&self, label: &str) {
+        let _ = self.window_tokens.lock().remove(label)
+    }
+    /// Whether the helper has reported `ready` (late sockets replay it).
+    pub fn helper_ready(&self) -> bool {
+        self.helper.helper_ready()
+    }
+    /// The lock serializing PTY-subscription claims (generation check +
+    /// claim land atomically under it; see `ws_conn::execute_bound`).
+    pub fn pty_claim_lock(&self) -> Arc<Mutex<()>> {
+        self.pty_claim_lock.clone()
+    }
+    /// The socket serving `label`, if one is live.
+    pub fn socket_for(&self, label: &str) -> Option<Arc<dyn WsSink + Send + Sync>> {
+        self.sockets.lock_ignore_poison().get(label).cloned()
+    }
+    /// Every live socket, with its label (oldest first). `host:emit` sends to
+    /// all but the source's; the emitter broadcasts to all.
+    pub fn all_sockets(&self) -> Vec<(String, Arc<dyn WsSink + Send + Sync>)> {
+        let held = self.sockets.lock_ignore_poison()
+        let mut out = Vec::new()
+        for (label, sink) in held.iter() {
+            out.push((label.clone(), sink.clone()))
+        }
+        out
+    }
+    /// The window labels, oldest first. Starts as `["main"]`.
+    pub fn window_labels(&self) -> Vec<String> {
+        self.windows.lock().clone()
+    }
+    /// Whether `label` names a window this host registered (the transport
+    /// binds a socket/HTTP invoke to a registered label, never a claimed one).
+    pub fn is_registered(&self, label: &str) -> bool {
+        self.windows.lock().iter().any(fn(w) { w.as_str() == label })
+    }
+    /// How many windows are registered.
+    pub fn open_window_count(&self) -> usize {
+        self.windows.lock().len()
+    }
+    /// Register a window label (a second registration of the same label is a
+    /// no-op: the registry is the ordered set of live windows).
+    pub fn add_window(&self, label: &str) {
+        let mut held = self.windows.lock()
+        if !held.iter().any(fn(existing) { existing.as_str() == label }) {
+            held.push(label.to_string())
+        }
+    }
+    /// Drop a window label; true when it was the last one (the caller's cue
+    /// to run the exit path).
+    pub fn remove_window(&self, label: &str) -> bool {
+        let was_last = {
+            let mut held = self.windows.lock()
+            held.retain(fn(existing) { existing.as_str() != label })
+            held.is_empty()
+        }
+        let _ = self.window_tokens.lock().remove(label)
+        was_last
+    }
+    /// Install the plugin/host dispatcher.
+    pub fn set_plugin_dispatch(&self, dispatch: PluginDispatchFn) {
+        let mut held = self.plugin_dispatch.lock()
+        *held = Some(dispatch)
+    }
+    pub fn plugin_dispatch(&self) -> Option<PluginDispatchFn> {
+        self.plugin_dispatch.lock().clone()
+    }
+    /// Install the last-window hook.
+    pub fn set_on_last_closed(&self, hook: LastWindowFn) {
+        let mut held = self.last_closed_hook.lock()
+        *held = Some(hook)
+    }
+    /// The installed last-window hook, if any.
+    pub fn on_last_closed(&self) -> Option<LastWindowFn> {
+        self.last_closed_hook.lock().clone()
+    }
+    /// Install the helper-exit hook.
+    pub fn set_on_helper_exit(&self, hook: HelperExitFn) {
+        let mut held = self.helper_exit_hook.lock()
+        *held = Some(hook)
+    }
+    /// The installed helper-exit hook, if any.
+    pub fn on_helper_exit(&self) -> Option<HelperExitFn> {
+        self.helper_exit_hook.lock().clone()
+    }
+    /// Install the native-menu hook (the helper pump invokes it on a
+    /// `menu` event).
+    pub fn set_on_menu(&self, hook: MenuFn) {
+        let mut held = self.menu_hook.lock()
+        *held = Some(hook)
+    }
+    /// The installed native-menu hook, if any.
+    pub fn on_menu(&self) -> Option<MenuFn> {
+        self.menu_hook.lock().clone()
+    }
+    /// Install the PTY channel-sink factory.
+    pub fn set_pty_sink_factory(&self, factory: PtySinkFactory) {
+        let mut held = self.pty_sink_factory.lock()
+        *held = Some(factory)
+    }
+    /// The sink a `__channel_id` marker names for `label`: the installed
+    /// factory's, or a sink that refuses every send (a claimed tab then
+    /// falls back to the broadcast event, exactly as a window with no
+    /// channel does).
+    pub fn make_pty_sink(&self, label: &str, channel_id: u32) -> PtySink {
+        let factory = self.pty_sink_factory.lock().clone()
+        match factory {
+            Some(factory) => factory(label, channel_id)
+            None => PtySink::new(
+                channel_id,
+                Arc::new(
+                    fn(_frame: Vec<u8>) -> Result<(), String> {
+                        Err("no PTY channel sink installed".to_string())
+                    },
+                ),
+            )
+        }
+    }
+    /// Install the helper-backed focus fn.
+    pub fn set_focus_main(&self, focus: FocusMainFn) {
+        self.notifier.set_focus_main(focus)
+    }
+    /// The per-invoke seams for a command arriving from `label`'s window:
+    /// frame-injected values (label, now, open count, notify, routes) filled
+    /// here, the construction-time fn seams passed through, `pty_sink` the
+    /// socket loop built from this invoke's channel marker (if any).
+    ///
+    /// No lock is held across the caller's dispatch: the registries are
+    /// copied out under their locks and released.
+    pub fn seams_for(&self, label: &str, pty_sink: Option<PtySink>) -> HostSeams {
+        HostSeams {
+            sink: self.sink.clone(),
+            show_dialog: self.dialog.show_dialog,
+            emit_title: self.emit_title,
+            emit_tags: self.emit_tags,
+            routes: Some(self.routes.clone()),
+            pty_sink,
+            window_label: Some(label.to_string()),
+            notify: Some(self.notify_sink.clone()),
+            now_ms: Some(now_ms()),
+            open_windows: Some(self.open_window_count()),
+            fonts: self.fonts,
+            reveal: self.reveal,
+            open_window: self.open_window,
+        }
+    }
+}

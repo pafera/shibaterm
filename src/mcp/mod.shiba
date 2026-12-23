@@ -1,0 +1,200 @@
+//! An MCP server over the same read helpers the app and the CLI use.
+//!
+//! Nothing here is a reimplementation: every operation is a function the
+//! desktop app already calls. JSON-RPC framing is hand-rolled (see
+//! `protocol`). `Database::open_existing` refuses to migrate or create.
+//!
+//! The one thing this process writes is a row in `mcp_requests`.
+//! `redact_secrets` runs on every payload before it leaves and every
+//! payload is fenced as untrusted content (in `tools`).
+//!
+//! Modules are auto-discovered as `pkg::mcp::<stem>`, so there are no `pub mod`
+//! lines.
+//!
+//! Shiba `dyn` trait objects do not carry the trait's methods (E0715).
+//! `BufRead` itself is a marker trait with no listed methods, so the input
+//! bound is `BufReader<R>` concretely; `Write` works generically.
+use std::io::ErrorKind
+use std::io::{BufReader, Read, Write}
+
+use pkg::base::limits::MAX_MCP_LINE_BYTES
+pub use pkg::mcp::protocol::{Request, Response}
+
+/// Exit codes, matching the CLI's so a wrapper script can treat the two
+/// binaries alike.
+pub const EXIT_OK: i32 = 0
+
+pub const EXIT_FAILED: i32 = 1
+
+/// The environment variable that turns a server read-only.
+pub const READ_ONLY_ENV: &str = "SHIBATERM_MCP_READ_ONLY"
+
+/// Does this invocation ask for a read-only server? `--read-only` anywhere
+/// in the args, or a truthy `READ_ONLY_ENV`.
+pub fn read_only_requested(args: &[String], env: Option<&str>) -> bool {
+    for arg in args.iter() {
+        if arg.as_str() == "--read-only" {
+            return true
+        }
+    }
+    match env {
+        Some(raw) => {
+            let v = raw.trim()
+            v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
+        }
+        None => false
+    }
+}
+
+/// The longest frame the server will hold. Four mebibytes.
+pub const LINE_LIMIT: u64 = MAX_MCP_LINE_BYTES
+
+fn skip_to_newline<R>(input: &mut BufReader<R>) where R: Read {
+    loop {
+        // `fill_buf` surfaces it, so retry here (the `cli::hook::drain_stdin`
+        // precedent).
+        let chunk = match input.fill_buf() {
+            Ok(chunk) => chunk
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue
+            Err(_) => return
+        }
+        if chunk.is_empty() {
+            return
+        }
+        let mut consumed = 0usize
+        let mut found = false
+        for &b in chunk.iter() {
+            consumed += 1
+            if b == b'\n' {
+                found = true
+                break
+            }
+        }
+        input.consume(consumed)
+        if found {
+            return
+        }
+    }
+}
+
+fn read_frame<R>(input: &mut BufReader<R>, buf: &mut Vec<u8>) -> Result<
+    usize,
+    std::io::Error,
+> where R: Read {
+    buf.clear()
+    loop {
+        // EINTR retry, as in `skip_to_newline`.
+        let chunk = match input.fill_buf() {
+            Ok(chunk) => chunk
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue
+            Err(e) => return Err(e)
+        }
+        if chunk.is_empty() {
+            return Ok(buf.len())
+        }
+        let mut consumed = 0usize
+        let mut stop = false
+        for &byte in chunk.iter() {
+            consumed += 1
+            buf.push(byte)
+            if byte == b'\n' {
+                stop = true
+                break
+            }
+            if buf.len() as u64 > LINE_LIMIT {
+                stop = true
+                break
+            }
+        }
+        input.consume(consumed)
+        if stop {
+            return Ok(buf.len())
+        }
+    }
+}
+
+fn write_line<W>(output: &mut W, text: &str) -> bool where W: Write {
+    let mut bytes: Vec<u8> = Vec::new()
+    for b in text.as_bytes().iter() {
+        bytes.push(*b)
+    }
+    bytes.push(b'\n')
+    match output.write_all(&bytes) {
+        Ok(_) => match output.flush() {
+            Ok(_) => true
+            Err(_) => false
+        }
+        Err(_) => false
+    }
+}
+
+fn write_err<W>(err: &mut W, text: &str) where W: Write {
+    let mut bytes: Vec<u8> = Vec::new()
+    for b in text.as_bytes().iter() {
+        bytes.push(*b)
+    }
+    bytes.push(b'\n')
+    let _ = err.write_all(&bytes)
+}
+
+/// Read line-delimited JSON-RPC from `input`, write responses to `output`.
+/// Returns `EXIT_OK` at EOF, `EXIT_FAILED` on an I/O error.
+pub fn serve<R, W, E>(
+    input: &mut BufReader<R>,
+    output: &mut W,
+    err: &mut E,
+    ctx: &pkg::mcp::tools::Context,
+) -> i32 where R: Read, W: Write, E: Write {
+    let mut buf: Vec<u8> = Vec::new()
+    loop {
+        let mut oversize = false
+        match read_frame(input, &mut buf) {
+            Ok(0) => return EXIT_OK
+            Ok(_) => {
+                if buf.len() as u64 > LINE_LIMIT {
+                    let ends_newline = buf.last() == Some(&b'\n')
+                    if ends_newline && buf.len() as u64 == LINE_LIMIT + 1 {
+                        // Exactly one byte past the cap, newline included: a
+                        // frame of LINE_LIMIT content bytes — not oversize.
+                    } else {
+                        oversize = true
+                        if !ends_newline {
+                            skip_to_newline(input)
+                        }
+                    }
+                }
+                if oversize {
+                    let mut message = String::from("request too large: a frame is capped at ")
+                    message.push_str(&LINE_LIMIT.to_string())
+                    message.push_str(" bytes")
+                    let response = pkg::mcp::protocol::Response::err(
+                        std::json::Value::Null,
+                        pkg::mcp::protocol::INVALID_REQUEST,
+                        &message,
+                    )
+                    let rendered = std::json::to_string(&response.to_json())
+                    if !write_line(output, &rendered) {
+                        return EXIT_FAILED
+                    }
+                    continue
+                }
+            }
+            Err(e) => {
+                write_err(err, &format("shibaterm-mcp: read failed: {}", e.to_string()))
+                return EXIT_FAILED
+            }
+        }
+        let line = String::from_utf8_lossy(&buf)
+        if line.trim().is_empty() {
+            continue
+        }
+        let response = pkg::mcp::protocol::handle_line(&line, ctx)
+        let Some(response) = response else {
+            continue
+        }
+        let rendered = std::json::to_string(&response.to_json())
+        if !write_line(output, &rendered) {
+            return EXIT_FAILED
+        }
+    }
+}

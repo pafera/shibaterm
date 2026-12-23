@@ -1,0 +1,177 @@
+//! Tests for `published_prices`.
+use std::collections::Map
+
+use pkg::config::pricing::{LongPromptTier, ModelPrice, PricingConfig}
+use pkg::config::published_prices::{PublishedPrice, check_against_published, parse_published_prices}
+
+const SNAPSHOT: &str = "This is a trimmed copy of the model-pricing table from\nhttps://platform.claude.com/docs/en/about-claude/pricing.md, kept as a test\nfixture so `parse_published_prices` is pinned by a document rather than by\nwhatever that page says when the suite runs. Values are verbatim; rows were\nchosen for their shapes — a footnote superscript, a link-wrapped qualifier,\nand one family listed at two prompt lengths. Regenerate by copying the table\nout of the live page and leaving the `Model pricing` heading above it.\n\n## Model pricing\n\n| Model                                                                                                                                | Base input tokens     | 5m cache writes | 1h cache writes | Cache hits and refreshes | Output tokens          |\n| :----------------------------------------------------------------------------------------------------------------------------------- | :-------------------- | :-------------- | :-------------- | :----------------------- | :--------------------- |\n| Claude Fable 5.1                                                                                                                     | $10 / MTok            | $12.50 / MTok   | $20 / MTok      | $0.25 / MTok<sup>1</sup> | $50 / MTok             |\n| Claude Opus 5.5                                                                                                                      | $4 / MTok             | $5 / MTok       | $8 / MTok       | $0.20 / MTok<sup>2</sup> | $20 / MTok             |\n| Claude Opus 4.1 ([retired, except on Bedrock and Google Cloud](https://platform.claude.com/docs/en/about-claude/model-deprecations)) | $15 / MTok            | $18.75 / MTok   | $30 / MTok      | $1.50 / MTok             | $75 / MTok             |\n| Claude Sonnet 5                                                                                                                      | $2 / MTok<sup>3</sup> | $2.50 / MTok    | $4 / MTok       | $0.20 / MTok             | $10 / MTok<sup>3</sup> |\n| Claude Haiku 5.5 (for prompts up to 100,000 tokens)                                                                                  | $0.10 / MTok          | $0.125 / MTok   | $0.20 / MTok    | $0.01 / MTok             | $0.50 / MTok           |\n| Claude Haiku 5.5 (for prompts over 100,000 tokens)                                                                                   | $0.50 / MTok          | $0.625 / MTok   | $1 / MTok       | $0.05 / MTok             | $2.50 / MTok           |\n| Claude Haiku 4.5                                                                                                                     | $1 / MTok             | $1.25 / MTok    | $2 / MTok       | $0.10 / MTok             | $5 / MTok              |\n| Claude Haiku 3.5 ([retired, except on Google Cloud](https://platform.claude.com/docs/en/about-claude/model-deprecations))            | $0.80 / MTok          | $1 / MTok       | $1.60 / MTok    | $0.08 / MTok             | $4 / MTok              |\n\n## Batch processing\n\n| Model            | Batch input | Batch output |\n| :--------------- | :---------- | :----------- |\n| Claude Fable 5.1 | $5 / MTok   | $25 / MTok   |\n| Claude Opus 5.5  | $2 / MTok   | $10 / MTok   |\n"
+
+fn parsed() -> Vec<PublishedPrice> {
+    parse_published_prices(SNAPSHOT)
+}
+
+fn config(rows: Vec<(String, ModelPrice)>) -> PricingConfig {
+    let mut models = Map::new()
+    for (k, v) in rows {
+        models.insert(k, v)
+    }
+    PricingConfig {
+        models,
+        billing_mode: pkg::config::pricing::BillingMode::Api,
+        monthly_fee_usd: None,
+    }
+}
+
+fn price(input: f64, output: f64, cached: Option<f64>) -> ModelPrice {
+    ModelPrice {
+        input,
+        output,
+        cached,
+        cache_write: None,
+        long_prompt: None,
+        context_window: None,
+    }
+}
+
+#[test]
+fn the_table_is_found_among_the_pages_other_tables() {
+    let rows = parsed()
+    assert_eq(rows.len(), 8)
+    for r in &rows {
+        assert(r.name.starts_with("Claude "), "assertion failed: r.name.starts_with(\"Claude \")")
+    }
+}
+
+#[test]
+fn a_footnote_superscript_and_a_unit_do_not_hide_the_number() {
+    let rows = parsed()
+    let fable = rows.iter().find(fn(r) { r.prefix == "claude-fable-5-1" }).unwrap()
+    assert_eq(fable.input, 10.0)
+    assert_eq(fable.cached, 0.25)
+    assert_eq(fable.cache_write, 12.5)
+    assert_eq(fable.cache_write_1h, 20.0)
+    assert_eq(fable.output, 50.0)
+}
+
+#[test]
+fn a_link_wrapped_qualifier_does_not_become_part_of_the_name() {
+    let rows = parsed()
+    let opus = rows.iter().find(fn(r) { r.prefix == "claude-opus-4-1" }).expect(
+        "the retired row parses",
+    )
+    assert_eq(opus.name, "Claude Opus 4.1")
+    assert_eq(opus.above_tokens, None)
+}
+
+#[test]
+fn one_family_at_two_prompt_lengths_is_two_rows_and_only_the_upper_one_is_a_tier() {
+    let rows = parsed()
+    let haiku: Vec<&PublishedPrice> = rows.iter().filter(
+        fn(r) { r.prefix == "claude-haiku-5-5" },
+    ).collect()
+    assert_eq(haiku.len(), 2)
+    let base = haiku.iter().find(fn(r) { r.above_tokens.is_none() }).unwrap()
+    let tier = haiku.iter().find(fn(r) { r.above_tokens.is_some() }).unwrap()
+    assert_eq(base.input, 0.10)
+    assert_eq(tier.above_tokens, Some(100_000))
+    assert_eq(tier.input, 0.50)
+}
+
+#[test]
+fn a_matching_table_reports_nothing() {
+    let rows = parsed()
+    let fable = rows.iter().find(fn(r) { r.prefix == "claude-fable-5-1" }).unwrap().clone()
+    let cfg = config(
+        vec![
+            (
+                "claude-fable-5-1".to_string(),
+                ModelPrice {
+                    input: fable.input,
+                    output: fable.output,
+                    cached: Some(fable.cached),
+                    cache_write: Some(fable.cache_write),
+                    long_prompt: None,
+                    context_window: None,
+                },
+            ),
+        ],
+    )
+    let check = check_against_published(&cfg, &[fable])
+    assert_eq(check.compared, 1)
+    assert(check.differences.is_empty(), "assertion failed: check.differences.is_empty()")
+}
+
+#[test]
+fn a_reprice_is_reported_field_by_field() {
+    let rows = parsed()
+    let fable = rows.iter().find(fn(r) { r.prefix == "claude-fable-5-1" }).unwrap().clone()
+    let cfg = config(vec![("claude-fable-5-1".to_string(), price(fable.input, 40.0, None))])
+    let check = check_against_published(&cfg, &[fable])
+    let mut has_output = false
+    for d in &check.differences {
+        if d.field == "output" {
+            has_output = true
+            assert_eq((d.ours, d.theirs), (40.0, 50.0))
+        }
+    }
+    assert(has_output, "assertion failed: has_output")
+}
+
+#[test]
+fn a_model_this_build_cannot_price_is_named_rather_than_compared() {
+    let rows = parsed()
+    let opus = rows.iter().find(fn(r) { r.prefix == "claude-opus-4-1" }).unwrap().clone()
+    let cfg = config(vec![("claude-opus-4".to_string(), price(15.0, 75.0, None))])
+    let check = check_against_published(&cfg, &[opus])
+    assert_eq(check.compared, 0)
+    assert_eq(check.unpriced, vec!["Claude Opus 4.1".to_string()])
+}
+
+#[test]
+fn a_tiered_row_is_compared_against_the_multiplier_not_the_base_rate() {
+    let rows = parsed()
+    let tier = rows.iter().find(
+        fn(r) { r.prefix == "claude-haiku-5-5" && r.above_tokens.is_some() },
+    ).unwrap().clone()
+    let base = ModelPrice {
+        input: 0.10,
+        output: 0.50,
+        cached: Some(0.01),
+        cache_write: Some(0.125),
+        long_prompt: Some(LongPromptTier { above_tokens: 100_000, multiplier: 5.0 }),
+        context_window: None,
+    }
+    let cfg = config(vec![("claude-haiku-5-5".to_string(), base)])
+    let check = check_against_published(&cfg, &[tier])
+    assert_eq(check.compared, 1)
+    assert(check.differences.is_empty(), "assertion failed: check.differences.is_empty()")
+}
+
+#[test]
+fn a_tiered_row_with_no_multiplier_asks_for_one_rather_than_a_rate() {
+    let rows = parsed()
+    let tier = rows.iter().find(
+        fn(r) { r.prefix == "claude-haiku-5-5" && r.above_tokens.is_some() },
+    ).unwrap().clone()
+    let cfg = config(vec![("claude-haiku-5-5".to_string(), price(0.10, 0.50, Some(0.01)))])
+    let check = check_against_published(&cfg, &[tier])
+    assert_eq(check.missing_tiers, vec!["Claude Haiku 5.5".to_string()])
+    assert(check.differences.is_empty(), "assertion failed: check.differences.is_empty()")
+}
+
+#[test]
+fn a_page_with_no_pricing_table_parses_to_nothing() {
+    assert(
+        parse_published_prices("# Pricing\n\nNothing here.\n").is_empty(),
+        "assertion failed: parse_published_prices(\"# Pricing\\n\\nNothing here.\\n\").is_empty()",
+    )
+}
+
+#[test]
+fn a_row_with_a_missing_figure_is_skipped_rather_than_guessed() {
+    let md = "| Model | Base input tokens | 5m cache writes | 1h cache writes | Cache hits and refreshes | Output tokens |\n| :-- | :-- | :-- | :-- | :-- | :-- |\n| Claude Opus 5 | $5 / MTok | $6.25 / MTok | — | $0.50 / MTok | $25 / MTok |\n"
+    assert(
+        parse_published_prices(md).is_empty(),
+        "assertion failed: parse_published_prices(md).is_empty()",
+    )
+}

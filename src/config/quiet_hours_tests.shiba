@@ -1,0 +1,83 @@
+//! Tests for `quiet_hours` plus `in_quiet_window` boundary pins.
+use pkg::config::quiet_hours::{in_quiet_window, parse_quiet_hour}
+
+// --- Out-of-range bounds: each must be rejected, not silently misparsed. ---
+#[test]
+fn test_quiet_hour_rejects_hour_past_23() {
+    // A start no clock reaches would flip the window into the overnight
+    // branch and suppress notifications ~always.
+    assert_eq(parse_quiet_hour("25:00"), None)
+}
+
+#[test]
+fn test_quiet_hour_rejects_minute_past_59() {
+    // Would silently become 10:10 — a window the user never wrote.
+    assert_eq(parse_quiet_hour("9:70"), None)
+}
+
+#[test]
+fn test_quiet_hour_rejects_both_out_of_range() {
+    assert_eq(parse_quiet_hour("99:99"), None)
+}
+
+#[test]
+fn test_quiet_hour_accepts_the_extremes() {
+    // 23:59 and 00:00 are the last and first valid minutes; rejecting
+    // either would break a legitimate overnight window.
+    assert_eq(parse_quiet_hour("00:00"), Some(0))
+    assert_eq(parse_quiet_hour("23:59"), Some(23 * 60 + 59))
+    assert_eq(parse_quiet_hour("9:05"), Some(545))
+}
+
+#[test]
+fn test_quiet_hour_rejects_malformed_shapes() {
+    for bad in ["", "22", "22:", ":00", "22:00:00", "ten:00", "-1:00"] {
+        assert_eq(parse_quiet_hour(bad), None, "{bad:?} must be rejected")
+    }
+}
+
+/// Extra pin: `in_quiet_window` is half-open `[start, end)` and wraps
+/// overnight; `start == end` is the empty window.
+#[test]
+fn in_quiet_window_is_half_open_and_wraps_overnight() {
+    // 22:00–08:00 overnight.
+    assert(
+        in_quiet_window(22 * 60, 22 * 60, 8 * 60),
+        "assertion failed: in_quiet_window(22 * 60, 22 * 60, 8 * 60)",
+    )
+    assert(
+        in_quiet_window(23 * 60 + 59, 22 * 60, 8 * 60),
+        "assertion failed: in_quiet_window(23 * 60 + 59, 22 * 60, 8 * 60)",
+    )
+    assert(
+        in_quiet_window(0, 22 * 60, 8 * 60),
+        "assertion failed: in_quiet_window(0, 22 * 60, 8 * 60)",
+    )
+    assert(
+        in_quiet_window(7 * 60 + 59, 22 * 60, 8 * 60),
+        "assertion failed: in_quiet_window(7 * 60 + 59, 22 * 60, 8 * 60)",
+    )
+    assert(
+        !in_quiet_window(8 * 60, 22 * 60, 8 * 60),
+        "assertion failed: !in_quiet_window(8 * 60, 22 * 60, 8 * 60)",
+    )
+    assert(
+        !in_quiet_window(21 * 60 + 59, 22 * 60, 8 * 60),
+        "assertion failed: !in_quiet_window(21 * 60 + 59, 22 * 60, 8 * 60)",
+    )
+    // 09:00–17:00 same day.
+    assert(
+        in_quiet_window(9 * 60, 9 * 60, 17 * 60),
+        "assertion failed: in_quiet_window(9 * 60, 9 * 60, 17 * 60)",
+    )
+    assert(
+        !in_quiet_window(17 * 60, 9 * 60, 17 * 60),
+        "assertion failed: !in_quiet_window(17 * 60, 9 * 60, 17 * 60)",
+    )
+    assert(
+        !in_quiet_window(8 * 60 + 59, 9 * 60, 17 * 60),
+        "assertion failed: !in_quiet_window(8 * 60 + 59, 9 * 60, 17 * 60)",
+    )
+    // Empty window when start == end.
+    assert(!in_quiet_window(600, 600, 600), "assertion failed: !in_quiet_window(600, 600, 600)")
+}

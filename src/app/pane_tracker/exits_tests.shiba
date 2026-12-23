@@ -1,0 +1,74 @@
+//! Tests for `exits.shiba`.
+use std::sync::{Arc, RwLock}
+
+use pkg::app::pane_tracker::core::PaneTracker
+use pkg::app::pane_tracker::core_tests::{CollectingStatusEmitter, run_tick}
+use pkg::base::types::SessionStatus
+use pkg::config::loader::Config
+use pkg::db::schema::Database
+use pkg::pty::capture::OutputCapture
+
+#[test]
+fn detect_session_exits_clears_capture_buffer() {
+    // Bogus PID that is almost certainly not running.
+    let db = Arc::new(Database::open_in_memory().unwrap())
+    let proj_id = db.upsert_project("proj", "/tmp", None, false).unwrap()
+    let sid = db.create_session(proj_id, "claude", None, Some(999_999), "/tmp").unwrap()
+    let config = Arc::new(RwLock::new(Config::default()))
+    let capture = Arc::new(OutputCapture::new())
+    // Seed the buffer so we can verify it's released by the exit pass.
+    capture.push(sid, b"hello pty output\n")
+    assert(
+        capture.buffer_tail_ansi_stripped(sid, 1024).is_some(),
+        &format("pre-condition: capture buffer must exist for the seeded session"),
+    )
+    let mut tracker = PaneTracker::new(db.clone(), config).with_output_capture(capture.clone())
+    let emitter = CollectingStatusEmitter::new()
+    run_tick(&mut tracker, &emitter)
+    assert_eq(
+        capture.buffer_tail_ansi_stripped(sid, 1024),
+        None,
+        "OutputCapture buffer for the reaped session must be released",
+    )
+}
+
+#[test]
+fn detect_session_exits_records_crashed_for_ai_tool() {
+    let db = Arc::new(Database::open_in_memory().unwrap())
+    let proj_id = db.upsert_project("proj", "/tmp", None, false).unwrap()
+    // Bogus high PID that is almost certainly not running.
+    let sid = db.create_session(proj_id, "claude", None, Some(999_999), "/tmp").unwrap()
+    let config = Arc::new(RwLock::new(Config::default()))
+    let mut tracker = PaneTracker::new(db.clone(), config)
+    let emitter = CollectingStatusEmitter::new()
+    run_tick(&mut tracker, &emitter)
+    assert_eq(
+        db.get_session(sid).unwrap().status,
+        SessionStatus::Crashed,
+        "an AI tool that died out-of-band must be recorded as crashed",
+    )
+    assert(
+        emitter.has(sid, "crashed"),
+        &format("expected a crashed emit, got: {:?}", emitter.recorded()),
+    )
+}
+
+#[test]
+fn detect_session_exits_records_ended_for_shell() {
+    let db = Arc::new(Database::open_in_memory().unwrap())
+    let proj_id = db.upsert_project("proj", "/tmp", None, false).unwrap()
+    let sid = db.create_session(proj_id, "shell", None, Some(999_999), "/tmp").unwrap()
+    let config = Arc::new(RwLock::new(Config::default()))
+    let mut tracker = PaneTracker::new(db.clone(), config)
+    let emitter = CollectingStatusEmitter::new()
+    run_tick(&mut tracker, &emitter)
+    assert_eq(
+        db.get_session(sid).unwrap().status,
+        SessionStatus::Ended,
+        "a shell exiting must be recorded as a clean ended, not crashed",
+    )
+    assert(
+        emitter.has(sid, "ended"),
+        &format("expected an ended emit, got: {:?}", emitter.recorded()),
+    )
+}

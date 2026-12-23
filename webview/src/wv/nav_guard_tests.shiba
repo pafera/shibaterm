@@ -1,0 +1,119 @@
+//! The "app origin" is the loopback origin the page is served from. Two
+//! non-loopback origins (`tauri://localhost`, `http://tauri.localhost`) are
+//! also asserted, so the rule is tested for any app origin, not only loopback.
+use pkg::wv::nav_guard::is_allowed_navigation
+use pkg::wv::nav_guard::parse_origin
+
+/// The app origin: the loopback host the host's server binds.
+fn app() -> &'static str {
+    "http://127.0.0.1:51234"
+}
+
+#[test]
+fn app_origins_are_always_allowed() {
+    assert(
+        is_allowed_navigation("http://127.0.0.1:51234/index.html", app()),
+        "assertion failed: is_allowed_navigation(\"http://127.0.0.1:51234/index.html\", app())",
+    )
+    assert(
+        is_allowed_navigation("http://127.0.0.1:51234/", app()),
+        "assertion failed: is_allowed_navigation(\"http://127.0.0.1:51234/\", app())",
+    )
+    assert(
+        is_allowed_navigation("http://127.0.0.1:51234", app()),
+        "assertion failed: is_allowed_navigation(\"http://127.0.0.1:51234\", app())",
+    )
+    // A custom-scheme origin and a `.localhost` origin follow the same rule.
+    let tauri = parse_origin("tauri://localhost").expect("tauri origin parses")
+    assert_eq(tauri.host, "localhost")
+    assert(
+        is_allowed_navigation("tauri://localhost/index.html", "tauri://localhost"),
+        "assertion failed: is_allowed_navigation(\"tauri://localhost/index.html\", \"tauri://localhost\")",
+    )
+    assert(
+        is_allowed_navigation("http://tauri.localhost/index.html", "http://tauri.localhost"),
+        "assertion failed: is_allowed_navigation(\"http://tauri.localhost/index.html\", \"http://tauri.localhost\")",
+    )
+}
+
+#[test]
+fn an_attacker_origin_is_blocked() {
+    assert(
+        !is_allowed_navigation("https://attacker.example/login", app()),
+        "assertion failed: !is_allowed_navigation(\"https://attacker.example/login\", app())",
+    )
+}
+
+#[test]
+fn a_lookalike_host_does_not_pass_as_the_app() {
+    // Neither the scheme nor the host may be satisfied independently.
+    assert(
+        !is_allowed_navigation("http://localhost/index.html", app()),
+        "assertion failed: !is_allowed_navigation(\"http://localhost/index.html\", app())",
+    )
+    assert(
+        !is_allowed_navigation("tauri://tauri.localhost/x", app()),
+        "assertion failed: !is_allowed_navigation(\"tauri://tauri.localhost/x\", app())",
+    )
+    assert(
+        !is_allowed_navigation("https://tauri.localhost.attacker.example/", app()),
+        "assertion failed: !is_allowed_navigation(\"https://tauri.localhost.attacker.example/\", app())",
+    )
+}
+
+// A relative markdown link resolves to the app origin, and the server answers
+// an unknown path with `index.html`, so allowing it reloads the whole app and
+// orphans every live session.
+#[test]
+fn an_app_origin_path_other_than_the_shell_is_blocked() {
+    assert(
+        !is_allowed_navigation("http://127.0.0.1:51234/src/main.rs", app()),
+        "assertion failed: !is_allowed_navigation(\"http://127.0.0.1:51234/src/main.rs\", app())",
+    )
+    assert(
+        !is_allowed_navigation("http://127.0.0.1:51234/Users/me/x.rs", app()),
+        "assertion failed: !is_allowed_navigation(\"http://127.0.0.1:51234/Users/me/x.rs\", app())",
+    )
+}
+
+/// WHATWG parses a port as ASCII digits, so a signed or empty port makes the
+/// URL invalid. `parse::<u16>` accepts a leading `+`, which would have let
+/// `http://127.0.0.1:+51234/` pass as the app origin.
+#[test]
+fn a_port_that_is_not_digits_is_not_the_app() {
+    for url in [
+        "http://127.0.0.1:+51234/index.html",
+        "http://127.0.0.1:-1/index.html",
+        "http://127.0.0.1: 51234/index.html",
+        "http://127.0.0.1:/index.html",
+    ] {
+        assert(!is_allowed_navigation(url, app()), url)
+    }
+    // And the digit forms are still the app.
+    assert(is_allowed_navigation("http://127.0.0.1:51234/index.html", app()))
+}
+
+#[test]
+fn a_query_or_fragment_does_not_change_the_path() {
+    assert(
+        is_allowed_navigation("http://127.0.0.1:51234/#token=abc", app()),
+        "assertion failed: is_allowed_navigation(\"http://127.0.0.1:51234/#token=abc\", app())",
+    )
+    assert(
+        is_allowed_navigation("http://127.0.0.1:51234/index.html?x=1", app()),
+        "assertion failed: is_allowed_navigation(\"http://127.0.0.1:51234/index.html?x=1\", app())",
+    )
+    assert(
+        !is_allowed_navigation("http://127.0.0.1:51234/src/main.rs#top", app()),
+        "assertion failed: !is_allowed_navigation(\"http://127.0.0.1:51234/src/main.rs#top\", app())",
+    )
+}
+
+#[test]
+fn a_second_window_origin_token_fragment_is_the_shell() {
+    // A secondary window's URL carries its own label in the fragment
+    // (`#token=…&label=shiba-2`): the path is still the shell's, so the same
+    // guard admits it -- one origin, every window.
+    let url = "http://127.0.0.1:51234/index.html?session=7#token=abc&label=shiba-2"
+    assert(is_allowed_navigation(url, app()))
+}

@@ -1,0 +1,185 @@
+//! Named, reusable prompt bodies with `{{placeholder}}` fields.
+//!
+//! A preset (see [`pkg::db::presets`]) remembers a configuration that was
+//! already run; a template is authored ahead of the run, named so it can be
+//! found again, and reused across sessions with different placeholder values
+//! each time. Placeholder extraction/substitution is a frontend concern
+//! (`src/lib/promptTemplates.ts`) — this module only stores and retrieves the
+//! named body.
+//!
+//! Renamed for the limits gate.
+use pkg::db::schema::query_all
+use pkg::db::schema::{Database, db_err}
+
+/// How many templates the store keeps. A picker, not an archive — past this
+/// many, scrolling to find one is slower than retyping it.
+pub const PROMPT_TEMPLATE_LIMIT: usize = 50
+
+/// Longest name and body kept. A template is a short reusable instruction,
+/// not a place to paste a whole spec.
+pub const TEMPLATE_NAME_LEN_LIMIT: usize = 100
+
+pub const TEMPLATE_BODY_LEN_LIMIT: usize = 4000
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptTemplate {
+    pub id: i64
+    pub name: String
+    pub body: String
+    pub created_at: String
+    pub updated_at: String
+}
+
+/// Fields a caller supplies to create one.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewPromptTemplate {
+    pub name: String
+    pub body: String
+}
+
+fn clamp(value: &str, max: usize) -> String {
+    let trimmed = value.trim()
+    let mut out = String::new()
+    for c in trimmed.chars().take(max) {
+        out.push(c)
+    }
+    out
+}
+
+fn row_by_id(conn: &sqlite::Connection, id: i64) -> Result<PromptTemplate, sqlite::Error> {
+    conn.query_row(
+        "SELECT id, name, body, created_at, updated_at FROM prompt_templates WHERE id = ?1",
+        &[sqlite::Value::Integer(id)],
+        map_row,
+    )
+}
+
+fn map_row(r: &sqlite::Row) -> Result<PromptTemplate, sqlite::Error> {
+    Ok(
+        PromptTemplate {
+            id: r.i64(0),
+            name: r.text(1)?,
+            body: r.text(2)?,
+            created_at: r.text(3)?,
+            updated_at: r.text(4)?,
+        },
+    )
+}
+
+/// Shiba's carrier reuses the schema `db_err` message spelling (code 21).
+fn invalid_parameter(message: &str) -> sqlite::Error {
+    db_err(message)
+}
+
+impl Database {
+    /// Create a template. Refuses an empty name/body (nothing to offer back)
+    /// or a name already in use (rename it instead, `update_prompt_template`)
+    /// or the store is already at [`PROMPT_TEMPLATE_LIMIT`].
+    pub fn create_prompt_template(&self, template: &NewPromptTemplate) -> Result<
+        PromptTemplate,
+        sqlite::Error,
+    > {
+        let name = clamp(&template.name, TEMPLATE_NAME_LEN_LIMIT)
+        let body = clamp(&template.body, TEMPLATE_BODY_LEN_LIMIT)
+        if name.is_empty() || body.is_empty() {
+            return Err(invalid_parameter("name and body must not be empty"))
+        }
+        let conn = self.conn()?
+        let count = conn.query_row(
+            "SELECT COUNT(*) FROM prompt_templates",
+            &[],
+            fn(r) { Ok(r.i64(0)) },
+        )?
+        if count >= PROMPT_TEMPLATE_LIMIT as i64 {
+            self.pool.put(conn)
+            return Err(
+                invalid_parameter(&format("at most {PROMPT_TEMPLATE_LIMIT} templates are kept")),
+            )
+        }
+        let existing = conn.query_row(
+            "SELECT COUNT(*) FROM prompt_templates WHERE name = ?1",
+            &[sqlite::Value::Text(name.clone())],
+            fn(r) { Ok(r.i64(0)) },
+        )?
+        if existing > 0 {
+            self.pool.put(conn)
+            return Err(invalid_parameter(&format("a template named \"{name}\" already exists")))
+        }
+        let inserted = conn.execute(
+            "INSERT INTO prompt_templates (name, body, created_at, updated_at)
+             VALUES (?1, ?2, datetime('now'), datetime('now'))",
+            &[sqlite::Value::Text(name.clone()), sqlite::Value::Text(body.clone())],
+        )
+        if inserted.is_err() {
+            self.pool.put(conn)
+            return Err(inserted.err().unwrap())
+        }
+        let id = conn.last_insert_rowid()
+        let out = row_by_id(&conn, id)
+        self.pool.put(conn)
+        out
+    }
+    /// Rename/rewrite a template in place — `updated_at` moves, `created_at`
+    /// doesn't. Refuses the same empty/duplicate-name cases as create.
+    pub fn update_prompt_template(&self, id: i64, template: &NewPromptTemplate) -> Result<
+        PromptTemplate,
+        sqlite::Error,
+    > {
+        let name = clamp(&template.name, TEMPLATE_NAME_LEN_LIMIT)
+        let body = clamp(&template.body, TEMPLATE_BODY_LEN_LIMIT)
+        if name.is_empty() || body.is_empty() {
+            return Err(invalid_parameter("name and body must not be empty"))
+        }
+        let conn = self.conn()?
+        let existing = conn.query_row(
+            "SELECT COUNT(*) FROM prompt_templates WHERE name = ?1 AND id != ?2",
+            &[sqlite::Value::Text(name.clone()), sqlite::Value::Integer(id)],
+            fn(r) { Ok(r.i64(0)) },
+        )?
+        if existing > 0 {
+            self.pool.put(conn)
+            return Err(invalid_parameter(&format("a template named \"{name}\" already exists")))
+        }
+        let updated = conn.execute(
+            "UPDATE prompt_templates SET name = ?1, body = ?2, updated_at = datetime('now')
+              WHERE id = ?3",
+            &[
+                sqlite::Value::Text(name.clone()),
+                sqlite::Value::Text(body.clone()),
+                sqlite::Value::Integer(id),
+            ],
+        )
+        if updated.is_err() {
+            self.pool.put(conn)
+            return Err(updated.err().unwrap())
+        }
+        let out = row_by_id(&conn, id)
+        self.pool.put(conn)
+        out
+    }
+    /// Every template, most recently updated first.
+    pub fn list_prompt_templates(&self) -> Result<Vec<PromptTemplate>, sqlite::Error> {
+        let conn = self.conn()?
+        let rows = query_all(
+            &conn,
+            "SELECT id, name, body, created_at, updated_at
+               FROM prompt_templates
+              ORDER BY datetime(updated_at) DESC, id DESC",
+            &[],
+            map_row,
+        )
+        self.pool.put(conn)
+        rows
+    }
+    /// Forget one template. Returns whether a row went.
+    pub fn delete_prompt_template(&self, id: i64) -> Result<bool, sqlite::Error> {
+        let conn = self.conn()?
+        let result = conn.execute(
+            "DELETE FROM prompt_templates WHERE id = ?1",
+            &[sqlite::Value::Integer(id)],
+        )
+        self.pool.put(conn)
+        let changed = result?
+        Ok(changed > 0)
+    }
+}

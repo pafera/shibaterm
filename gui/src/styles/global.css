@@ -1,0 +1,100 @@
+/*
+ * Global stylesheet: reset, font-scale tokens, and the media-query hooks that
+ * only a stylesheet layer can express.
+ *
+ * Theme colours are not defined here — `applyAppearanceTheme` writes the
+ * `--chrome-*` / `--ui-*` custom properties onto `:root` at runtime because
+ * they are user-configurable. This file defines everything that is *not*
+ * user-configurable, so it can be a static asset the CSP can serve as
+ * `style-src 'self'`.
+ */
+
+* {
+  margin: 0;
+  padding: 0;
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  width: 100%;
+  overflow: hidden;
+}
+
+body {
+  background: #0a0a1a;
+  color: #e2e8f0;
+  font-family: var(--ui-mono);
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+}
+
+*:focus-visible {
+  outline: 2px solid var(--ui-accent-primary, #4a9eff);
+  outline-offset: 2px;
+}
+
+/*
+ * Font-size steps.
+ *
+ * Every hardcoded size in the component tree is authored against a 13px
+ * baseline (matching `DEFAULT_APPEARANCE.ui_font_size`); `--ui-font-scale` is
+ * set by `applyAppearanceTheme` to `ui_font_size / 13`. Components reference
+ * the step token rather than computing a size, which is what lets their style
+ * rules live in a static stylesheet instead of a per-render JS object.
+ *
+ * The steps are exactly the ones the UI actually uses. Adding a size means
+ * adding a token here, deliberately — it keeps the type scale finite.
+ */
+:root {
+  --ui-font-scale: 1;
+
+  --fs-7: calc(7px * var(--ui-font-scale));
+  --fs-8: calc(8px * var(--ui-font-scale));
+  --fs-9: calc(9px * var(--ui-font-scale));
+  --fs-10: calc(10px * var(--ui-font-scale));
+  --fs-11: calc(11px * var(--ui-font-scale));
+  --fs-12: calc(12px * var(--ui-font-scale));
+  --fs-13: calc(13px * var(--ui-font-scale));
+  --fs-14: calc(14px * var(--ui-font-scale));
+  --fs-15: calc(15px * var(--ui-font-scale));
+  --fs-16: calc(16px * var(--ui-font-scale));
+  --fs-18: calc(18px * var(--ui-font-scale));
+  --fs-22: calc(22px * var(--ui-font-scale));
+}
+
+/*
+ * Accessibility and output-medium variants. These are the capability the
+ * inline-style architecture could not express at all: there was no selector to
+ * attach them to.
+ */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/*
+ * Forced-colors (Windows high contrast, macOS "Increase contrast" via the
+ * platform webview). The theme's custom properties are ignored by the UA in
+ * this mode, so the job here is to make sure nothing depends on a colour we
+ * are no longer allowed to pick — chiefly that focus rings and borders stay
+ * visible against a substituted background.
+ */
+@media (forced-colors: active) {
+  *:focus-visible {
+    outline: 2px solid Highlight;
+  }
+}

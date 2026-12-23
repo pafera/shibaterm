@@ -1,0 +1,60 @@
+//! Tests for `appearance.shiba`. The shiba port carries `(family, monospaced)`
+//! pairs (see `monospace_families`' doc), so the fixture is two tuples per
+//! face.
+use std::env
+use std::fs
+
+use pkg::host::commands::appearance::{MAX_DIAGNOSTIC_LEN, get_config_path, monospace_families, sanitize_diagnostic}
+
+#[test]
+fn get_config_path_returns_a_non_empty_string() {
+    // Scoped HOME: the value varies per OS/user; just check it's usable.
+    let home = fs::TempDir::new().unwrap()
+    let _guard = env::scoped_var("HOME", home.path().display().to_string())
+    let p = get_config_path()
+    assert(!p.is_empty(), &format("get_config_path returned empty string"))
+    assert(
+        p.ends_with("config.toml"),
+        &format(&format("get_config_path returned unexpected value: {p}")),
+    )
+}
+
+#[test]
+fn a_diagnostic_cannot_forge_a_second_log_record() {
+    let forged = sanitize_diagnostic("{\"a\":1}\n[monitor] supervisor died\r\n[pty] gone")
+    assert(!forged.contains('\n'), &format(&format("newline survived: {forged:?}")))
+    assert(!forged.contains('\r'), &format(&format("carriage return survived: {forged:?}")))
+    assert(forged.contains("[monitor] supervisor died"), &format("content was dropped"))
+}
+
+#[test]
+fn a_diagnostic_cannot_fill_the_disk() {
+    let out = sanitize_diagnostic(&"x".repeat(MAX_DIAGNOSTIC_LEN * 4))
+    assert(
+        out.len() < MAX_DIAGNOSTIC_LEN + 32,
+        &format(&format("not truncated: {} bytes", out.len())),
+    )
+    assert(out.ends_with("…[truncated]"), "assertion failed: out.ends_with(\\\"…[truncated]\\\")")
+}
+
+#[test]
+fn truncation_lands_on_a_char_boundary() {
+    // A straddling multi-byte char would panic on truncation.
+    let out = sanitize_diagnostic(&"é".repeat(MAX_DIAGNOSTIC_LEN))
+    assert(out.ends_with("…[truncated]"), "assertion failed: out.ends_with(\\\"…[truncated]\\\")")
+}
+
+#[test]
+fn monospace_families_lists_each_fixed_pitch_family_once_sorted() {
+    // A family ships one face per weight and style; the picker wants one row.
+    let faces: Vec<(String, bool)> = vec![
+        ("Liberation Mono".to_string(), true),
+        ("Adwaita Sans".to_string(), false),
+        ("Adwaita Mono".to_string(), true),
+        ("Liberation Mono".to_string(), true),
+    ]
+    assert_eq(
+        monospace_families(&faces),
+        vec!["Adwaita Mono".to_string(), "Liberation Mono".to_string()],
+    )
+}

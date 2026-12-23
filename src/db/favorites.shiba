@@ -1,0 +1,40 @@
+//! Starred projects, ordered by name.
+use pkg::db::schema::Database
+use pkg::db::schema::query_all
+
+impl Database {
+    pub fn add_favorite(&self, project_id: i64) -> Result<(), sqlite::Error> {
+        let conn = self.conn()?
+        let result = conn.execute(
+            "INSERT OR IGNORE INTO project_favorites (project_id) VALUES (?1)",
+            &[sqlite::Value::Integer(project_id)],
+        )
+        self.pool.put(conn)
+        result?
+        Ok(())
+    }
+    pub fn remove_favorite(&self, project_id: i64) -> Result<(), sqlite::Error> {
+        let conn = self.conn()?
+        let result = conn.execute(
+            "DELETE FROM project_favorites WHERE project_id = ?1",
+            &[sqlite::Value::Integer(project_id)],
+        )
+        self.pool.put(conn)
+        result?
+        Ok(())
+    }
+    pub fn list_favorites(&self) -> Result<Vec<i64>, sqlite::Error> {
+        let conn = self.conn()?
+        let rows = query_all(
+            &conn,
+            "SELECT pf.project_id
+             FROM project_favorites pf
+             JOIN projects p ON p.id = pf.project_id
+             ORDER BY p.name ASC",
+            &[],
+            fn(r) { Ok(r.i64(0)) },
+        )
+        self.pool.put(conn)
+        rows
+    }
+}

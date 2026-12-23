@@ -1,0 +1,2265 @@
+//! Tests of the command table (`COMMANDS` in `router.shiba`): it agrees with
+//! the contract in `conformance/ipc/commands.json`, with the calls in `gui/src`
+//! and with what each handler reads, and the TypeScript interfaces agree with
+//! the structs that the host sends.
+use std::collections::Map
+use std::collections::Set
+use std::env
+use std::fs
+use std::json::Value
+use std::path::PathBuf
+use std::sync::Arc
+
+use pkg::app::notifications::{NotificationKind, NotificationSink}
+use pkg::app::shutdown::DialogResult
+use pkg::app::state::AppState
+use pkg::base::error::ShibatermError
+use pkg::base::limits::{MAX_PTY_WRITE_BYTES, MAX_WINDOWS}
+use pkg::base::source_scan::{is_ident_char, skip_literal, skip_ws, strip_comments}
+use pkg::db::schema::Database
+use pkg::host::commands::sessions::ImportedToolDialog
+use pkg::host::router::{command_table, dispatch, registered_names, spec_for, CommandRequest, HostSeams, COMMANDS}
+use pkg::pty::reader::{ChunkSink, NullSink}
+use pkg::pty::routes::{PtySink, TabRoutes}
+
+// ── the command contract ───────────────────────────────────────────────────
+fn read_or_panic(path: &PathBuf) -> String {
+    fs::read_to_string(path).unwrap_or_else(
+        fn(_e) { panic(&format("read {}: missing", path.display())) },
+    )
+}
+
+// ── parsing helpers ────────────────────────────────────────────────────────
+/// One row of `conformance/ipc/commands.json`. A trailing `?` marks an optional
+/// argument.
+#[derive(Deserialize)]
+struct Contract {
+    cmd: String
+    args: Vec<String>
+    #[json(default)]
+    raw_body: bool
+    #[json(default)]
+    uncalled: bool
+}
+
+impl Contract {
+    fn required(&self) -> Vec<String> {
+        self.args.iter().filter(fn(a) { !a.ends_with("?") }).cloned().collect()
+    }
+    fn optional(&self) -> Vec<String> {
+        self.args.iter().filter_map(
+            fn(a) { a.strip_suffix("?").map(fn(s) { s.to_string() }) },
+        ).collect()
+    }
+}
+
+/// The command contract by name. `check_commands.py` and
+/// `commands.drift.test.ts` read the same file.
+fn contracts() -> Map<String, Contract> {
+    let raw = read_or_panic(&PathBuf::from("conformance/ipc/commands.json"))
+    let rows: Vec<Contract> = std::json::from_str(&raw).unwrap_or_else(
+        fn(e) { panic(&format("commands.json does not parse: {e}")) },
+    )
+    let mut out: Map<String, Contract> = Map::new()
+    for row in rows {
+        let name = row.cmd.clone()
+        assert(out.insert(name.clone(), row).is_none(), &format("{name} is in commands.json twice"))
+    }
+    out
+}
+
+/// Commands that the front end does not call.
+fn uncalled_commands() -> Vec<String> {
+    contracts().iter().filter(fn(row) { row.1.uncalled }).map(fn(row) { row.0.clone() }).collect()
+}
+
+/// The exact ordered header reads of the two raw-body commands; every other
+/// command reads none.
+fn expected_headers(command: &str) -> Vec<String> {
+    match command {
+        "write_pty" => vec!["x-session-id".to_string()]
+        "save_clipboard_image" => vec!["x-image-width".to_string(), "x-image-height".to_string()]
+        _ => Vec::new()
+    }
+}
+
+fn find_seq(chars: &[char], from: usize, pat: &[char]) -> Option<usize> {
+    let mut i = from
+    while i + pat.len() <= chars.len() {
+        let mut ok = true
+        for (k, &item) in pat.iter().enumerate() {
+            if chars[i + k] != item {
+                ok = false
+            }
+        }
+        if ok {
+            return Some(i)
+        }
+        i += 1
+    }
+    None
+}
+
+fn handler_body(command: &str) -> String {
+    let text = fs::read_to_string("src/host/router.shiba").unwrap()
+    let marker = format("fn handle_{command}(")
+    let Some(at) = text.find(&marker) else {
+        panic(&format("handler {marker} not found in router.shiba"))
+    }
+    let chars: Vec<char> = text.chars().collect()
+    let byte_at = text.char_indices().nth(0).map_or(0, fn(p) { p.0 })
+    let _ = byte_at
+    let mut char_at = 0usize
+    let mut seen = 0usize
+    for (idx, _) in text.char_indices() {
+        if idx >= at {
+            break
+        }
+        seen += 1
+    }
+    char_at = seen
+    let mut open: Option<usize> = None
+    for i in char_at..chars.len() {
+        if chars[i] == '{' {
+            open = Some(i)
+            break
+        }
+    }
+    let open_at = open.unwrap()
+    let mut depth = 0i32
+    let mut in_str = false
+    let mut esc = false
+    for j in open_at..chars.len() {
+        let c = chars[j]
+        if in_str {
+            if esc {
+                esc = false
+            } else if c == '\\' {
+                esc = true
+            } else if c == '"' {
+                in_str = false
+            }
+        } else if c == '"' {
+            in_str = true
+        } else if c == '{' {
+            depth += 1
+        } else if c == '}' {
+            depth -= 1
+            if depth == 0 {
+                let mut s = String::new()
+                for ch in chars[open_at..=j].iter() {
+                    s.push(*ch)
+                }
+                return s
+            }
+        }
+    }
+    panic(&format("unterminated handler body for {command}"))
+}
+
+fn handler_keys(command: &str) -> Vec<String> {
+    // Char-indexed scan (not byte-indexed): `arg_*`/`header_*` calls pass
+    // `(req, "<command>", "<key>")` / `(req, "<header>")`, possibly
+    // split across lines, so the 2nd / 1st quoted string after the
+    // callee name is the wire key. Header reads are recorded as
+    // `header:<name>` so they cannot be mistaken for named args.
+    let body = handler_body(command)
+    let chars: Vec<char> = body.chars().collect()
+    let mut out: Vec<String> = Vec::new()
+    let arg_pat: Vec<char> = "arg_".chars().collect()
+    let mut i = 0
+    while let Some(at) = find_seq(&chars, i, &arg_pat) {
+        // Callee name decides required vs optional extraction: `arg_opt_*`
+        // reads an optional wire arg, every other `arg_*` a required one.
+        // The error helpers (`arg_bad`/`arg_missing`) take no extraction
+        // role and are ignored.
+        let mut callee_end = at + 4
+        while callee_end < chars.len() && is_ident_char(chars[callee_end]) {
+            callee_end += 1
+        }
+        let mut callee = String::new()
+        for c in chars[at..callee_end].iter() {
+            callee.push(*c)
+        }
+        if callee == "arg_bad" || callee == "arg_missing" {
+            i = callee_end
+            continue
+        }
+        let optional_prefix = if callee.starts_with("arg_opt_") {
+            "opt:"
+        } else {
+            ""
+        }
+        let mut strs: Vec<String> = Vec::new()
+        let mut j = at + 4
+        while j < chars.len() && strs.len() < 2 {
+            if chars[j] != '"' {
+                j += 1
+                continue
+            }
+            let mut content = String::new()
+            j += 1
+            let mut esc = false
+            while j < chars.len() {
+                let c = chars[j]
+                if esc {
+                    content.push(c)
+                    esc = false
+                } else if c == '\\' {
+                    esc = true
+                } else if c == '"' {
+                    break
+                } else {
+                    content.push(c)
+                }
+                j += 1
+            }
+            strs.push(content)
+            j += 1
+        }
+        if strs.len() >= 2 {
+            out.push(format("{optional_prefix}{}", strs[1]))
+        }
+        i = at + 4
+    }
+    let header_pat: Vec<char> = "header_".chars().collect()
+    let mut k = 0
+    while let Some(at) = find_seq(&chars, k, &header_pat) {
+        if at > 0 && is_ident_char(chars[at - 1]) {
+            k = at + 7
+            continue
+        }
+        let mut strs: Vec<String> = Vec::new()
+        let mut j = at + 7
+        while j < chars.len() && strs.len() < 1 {
+            if chars[j] != '"' {
+                j += 1
+                continue
+            }
+            let mut content = String::new()
+            j += 1
+            let mut esc = false
+            while j < chars.len() {
+                let c = chars[j]
+                if esc {
+                    content.push(c)
+                    esc = false
+                } else if c == '\\' {
+                    esc = true
+                } else if c == '"' {
+                    break
+                } else {
+                    content.push(c)
+                }
+                j += 1
+            }
+            strs.push(content)
+            j += 1
+        }
+        if !strs.is_empty() {
+            out.push(format("header:{}", strs[0]))
+        }
+        k = at + 7
+    }
+    out
+}
+
+fn string_set(values: &[String]) -> Set<String> {
+    let mut set: Set<String> = Set::new()
+    for v in values.iter() {
+        let _ = set.insert(v.clone())
+    }
+    set
+}
+
+fn walk_frontend(dir: &PathBuf, root: &PathBuf, out: &mut Vec<(String, String)>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        panic(&format("read_dir({}) failed", dir.display()))
+    }
+    for entry in entries {
+        let Ok(entry) = entry else {
+            panic(&format("unreadable dir entry in {}", dir.display()))
+        }
+        let path = entry.path()
+        if path.is_dir() {
+            walk_frontend(&path, root, out)
+            continue
+        }
+        let name = entry.file_name().to_str().unwrap_or("").to_string()
+        let is_source = name.ends_with(".ts") || name.ends_with(".tsx")
+        let is_test = name.contains(".test.")
+        if is_source && !is_test {
+            let rel = path.display().to_string()
+            match fs::read_to_string(&path) {
+                Ok(text) => out.push((rel, text))
+                Err(e) => panic(&format("cannot read {rel}: {e}"))
+            }
+        }
+    }
+}
+
+fn frontend_files() -> Vec<(String, String)> {
+    let root = PathBuf::from("gui/src")
+    let mut out: Vec<(String, String)> = Vec::new()
+    walk_frontend(&root, &root, &mut out)
+    out.sort()
+    // The shim's plugin invokes are not router commands.
+    out.retain(fn(entry) { !entry.0.contains("/src/host/") })
+    out
+}
+
+fn line_of(chars: &[char], index: usize) -> usize {
+    let mut n = 1
+    let mut i = 0
+    while i < index && i < chars.len() {
+        if chars[i] == '\n' {
+            n += 1
+        }
+        i += 1
+    }
+    n
+}
+
+fn object_keys(chars: &[char], open: usize) -> Vec<String> {
+    let mut keys: Vec<String> = Vec::new()
+    let mut depth: i32 = 0
+    let mut at_key = false
+    let mut i = open
+    while i < chars.len() {
+        let c = chars[i]
+        match c {
+            '{' | '[' | '(' => {
+                depth += 1
+                at_key = depth == 1 && c == '{'
+                i += 1
+            }
+            '}' | ']' | ')' => {
+                depth -= 1
+                if depth == 0 {
+                    break
+                }
+                at_key = false
+                i += 1
+            }
+            ',' => {
+                at_key = depth == 1
+                i += 1
+            }
+            '\'' | '"' | '`' => {
+                i = skip_literal(chars, i)
+            }
+            _ if c.is_whitespace() => {
+                i += 1
+            }
+            _ if at_key && is_ident_char(c) && !c.is_numeric() => {
+                let start = i
+                while i < chars.len() && is_ident_char(chars[i]) {
+                    i += 1
+                }
+                let mut key = String::new()
+                for ch in chars[start..i].iter() {
+                    key.push(*ch)
+                }
+                keys.push(key)
+                at_key = false
+            }
+            _ => {
+                at_key = false
+                i += 1
+            }
+        }
+    }
+    keys
+}
+
+/// (sites, unparsed): site = "file:line", command, args kind
+/// ("none" | "named" | "raw"), named keys.
+fn invoke_sites() -> (Vec<(String, String, String, Vec<String>)>, Vec<String>) {
+    let mut sites: Vec<(String, String, String, Vec<String>)> = Vec::new()
+    let mut unparsed: Vec<String> = Vec::new()
+    for (file, source) in frontend_files().iter() {
+        let chars = strip_comments(source)
+        let mut i = 0
+        while i + 6 <= chars.len() {
+            let mut matched = chars[i] == 'i'
+            if matched {
+                let word = ['i', 'n', 'v', 'o', 'k', 'e']
+                for k in 0..6 {
+                    if chars[i + k] != word[k] {
+                        matched = false
+                    }
+                }
+            }
+            if matched && (i == 0 || !is_ident_char(chars[i - 1])) &&
+                !(i + 6 < chars.len() && is_ident_char(chars[i + 6])) {
+                let mut j = i + 6
+                skip_ws(&chars, &mut j)
+                if j < chars.len() && chars[j] == '<' {
+                    let mut depth: i32 = 0
+                    while j < chars.len() {
+                        if chars[j] == '<' {
+                            depth += 1
+                        } else if chars[j] == '>' {
+                            depth -= 1
+                            if depth == 0 {
+                                j += 1
+                                break
+                            }
+                        }
+                        j += 1
+                    }
+                    skip_ws(&chars, &mut j)
+                }
+                if j >= chars.len() || chars[j] != '(' {
+                    i += 6
+                    continue
+                }
+                j += 1
+                skip_ws(&chars, &mut j)
+                let site = format("{file}:{}", line_of(&chars, i))
+                if j < chars.len() && (chars[j] == '\'' || chars[j] == '"') {
+                    let start = j + 1
+                    let end = skip_literal(&chars, j) - 1
+                    let mut command = String::new()
+                    for ch in chars[start..end].iter() {
+                        command.push(*ch)
+                    }
+                    j = end + 1
+                    skip_ws(&chars, &mut j)
+                    let mut kind = "none"
+                    let mut keys: Vec<String> = Vec::new()
+                    if j < chars.len() && chars[j] == ',' {
+                        j += 1
+                        skip_ws(&chars, &mut j)
+                        if j < chars.len() && chars[j] == '{' {
+                            kind = "named"
+                            keys = object_keys(&chars, j)
+                        } else {
+                            kind = "raw"
+                        }
+                    }
+                    sites.push((site, command, kind.to_string(), keys))
+                } else {
+                    unparsed.push(site)
+                }
+                i = j
+                continue
+            }
+            i += 1
+        }
+    }
+    (sites, unparsed)
+}
+
+// ── ipc_surface tests (adapted) ────────────────────────────────────────────
+#[test]
+fn no_command_is_registered_twice() {
+    let mut seen: Set<String> = Set::new()
+    for spec in COMMANDS.iter() {
+        assert(
+            seen.insert(spec.name.to_string()),
+            &format("{} is registered more than once", spec.name),
+        )
+    }
+}
+
+#[test]
+fn registered_commands_are_all_reachable_from_the_frontend() {
+    let commands = registered_names()
+    assert(
+        commands.len() > 20,
+        &format(
+            "parsed only {} commands — the extractor is broken, not the surface",
+            commands.len(),
+        ),
+    )
+    let mut frontend = String::new()
+    for (_file, source) in frontend_files().iter() {
+        frontend.push_str(source)
+        frontend.push('\n')
+    }
+    let mut dead: Vec<String> = Vec::new()
+    for name in commands.iter() {
+        if !frontend.contains(name.as_str()) && !uncalled_commands().contains(name) {
+            dead.push(name.clone())
+        }
+    }
+    assert(dead.is_empty(), &format("registered but never invoked from src/: {dead:?}"))
+}
+
+#[test]
+fn every_invoke_agrees_with_its_command_signature() {
+    let (sites, unparsed) = invoke_sites()
+    assert(
+        unparsed.is_empty(),
+        &format("unparsed invoke sites (extractor blind spots): {unparsed:?}"),
+    )
+    assert(sites.len() > 40, &format("parsed only {} invoke sites — extractor broken", sites.len()))
+    let sigs = contracts()
+    assert_eq(sigs.len(), COMMANDS.len(), "every registered command must be in the contract")
+    let mut problems: Vec<String> = Vec::new()
+    for (site, command, kind, keys) in sites.iter() {
+        let Some(spec) = spec_for(command) else {
+            problems.push(format("{site}: invoke('{command}') names no registered command"))
+            continue
+        }
+        let Some(sig) = sigs.get(command) else {
+            problems.push(format("{site}: invoke('{command}') is not in the contract"))
+            continue
+        }
+        if sig.raw_body {
+            if kind != "raw" {
+                problems.push(
+                    format("{site}: '{command}' takes a raw body, but the call site passes {kind}"),
+                )
+            }
+            continue
+        }
+        if kind == "raw" {
+            problems.push(
+                format(
+                    "{site}: '{command}' declares named arguments {:?}, but the call site passes a raw body",
+                    spec.args,
+                ),
+            )
+            continue
+        }
+        // `set_pty_subscriptions` also receives a host `sink` channel arg
+        // the router supplies from seams; its wire keys are tabIds only.
+        for key in keys.iter() {
+            if command == "set_pty_subscriptions" && key == "sink" {
+                continue
+            }
+            let mut declared = false
+            for a in sig.required().iter() {
+                if a == key {
+                    declared = true
+                }
+            }
+            for a in sig.optional().iter() {
+                if a == key {
+                    declared = true
+                }
+            }
+            if !declared {
+                problems.push(
+                    format(
+                        "{site}: invoke('{command}') passes '{key}', which the command does not declare (declared: {:?})",
+                        spec.args,
+                    ),
+                )
+            }
+        }
+        for required in sig.required().iter() {
+            if !keys.contains(required) {
+                problems.push(
+                    format("{site}: invoke('{command}') omits required argument '{required}'"),
+                )
+            }
+        }
+    }
+    assert(
+        problems.is_empty(),
+        &format("IPC argument contract violated:\n  {}", problems.join("\n  ")),
+    )
+}
+
+#[test]
+fn spec_args_match_the_contract_and_handler_extraction() {
+    let sigs = contracts()
+    let mut problems: Vec<String> = Vec::new()
+    for spec in COMMANDS.iter() {
+        let Some(sig) = sigs.get(spec.name) else {
+            problems.push(format("{} is not in the contract", spec.name))
+            continue
+        }
+        let mut declared: Vec<String> = Vec::new()
+        for a in spec.args.iter() {
+            declared.push(a.to_string())
+        }
+        if sig.raw_body {
+            if !declared.is_empty() {
+                problems.push(
+                    format(
+                        "{} is raw-body in the contract but spec.args declares {declared:?}",
+                        spec.name,
+                    ),
+                )
+            }
+        } else {
+            let mut want: Vec<String> = Vec::new()
+            for a in sig.required().iter() {
+                want.push(a.clone())
+            }
+            for a in sig.optional().iter() {
+                want.push(a.clone())
+            }
+            if string_set(&want) != string_set(&declared) {
+                problems.push(
+                    format(
+                        "{} spec.args {declared:?} != contract required+optional {want:?}",
+                        spec.name,
+                    ),
+                )
+            }
+        }
+        let mut handler_args: Vec<String> = Vec::new()
+        let mut handler_typed: Vec<String> = Vec::new()
+        let mut seen_headers: Vec<String> = Vec::new()
+        for k in handler_keys(spec.name).iter() {
+            if k.starts_with("header:") {
+                if !sig.raw_body {
+                    problems.push(
+                        format(
+                            "{} handler reads {k} but the contract does not say raw-body",
+                            spec.name,
+                        ),
+                    )
+                }
+                if let Some(name) = k.strip_prefix("header:") {
+                    seen_headers.push(name.to_string())
+                }
+                continue
+            }
+            handler_typed.push(k.clone())
+            match k.strip_prefix("opt:") {
+                Some(bare) => handler_args.push(bare.to_string())
+                None => handler_args.push(k.clone())
+            }
+        }
+        // Header reads pinned exactly, name and order: a renamed or reordered
+        // header is wire drift, not a silent pass.
+        let want_headers = expected_headers(spec.name)
+        if seen_headers != want_headers {
+            problems.push(
+                format(
+                    "{} handler header reads {seen_headers:?} != expected {want_headers:?}",
+                    spec.name,
+                ),
+            )
+        }
+        // Duplicate wire keys are drift too: sets alone would hide them.
+        if declared.len() != string_set(&declared).len() {
+            problems.push(format("{} spec.args has duplicate entries {declared:?}", spec.name))
+        }
+        if handler_args.len() != string_set(&handler_args).len() {
+            problems.push(
+                format("{} handler extraction duplicates a key {handler_args:?}", spec.name),
+            )
+        }
+        // `sink` comes from the host seams, not from `arg_*`: it is in spec.args but not in handler_keys.
+        let mut want_handler = declared.clone()
+        let mut want_typed: Vec<String> = Vec::new()
+        for d in declared.iter() {
+            if spec.name == "set_pty_subscriptions" && d == "sink" {
+                continue
+            }
+            if sig.optional().contains(d) {
+                want_typed.push(format("opt:{d}"))
+            } else {
+                want_typed.push(d.clone())
+            }
+        }
+        if spec.name == "set_pty_subscriptions" {
+            want_handler.retain(fn(k) { k != "sink" })
+        }
+        if string_set(&handler_args) != string_set(&want_handler) {
+            problems.push(
+                format(
+                    "{} handler extraction {handler_args:?} != spec.args {declared:?}",
+                    spec.name,
+                ),
+            )
+        }
+        // Typed required/optional must agree too.
+        if string_set(&handler_typed) != string_set(&want_typed) {
+            problems.push(
+                format(
+                    "{} handler extraction (typed) {handler_typed:?} != contract required/optional {want_typed:?}",
+                    spec.name,
+                ),
+            )
+        }
+    }
+    assert(
+        problems.is_empty(),
+        &format("spec/signature/handler drift:\n  {}", problems.join("\n  ")),
+    )
+}
+
+#[test]
+fn command_signatures_are_actually_parsed() {
+    let registered: Vec<String> = contracts().keys().cloned().collect()
+    assert(COMMANDS.len() > 40, &format("parsed only {} commands", COMMANDS.len()))
+    let mut missing: Vec<String> = Vec::new()
+    for name in registered.iter() {
+        if spec_for(name).is_none() {
+            missing.push(name.clone())
+        }
+    }
+    assert(missing.is_empty(), &format("registered commands with no router spec: {missing:?}"))
+    let mut extra: Vec<String> = Vec::new()
+    for name in registered_names().iter() {
+        if !registered.contains(name) {
+            extra.push(name.clone())
+        }
+    }
+    assert(extra.is_empty(), &format("router specs with no contract entry: {extra:?}"))
+    assert_eq(registered.len(), COMMANDS.len(), "router and contract counts differ")
+    let resize = spec_for("resize_pty").unwrap()
+    assert_eq(resize.args, &["sessionId", "cols", "rows"])
+    let resume = spec_for("resume_session").unwrap()
+    assert(resume.args.contains(&"sessionId"), "resume_session must declare sessionId")
+    assert(
+        resume.args.contains(&"autoAcceptOverride"),
+        "resume_session must declare autoAcceptOverride (optional)",
+    )
+    let write = spec_for("write_pty").unwrap()
+    assert(write.args.is_empty(), "write_pty is raw-body (no named args)")
+    let subs = spec_for("set_pty_subscriptions").unwrap()
+    assert(subs.args.contains(&"tabIds"), "set_pty_subscriptions must declare tabIds")
+}
+
+#[test]
+fn every_registered_command_has_a_readable_call_site() {
+    let (sites, unparsed) = invoke_sites()
+    assert(
+        unparsed.is_empty(),
+        &format(
+            "invoke() with a non-literal command name escapes the check entirely; found in: {unparsed:?}",
+        ),
+    )
+    let mut invoked: Set<String> = Set::new()
+    for (_site, command, _kind, _keys) in sites.iter() {
+        invoked.insert(command.clone())
+    }
+    let mut unseen: Vec<String> = Vec::new()
+    for name in registered_names().iter() {
+        if !invoked.contains(name) && !uncalled_commands().contains(name) {
+            unseen.push(name.clone())
+        }
+    }
+    for name in uncalled_commands() {
+        assert(!invoked.contains(&name), &format("{name} is listed as uncalled, but is invoked"))
+    }
+    assert(
+        unseen.is_empty(),
+        &format("registered but never invoked with a parseable call site: {unseen:?}"),
+    )
+}
+
+// ── wire_shape tests (adapted) ─────────────────────────────────────────────
+const FRONTEND_ONLY: &[&str] = &[
+    "InAppNotification",
+    "BillingConfig",
+    "SessionTagsEvent",
+    "PromptQueuedEvent",
+    "SessionProgressEvent",
+    "SessionActivityEvent",
+    "SessionContext",
+    "SessionContextEvent",
+    "TerminalActiveProcessEvent",
+]
+
+const STRUCT_FOR: &[(&str, &str)] = &[
+    ("SessionActivity", "Activity"),
+    ("AppNotificationPayload", "AppNotification"),
+    ("PtyOutputEvent", "PtyOutputPayload"),
+    ("SessionStatusEvent", "SessionStatusPayload"),
+    ("SessionStuckEvent", "SessionStuckPayload"),
+    ("SessionReapedEvent", "SessionReaped"),
+    ("SessionTitleEvent", "SessionTitleUpdated"),
+    ("RateLimits", "CodexRateLimits"),
+    ("SessionRateLimitsEvent", "SessionRateLimitsPayload"),
+]
+
+const TS_OMITS: &[(&str, &str)] = &[
+    ("SessionDiscoveryConfig", "purge_bench_projects"),
+    ("SessionDiscoveryConfig", "ignore_path_components"),
+]
+
+fn struct_name_for(interface: &str) -> String {
+    for (ts, name) in STRUCT_FOR.iter() {
+        if *ts == interface {
+            return name.to_string()
+        }
+    }
+    interface.to_string()
+}
+
+fn interface_fields(chars: &[char], open: usize) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new()
+    let mut depth: i32 = 0
+    let mut at_field_start = false
+    let mut i = open
+    while i < chars.len() {
+        let c = chars[i]
+        match c {
+            '{' | '(' | '[' => {
+                depth += 1
+                at_field_start = depth == 1 && c == '{'
+                i += 1
+            }
+            '}' | ')' | ']' => {
+                depth -= 1
+                if depth == 0 {
+                    break
+                }
+                at_field_start = false
+                i += 1
+            }
+            ';' | ',' | '\n' if depth == 1 => {
+                at_field_start = true
+                i += 1
+            }
+            '\'' | '"' | '`' => {
+                i = skip_literal(chars, i)
+            }
+            _ if c.is_whitespace() => {
+                i += 1
+            }
+            _ if at_field_start && (c.is_alphabetic() || c == '_') => {
+                let start = i
+                while i < chars.len() && is_ident_char(chars[i]) {
+                    i += 1
+                }
+                let mut name = String::new()
+                for ch in chars[start..i].iter() {
+                    name.push(*ch)
+                }
+                let mut j = i
+                skip_ws(chars, &mut j)
+                if j < chars.len() && chars[j] == '?' {
+                    j += 1
+                    skip_ws(chars, &mut j)
+                }
+                if j < chars.len() && chars[j] == ':' {
+                    out.push(name)
+                    i = j + 1
+                }
+                at_field_start = false
+            }
+            _ => {
+                at_field_start = false
+                i += 1
+            }
+        }
+    }
+    out
+}
+
+fn ts_interfaces_in(relative: &str) -> Map<String, Vec<String>> {
+    let path = PathBuf::from("gui").join(relative)
+    let source = read_or_panic(&path)
+    let chars = strip_comments(&source)
+    let mut text = String::new()
+    for c in chars.iter() {
+        text.push(*c)
+    }
+    let mut out: Map<String, Vec<String>> = Map::new()
+    let mut search_from = 0
+    let marker = "export interface "
+    loop {
+        let Some(found) = text[search_from..].find(marker) else {
+            break
+        }
+        let name_start = search_from + found + marker.len()
+        let mut name_end = text.len()
+        let mut k = name_start
+        let text_chars: Vec<char> = text.chars().collect()
+        while k < text_chars.len() {
+            if !is_ident_char(text_chars[k]) {
+                name_end = k
+                break
+            }
+            k += 1
+        }
+        let name: String = text_chars[name_start..name_end].iter().collect()
+        let Some(brace_rel) = text[name_end..].find('{') else {
+            panic(&format("export interface {name} has no body"))
+        }
+        let brace = name_end + brace_rel
+        // `brace` here is a byte index; chars index by char — ASCII files,
+        // and strip_comments preserves length, so recompute by chars.
+        let brace_char = text_chars[..name_end].iter().filter(fn(_c) { true }).count() + brace_rel
+        let _ = brace
+        out.insert(name, interface_fields(&chars, brace_char))
+        search_from = name_end + brace_rel + 1
+        search_from = search_from.min(text.len())
+        if search_from >= text.len() {
+            break
+        }
+    }
+    out
+}
+
+fn ts_interfaces() -> Map<String, Vec<String>> {
+    let mut out = ts_interfaces_in("src/types.ts")
+    for (name, fields) in ts_interfaces_in("src/hooks/tauriEventTypes.ts").iter() {
+        assert(
+            !out.contains_key(name),
+            &format(
+                "interface {name} is declared in both src/types.ts and src/hooks/tauriEventTypes.ts",
+            ),
+        )
+        out.insert(name.clone(), fields.clone())
+    }
+    out
+}
+
+/// Shiba struct fields: parse `pub struct X { pub field: ... }` bodies,
+/// collecting `#[json(...)]` attrs (rename / rename_all / skip) above container
+/// and fields.
+fn json_attr_args(text: &str) -> Vec<String> {
+    // All `json(<args>)` argument strings in `text`, flattened split on
+    // top-level commas. Attribute text is short (one line in practice).
+    let mut out: Vec<String> = Vec::new()
+    let mut rest = text
+    loop {
+        let Some((_, after)) = rest.split_once("json(") else {
+            break
+        }
+        let mut depth = 1i32
+        let mut end = after.len()
+        let mut idx = 0
+        for c in after.chars() {
+            if c == '(' {
+                depth += 1
+            } else if c == ')' {
+                depth -= 1
+                if depth == 0 {
+                    end = idx
+                    break
+                }
+            }
+            idx += c.len_utf8()
+        }
+        let inner = &after[..end]
+        let mut args: Vec<String> = Vec::new()
+        let mut cur = String::new()
+        let mut d = 0i32
+        let mut in_str = false
+        for ch in inner.chars() {
+            match ch {
+                '"' => {
+                    in_str = !in_str
+                    cur.push(ch)
+                }
+                '(' | '[' if !in_str => {
+                    d += 1
+                    cur.push(ch)
+                }
+                ')' | ']' if !in_str => {
+                    d -= 1
+                    cur.push(ch)
+                }
+                ',' if d == 0 && !in_str => {
+                    args.push(cur.trim().to_string())
+                    cur = String::new()
+                }
+                _ => cur.push(ch)
+            }
+        }
+        if !cur.trim().is_empty() {
+            args.push(cur.trim().to_string())
+        }
+        for a in args.iter() {
+            out.push(a.clone())
+        }
+        if end >= after.len() {
+            break
+        }
+        rest = &after[end..]
+    }
+    out
+}
+
+fn serde_string_arg(args: &[String], key: &str) -> Option<String> {
+    for arg in args.iter() {
+        if let Some((name, value)) = arg.split_once('=') {
+            if name.trim() == key {
+                return Some(value.trim().trim_matches('"').to_string())
+            }
+        }
+    }
+    None
+}
+
+fn apply_rename_all(style: &str, field: &str) -> String {
+    match style {
+        "snake_case" | "lowercase" => field.to_string()
+        "camelCase" => {
+            let mut out = String::new()
+            let mut upper_next = false
+            for c in field.chars() {
+                if c == '_' {
+                    upper_next = true
+                } else if upper_next {
+                    out.extend(c.to_uppercase())
+                    upper_next = false
+                } else {
+                    out.push(c)
+                }
+            }
+            out
+        }
+        "kebab-case" => field.replace('_', "-")
+        other => panic(
+            &format("json(rename_all = \"{other}\") is not handled by the wire-shape check"),
+        )
+    }
+}
+
+fn body_fields(body: &str, container: &[String]) -> Vec<String> {
+    let rename_all = serde_string_arg(container, "rename_all")
+    let mut out: Vec<String> = Vec::new()
+    let mut attrs = String::new()
+    for line in body.lines() {
+        let line = line.trim()
+        if line.is_empty() {
+            continue
+        }
+        if line.starts_with("#[") {
+            attrs.push_str(line)
+            continue
+        }
+        if line.starts_with("#") {
+            attrs.push_str(line)
+            continue
+        }
+        let mut decl = line
+        if let Some(after) = decl.strip_prefix("pub") {
+            let after = after.strip_prefix('(').map_or(
+                after,
+                fn(scoped) {
+                    scoped.split_once(')').map_or(
+                        scoped,
+                        fn(item) {
+                            let (_, rest) = item
+                            rest
+                        },
+                    )
+                },
+            )
+            if after.starts_with(fn(c: char) { c.is_whitespace() }) {
+                decl = after.trim_start()
+            }
+        }
+        let Some((name, after_colon)) = decl.split_once(':') else {
+            attrs = String::new()
+            continue
+        }
+        let name = name.trim()
+        let is_field = !name.is_empty() && !after_colon.starts_with(':') &&
+            name.chars().all(fn(c) { c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' })
+        if !is_field {
+            attrs = String::new()
+            continue
+        }
+        let args = json_attr_args(&attrs)
+        attrs = String::new()
+        if args.iter().any(fn(a) { a == "skip" || a == "skip_serializing" }) {
+            continue
+        }
+        match serde_string_arg(&args, "rename") {
+            Some(renamed) => out.push(renamed)
+            None => match &rename_all {
+                Some(style) => out.push(apply_rename_all(style, name))
+                None => out.push(name.to_string())
+            }
+        }
+    }
+    out
+}
+
+/// Every `pub struct X { ... }` in the shiba `src/` tree, by name. Duplicate
+/// names: first wins except `Session` collisions are kept first-found sorted
+/// (paths sorted). A struct the wire test needs but that lacks the derive will
+/// still be found, and a missing struct fails loudly (the point of the check).
+fn walk_shiba(dir: &PathBuf, out: &mut Vec<(String, String)>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        panic(&format("read_dir({}) failed", dir.display()))
+    }
+    let mut paths: Vec<PathBuf> = Vec::new()
+    for entry in entries {
+        let Ok(entry) = entry else {
+            panic(&format("unreadable dir entry in {}", dir.display()))
+        }
+        paths.push(entry.path())
+    }
+    paths.sort()
+    for path in paths.iter() {
+        if path.is_dir() {
+            walk_shiba(path, out)
+        } else if path.extension().map(fn(e) { e.to_string() }) == Some("shiba".to_string()) {
+            let rel = path.display().to_string()
+            match fs::read_to_string(path) {
+                Ok(text) => out.push((rel, text))
+                Err(e) => panic(&format("cannot read {rel}: {e}"))
+            }
+        }
+    }
+}
+
+/// Struct names defined more than once with differing fields, where the
+/// longest definition wins in `shiba_shapes` (deliberate duplicates:
+/// per-module private shapes that share a name across layers). Any new
+/// differing duplicate panics instead of silently masking wire drift.
+const SHAPE_COLLISION_ALLOW: &[&str] = &[
+    "Target",
+    "SessionEventRow",
+    "UsageSample",
+    "SessionLedgers",
+    "ClaudeCodeSource",
+    "CodexSource",
+    "CopilotSource",
+    "PiSource",
+    "ShibacodeSource",
+    "RecordingSink",
+    "Emitter",
+]
+
+/// The exact field lists each allowlisted duplicate may take (joined with
+/// `,` in declaration order, as `body_fields` emits them). A third variant
+/// — or a mutated existing one — panics instead of being silently masked
+/// by longest-wins.
+const SHAPE_COLLISION_VARIANTS: &[(&str, &[&str])] = &[
+    ("Emitter", &["sockets", "flush_buf,encode_buf"]),
+    ("Target", &["session_id,tool,path", "label,sink"]),
+    ("SessionEventRow", &["session_id,kind,detail,at", "id,session_id,kind,detail,at"]),
+    ("UsageSample", &["tokens,model", "tokens,model,subagent,by_model"]),
+    ("SessionLedgers", &["model_usage,events,usage_samples,responses"]),
+    (
+        "ClaudeCodeSource",
+        &[
+            "root",
+            "tool,cwd,path,external_id,backoff,poll_count,tail,pending_responses,subagents,subagents_first_scan_done,pending_usage,pending_activity,last_context_tokens,last_billed_at,bill_after,cwd_probe",
+        ],
+    ),
+    (
+        "CodexSource",
+        &[
+            "root",
+            "tool,cwd,path,external_id,backoff,poll_count,tail,usage,current_model,usage_baseline_seeded,pending_usage,pending_rate_limits,pending_activity,cwd_probe,not_before",
+        ],
+    ),
+    (
+        "CopilotSource",
+        &[
+            "root",
+            "cwd,root,events_path,backoff,poll_count,tail,current_model,pending_usage,cwd_probe",
+        ],
+    ),
+    (
+        "PiSource",
+        &["root", "cwd,bound_id,path,backoff,poll_count,tail,pending_usage,cwd_probe,not_before"],
+    ),
+    (
+        "ShibacodeSource",
+        &[
+            "root",
+            "cwd,bound_id,path,backoff,poll_count,last_mtime,turns_seen,pending_usage,pending_cost_cents,cwd_probe,not_before",
+        ],
+    ),
+    ("RecordingSink", &["events,focused", "sent,last_chunk,ended"]),
+]
+
+fn shape_variant_allowed(name: &str, fields: &[String]) -> bool {
+    let key = fields.join(",")
+    for (n, variants) in SHAPE_COLLISION_VARIANTS.iter() {
+        if *n == name {
+            return variants.contains(&key.as_str())
+        }
+    }
+    false
+}
+
+fn shiba_shapes() -> Map<String, Vec<String>> {
+    let mut files: Vec<(String, String)> = Vec::new()
+    walk_shiba(&PathBuf::from("src"), &mut files)
+    files.sort()
+    let mut out: Map<String, Vec<String>> = Map::new()
+    for (path, raw) in files.iter() {
+        let text: Vec<char> = raw.chars().collect()
+        let mut i = 0
+        while i < text.len() {
+            // find "pub struct "
+            let marker = ['p', 'u', 'b', ' ', 's', 't', 'r', 'u', 'c', 't', ' ']
+            let plain_marker = ['s', 't', 'r', 'u', 'c', 't', ' ']
+            let mut found = false
+            if i + marker.len() <= text.len() {
+                found = true
+                for (k, &item) in marker.iter().enumerate() {
+                    if text[i + k] != item {
+                        found = false
+                    }
+                }
+            }
+            let mut plain_found = false
+            if i + plain_marker.len() <= text.len() && (i == 0 || text[i - 1] == '\n') {
+                plain_found = true
+                for (k, &item) in plain_marker.iter().enumerate() {
+                    if text[i + k] != item {
+                        plain_found = false
+                    }
+                }
+            }
+            if plain_found && !found {
+                // `struct X` at line start (non-pub): treat as found with
+                // marker offset 0.
+                let mut name_start0 = i + plain_marker.len()
+                let _ = name_start0
+                found = true
+                // fall through with i positioned at "struct"
+                let saved = i
+                i = saved
+                // name extraction below uses i + marker.len(); adjust:
+                // (handled by name_start computation override)
+                let _ = &mut name_start0
+                // Directly parse here:
+                let mut ns = i + plain_marker.len()
+                let mut ne = ns
+                while ne < text.len() && is_ident_char(text[ne]) {
+                    ne += 1
+                }
+                let nm: String = text[ns..ne].iter().collect()
+                // find body
+                let mut br: Option<usize> = None
+                let mut jj = ne
+                while jj < text.len() && jj < ne + 200 {
+                    if text[jj] == '{' {
+                        br = Some(jj)
+                        break
+                    }
+                    if text[jj] == ';' {
+                        break
+                    }
+                    jj += 1
+                }
+                if let Some(b) = br {
+                    let mut d = 0i32
+                    let mut be: Option<usize> = None
+                    for kk in b..text.len() {
+                        if text[kk] == '{' {
+                            d += 1
+                        } else if text[kk] == '}' {
+                            d -= 1
+                            if d == 0 {
+                                be = Some(kk)
+                                break
+                            }
+                        }
+                    }
+                    if let Some(be_at) = be {
+                        let body_s: String = text[b + 1..be_at].iter().collect()
+                        let fields = body_fields(&body_s, &[])
+                        if !fields.is_empty() {
+                            match out.get(&nm) {
+                                Some(existing) => {
+                                    if *existing != fields &&
+                                        (!SHAPE_COLLISION_ALLOW.contains(&nm.as_str()) ||
+                                            !shape_variant_allowed(&nm, existing) ||
+                                            !shape_variant_allowed(&nm, &fields)) {
+                                        panic(
+                                            &format(
+                                                "struct {nm} defined with differing fields in {path}: {existing:?} vs {fields:?} — add to SHAPE_COLLISION_ALLOW only if the duplication is deliberate",
+                                            ),
+                                        )
+                                    }
+                                    if fields.len() > existing.len() {
+                                        out.insert(nm, fields)
+                                    }
+                                }
+                                None => {
+                                    out.insert(nm, fields)
+                                }
+                            }
+                        }
+                        i = be_at + 1
+                        continue
+                    }
+                }
+                i += 1
+                continue
+            }
+            if !found {
+                i += 1
+                continue
+            }
+            // container attrs: `#[json(...)]` lines since previous blank?
+            // Take text from line start backwards is complex; instead scan
+            // backwards over preceding lines for `#[json(`.
+            let mut name_start = i + marker.len()
+            let mut name_end = name_start
+            while name_end < text.len() && is_ident_char(text[name_end]) {
+                name_end += 1
+            }
+            let name: String = text[name_start..name_end].iter().collect()
+            // generics: skip `<...>` if present
+            let mut scan = name_end
+            if scan < text.len() && text[scan] == '<' {
+                let mut depth = 0i32
+                while scan < text.len() {
+                    if text[scan] == '<' {
+                        depth += 1
+                    } else if text[scan] == '>' {
+                        depth -= 1
+                        if depth == 0 {
+                            scan += 1
+                            break
+                        }
+                    }
+                    scan += 1
+                }
+            }
+            // find body brace; `;` first means tuple/unit struct
+            let mut brace: Option<usize> = None
+            let mut semi = false
+            let mut j = scan
+            while j < text.len() && j < scan + 200 {
+                if text[j] == '{' {
+                    brace = Some(j)
+                    break
+                }
+                if text[j] == ';' {
+                    semi = true
+                    break
+                }
+                j += 1
+            }
+            let Some(brace_at) = brace else {
+                i = name_end
+                continue
+            }
+            let _ = semi
+            // matching close
+            let mut depth = 0i32
+            let mut body_end: Option<usize> = None
+            for k in brace_at..text.len() {
+                if text[k] == '{' {
+                    depth += 1
+                } else if text[k] == '}' {
+                    depth -= 1
+                    if depth == 0 {
+                        body_end = Some(k)
+                        break
+                    }
+                }
+            }
+            let Some(body_end_at) = body_end else {
+                panic(&format("unterminated body of struct {name} in {path}"))
+            }
+            let body: String = text[brace_at + 1..body_end_at].iter().collect()
+            // container attrs: join lines immediately above "pub struct"
+            let mut container = String::new()
+            {
+                let mut pos = i
+                // walk back to previous newline x3 lines
+                let mut lines_back = 0
+                let mut start = i
+                while start > 0 && lines_back < 4 {
+                    start -= 1
+                    if text[start] == '\n' {
+                        lines_back += 1
+                    }
+                }
+                let seg: String = text[start..i].iter().collect()
+                for line in seg.lines() {
+                    let line = line.trim()
+                    if line.starts_with("#[") {
+                        container.push_str(line)
+                    }
+                }
+                let _ = pos
+                pos = start
+                let _ = pos
+            }
+            let container_args = json_attr_args(&container)
+            let fields = body_fields(&body, &container_args)
+            if !fields.is_empty() {
+                match out.get(&name) {
+                    Some(existing) => {
+                        if *existing != fields &&
+                            (!SHAPE_COLLISION_ALLOW.contains(&name.as_str()) ||
+                                !shape_variant_allowed(&name, existing) ||
+                                !shape_variant_allowed(&name, &fields)) {
+                            panic(
+                                &format(
+                                    "struct {name} defined with differing fields in {path}: {existing:?} vs {fields:?} — add to SHAPE_COLLISION_ALLOW only if the duplication is deliberate",
+                                ),
+                            )
+                        }
+                        if fields.len() > existing.len() {
+                            out.insert(name, fields)
+                        }
+                    }
+                    None => {
+                        out.insert(name, fields)
+                    }
+                }
+            }
+            i = body_end_at + 1
+            let _ = &mut name_start
+        }
+    }
+    out
+}
+
+#[test]
+fn every_exported_interface_matches_its_struct() {
+    let shapes = shiba_shapes()
+    let interfaces = ts_interfaces()
+    let mut problems: Vec<String> = Vec::new()
+    for (interface, ts_fields) in interfaces.iter() {
+        if FRONTEND_ONLY.contains(&interface.as_str()) {
+            continue
+        }
+        let struct_name = struct_name_for(interface)
+        let Some(shape_fields) = shapes.get(&struct_name) else {
+            problems.push(
+                format(
+                    "interface {interface} mirrors no shiba struct named `{struct_name}` — it was renamed, deleted, or lost its derive. Add it to STRUCT_FOR or FRONTEND_ONLY if that is deliberate.",
+                ),
+            )
+            continue
+        }
+        assert(
+            !shape_fields.is_empty(),
+            &format("parsed zero fields out of `{struct_name}` — the extractor is broken"),
+        )
+        let mut sent: Set<String> = Set::new()
+        for f in shape_fields.iter() {
+            sent.insert(f.clone())
+        }
+        // TS_OMITS entries excuse a field the TS side does not declare.
+        // Keep the removal but only when TS lacks the field.
+        let mut ts_declared: Set<String> = Set::new()
+        for f in ts_fields.iter() {
+            ts_declared.insert(f.clone())
+        }
+        for (iface, field) in TS_OMITS.iter() {
+            if *iface == interface.as_str() && !ts_declared.contains(&field.to_string()) {
+                sent.remove(&field.to_string())
+            }
+        }
+        let mut ts_set: Set<String> = Set::new()
+        for f in ts_fields.iter() {
+            ts_set.insert(f.clone())
+        }
+        for extra in ts_set.iter() {
+            if !sent.contains(extra) {
+                problems.push(
+                    format(
+                        "src/types.ts: `{interface}.{extra}` is declared, but `{struct_name}` never sends it — reading it yields undefined",
+                    ),
+                )
+            }
+        }
+        for missing in sent.iter() {
+            if !ts_set.contains(missing) {
+                problems.push(
+                    format(
+                        "src/types.ts: `{interface}` does not declare `{missing}` that `{struct_name}` sends",
+                    ),
+                )
+            }
+        }
+    }
+    assert(
+        problems.is_empty(),
+        &format("IPC payload shape contract violated:\n  {}", problems.join("\n  ")),
+    )
+}
+
+#[test]
+fn wire_shapes_are_actually_parsed() {
+    let shapes = shiba_shapes()
+    let interfaces = ts_interfaces()
+    assert(
+        interfaces.len() > 25,
+        &format(
+            "parsed only {} interfaces out of types.ts — the extractor is broken, not the file",
+            interfaces.len(),
+        ),
+    )
+    assert_eq(
+        interfaces.get("TokenTotals").cloned().unwrap_or_default(),
+        vec![
+            "input".to_string(),
+            "output".to_string(),
+            "cached".to_string(),
+            "cache_write".to_string(),
+            "cache_write_1h".to_string(),
+        ],
+        "interface fields must come out in declaration order, without their types",
+    )
+    assert_eq(
+        interfaces.get("SessionActivity").cloned().unwrap_or_default(),
+        vec!["kind".to_string(), "detail".to_string()],
+        "a union of string literals in a field's type must not be read as fields",
+    )
+    let token_fields = shapes.get("TokenTotals").cloned().unwrap_or_default()
+    assert_eq(
+        token_fields,
+        vec![
+            "input".to_string(),
+            "output".to_string(),
+            "cached".to_string(),
+            "cache_write".to_string(),
+            "cache_write_1h".to_string(),
+        ],
+        "shiba TokenTotals fields must parse in order",
+    )
+    assert(
+        shapes.get("NotificationClickedPayload").cloned().unwrap_or_default().contains(
+            &"session_id".to_string(),
+        ),
+        &format(
+            "`struct NotificationClickedPayload<'a>` — the `'a` must not be read as an unterminated char literal",
+        ),
+    )
+    assert(
+        shapes.get("SupportingTerminal").cloned().unwrap_or_default().contains(
+            &"pty_key".to_string(),
+        ),
+        &format("json rename must decide the emitted key, not the field name"),
+    )
+    assert(
+        shapes.get("Session").cloned().unwrap_or_default().contains(&"git_head_start".to_string()),
+        &format("a field behind #[json(default)] is still serialized"),
+    )
+    assert_eq(
+        shapes.get("SessionDiscoveryConfig").cloned().unwrap_or_default(),
+        vec![
+            "enabled".to_string(),
+            "purge_bench_projects".to_string(),
+            "ignore_path_components".to_string(),
+        ],
+        "SessionDiscoveryConfig fields must parse (incl. #[json(default)] fields)",
+    )
+    assert_eq(apply_rename_all("camelCase", "session_id"), "sessionId")
+    assert_eq(apply_rename_all("snake_case", "session_id"), "session_id")
+    for interface in FRONTEND_ONLY.iter() {
+        assert(
+            interfaces.contains_key(*interface),
+            &format(
+                "FRONTEND_ONLY names `{interface}`, which is no longer an interface in types.ts",
+            ),
+        )
+        assert(
+            !shapes.contains_key(*interface),
+            &format(
+                "FRONTEND_ONLY names `{interface}`, but a shiba struct by that name now exists — drop the entry",
+            ),
+        )
+    }
+    for (interface, name) in STRUCT_FOR.iter() {
+        assert(
+            interfaces.contains_key(*interface),
+            &format("STRUCT_FOR maps `{interface}`, which is no longer an interface in types.ts"),
+        )
+        assert(
+            shapes.contains_key(*name),
+            &format("STRUCT_FOR maps `{interface}` to `{name}`, which is no longer a shiba struct"),
+        )
+    }
+    for (interface, field) in TS_OMITS.iter() {
+        let name = struct_name_for(interface)
+        assert(
+            shapes.get(&name).cloned().unwrap_or_default().contains(&field.to_string()),
+            &format("TS_OMITS excuses `{interface}.{field}`, which `{name}` no longer sends"),
+        )
+    }
+}
+
+// ── router unit tests ──────────────────────────────────────────────────────
+fn test_state() -> (Arc<AppState>, fs::TempDir) {
+    let home = fs::TempDir::new().unwrap()
+    let db = Arc::new(Database::open_in_memory().unwrap())
+    let tmp = fs::TempDir::new().unwrap()
+    let state = {
+        let _guard = env::scoped_var("HOME", home.path().to_string_lossy().as_str())
+        AppState::new_with_db(db, tmp.path().join("transcripts"))
+    }
+    (Arc::new(state), tmp)
+}
+
+struct RouterTestNotifySink {}
+
+impl NotificationSink for RouterTestNotifySink {
+    fn emit(&self, _event: &str, _payload: Value) -> Result<(), String> {
+        Ok(())
+    }
+    fn bring_main_window_to_front(&self) {}
+    fn notify_desktop(
+        &self,
+        _summary: &str,
+        _body: &str,
+        _session_id: i64,
+        _kind: NotificationKind,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+    fn handle(&self) -> Arc<dyn NotificationSink> {
+        Arc::new(RouterTestNotifySink {})
+    }
+}
+
+fn noop_show_dialog(_dialog: &ImportedToolDialog) -> DialogResult {
+    DialogResult::Cancel
+}
+
+fn noop_emit_title(_session_id: i64, _title: Option<String>) {}
+
+fn noop_emit_tags(_session_id: i64, _tags: Vec<String>) {}
+
+fn noop_fonts() -> Vec<(String, bool)> {
+    Vec::new()
+}
+
+fn noop_reveal(_path: std::path::Path) -> Result<(), String> {
+    Ok(())
+}
+
+fn noop_open_window(_label: &str, _url: &str) -> Result<(), String> {
+    Ok(())
+}
+
+fn failing_reveal(_path: std::path::Path) -> Result<(), String> {
+    Err("seeded reveal failure".to_string())
+}
+
+fn failing_open_window(_label: &str, _url: &str) -> Result<(), String> {
+    Err("seeded open failure".to_string())
+}
+
+fn panicking_fonts() -> Vec<(String, bool)> {
+    panic("seeded fonts boom")
+}
+
+/// Every seam populated, so seam-touching commands dispatch for real.
+fn full_seams() -> HostSeams {
+    let sink: Arc<dyn ChunkSink> = Arc::new(NullSink {})
+    let notify: Arc<dyn NotificationSink> = Arc::new(RouterTestNotifySink {})
+    HostSeams {
+        sink: Some(sink),
+        show_dialog: Some(noop_show_dialog),
+        emit_title: Some(noop_emit_title),
+        emit_tags: Some(noop_emit_tags),
+        routes: Some(Arc::new(TabRoutes::default())),
+        pty_sink: Some(
+            PtySink::new(1, Arc::new(fn(_bytes: Vec<u8>) -> Result<(), String> { Ok(()) })),
+        ),
+        window_label: Some("main".to_string()),
+        notify: Some(notify),
+        now_ms: Some(1000000),
+        open_windows: Some(1),
+        fonts: Some(noop_fonts),
+        reveal: Some(noop_reveal),
+        open_window: Some(noop_open_window),
+    }
+}
+
+fn seams_with_window_label() -> HostSeams {
+    HostSeams {
+        sink: None,
+        show_dialog: None,
+        emit_title: None,
+        emit_tags: None,
+        routes: None,
+        pty_sink: None,
+        window_label: Some("main".to_string()),
+        notify: None,
+        now_ms: None,
+        open_windows: None,
+        fonts: None,
+        reveal: None,
+        open_window: None,
+    }
+}
+
+fn seams_with_routes() -> HostSeams {
+    HostSeams {
+        sink: None,
+        show_dialog: None,
+        emit_title: None,
+        emit_tags: None,
+        routes: Some(Arc::new(TabRoutes::default())),
+        pty_sink: None,
+        window_label: None,
+        notify: None,
+        now_ms: None,
+        open_windows: None,
+        fonts: None,
+        reveal: None,
+        open_window: None,
+    }
+}
+
+fn req_for<'a>(state: &'a AppState, args: Map<String, Value>) -> CommandRequest<'a> {
+    CommandRequest {
+        state,
+        seams: full_seams(),
+        args,
+        raw: Vec::new(),
+        raw_is_json: false,
+        headers: Map::new(),
+    }
+}
+
+fn assert_missing_seam(
+    state: &AppState,
+    seams: HostSeams,
+    command: &str,
+    needle: &str,
+    args: Map<String, Value>,
+) {
+    let req = CommandRequest {
+        state,
+        seams,
+        args,
+        raw: Vec::new(),
+        raw_is_json: false,
+        headers: Map::new(),
+    }
+    match dispatch(&req, command) {
+        Err(e) => assert(
+            is_other_msg(&e, "missing host seam") && is_other_msg(&e, needle),
+            &format("{command}: wrong error: {e}"),
+        )
+        Ok(v) => panic(&format("{command} dispatched without its {needle} seam: {v}"))
+    }
+}
+
+fn is_other_msg(err: &ShibatermError, needle: &str) -> bool {
+    match err {
+        ShibatermError::Other { message } => message.contains(needle)
+        _ => false
+    }
+}
+
+#[test]
+fn dispatch_unknown_command_errors() {
+    let (state, _tmp) = test_state()
+    let req = req_for(&*state, Map::new())
+    match dispatch(&req, "definitely_not_a_command") {
+        Err(e) => assert(
+            is_other_msg(&e, "unknown command: definitely_not_a_command"),
+            &format("wrong error: {e}"),
+        )
+        Ok(v) => panic(&format("unknown command dispatched: {v}"))
+    }
+}
+
+#[test]
+fn dispatch_missing_required_arg_errors() {
+    let (state, _tmp) = test_state()
+    let req = req_for(&*state, Map::new())
+    match dispatch(&req, "add_favorite") {
+        Err(e) => assert(
+            is_other_msg(&e, "add_favorite") && is_other_msg(&e, "projectId"),
+            &format("wrong error: {e}"),
+        )
+        Ok(v) => panic(&format("missing-arg dispatch succeeded: {v}"))
+    }
+}
+
+#[test]
+fn dispatch_get_config_path_round_trips() {
+    let (state, _tmp) = test_state()
+    let home = fs::TempDir::new().unwrap()
+    let _guard = env::scoped_var("HOME", home.path().display().to_string())
+    let req = req_for(&*state, Map::new())
+    let value = dispatch(&req, "get_config_path").unwrap()
+    let Some(s) = value.as_str() else {
+        panic(&format("get_config_path did not return a string: {value:?}"))
+    }
+    assert(s.ends_with("config.toml"), &format("unexpected path: {s}"))
+}
+
+#[test]
+fn dispatch_validate_declared_tool_round_trips() {
+    let (state, _tmp) = test_state()
+    let mut args: Map<String, Value> = Map::new()
+    let _ = args.insert(
+        "spec".to_string(),
+        std::json::from_str::<Value>(
+            "{\"id\":\"x\",\"display_name\":\"X\",\"exe\":\"x\",\"resume_args\":[],\"resume_id_inline\":false,\"auto_accept_flag\":null,\"new_session_args\":[],\"kind\":\"declared\"}",
+        ).unwrap_or(Value::Null),
+    )
+    let req = req_for(&*state, args)
+    // A valid spec validates to null.
+    let value = dispatch(&req, "validate_declared_tool").unwrap()
+    assert(value.is_null(), &format("valid spec must validate to null, got {value:?}"))
+    // A flag-like exe is refused with the exact registry wording.
+    let mut bad_args: Map<String, Value> = Map::new()
+    let _ = bad_args.insert(
+        "spec".to_string(),
+        std::json::from_str::<Value>(
+            "{\"id\":\"x\",\"display_name\":\"X\",\"exe\":\"-x\",\"resume_args\":[],\"resume_id_inline\":false,\"auto_accept_flag\":null,\"new_session_args\":[],\"kind\":\"declared\"}",
+        ).unwrap_or(Value::Null),
+    )
+    let bad_req = req_for(&*state, bad_args)
+    let bad_value = dispatch(&bad_req, "validate_declared_tool").unwrap()
+    assert_eq(
+        bad_value.as_str(),
+        Some("[[ai_tools]] \"x\": exe may not begin with '-' (it would parse as a flag)"),
+    )
+}
+
+#[test]
+fn dispatch_missing_seams_error_before_arg_extraction() {
+    let (state, _tmp) = test_state()
+    // Frame-injected seams: none may silently default.
+    assert_missing_seam(
+        &*state,
+        HostSeams::new(),
+        "set_focused_sessions",
+        "window_label",
+        Map::new(),
+    )
+    assert_missing_seam(&*state, HostSeams::new(), "renderer_heartbeat", "window_label", Map::new())
+    assert_missing_seam(
+        &*state,
+        seams_with_window_label(),
+        "renderer_heartbeat",
+        "now_ms",
+        Map::new(),
+    )
+    assert_missing_seam(&*state, HostSeams::new(), "open_new_window", "open_windows", Map::new())
+    assert_missing_seam(&*state, HostSeams::new(), "list_monospace_fonts", "fonts", Map::new())
+    let mut reveal_args: Map<String, Value> = Map::new()
+    let _ = reveal_args.insert("which".to_string(), Value::text("config"))
+    assert_missing_seam(&*state, HostSeams::new(), "reveal_app_file", "reveal", reveal_args)
+    let mut open_args: Map<String, Value> = Map::new()
+    let _ = open_args.insert("sessionId".to_string(), 1i64.to_json())
+    let _ = open_args.insert("path".to_string(), Value::text("file.txt"))
+    assert_missing_seam(&*state, HostSeams::new(), "open_session_file", "reveal", open_args)
+    let mut window_seams = HostSeams::new()
+    window_seams.open_windows = Some(1)
+    assert_missing_seam(&*state, window_seams, "open_new_window", "open_window", Map::new())
+    assert_missing_seam(&*state, HostSeams::new(), "set_session_tags", "emit_tags", Map::new())
+    assert_missing_seam(&*state, HostSeams::new(), "set_sessions_tags", "emit_tags", Map::new())
+    assert_missing_seam(&*state, HostSeams::new(), "rename_session", "emit_title", Map::new())
+    assert_missing_seam(
+        &*state,
+        HostSeams::new(),
+        "scan_external_sessions_now",
+        "notify",
+        Map::new(),
+    )
+    assert_missing_seam(&*state, HostSeams::new(), "set_pty_subscriptions", "routes", Map::new())
+    assert_missing_seam(
+        &*state,
+        seams_with_routes(),
+        "set_pty_subscriptions",
+        "pty_sink",
+        Map::new(),
+    )
+    // With full seams the same commands dispatch for real.
+    let mut args: Map<String, Value> = Map::new()
+    let _ = args.insert("sessionIds".to_string(), std::json::from_str::<Value>("[]").unwrap())
+    let req = req_for(&*state, args)
+    assert(
+        dispatch(&req, "set_focused_sessions").unwrap().is_null(),
+        "set_focused_sessions with full seams must succeed",
+    )
+    let req = req_for(&*state, Map::new())
+    assert(
+        dispatch(&req, "renderer_heartbeat").unwrap().is_null(),
+        "renderer_heartbeat with full seams must succeed",
+    )
+}
+
+#[test]
+fn dispatch_write_pty_missing_header_errors() {
+    let (state, _tmp) = test_state()
+    let req = req_for(&*state, Map::new())
+    match dispatch(&req, "write_pty") {
+        Err(e) => assert(
+            is_other_msg(&e, "missing or invalid x-session-id header"),
+            &format("wrong error: {e}"),
+        )
+        Ok(v) => panic(&format("write_pty without header succeeded: {v}"))
+    }
+}
+
+#[test]
+fn dispatch_raw_body_json_framing_and_size_precede_headers() {
+    let (state, _tmp) = test_state()
+    // JSON framing is refused before headers are even read.
+    let mut req = req_for(&*state, Map::new())
+    req.raw_is_json = true
+    match dispatch(&req, "write_pty") {
+        Err(e) => assert(
+            is_other_msg(&e, "write_pty payload must be raw bytes"),
+            &format("wrong error: {e}"),
+        )
+        Ok(v) => panic(&format("JSON-framed write_pty dispatched: {v}"))
+    }
+    match dispatch(&req, "save_clipboard_image") {
+        Err(e) => assert(
+            is_other_msg(&e, "clipboard image payload must be raw pixel bytes"),
+            &format("wrong error: {e}"),
+        )
+        Ok(v) => panic(&format("JSON-framed save_clipboard_image dispatched: {v}"))
+    }
+    // JSON framing precedes the size bound too: an oversized JSON-framed body
+    // errors on framing.
+    let mut req = req_for(&*state, Map::new())
+    req.raw_is_json = true
+    req.raw = vec![0u8; MAX_PTY_WRITE_BYTES + 1]
+    match dispatch(&req, "write_pty") {
+        Err(e) => assert(
+            is_other_msg(&e, "write_pty payload must be raw bytes") && !is_other_msg(&e, "exceeds"),
+            &format("wrong error: {e}"),
+        )
+        Ok(v) => panic(&format("oversized JSON-framed write_pty dispatched: {v}"))
+    }
+}
+
+#[test]
+fn dispatch_write_pty_reads_x_session_id_header() {
+    let (state, _tmp) = test_state()
+    let mut req = req_for(&*state, Map::new())
+    let _ = req.headers.insert("x-session-id".to_string(), "7".to_string())
+    match dispatch(&req, "write_pty") {
+        Err(e) => assert(
+            !format("{e}").contains("header"),
+            &format("valid x-session-id header still errored: {e}"),
+        )
+        Ok(v) => panic(&format("write_pty to a missing session dispatched: {v}"))
+    }
+    // A non-numeric header value is the same refusal as a missing one.
+    let mut req = req_for(&*state, Map::new())
+    let _ = req.headers.insert("x-session-id".to_string(), "seven".to_string())
+    match dispatch(&req, "write_pty") {
+        Err(e) => assert(
+            is_other_msg(&e, "missing or invalid x-session-id header"),
+            &format("wrong error: {e}"),
+        )
+        Ok(v) => panic(&format("write_pty with bad header dispatched: {v}"))
+    }
+}
+
+#[test]
+fn dispatch_integral_float_args_are_refused() {
+    let (state, _tmp) = test_state()
+    let mut args: Map<String, Value> = Map::new()
+    let _ = args.insert("sessionId".to_string(), std::json::from_str::<Value>("3.0").unwrap())
+    let _ = args.insert("bytes".to_string(), 5i64.to_json())
+    let req = req_for(&*state, args)
+    match dispatch(&req, "grant_pty_credit") {
+        Err(e) => assert(
+            is_other_msg(&e, "grant_pty_credit") && is_other_msg(&e, "sessionId"),
+            &format("wrong error: {e}"),
+        )
+        Ok(v) => panic(&format("float sessionId dispatched: {v}"))
+    }
+    let mut args: Map<String, Value> = Map::new()
+    let _ = args.insert("sessionId".to_string(), 3i64.to_json())
+    let _ = args.insert("bytes".to_string(), std::json::from_str::<Value>("5.0").unwrap())
+    let req = req_for(&*state, args)
+    match dispatch(&req, "grant_pty_credit") {
+        Err(e) => assert(
+            is_other_msg(&e, "grant_pty_credit") && is_other_msg(&e, "bytes"),
+            &format("wrong error: {e}"),
+        )
+        Ok(v) => panic(&format("float bytes dispatched: {v}"))
+    }
+    // The integer spellings dispatch for real (credit is session-local).
+    let mut args: Map<String, Value> = Map::new()
+    let _ = args.insert("sessionId".to_string(), 3i64.to_json())
+    let _ = args.insert("bytes".to_string(), 5i64.to_json())
+    let req = req_for(&*state, args)
+    assert(
+        dispatch(&req, "grant_pty_credit").unwrap().is_null(),
+        "integer grant_pty_credit must dispatch",
+    )
+}
+
+#[test]
+fn dispatch_arg_errors_precede_missing_seams() {
+    let (state, _tmp) = test_state()
+    let req = CommandRequest {
+        state: &*state,
+        seams: HostSeams::new(),
+        args: Map::new(),
+        raw: Vec::new(),
+        raw_is_json: false,
+        headers: Map::new(),
+    }
+    match dispatch(&req, "reveal_app_file") {
+        Err(e) => assert(
+            is_other_msg(&e, "missing required argument `which`") &&
+                !is_other_msg(&e, "missing host seam"),
+            &format("wrong error: {e}"),
+        )
+        Ok(v) => panic(&format("reveal_app_file without args dispatched: {v}"))
+    }
+    match dispatch(&req, "open_session_file") {
+        Err(e) => assert(
+            is_other_msg(&e, "missing required argument `sessionId`") &&
+                !is_other_msg(&e, "missing host seam"),
+            &format("wrong error: {e}"),
+        )
+        Ok(v) => panic(&format("open_session_file without args dispatched: {v}"))
+    }
+    let mut args: Map<String, Value> = Map::new()
+    let _ = args.insert("sessionId".to_string(), Value::text("soon"))
+    let req = CommandRequest {
+        state: &*state,
+        seams: HostSeams::new(),
+        args,
+        raw: Vec::new(),
+        raw_is_json: false,
+        headers: Map::new(),
+    }
+    match dispatch(&req, "open_new_window") {
+        Err(e) => assert(
+            is_other_msg(&e, "argument `sessionId`") && !is_other_msg(&e, "missing host seam"),
+            &format("wrong error: {e}"),
+        )
+        Ok(v) => panic(&format("open_new_window with bad sessionId dispatched: {v}"))
+    }
+}
+
+fn git_ok(dir: &PathBuf, args: &[&str]) {
+    let out = std::process::Command::new("git").args(args).current_dir(dir).output().unwrap()
+    assert(out.status.success(), &format("git {args:?} failed in {}", dir.display()))
+}
+
+/// Refusals only: nothing here may reach the real editor.
+#[test]
+fn edit_session_file_refuses_bundles_directories_and_outside_paths() {
+    let (state, tmp) = test_state()
+    let repo = tmp.path().join("repo")
+    fs::create_dir_all(repo.join("Evil.app")).unwrap()
+    fs::write(tmp.path().join("outside.txt"), "x").unwrap()
+    fs::symlink(tmp.path().join("outside.txt"), repo.join("link.txt")).unwrap()
+    git_ok(&repo, &["init", "-q"])
+    let cwd = repo.display().to_string()
+    let project = state.storage.db.upsert_project("t", &cwd, None, false).unwrap()
+    let sid = state.storage.db.create_session(project, "shell", None, None, &cwd).unwrap()
+    let outside = tmp.path().join("outside.txt").display().to_string()
+    let cases = [
+        ("Evil.app", "only a regular file"),
+        (".", "only a regular file"),
+        ("link.txt", "outside the session's repository"),
+        ("../outside.txt", "must be relative"),
+        (outside.as_str(), "must be relative"),
+    ]
+    for (path, needle) in cases.iter() {
+        let mut args: Map<String, Value> = Map::new()
+        let _ = args.insert("sessionId".to_string(), sid.to_json())
+        let _ = args.insert("path".to_string(), Value::text(path))
+        let req = CommandRequest {
+            state: &*state,
+            seams: full_seams(),
+            args,
+            raw: Vec::new(),
+            raw_is_json: false,
+            headers: Map::new(),
+        }
+        match dispatch(&req, "edit_session_file") {
+            Err(e) => assert(format("{e:?}").contains(needle), &format("{path}: {e:?}"))
+            Ok(v) => panic(&format("{path} was opened: {v}"))
+        }
+    }
+}
+
+/// Failing seams surface their own error shapes: the reveal and window-build
+/// failures are the commands' exact strings.
+#[test]
+fn dispatch_failing_seams_surface_command_errors() {
+    let home = fs::TempDir::new().unwrap()
+    let _home = std::env::scoped_var("HOME", home.path().to_string_lossy().as_str())
+    pkg::config::loader::Config::default().save().unwrap()
+    let (state, _tmp) = test_state()
+    // reveal_app_file: `could not reveal {target}: {e}`.
+    let mut seams = full_seams()
+    seams.reveal = Some(failing_reveal)
+    let mut args: Map<String, Value> = Map::new()
+    let _ = args.insert("which".to_string(), Value::text("config"))
+    let req = CommandRequest {
+        state: &*state,
+        seams,
+        args,
+        raw: Vec::new(),
+        raw_is_json: false,
+        headers: Map::new(),
+    }
+    match dispatch(&req, "reveal_app_file") {
+        Err(e) => assert(
+            is_other_msg(&e, "could not reveal") && is_other_msg(&e, "seeded reveal failure"),
+            &format("wrong error: {e}"),
+        )
+        Ok(v) => panic(&format("failing reveal dispatched: {v}"))
+    }
+    // open_session_file: same shape, over a real git repo + session.
+    let repo = _tmp.path().join("repo")
+    fs::create_dir_all(&repo).unwrap()
+    git_ok(&repo, &["init", "-q"])
+    fs::write(repo.join("file.txt"), "hello\n").unwrap()
+    git_ok(&repo, &["add", "file.txt"])
+    git_ok(&repo, &["-c", "user.email=t@example.com", "-c", "user.name=T", "commit", "-qm", "one"])
+    let cwd = repo.display().to_string()
+    let project = state.storage.db.upsert_project("t", &cwd, None, false).unwrap()
+    let sid = state.storage.db.create_session(project, "shell", None, None, &cwd).unwrap()
+    let mut seams = full_seams()
+    seams.reveal = Some(failing_reveal)
+    let mut args: Map<String, Value> = Map::new()
+    let _ = args.insert("sessionId".to_string(), sid.to_json())
+    let _ = args.insert("path".to_string(), Value::text("file.txt"))
+    let req = CommandRequest {
+        state: &*state,
+        seams,
+        args,
+        raw: Vec::new(),
+        raw_is_json: false,
+        headers: Map::new(),
+    }
+    match dispatch(&req, "open_session_file") {
+        Err(e) => assert(
+            is_other_msg(&e, "could not reveal file.txt: seeded reveal failure"),
+            &format("wrong error: {e}"),
+        )
+        Ok(v) => panic(&format("failing reveal dispatched: {v}"))
+    }
+    // open_new_window: the ceiling precedes the build seam, and a failing
+    // build surfaces as `could not open a new window: {e}`.
+    let mut seams = full_seams()
+    seams.open_windows = Some(MAX_WINDOWS)
+    seams.open_window = Some(failing_open_window)
+    let req = CommandRequest {
+        state: &*state,
+        seams,
+        args: Map::new(),
+        raw: Vec::new(),
+        raw_is_json: false,
+        headers: Map::new(),
+    }
+    match dispatch(&req, "open_new_window") {
+        Err(e) => assert(
+            is_other_msg(&e, &format("at most {MAX_WINDOWS} windows")),
+            &format("wrong error: {e}"),
+        )
+        Ok(v) => panic(&format("over-ceiling open_new_window dispatched: {v}"))
+    }
+    let mut seams = full_seams()
+    seams.open_window = Some(failing_open_window)
+    let req = CommandRequest {
+        state: &*state,
+        seams,
+        args: Map::new(),
+        raw: Vec::new(),
+        raw_is_json: false,
+        headers: Map::new(),
+    }
+    match dispatch(&req, "open_new_window") {
+        Err(e) => assert(
+            is_other_msg(&e, "could not open a new window: seeded open failure"),
+            &format("wrong error: {e}"),
+        )
+        Ok(v) => panic(&format("failing open dispatched: {v}"))
+    }
+    // A panicking fonts enumeration is a join failure, never a panic.
+    let mut seams = full_seams()
+    seams.fonts = Some(panicking_fonts)
+    let req = CommandRequest {
+        state: &*state,
+        seams,
+        args: Map::new(),
+        raw: Vec::new(),
+        raw_is_json: false,
+        headers: Map::new(),
+    }
+    match dispatch(&req, "list_monospace_fonts") {
+        Err(e) => assert(
+            is_other_msg(&e, "background command task failed to join:") &&
+                is_other_msg(&e, "seeded fonts boom"),
+            &format("wrong error: {e}"),
+        )
+        Ok(v) => panic(&format("panicking fonts dispatched: {v}"))
+    }
+}
+
+#[test]
+fn command_table_matches_static_slice() {
+    let table = command_table()
+    assert_eq(table.len(), COMMANDS.len())
+    let names = registered_names()
+    assert_eq(names.len(), COMMANDS.len())
+    let mut sorted = names.clone()
+    sorted.sort()
+    assert_eq(names, sorted, "registered_names must be sorted")
+}
+
+/// Dispatch with a scoped `HOME` (server threads would not see one); the
+/// reply must fit a WebSocket frame with room to spare.
+fn small_reply(state: &AppState, name: &str, args: Value) -> Value {
+    let args = args.as_object().unwrap().clone()
+    let mut map: Map<String, Value> = Map::new()
+    for (k, v) in args.iter() {
+        map.insert(k.to_string(), v.clone())
+    }
+    let reply = dispatch(&req_for(state, map), name).unwrap()
+    assert(reply.to_string().len() < 4096, &format("{name} sent the backup to the page"))
+    reply
+}
+
+#[test]
+fn a_backup_over_64_mib_round_trips_by_path() {
+    let (state, _tmp) = test_state()
+    let home = fs::TempDir::new().unwrap()
+    let _guard = env::scoped_var("HOME", home.path().display().to_string())
+    let _data = env::scoped_var(
+        "SHIBATERM_DATA_DIR",
+        home.path().join("data").display().to_string(),
+    )
+    fs::create_dir_all(home.path().join("Downloads")).unwrap()
+    fs::create_dir_all(home.path().join("data")).unwrap()
+    let db = &state.storage.db
+    let project = db.upsert_project("p", "/code/p", None, false).unwrap()
+    let conn = db.conn().unwrap()
+    for _ in 0..17 {
+        conn.exec(
+            &format(
+                "INSERT INTO sessions (project_id, tool, cwd, status, bg_color) VALUES ({project}, 'claude-code', '/code/p', 'ended', printf('%.*c', 4194304, 'x'))",
+            ),
+        ).unwrap()
+    }
+    db.pool.put(conn)
+    let file = home.path().join("Downloads").join("big.json").display().to_string()
+    small_reply(
+        &*state,
+        "export_settings_to_path",
+        json!({"path": file.clone(), "redactForSharing": false}),
+    )
+    assert(fs::metadata(&file).unwrap().len() > 64 * 1024 * 1024, "export is not over 64 MiB")
+    let info = small_reply(&*state, "inspect_import_file", json!({"path": file.clone()}))
+    assert_eq(info.get_u64("sessions"), Some(17))
+    let conn = db.conn().unwrap()
+    conn.exec("DELETE FROM sessions").unwrap()
+    db.pool.put(conn)
+    // A file swapped after the review is refused.
+    let mut args: Map<String, Value> = Map::new()
+    args.insert("path".to_string(), Value::text(&file))
+    args.insert("mode".to_string(), Value::text("replace"))
+    args.insert("sha256".to_string(), Value::text(&"0".repeat(64)))
+    let refused = dispatch(&req_for(&*state, args), "import_settings_from_path")
+    assert(
+        format("{refused:?}").contains("changed after it was reviewed"),
+        "a swapped file imports",
+    )
+    let sum = info.get_str("sha256").unwrap().to_string()
+    small_reply(
+        &*state,
+        "import_settings_from_path",
+        json!({"path": file, "mode": "replace", "sha256": sum}),
+    )
+    let conn = db.conn().unwrap()
+    let count = conn.query_row("SELECT count(*) FROM sessions", &[], fn(r) { Ok(r.i64(0)) })
+    db.pool.put(conn)
+    assert_eq(count.unwrap(), 17)
+}

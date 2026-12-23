@@ -1,0 +1,247 @@
+.scrim {
+  position: fixed;
+  inset: 0;
+  background: #00000066;
+  z-index: 210;
+}
+
+.panel {
+  position: fixed;
+  top: 8vh;
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(900px, 92vw);
+  height: 80vh;
+  background: var(--chrome-bg-surface);
+  border: 1px solid var(--chrome-border);
+  border-radius: 6px;
+  box-shadow: 0 12px 48px #00000080;
+  z-index: 211;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--chrome-border);
+}
+
+.headerText {
+  flex: 1;
+  min-width: 0;
+}
+
+.heading {
+  color: var(--ui-text-primary);
+  font-size: var(--fs-12);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.subheading {
+  color: var(--ui-text-dim);
+  font-size: var(--fs-10);
+}
+
+.search {
+  background: var(--ui-control-surface);
+  border: 1px solid var(--chrome-border);
+  border-radius: 4px;
+  color: var(--ui-text-primary);
+  font-size: var(--fs-11);
+  padding: 4px 8px;
+  width: 200px;
+  outline: none;
+}
+
+.matchCount {
+  color: var(--ui-text-dim);
+  font-size: var(--fs-10);
+  min-width: 54px;
+}
+
+.chip {
+  background: var(--ui-control-surface);
+  border: 1px solid var(--chrome-border);
+  border-radius: 4px;
+  color: var(--ui-text-muted);
+  cursor: pointer;
+  font-size: var(--fs-11);
+  padding: 3px 7px;
+  flex-shrink: 0;
+}
+
+.chip:hover:not(:disabled) {
+  background: var(--ui-hover-bg);
+  color: var(--ui-hover-text);
+}
+
+.chip:disabled {
+  color: var(--ui-text-dim);
+  cursor: default;
+}
+
+/* --- Body -------------------------------------------------------------- */
+
+/*
+ * The in-app redaction warning that gates an export. A bar under the header
+ * rather than a modal: the viewer is already the modal, and this keeps the
+ * decision in the same focus scope. See `exportTranscript`.
+ */
+.exportWarning {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--chrome-border);
+  background: var(--ui-control-surface);
+  font-size: var(--fs-11);
+  color: var(--ui-text-muted);
+}
+
+.exportWarningText {
+  flex: 1;
+  min-width: 0;
+  line-height: 1.5;
+  white-space: pre-line;
+}
+
+.exportWarningActions {
+  display: flex;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.body {
+  flex: 1;
+  overflow: auto;
+  background: var(--chrome-bg-deep);
+  font-family: var(--ui-mono);
+  font-size: var(--fs-11);
+  padding: 8px 0;
+}
+
+.notice {
+  color: var(--ui-text-dim);
+  font-size: var(--fs-11);
+  padding: 28px 24px;
+  text-align: center;
+  max-width: 520px;
+  margin: 0 auto;
+  line-height: 1.7;
+  font-family: inherit;
+}
+
+/*
+ * One spacer sized to the whole transcript, with the rendered slice offset
+ * into it: the scrollbar reflects the real length while the DOM only ever
+ * holds ~120 rows. Both heights are computed and stay inline.
+ */
+.spacer {
+  position: relative;
+}
+
+.window {
+  position: absolute;
+  left: 0;
+  right: 0;
+}
+
+.line {
+  display: flex;
+  gap: 10px;
+  padding: 0 12px;
+}
+
+.line[data-current='true'] {
+  background: var(--ui-hover-bg);
+}
+
+.lineNumber {
+  color: var(--ui-text-dim);
+  min-width: 46px;
+  text-align: right;
+  user-select: none;
+  flex-shrink: 0;
+}
+
+.lineText {
+  color: var(--ui-text-muted);
+  white-space: pre;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.line[data-current='true'] .lineText {
+  color: var(--ui-hover-text);
+}
+
+.match {
+  background: var(--ui-accent-primary);
+  color: var(--ui-accent-primary-contrast);
+}
+
+/* --- Secrets seen ------------------------------------------------------ */
+
+/*
+ * Where the transcript holds credential-shaped runs, with a one-click purge.
+ * A bar under the header, like the export warning and for the same reason: the
+ * viewer is already the modal, so this stays in its focus scope.
+ */
+.secrets {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--chrome-border);
+  background: var(--ui-control-surface);
+  font-size: var(--fs-11);
+  color: var(--ui-text-muted);
+}
+
+.secretsText {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  line-height: 1.5;
+}
+
+.secretsLines {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.secretsLine {
+  background: var(--chrome-bg-deep);
+  border: 1px solid var(--chrome-border);
+  border-radius: 3px;
+  color: var(--ui-text-primary);
+  cursor: pointer;
+  font-size: var(--fs-10);
+  font-family: var(--ui-mono);
+  padding: 1px 5px;
+}
+
+.secretsLine[data-kind='suspected'] {
+  color: var(--ui-text-dim);
+}
+
+.secretsLine:hover {
+  background: var(--ui-hover-bg);
+  color: var(--ui-hover-text);
+}
+
+.secretsActions {
+  display: flex;
+  gap: 8px;
+  flex-shrink: 0;
+}

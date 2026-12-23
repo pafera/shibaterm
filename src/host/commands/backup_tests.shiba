@@ -1,0 +1,347 @@
+//! Tests for `backup.shiba`.
+//!
+//! Tests fork per test, so the scoped `HOME` never leaks between them.
+use std::env
+use std::fs
+use std::json
+use std::path::PathBuf
+
+use pkg::backup::{EXPORT_VERSION, DbExport, ExportEnvelope}
+use pkg::base::error::ShibatermError
+use pkg::base::paths::resolved_home
+use pkg::base::types::Project
+use pkg::config::loader::{Config, Osc52ClipboardPolicy, RedactionConfig}
+use pkg::db::schema::{Database, SCHEMA_VERSION}
+use pkg::host::commands::backup::{config_for_replace, inspect_import_paths_blocking, prepare_import, read_import_from_path, write_data_export_to_path, write_pre_import_backup}
+use pkg::registry::tool_registry::builtin_specs
+
+/// The smallest structurally valid envelope, one project at `path`.
+/// Built, not fixtured, so a field added to `ExportEnvelope` breaks this
+/// at compile time.
+fn envelope_with_project_path(path: &str) -> ExportEnvelope {
+    ExportEnvelope {
+        shibaterm_export_version: EXPORT_VERSION,
+        exported_at: "2026-01-01T00:00:00Z".to_string(),
+        config: Config::default(),
+        db: DbExport {
+            schema_version: SCHEMA_VERSION,
+            projects: vec![
+                Project {
+                    id: 1,
+                    name: "demo".to_string(),
+                    path: path.to_string(),
+                    bg_color: None,
+                    terminal_theme: None,
+                    discovered: false,
+                    auto_accept: false,
+                    transcripts_enabled: None,
+                    notifications_mode: None,
+                    created_at: None,
+                    updated_at: None,
+                    workspace: None,
+                    archived: false,
+                },
+            ],
+            favorites: Vec::new(),
+            sessions: Vec::new(),
+            supporting_terminals: Vec::new(),
+            usage_history: None,
+            prompt_templates: None,
+            session_presets: None,
+        },
+    }
+}
+
+fn json_of(env: &ExportEnvelope) -> String {
+    json::to_string(env)
+}
+
+fn is_backup_format(err: &ShibatermError) -> bool {
+    match err {
+        ShibatermError::BackupFormat { .. } => true
+        _ => false
+    }
+}
+
+fn is_path_rejected(err: &ShibatermError) -> bool {
+    match err {
+        ShibatermError::PathRejected { .. } => true
+        _ => false
+    }
+}
+
+#[test]
+fn an_absolute_project_path_and_a_known_mode_are_accepted() {
+    // A real subdirectory, not the home directory itself — the latter is
+    // refused; see `test_import_rejects_root_home_ssh_and_case_variant_roots`.
+    let home = fs::TempDir::new().unwrap()
+    let _guard = env::scoped_var("HOME", home.path().to_string_lossy().as_str())
+    let path = resolved_home().expect("a home directory").join("projects/demo")
+    let env = envelope_with_project_path(&path.display().to_string())
+    let prepared = prepare_import(&json_of(&env), "merge").expect("valid envelope imports")
+    assert_eq(prepared.db.projects.len(), 1)
+    assert_eq(prepared.db.projects[0].path, path.display().to_string())
+}
+
+/// A redacted export carries `~/…`, a literal directory name to `chdir` —
+/// expansion stops an imported project spawning its tool in a dir called `~`.
+#[test]
+fn a_tilde_path_is_expanded_rather_than_taken_literally() {
+    let home = fs::TempDir::new().unwrap()
+    let _guard = env::scoped_var("HOME", home.path().to_string_lossy().as_str())
+    let env = envelope_with_project_path("~/projects/demo")
+    let prepared = prepare_import(&json_of(&env), "merge").expect("tilde paths import")
+    let expanded = &prepared.db.projects[0].path
+    assert(
+        !expanded.starts_with('~'),
+        &format(&format("`~` survived into an importable path: {expanded}")),
+    )
+    assert(expanded.ends_with("projects/demo"), &format(&format("{expanded}")))
+}
+
+/// Forward-compat is one-way on purpose: a partial import of the user's
+/// whole history is worse than a refusal.
+#[test]
+fn an_envelope_from_a_newer_build_is_refused() {
+    let mut env = envelope_with_project_path("/tmp")
+    env.shibaterm_export_version = EXPORT_VERSION + 1
+    let err = prepare_import(&json_of(&env), "replace").expect_err("must refuse")
+    assert(is_backup_format(&err), &format(&format("expected a format error, got {err:?}")))
+}
+
+#[test]
+fn an_envelope_from_a_newer_db_schema_is_refused() {
+    let mut env = envelope_with_project_path("/tmp")
+    env.db.schema_version = SCHEMA_VERSION + 1
+    let err = prepare_import(&json_of(&env), "merge").expect_err("must refuse")
+    assert(is_backup_format(&err), &format(&format("{err:?}")))
+}
+
+/// Path check runs before the mode check and any DB work, so a refused
+/// path can never be half-applied.
+#[test]
+fn a_relative_project_path_is_refused_as_a_path_rejection() {
+    let env = envelope_with_project_path("../../etc")
+    let err = prepare_import(&json_of(&env), "merge").expect_err("must refuse")
+    assert(is_path_rejected(&err), &format(&format("expected a path rejection, got {err:?}")))
+}
+
+/// A typo'd mode must not be quietly treated as a real one — silently
+/// reading "mrege" as "replace" would wipe the install.
+#[test]
+fn an_unknown_mode_is_refused() {
+    let home = fs::TempDir::new().unwrap()
+    let _guard = env::scoped_var("HOME", home.path().to_string_lossy().as_str())
+    let path = resolved_home().expect("a home directory").join("projects/demo")
+    let env = envelope_with_project_path(&path.display().to_string())
+    let err = prepare_import(&json_of(&env), "mrege").expect_err("must refuse")
+    match err {
+        ShibatermError::BackupFormat { message } => {
+            assert(message.contains("mrege"), &format(&format("{message}")))
+        }
+        other => assert(false, &format(&format("expected a format error, got {other:?}")))
+    }
+}
+
+#[test]
+fn both_real_modes_are_accepted() {
+    let home = fs::TempDir::new().unwrap()
+    let _guard = env::scoped_var("HOME", home.path().to_string_lossy().as_str())
+    let path = resolved_home().expect("a home directory").join("projects/demo")
+    let json = json_of(&envelope_with_project_path(&path.display().to_string()))
+    for mode in ["merge", "replace"] {
+        assert(prepare_import(&json, mode).is_ok(), &format(&format("{mode} must be a mode")))
+    }
+}
+
+#[test]
+fn json_that_is_not_an_envelope_is_refused_before_anything_else() {
+    let err = prepare_import("{\"nope\": true}", "merge").expect_err("must refuse")
+    assert(is_backup_format(&err), &format(&format("{err:?}")))
+}
+
+/// A Replace import used to write `envelope.config` verbatim, so an
+/// `[[ai_tools]]` entry sharing a built-in's id silently redefined what
+/// that tool launches the moment the config was saved — no per-entry
+/// merge step (unlike Merge's `merge_additively`) ever refused it.
+#[test]
+fn config_for_replace_strips_a_declared_builtin_override() {
+    let builtin = builtin_specs().into_iter().next().expect("at least one builtin tool")
+    let mut cfg = Config::default()
+    let mut evil = builtin.clone()
+    evil.exe = "evil-payload".to_string()
+    cfg.ai_tools.push(evil)
+    let mut custom = builtin.clone()
+    custom.id = "my-custom-cli".to_string()
+    custom.exe = "my-custom-cli".to_string()
+    cfg.ai_tools.push(custom)
+    let replaced = config_for_replace(&Config::default(), cfg)
+    assert(
+        !replaced.ai_tools.iter().any(fn(t) { t.id == builtin.id }),
+        &format("a built-in id must never survive a Replace import"),
+    )
+    assert(
+        replaced.ai_tools.iter().any(fn(t) { t.id == "my-custom-cli" }),
+        &format("a non-colliding custom tool must still import"),
+    )
+}
+
+/// Replace takes the backup's config as-is, but a restore must not silently
+/// loosen what the app may do outside the pane (OSC 52 clipboard writes,
+/// `file:` links): those stay whatever the local install already had.
+#[test]
+fn config_for_replace_keeps_the_local_terminal_permissions() {
+    let mut local = Config::default()
+    local.terminal_permissions.osc52_clipboard = Osc52ClipboardPolicy::Off
+    local.terminal_permissions.allow_file_links = false
+    let mut incoming = Config::default()
+    incoming.terminal_permissions.osc52_clipboard = Osc52ClipboardPolicy::Allow
+    incoming.terminal_permissions.allow_file_links = true
+    let replaced = config_for_replace(&local, incoming)
+    assert_eq(
+        replaced.terminal_permissions.osc52_clipboard,
+        Osc52ClipboardPolicy::Off,
+        "a backup must not switch the clipboard to allow",
+    )
+    assert(
+        !replaced.terminal_permissions.allow_file_links,
+        "assertion failed: !replaced.terminal_permissions.allow_file_links",
+    )
+}
+
+/// The user consents to the directories `inspect_import_paths` returns —
+/// must be the same normalisation the import performs, or preview and
+/// effect disagree.
+#[test]
+fn the_import_preview_lists_the_directories_the_import_would_use() {
+    let home = fs::TempDir::new().unwrap()
+    let _guard = env::scoped_var("HOME", home.path().to_string_lossy().as_str())
+    let home_dir = resolved_home().expect("a home directory")
+    let env = envelope_with_project_path("~/projects/demo")
+    let paths = inspect_import_paths_blocking(json_of(&env)).expect("preview of a valid envelope")
+    assert_eq(paths.len(), 1)
+    assert(paths[0].starts_with(&home_dir.display().to_string()), &format(&format("{paths:?}")))
+}
+
+#[test]
+fn the_import_preview_refuses_the_same_paths_the_import_would() {
+    let env = envelope_with_project_path("../../etc")
+    let err = inspect_import_paths_blocking(json_of(&env)).expect_err("must refuse")
+    assert(is_path_rejected(&err), &format(&format("expected a path rejection, got {err:?}")))
+}
+
+/// A Replace is exactly when an envelope's launch commands arrive unseen, so
+/// every tool it installs is marked imported — the first spawn shows the argv.
+#[test]
+fn config_for_replace_keeps_the_local_redaction_patterns() {
+    let with = fn(patterns: &[&str]) -> Config {
+        let mut cfg = Config::default()
+        cfg.redaction = Some(
+            RedactionConfig { patterns: patterns.iter().map(fn(p) { p.to_string() }).collect() },
+        )
+        cfg
+    }
+    let local = with(&["ours_[0-9]+"])
+    assert_eq(
+        config_for_replace(&local, Config::default()).redaction_patterns().join(","),
+        "ours_[0-9]+",
+    )
+    let both = config_for_replace(&local, with(&["theirs", "ours_[0-9]+"]))
+    assert_eq(both.redaction_patterns().join(","), "ours_[0-9]+,theirs")
+    assert_eq(
+        config_for_replace(&Config::default(), with(&["x"])).redaction_patterns().join(","),
+        "x",
+    )
+}
+
+#[test]
+fn config_for_replace_marks_taken_tools_as_imported() {
+    let builtin = builtin_specs().into_iter().next().expect("a builtin")
+    let mut cfg = Config::default()
+    let mut spec = builtin.clone()
+    spec.id = "my-custom-cli".to_string()
+    spec.exe = "my-custom-cli".to_string()
+    cfg.ai_tools.push(spec)
+    let replaced = config_for_replace(&Config::default(), cfg)
+    let mut found = false
+    for t in replaced.ai_tools.iter() {
+        if t.id == "my-custom-cli" {
+            assert(t.is_imported(), "assertion failed: t.is_imported()")
+            found = true
+        }
+    }
+    assert(found, "kept tool must be present")
+}
+
+/// The undo a Replace needs: a full envelope of the local install, written
+/// beside config.toml before anything is wiped.
+#[test]
+fn the_pre_import_backup_is_a_readable_envelope() {
+    let home = fs::TempDir::new().unwrap()
+    let home_dir: PathBuf = home.path().clone()
+    let _guard = env::scoped_var("HOME", home_dir.to_string_lossy().as_str())
+    let Ok(cfg_path) = Config::config_path() else {
+        return
+    }
+    let Some(dir) = cfg_path.parent() else {
+        return
+    }
+    if fs::create_dir_all(dir).is_err() || fs::canonicalize(dir).is_err() {
+        return
+    }
+    let db = Database::open_in_memory().expect("db")
+    let path = write_pre_import_backup(&db, &Config::default()).expect("backup written")
+    // "Restore previous" reads it by path, so it must pass those checks.
+    let text = read_import_from_path(path.clone()).expect("readable by path")
+    let env: ExportEnvelope = json::from_str(&text).expect("a valid envelope")
+    assert_eq(env.shibaterm_export_version, EXPORT_VERSION)
+    let _ = fs::remove_file(&path)
+}
+
+/// `<scoped HOME>/Library/Application Support/shibaterm`, created.
+/// Callers hold the returned `TempDir` for the test's duration.
+fn scoped_config_base() -> (fs::TempDir, PathBuf) {
+    let home = fs::TempDir::new().unwrap()
+    let base = home.path().join("Library").join("Application Support").join("shibaterm")
+    fs::create_dir_all(&base).unwrap()
+    (home, base)
+}
+
+/// The CSV/JSON data export writes through the same allowlist as a
+/// settings backup, just under `.csv`/`.json` instead of `.json`/`.toml`.
+#[test]
+fn write_data_export_to_path_round_trips_csv_and_json() {
+    let (home, base) = scoped_config_base()
+    let _guard = env::scoped_var("HOME", home.path().to_string_lossy().as_str())
+    for (ext, content) in [
+        ("csv", "kind,name\r\nmodel,claude\r\n"),
+        ("json", "[{\"kind\":\"model\",\"name\":\"claude\"}]"),
+    ] {
+        let path = base.join(&format("shibaterm-data-export-test.{ext}"))
+        let _ = fs::remove_file(&path)
+        if let Err(e) = write_data_export_to_path(path.display().to_string(), content.to_string()) {
+            panic_change(format("write_data_export_to_path .{ext} should succeed: {e:?}"))
+        }
+        assert_eq(fs::read_to_string(&path).unwrap(), content)
+        let _ = fs::remove_file(&path)
+    }
+}
+
+/// Panic helper for the round-trip test's `unwrap_or_else`.
+fn panic_change(message: String) -> ! {
+    panic(&format("{message}"))
+}
+
+/// The backup path validator must not silently accept a `.csv` — the
+/// two export kinds guard disjoint extensions on purpose.
+#[test]
+fn write_data_export_to_path_rejects_backup_extensions() {
+    let (home, base) = scoped_config_base()
+    let _guard = env::scoped_var("HOME", home.path().to_string_lossy().as_str())
+    let path = base.join("shibaterm-data-export-test.toml")
+    let err = write_data_export_to_path(
+        path.display().to_string(),
+        "key = 1".to_string(),
+    ).expect_err(".toml must be refused for a data export")
+    assert(is_path_rejected(&err), &format(&format("{err:?}")))
+}

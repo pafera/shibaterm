@@ -1,0 +1,364 @@
+//! The session handoff pack: one session summarised as bounded Markdown for
+//! pasting into another tool.
+//!
+//! Built on the digest exporter's pieces rather than a second renderer: the
+//! cost line is `digest::describe_cost`, the redaction pass is the same
+//! `redact_secrets` every export uses, and the git stat comes from the same
+//! `git::diff_since` the git panel reads.
+//!
+//! A session's stored transcript has no turn boundaries — it is a rendered
+//! byte stream — so "the last N turns" is the last N lines of that output,
+//! labelled as such rather than invented. The whole pack is bounded by
+//! `HANDOFF_MAX_BYTES`: a handoff that pastes 200 KB into another context
+//! window is not a handoff.
+use pkg::app::state::AppState
+use pkg::base::error::ShibatermError
+use pkg::base::fmt::group_digits
+pub use pkg::base::limits::{HANDOFF_MAX_BYTES, MAX_TAIL_LINES, TAIL_READ_BYTES}
+use pkg::base::types::{CostEstimate, Session, TokenTotals}
+use pkg::gitctx::{GitFileChange, GitWorktree}
+use pkg::host::commands::digest::{describe_cost, pricing_snapshot}
+use pkg::host::commands::helpers::{db_error, offload}
+use pkg::redact::redact::redact_secrets
+
+/// Lines of the stored transcript carried by default. Enough to show where
+/// the work stopped without dragging the whole session along.
+pub const DEFAULT_TAIL_LINES: usize = 40
+
+/// Appended when the tail was cut to fit, and when the whole document was.
+pub const TRUNCATION_NOTICE: &str = "[… handoff pack truncated to fit …]\n"
+
+pub const REDACTION_NOTICE: &str = "\n> Values matching common API-key, token, and password shapes were replaced with `[redacted]`. Shape matching is not exhaustive — read before sharing.\n"
+
+/// Everything the pack renders, owned so the renderer is pure and testable
+/// without a database or a worktree.
+pub struct HandoffDoc {
+    pub title: String
+    pub project: String
+    pub tool: String
+    pub tags: Vec<String>
+    pub cwd: String
+    pub branch: Option<String>
+    pub started_at: String
+    pub ended_at: Option<String>
+    pub status: String
+    pub usage: TokenTotals
+    /// `None` when the session recorded no usage at all — distinct from an
+    /// estimate that priced to zero.
+    pub cost: Option<CostEstimate>
+    /// The last lines of the stored transcript, newest last; `None` when the
+    /// session stored none.
+    pub tail: Option<String>
+    pub diff: Vec<GitFileChange>
+    pub diff_truncated: bool
+    /// Why the diff is absent, when it is.
+    pub diff_unavailable: Option<String>
+}
+
+/// Render the pack, bounded to `HANDOFF_MAX_BYTES`.
+pub fn render_handoff(doc: &HandoffDoc) -> String {
+    let mut out = String::new()
+    out.push_str(&format("# Handoff: {}\n\n", doc.title))
+    out.push_str(&format("- **Project:** {}\n", doc.project))
+    out.push_str(&format("- **Tool:** {}\n", doc.tool))
+    if !doc.tags.is_empty() {
+        out.push_str(&format("- **Tags:** {}\n", doc.tags.join(", ")))
+    }
+    out.push_str(&format("- **Working directory:** `{}`\n", doc.cwd))
+    if let Some(branch) = &doc.branch {
+        out.push_str(&format("- **Branch:** `{branch}`\n"))
+    }
+    out.push_str(&format("- **Started:** {}\n", doc.started_at))
+    out.push_str(
+        &format(
+            "- **Ended:** {}\n",
+            match &doc.ended_at {
+                Some(e) => e.clone()
+                None => "still running".to_string()
+            },
+        ),
+    )
+    out.push_str(&format("- **Status:** {}\n", doc.status))
+    if !doc.usage.is_empty() {
+        out.push_str(
+            &format(
+                "- **Tokens:** {} in · {} out · {} cached\n",
+                group_digits(doc.usage.input),
+                group_digits(doc.usage.output),
+                group_digits(doc.usage.cached),
+            ),
+        )
+    }
+    if let Some(cost) = &doc.cost {
+        out.push_str(&format("- **Cost:** {}\n", describe_cost(cost)))
+    }
+    out.push_str(&format("- **Git:** {}\n", describe_diff(doc)))
+    out.push_str("\n## Recent output (last lines of the stored transcript)\n\n")
+    match &doc.tail {
+        Some(tail) if !tail.trim().is_empty() => {
+            // Bound the tail so the header, the tail and both notices fit.
+            let reserve = REDACTION_NOTICE.len() + TRUNCATION_NOTICE.len() + 16
+            let budget = if out.len() + reserve > HANDOFF_MAX_BYTES {
+                0
+            } else {
+                HANDOFF_MAX_BYTES - (out.len() + reserve)
+            }
+            let pair = bounded_tail(tail, budget)
+            if pair.1 {
+                out.push_str(TRUNCATION_NOTICE)
+            }
+            out.push_str(&pair.0)
+            if !pair.0.ends_with('\n') {
+                out.push('\n')
+            }
+        }
+        _ => out.push_str("_No stored transcript for this session._\n")
+    }
+    out.push_str(REDACTION_NOTICE)
+    // Redaction replaces credential-shaped runs with a fixed marker, so it
+    // normally shortens — but the final truncate guarantees the bound whatever
+    // a rule does to the length.
+    let redacted = redact_secrets(&out)
+    if redacted.len() <= HANDOFF_MAX_BYTES {
+        redacted
+    } else {
+        truncate_to_bytes(&redacted, HANDOFF_MAX_BYTES)
+    }
+}
+
+/// The one-line git stat: files changed, churn, and why it is absent when it
+/// is — "no base commit recorded" is not the same as "nothing changed".
+pub fn describe_diff(doc: &HandoffDoc) -> String {
+    if let Some(reason) = &doc.diff_unavailable {
+        return reason.clone()
+    }
+    let mut stat = format(
+        "{} file{} changed",
+        doc.diff.len(),
+        if doc.diff.len() == 1 {
+            ""
+        } else {
+            "s"
+        },
+    )
+    let totals = diff_totals(&doc.diff)
+    if totals.0 + totals.1 > 0 {
+        stat.push_str(&format(", +{} −{}", totals.0, totals.1))
+    }
+    if totals.2 > 0 {
+        stat.push_str(&format(", {} binary", totals.2))
+    }
+    if doc.diff_truncated {
+        stat.push_str(" (truncated)")
+    }
+    stat
+}
+
+/// Sum a diff's churn, counting binary files separately since git reports no
+/// line counts for them.
+pub fn diff_totals(files: &[GitFileChange]) -> (i64, i64, usize) {
+    let mut added: i64 = 0
+    let mut removed: i64 = 0
+    let mut binary: usize = 0
+    for f in files {
+        match (f.insertions, f.deletions) {
+            (Some(a), Some(d)) => {
+                added += a
+                removed += d
+            }
+            _ => binary += 1
+        }
+    }
+    (added, removed, binary)
+}
+
+/// The last `budget` bytes of `tail`, starting at a line boundary so a
+/// partial first line isn't shown. Keeps the *end* — the most recent output
+/// is what a handoff is for. Returns whether anything was cut.
+pub fn bounded_tail(tail: &str, budget: usize) -> (String, bool) {
+    if tail.len() <= budget {
+        return (tail.to_string(), false)
+    }
+    if budget == 0 {
+        return (String::new(), true)
+    }
+    let mut start = tail.len() - budget
+    while start < tail.len() && !tail.is_char_boundary(start) {
+        start += 1
+    }
+    let slice = &tail[start..]
+    let start = match slice.find('\n') {
+        Some(i) => start + i + 1
+        None => start
+    }
+    (tail[start..].to_string(), true)
+}
+
+/// The longest char-boundary prefix that fits `max` bytes, with a truncation
+/// notice. The notice is reserved out of `max` so the result stays within it.
+pub fn truncate_to_bytes(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_string()
+    }
+    let mut end = if max > TRUNCATION_NOTICE.len() {
+        max - TRUNCATION_NOTICE.len()
+    } else {
+        0
+    }
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1
+    }
+    let mut out = String::new()
+    out.push_str(&s[..end])
+    if !out.ends_with('\n') {
+        out.push('\n')
+    }
+    out.push_str(TRUNCATION_NOTICE)
+    out
+}
+
+/// The last `n` lines of `text`, with a trailing newline. `n` counts lines,
+/// which is the closest thing the stored transcript has to turns.
+pub fn last_lines(text: &str, n: usize) -> String {
+    let lines: Vec<&str> = text.lines().collect()
+    let start = if lines.len() > n {
+        lines.len() - n
+    } else {
+        0
+    }
+    let mut out = String::new()
+    for (i, line) in lines.iter().enumerate() {
+        if i >= start {
+            if !out.is_empty() {
+                out.push('\n')
+            }
+            out.push_str(line)
+        }
+    }
+    if !out.is_empty() {
+        out.push('\n')
+    }
+    out
+}
+
+/// The session's tags, from the comma-joined column. Trimmed and empty-stripped
+/// because the canonical form is what a `tag:` search matches against.
+pub fn split_tags(tags: Option<&str>) -> Vec<String> {
+    match tags {
+        Some(t) => {
+            let mut out: Vec<String> = Vec::new()
+            for part in t.split(',') {
+                let trimmed = part.trim()
+                if !trimmed.is_empty() {
+                    out.push(trimmed.to_string())
+                }
+            }
+            out
+        }
+        None => Vec::new()
+    }
+}
+
+/// Files changed between the session's recorded start commit and HEAD.
+///
+/// `(files, truncated, unavailable)`. A missing base commit and a git failure
+/// are both a populated `unavailable`, never an empty list that reads as
+/// "nothing changed".
+pub fn session_diff(session: &Session) -> (Vec<GitFileChange>, bool, Option<String>) {
+    let Some(b) = &session.git_head_start else {
+        return (
+            Vec::new(),
+            false,
+            Some("this session started before ShibaTerm recorded a git base commit".to_string()),
+        )
+    }
+    let base = b.clone()
+    let wt = GitWorktree::at(std::path::Path::new(&session.cwd), session.remote_host.as_deref())
+    if !pkg::gitctx::is_repo(wt.clone()) {
+        return (Vec::new(), false, Some("not a git worktree".to_string()))
+    }
+    match pkg::gitctx::diff_since(wt, &base) {
+        Ok(pair) => (pair.0, pair.1, None)
+        Err(reason) => (Vec::new(), false, Some(reason.to_string()))
+    }
+}
+
+/// IPC: the handoff pack for one session, as bounded Markdown.
+///
+/// `last_n` is the number of trailing transcript lines to carry; `None` uses
+/// the default and any value is clamped, so the read stays bounded before the
+/// byte cap trims the result.
+///
+/// Wire args: `sessionId`, `lastN`.
+pub fn session_handoff_pack(state: &AppState, session_id: i64, last_n: Option<usize>) -> Result<
+    String,
+    ShibatermError,
+> {
+    offload(state, fn(s) { session_handoff_pack_blocking(s, session_id, last_n) })
+}
+
+pub fn session_handoff_pack_blocking(
+    state: &AppState,
+    session_id: i64,
+    last_n: Option<usize>,
+) -> Result<String, ShibatermError> {
+    let session = state.storage.db.get_session(session_id).map_err(db_error)?
+    let project_name = match state.storage.db.get_project_by_id(session.project_id).map_err(
+        db_error,
+    )? {
+        Some(p) => Some(p.name)
+        None => None
+    }
+    let by_model = state.storage.db.session_model_usage(session_id).map_err(db_error)?
+    let pricing = pricing_snapshot(state)
+    let n = match last_n {
+        Some(v) => v
+        None => DEFAULT_TAIL_LINES
+    }
+    let last_n = if n < 1 {
+        1
+    } else if n > MAX_TAIL_LINES {
+        MAX_TAIL_LINES
+    } else {
+        n
+    }
+    let tail = match state.storage.transcripts.tail(session_id, TAIL_READ_BYTES) {
+        Ok(Some(text)) => Some(last_lines(&text, last_n))
+        _ => None
+    }
+    let triple = session_diff(&session)
+    let started = pkg::db::schema::chrono_rfc3339(&session.started_at.clone())
+    let ended = match &session.ended_at {
+        Some(d) => Some(pkg::db::schema::chrono_rfc3339(d))
+        None => None
+    }
+    let title = match &session.title {
+        Some(t) => t.clone()
+        None => format("{} session", session.tool)
+    }
+    let cost = if by_model.is_empty() {
+        None
+    } else {
+        Some(pricing.estimate(&by_model))
+    }
+    let doc = HandoffDoc {
+        title,
+        project: project_name.unwrap_or_else(fn() { "Session".to_string() }),
+        tool: session.tool.to_string(),
+        tags: split_tags(session.tags.as_deref()),
+        cwd: session.cwd.clone(),
+        branch: session.git_branch.clone(),
+        started_at: started,
+        ended_at: ended,
+        status: session.status.to_string(),
+        usage: session.usage(),
+        // No recorded usage is no cost block, not `$0.00` — the same rule
+        // the git panel's spend uses.
+        cost,
+        tail,
+        diff: triple.0,
+        diff_truncated: triple.1,
+        diff_unavailable: triple.2,
+    }
+    Ok(render_handoff(&doc))
+}

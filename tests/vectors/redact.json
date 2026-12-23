@@ -1,0 +1,349 @@
+{
+  "family": "redact",
+  "count": 7,
+  "cases": [
+    {
+      "name": "corpus",
+      "input": "# Redaction corpus — one line per provider.\n#\n# Format: `<needle>\\t<text>`. `needle` is the substring that must NOT survive\n# `redact_secrets(text)`. Add one line when a provider is added; the test that\n# reads this file fails if the needle is still present.\n#\n# Every value here is fake and format-shaped only — never a real credential.\nsk-ant-api03-AbCdEf0123456789ghijklmn\texport ANTHROPIC_API_KEY=sk-ant-api03-AbCdEf0123456789ghijklmn\nsk-proj-0123456789abcdefghij\tOPENAI_API_KEY=sk-proj-0123456789abcdefghij\nsk_live_abcdefghij0123456789\tSTRIPE_KEY=sk_live_abcdefghij0123456789\nrk_live_51H8xYzAbCdEfGhIjKlMnOp\tstripe rk_live_51H8xYzAbCdEfGhIjKlMnOp end\nwhsec_abcdefghij0123456789\tstripe whsec_abcdefghij0123456789 end\nglpat-abcdefghij0123456789\tglpat-abcdefghij0123456789\nhf_abcdefghij0123456789\thf_abcdefghij0123456789\nghp_0123456789abcdefghij0123456789abcd\texport GITHUB_TOKEN=ghp_0123456789abcdefghij0123456789abcd\ngithub_pat_11ABCDEFG0123456789_abcdefghij\tgithub_pat_11ABCDEFG0123456789_abcdefghij\nAKIAIOSFODNN7EXAMPLE\taws_access_key_id = AKIAIOSFODNN7EXAMPLE\nASIAIOSFODNN7EXAMPLE\taws_session_key: ASIAIOSFODNN7EXAMPLE\nxoxb-1234567890-abcdefghijkl\txoxb-1234567890-abcdefghijkl\nxapp-1-A1B2C3D4E5-abcdefghij\txapp-1-A1B2C3D4E5-abcdefghij\nhttps://hooks.slack.com/services/T00000000/B11111111/XYZabc123\tpost https://hooks.slack.com/services/T00000000/B11111111/XYZabc123\nAIzaSyA0123456789abcdefghijklmnopqrstuv\tAIzaSyA0123456789abcdefghijklmnopqrstuv\nya29.a0AbCdEf0123456789ghijklmnop\tya29.a0AbCdEf0123456789ghijklmnop\nGOCSPX-abcdefghij0123456789\tgoogle GOCSPX-abcdefghij0123456789 end\nSG.abc123DEFghi456jkl789.xyz012mnopqrs789012345TUV\tSG.abc123DEFghi456jkl789.xyz012mnopqrs789012345TUV\nnpm_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\tnpm_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\npypi-aaaaaaaaaaaaaaaaaaaa\tpypi-aaaaaaaaaaaaaaaaaaaa\nshpat_aaaaaaaaaaaaaaaaaaaa\tshpat_aaaaaaaaaaaaaaaaaaaa\nAC0123456789abcdef0123456789abcdef\tAC0123456789abcdef0123456789abcdef\nSK0123456789abcdef0123456789abcdef\tSK0123456789abcdef0123456789abcdef\nkey-0123456789abcdef0123456789abcdef\tkey-0123456789abcdef0123456789abcdef\nsq0atp-aaaaaaaaaaaaaaaaaaaaaaaa\tsq0atp-aaaaaaaaaaaaaaaaaaaaaaaa\nsecret_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\tsecret_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\npataaaaaaaaaaaaaa.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\tpataaaaaaaaaaaaaa.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\ndop_v1_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\tdop_v1_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\ndckr_pat_aaaaaaaaaaaaaaaaaaaa\tdckr_pat_aaaaaaaaaaaaaaaaaaaa\neyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dBjftJeZ4CVPmB92K27uhbUJU1p1r_wW1gFWFOEjXk\teyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dBjftJeZ4CVPmB92K27uhbUJU1p1r_wW1gFWFOEjXk\ngsk_abcdefghij0123456789\tgroq gsk_abcdefghij0123456789 end\nxai-abcdefghij0123456789\txai xai-abcdefghij0123456789 end\nr8_abcdefghij0123456789\treplicate r8_abcdefghij0123456789 end\n110201543:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw\ttelegram 110201543:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw end\nabcdefghijklmnopqrstuvwxyz012345\tAuthorization: Bearer abcdefghijklmnopqrstuvwxyz012345\ndXNlcjpwYXNzd29yZDEyMzQ1Ng==\tAuthorization: Basic dXNlcjpwYXNzd29yZDEyMzQ1Ng==\nmypassword\tpostgres://myuser:mypassword@db:5432/app\nabcdefghij0123456789\t{\"access_token\": \"abcdefghij0123456789\"}\nabcdefghij0123456789\t{\"accessToken\": \"abcdefghij0123456789\"}\nabcdefghij0123456789\tconst apiKey = \"abcdefghij0123456789\";\ncorrecthorsebattery\tos.environ[\"SERVICE_PASSWORD\"] = \"correcthorsebattery\"\n7f3a9b2c1d4e5f60718293a4b5c6d7e8\tx-api-key: 7f3a9b2c1d4e5f60718293a4b5c6d7e8\nhunter2\tcurl -u admin:hunter2 https://api.example.com\nhunter2\tDB_PASSWORD=hunter2\nabcdef0123456789\tGET /callback?state=abc&access_token=abcdef0123456789&scope=read\nHunter2Secret\tmysql -u root -pHunter2Secret -h db.internal\nSuperSecret123\tPGPASSWORD=SuperSecret123 psql -U app -h db.internal\nhunter2hunter2\t{\"db_pass\": \"hunter2hunter2\"}\nabcdef0123456789ghijklmn\t> X-Api-Key: abcdef0123456789ghijklmn\nabcdefghijklmnop\tcurl --token abcdefghijklmnop https://api.example.com\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEA\t{\"type\": \"service_account\", \"private_key\": \"-----BEGIN PRIVATE KEY-----\\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEA\\n-----END PRIVATE KEY-----\\n\"}\nwJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\tdocker run -e AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY img\nwJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\tAWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY aws s3 ls\n0123456789abcdef0123\tAuthorization: token 0123456789abcdef0123456789abcdef01234567\nEby8vdM02xNOcqFlqUwJPLlm\tAccountName=acct;AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq==;EndpointSuffix=core.windows.net\n0f1e2d3c-4b5a\t//registry.npmjs.org/:_authToken=0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0\nglrt-t1_abcdefghijklmnopqrstu\tglab runner register glrt-t1_abcdefghijklmnopqrstu\ngldt-abcdefghijklmnopqrst\tglab deploy token gldt-abcdefghijklmnopqrst\nATATT3xFfGF0abc\tatlassian ATATT3xFfGF0abcdefghijklmnopqrstuvwxyz0123456789ABCDEF=12345678\nlin_api_abcdefghijklmnopqrstuvwxyz0123456789ABCD\tlinear lin_api_abcdefghijklmnopqrstuvwxyz0123456789ABCD\nabcdefghijklmnopqrstuvwxyz0123456\tclient.login('MTAxNzQ4MjM0NTY3ODkwMTIzNA.GhIjKl.abcdefghijklmnopqrstuvwxyz0123456')\nMIIEowIBAAKCAQEAu1SU1LfVLPHCozMxH2Mo4lgOEePzNm0tRgeLezV6ffAt0gun\t-----BEGIN RSA PRIVATE KEY----- MIIEowIBAAKCAQEAu1SU1LfVLPHCozMxH2Mo4lgOEePzNm0tRgeLezV6ffAt0gun -----END RSA PRIVATE KEY-----\n",
+      "redacted": "# Redaction corpus — one line per provider.\n#\n# Format: `<needle>\\t<text>`. `needle` is the substring that must NOT survive\n# `redact_secrets(text)`. Add one line when a provider is added; the test that\n# reads this file fails if the needle is still present.\n#\n# Every value here is fake and format-shaped only — never a real credential.\n[redacted]\texport ANTHROPIC_API_KEY=[redacted]\n[redacted]\tOPENAI_API_KEY=[redacted]\n[redacted]\tSTRIPE_KEY=[redacted]\n[redacted]\tstripe [redacted] end\n[redacted]\tstripe [redacted] end\n[redacted]\t[redacted]\n[redacted]\t[redacted]\n[redacted]\texport GITHUB_TOKEN=[redacted]\n[redacted]\t[redacted]\n[redacted]\taws_access_key_id = [redacted]\n[redacted]\taws_session_key: [redacted]\n[redacted]\t[redacted]\n[redacted]\t[redacted]\n[redacted]\tpost [redacted]\n[redacted]\t[redacted]\n[redacted]\t[redacted]\n[redacted]\tgoogle [redacted] end\n[redacted]\t[redacted]\n[redacted]\t[redacted]\n[redacted]\t[redacted]\n[redacted]\t[redacted]\n[redacted]\t[redacted]\n[redacted]\t[redacted]\n[redacted]\t[redacted]\n[redacted]\t[redacted]\n[redacted]\t[redacted]\n[redacted]\t[redacted]\n[redacted]\t[redacted]\n[redacted]\t[redacted]\n[redacted]\t[redacted]\n[redacted]\tgroq [redacted] end\n[redacted]\txai [redacted] end\n[redacted]\treplicate [redacted] end\n[redacted]\ttelegram [redacted] end\nabcdefghijklmnopqrstuvwxyz012345\tAuthorization: Bearer [redacted]\ndXNlcjpwYXNzd29yZDEyMzQ1Ng==\tAuthorization: Basic [redacted]\nmypassword\tpostgres://myuser:[redacted]@db:5432/app\nabcdefghij0123456789\t{\"access_token\": \"[redacted]\"}\nabcdefghij0123456789\t{\"accessToken\": \"[redacted]\"}\nabcdefghij0123456789\tconst apiKey = \"[redacted]\";\ncorrecthorsebattery\tos.environ[\"SERVICE_PASSWORD\"] = \"[redacted]\"\n7f3a9b2c1d4e5f60718293a4b5c6d7e8\tx-api-key: [redacted]\nhunter2\tcurl -u [redacted] https://api.example.com\nhunter2\tDB_PASSWORD=hunter2\nabcdef0123456789\tGET /callback?state=abc&access_token=[redacted]&scope=read\nHunter2Secret\tmysql -u root -p[redacted] -h db.internal\nSuperSecret123\tPGPASSWORD=[redacted] psql -U app -h db.internal\nhunter2hunter2\t{\"db_pass\": \"[redacted]\"}\nabcdef0123456789ghijklmn\t> X-Api-Key: [redacted]\nabcdefghijklmnop\tcurl --token [redacted] https://api.example.com\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEA\t{\"type\": \"service_account\", \"private_key\": \"[redacted]\"}\nwJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\tdocker run -e AWS_SECRET_ACCESS_KEY=[redacted] img\nwJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\tAWS_ACCESS_KEY_ID=[redacted] AWS_SECRET_ACCESS_KEY=[redacted] aws s3 ls\n0123456789abcdef0123\tAuthorization: token [redacted]\nEby8vdM02xNOcqFlqUwJPLlm\tAccountName=acct;AccountKey=[redacted];EndpointSuffix=core.windows.net\n0f1e2d3c-4b5a\t//registry.npmjs.org/:_authToken=[redacted]\n[redacted]\tglab runner register [redacted]\n[redacted]\tglab deploy token [redacted]\nATATT3xFfGF0abc\tatlassian [redacted]\n[redacted]\tlinear [redacted]\nabcdefghijklmnopqrstuvwxyz0123456\tclient.login('[redacted]')\nMIIEowIBAAKCAQEAu1SU1LfVLPHCozMxH2Mo4lgOEePzNm0tRgeLezV6ffAt0gun\t-----BEGIN RSA PRIVATE KEY----- [redacted] -----END RSA PRIVATE KEY-----\n",
+      "cleaned": "# Redaction corpus — one line per provider.\n#\n# Format: `<needle>\\t<text>`. `needle` is the substring that must NOT survive\n# `redact_secrets(text)`. Add one line when a provider is added; the test that\n# reads this file fails if the needle is still present.\n#\n# Every value here is fake and format-shaped only — never a real credential.\n[redacted]\texport ANTHROPIC_API_KEY=[redacted]\n[redacted]\tOPENAI_API_KEY=[redacted]\n[redacted]\tSTRIPE_KEY=[redacted]\n[redacted]\tstripe [redacted] end\n[redacted]\tstripe [redacted] end\n[redacted]\t[redacted]\n[redacted]\t[redacted]\n[redacted]\texport GITHUB_TOKEN=[redacted]\n[redacted]\t[redacted]\n[redacted]\taws_access_key_id = [redacted]\n[redacted]\taws_session_key: [redacted]\n[redacted]\t[redacted]\n[redacted]\t[redacted]\n[redacted]\tpost [redacted]\n[redacted]\t[redacted]\n[redacted]\t[redacted]\n[redacted]\tgoogle [redacted] end\n[redacted]\t[redacted]\n[redacted]\t[redacted]\n[redacted]\t[redacted]\n[redacted]\t[redacted]\n[redacted]\t[redacted]\n[redacted]\t[redacted]\n[redacted]\t[redacted]\n[redacted]\t[redacted]\n[redacted]\t[redacted]\n[redacted]\t[redacted]\n[redacted]\t[redacted]\n[redacted]\t[redacted]\n[redacted]\t[redacted]\n[redacted]\tgroq [redacted] end\n[redacted]\txai [redacted] end\n[redacted]\treplicate [redacted] end\n[redacted]\ttelegram [redacted] end\nabcdefghijklmnopqrstuvwxyz012345\tAuthorization: Bearer [redacted]\ndXNlcjpwYXNzd29yZDEyMzQ1Ng==\tAuthorization: Basic [redacted]\nmypassword\tpostgres://myuser:[redacted]@db:5432/app\nabcdefghij0123456789\t{\"access_token\": \"[redacted]\"}\nabcdefghij0123456789\t{\"accessToken\": \"[redacted]\"}\nabcdefghij0123456789\tconst apiKey = \"[redacted]\";\ncorrecthorsebattery\tos.environ[\"SERVICE_PASSWORD\"] = \"[redacted]\"\n7f3a9b2c1d4e5f60718293a4b5c6d7e8\tx-api-key: [redacted]\nhunter2\tcurl -u [redacted] https://api.example.com\nhunter2\tDB_PASSWORD=hunter2\nabcdef0123456789\tGET /callback?state=abc&access_token=[redacted]&scope=read\nHunter2Secret\tmysql -u root -p[redacted] -h db.internal\nSuperSecret123\tPGPASSWORD=[redacted] psql -U app -h db.internal\nhunter2hunter2\t{\"db_pass\": \"[redacted]\"}\nabcdef0123456789ghijklmn\t> X-Api-Key: [redacted]\nabcdefghijklmnop\tcurl --token [redacted] https://api.example.com\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEA\t{\"type\": \"service_account\", \"private_key\": \"[redacted]\"}\nwJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\tdocker run -e AWS_SECRET_ACCESS_KEY=[redacted] img\nwJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\tAWS_ACCESS_KEY_ID=[redacted] AWS_SECRET_ACCESS_KEY=[redacted] aws s3 ls\n0123456789abcdef0123\tAuthorization: token [redacted]\nEby8vdM02xNOcqFlqUwJPLlm\tAccountName=acct;AccountKey=[redacted];EndpointSuffix=core.windows.net\n0f1e2d3c-4b5a\t//registry.npmjs.org/:_authToken=[redacted]\n[redacted]\tglab runner register [redacted]\n[redacted]\tglab deploy token [redacted]\nATATT3xFfGF0abc\tatlassian [redacted]\n[redacted]\tlinear [redacted]\nabcdefghijklmnopqrstuvwxyz0123456\tclient.login('[redacted]')\nMIIEowIBAAKCAQEAu1SU1LfVLPHCozMxH2Mo4lgOEePzNm0tRgeLezV6ffAt0gun\t-----BEGIN RSA PRIVATE KEY----- [redacted] -----END RSA PRIVATE KEY-----\n",
+      "line": "# Redaction corpus — one line per provider.\n#\n# Format: `<needle>\\t<text>`. `needle` is the substring that must NOT survive\n# `redact_secrets(text)`. Add one line when a provider is added; the test that\n# reads this file fails if the needle is still present.\n#\n# Every value here is fake and format-shaped only — never a real credential.\n[redacted]\texport ANTHROPIC_API_KEY=[redacted]\n[redacted]\tOPENAI_API_KEY=[redacted]\n[redacted]\tSTRIPE_KEY=[redacted]\n[redacted]\tstripe [redacted] end\n[redacted]\tstripe [redacted] end\n[redacted]\t[redacted]\n[redacted]\t[redacted]\n[redacted]\texport GITHUB_TOKEN=[redacted]\n[redacted]\t[redacted]\n[redacted]\taws_access_key_id = [redacted]\n[redacted]\taws_session_key: [redacted]\n[redacted]\t[redacted]\n[redacted]\t[redacted]\n[redacted]\tpost [redacted]\n[redacted]\t[redacted]\n[redacted]\t[redacted]\n[redacted]\tgoogle [redacted] end\n[redacted]\t[redacted]\n[redacted]\t[redacted]\n[redacted]\t[redacted]\n[redacted]\t[redacted]\n[redacted]\t[redacted]\n[redacted]\t[redacted]\n[redacted]\t[redacted]\n[redacted]\t[redacted]\n[redacted]\t[redacted]\n[redacted]\t[redacted]\n[redacted]\t[redacted]\n[redacted]\t[redacted]\n[redacted]\t[redacted]\n[redacted]\tgroq [redacted] end\n[redacted]\txai [redacted] end\n[redacted]\treplicate [redacted] end\n[redacted]\ttelegram [redacted] end\nabcdefghijklmnopqrstuvwxyz012345\tAuthorization: Bearer [redacted]\ndXNlcjpwYXNzd29yZDEyMzQ1Ng==\tAuthorization: Basic [redacted]\nmypassword\tpostgres://myuser:[redacted]@db:5432/app\nabcdefghij0123456789\t{\"access_token\": \"[redacted]\"}\nabcdefghij0123456789\t{\"accessToken\": \"[redacted]\"}\nabcdefghij0123456789\tconst apiKey = \"[redacted]\";\ncorrecthorsebattery\tos.environ[\"SERVICE_PASSWORD\"] = \"[redacted]\"\n7f3a9b2c1d4e5f60718293a4b5c6d7e8\tx-api-key: [redacted]\nhunter2\tcurl -u [redacted] https://api.example.com\nhunter2\tDB_PASSWORD=hunter2\nabcdef0123456789\tGET /callback?state=abc&access_token=[redacted]&scope=read\nHunter2Secret\tmysql -u root -p[redacted] -h db.internal\nSuperSecret123\tPGPASSWORD=[redacted] psql -U app -h db.internal\nhunter2hunter2\t{\"db_pass\": \"[redacted]\"}\nabcdef0123456789ghijklmn\t> X-Api-Key: [redacted]\nabcdefghijklmnop\tcurl --token [redacted] https://api.example.com\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEA\t{\"type\": \"service_account\", \"private_key\": \"[redacted]\"}\nwJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\tdocker run -e AWS_SECRET_ACCESS_KEY=[redacted] img\nwJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\tAWS_ACCESS_KEY_ID=[redacted] AWS_SECRET_ACCESS_KEY=[redacted] aws s3 ls\n0123456789abcdef0123\tAuthorization: token [redacted]\nEby8vdM02xNOcqFlqUwJPLlm\tAccountName=acct;AccountKey=[redacted];EndpointSuffix=core.windows.net\n0f1e2d3c-4b5a\t//registry.npmjs.org/:_authToken=[redacted]\n[redacted]\tglab runner register [redacted]\n[redacted]\tglab deploy token [redacted]\nATATT3xFfGF0abc\tatlassian [redacted]\n[redacted]\tlinear [redacted]\nabcdefghijklmnopqrstuvwxyz0123456\tclient.login('[redacted]')\nMIIEowIBAAKCAQEAu1SU1LfVLPHCozMxH2Mo4lgOEePzNm0tRgeLezV6ffAt0gun\t-----BEGIN RSA PRIVATE KEY----- [redacted] -----END RSA PRIVATE KEY-----\n",
+      "report": {
+        "redacted": 99,
+        "suspected": 7
+      },
+      "locations": [
+        {
+          "line": 8,
+          "kind": "redacted"
+        },
+        {
+          "line": 9,
+          "kind": "redacted"
+        },
+        {
+          "line": 10,
+          "kind": "redacted"
+        },
+        {
+          "line": 11,
+          "kind": "redacted"
+        },
+        {
+          "line": 12,
+          "kind": "redacted"
+        },
+        {
+          "line": 13,
+          "kind": "redacted"
+        },
+        {
+          "line": 14,
+          "kind": "redacted"
+        },
+        {
+          "line": 15,
+          "kind": "redacted"
+        },
+        {
+          "line": 16,
+          "kind": "redacted"
+        },
+        {
+          "line": 17,
+          "kind": "redacted"
+        },
+        {
+          "line": 18,
+          "kind": "redacted"
+        },
+        {
+          "line": 19,
+          "kind": "redacted"
+        },
+        {
+          "line": 20,
+          "kind": "redacted"
+        },
+        {
+          "line": 21,
+          "kind": "redacted"
+        },
+        {
+          "line": 22,
+          "kind": "redacted"
+        },
+        {
+          "line": 23,
+          "kind": "redacted"
+        },
+        {
+          "line": 24,
+          "kind": "redacted"
+        },
+        {
+          "line": 25,
+          "kind": "redacted"
+        },
+        {
+          "line": 26,
+          "kind": "redacted"
+        },
+        {
+          "line": 27,
+          "kind": "redacted"
+        },
+        {
+          "line": 28,
+          "kind": "redacted"
+        },
+        {
+          "line": 29,
+          "kind": "redacted"
+        },
+        {
+          "line": 30,
+          "kind": "redacted"
+        },
+        {
+          "line": 31,
+          "kind": "redacted"
+        },
+        {
+          "line": 32,
+          "kind": "redacted"
+        },
+        {
+          "line": 33,
+          "kind": "redacted"
+        },
+        {
+          "line": 34,
+          "kind": "redacted"
+        },
+        {
+          "line": 35,
+          "kind": "redacted"
+        },
+        {
+          "line": 36,
+          "kind": "redacted"
+        },
+        {
+          "line": 37,
+          "kind": "redacted"
+        },
+        {
+          "line": 38,
+          "kind": "redacted"
+        },
+        {
+          "line": 39,
+          "kind": "redacted"
+        },
+        {
+          "line": 40,
+          "kind": "redacted"
+        },
+        {
+          "line": 41,
+          "kind": "redacted"
+        },
+        {
+          "line": 42,
+          "kind": "redacted"
+        },
+        {
+          "line": 43,
+          "kind": "redacted"
+        },
+        {
+          "line": 44,
+          "kind": "redacted"
+        },
+        {
+          "line": 45,
+          "kind": "redacted"
+        },
+        {
+          "line": 46,
+          "kind": "redacted"
+        },
+        {
+          "line": 47,
+          "kind": "redacted"
+        },
+        {
+          "line": 48,
+          "kind": "redacted"
+        },
+        {
+          "line": 49,
+          "kind": "redacted"
+        },
+        {
+          "line": 50,
+          "kind": "redacted"
+        },
+        {
+          "line": 52,
+          "kind": "redacted"
+        },
+        {
+          "line": 53,
+          "kind": "redacted"
+        },
+        {
+          "line": 54,
+          "kind": "redacted"
+        },
+        {
+          "line": 55,
+          "kind": "redacted"
+        },
+        {
+          "line": 56,
+          "kind": "redacted"
+        },
+        {
+          "line": 57,
+          "kind": "redacted"
+        },
+        {
+          "line": 58,
+          "kind": "redacted"
+        },
+        {
+          "line": 59,
+          "kind": "redacted"
+        },
+        {
+          "line": 60,
+          "kind": "redacted"
+        },
+        {
+          "line": 61,
+          "kind": "redacted"
+        },
+        {
+          "line": 62,
+          "kind": "redacted"
+        },
+        {
+          "line": 63,
+          "kind": "redacted"
+        },
+        {
+          "line": 64,
+          "kind": "redacted"
+        },
+        {
+          "line": 65,
+          "kind": "redacted"
+        },
+        {
+          "line": 66,
+          "kind": "redacted"
+        },
+        {
+          "line": 67,
+          "kind": "redacted"
+        },
+        {
+          "line": 68,
+          "kind": "redacted"
+        },
+        {
+          "line": 69,
+          "kind": "redacted"
+        }
+      ]
+    },
+    {
+      "name": "aws-key",
+      "input": "aws key AKIAIOSFODNN7EXAMPLE here\n",
+      "redacted": "aws key [redacted] here\n",
+      "cleaned": "aws key [redacted] here\n",
+      "line": "aws key [redacted] here\n",
+      "report": {
+        "redacted": 1,
+        "suspected": 0
+      },
+      "locations": [
+        {
+          "line": 1,
+          "kind": "redacted"
+        }
+      ]
+    },
+    {
+      "name": "pem",
+      "input": "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBg==\n-----END PRIVATE KEY-----\nafter\n",
+      "redacted": "-----BEGIN PRIVATE KEY-----\n-----END PRIVATE KEY-----\nafter\n",
+      "cleaned": "-----BEGIN PRIVATE KEY-----\n-----END PRIVATE KEY-----\nafter\n",
+      "line": "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBg==\n-----END PRIVATE KEY-----\nafter\n",
+      "report": {
+        "redacted": 0,
+        "suspected": 0
+      },
+      "locations": [
+        {
+          "line": 1,
+          "kind": "redacted"
+        },
+        {
+          "line": 2,
+          "kind": "redacted"
+        },
+        {
+          "line": 3,
+          "kind": "redacted"
+        }
+      ]
+    },
+    {
+      "name": "jwt",
+      "input": "tok eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig\n",
+      "redacted": "tok eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig\n",
+      "cleaned": "tok eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig\n",
+      "line": "tok eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig\n",
+      "report": {
+        "redacted": 0,
+        "suspected": 0
+      },
+      "locations": []
+    },
+    {
+      "name": "clean",
+      "input": "hello world, nothing to see\n",
+      "redacted": "hello world, nothing to see\n",
+      "cleaned": "hello world, nothing to see\n",
+      "line": "hello world, nothing to see\n",
+      "report": {
+        "redacted": 0,
+        "suspected": 0
+      },
+      "locations": []
+    },
+    {
+      "name": "empty",
+      "input": "",
+      "redacted": "",
+      "cleaned": "",
+      "line": "",
+      "report": {
+        "redacted": 0,
+        "suspected": 0
+      },
+      "locations": []
+    },
+    {
+      "name": "streamed",
+      "chunks": [
+        "-----BEGIN PRIVATE KEY-----\n",
+        "-----END PRIVATE KEY-----\n",
+        "tail [redacted]\n"
+      ]
+    }
+  ]
+}

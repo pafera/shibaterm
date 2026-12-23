@@ -1,0 +1,153 @@
+//! Tests for `prompt_stats.shiba`.
+use std::time::DateTime
+
+use pkg::base::types::{CostEstimate, TokenTotals}
+use pkg::config::pricing::PricingConfig
+use pkg::db::schema::Database
+use pkg::host::commands::prompt_stats::{COLUMNS, PromptStatRow, build_rows, csv_field, render_csv}
+
+// `bank_responses` takes `pkg::db::metrics::ResponseEntry` (the DB
+// copy, `at` as unix seconds) — not `pkg::monitor::usage::ResponseEntry`,
+// whose `at` is a `DateTime`. Same fields either way.
+type Entry = pkg::db::metrics::ResponseEntry
+
+fn row() -> PromptStatRow {
+    let started_at = DateTime::from_unix(1_700_000_000, 0)
+    PromptStatRow {
+        session_id: 7,
+        project_id: 1,
+        project_name: "shibaterm".to_string(),
+        tool: "claude-code".to_string(),
+        title: None,
+        started_at,
+        responses: 3,
+        usage: TokenTotals {
+            input: 100,
+            output: 200,
+            cached: 300,
+            cache_write: 40,
+            cache_write_1h: 5,
+        },
+        cost: CostEstimate {
+            usd: 1.2345,
+            unpriced_sessions: 0,
+            unmeasured_sessions: 0,
+            long_context_sessions: 0,
+            stale_priced_sessions: 0,
+        },
+    }
+}
+
+fn row_with_title(title: Option<String>) -> PromptStatRow {
+    let mut r = row()
+    r.title = title
+    r
+}
+
+fn cells(line: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new()
+    for part in line.split(',') {
+        out.push(part.to_string())
+    }
+    out
+}
+
+#[test]
+fn the_csv_header_names_every_column_in_the_order_rows_write_them() {
+    let csv = render_csv(&[])
+    assert_eq(csv, format("{}\n", COLUMNS.join(",")))
+    let body = render_csv(&[row()])
+    let lines: Vec<&str> = body.lines().collect()
+    assert_eq(COLUMNS.len(), cells(lines[1]).len())
+}
+
+#[test]
+fn a_priced_session_writes_its_tokens_and_four_decimal_cost() {
+    let csv = render_csv(&[row()])
+    let lines: Vec<&str> = csv.lines().collect()
+    let c = cells(lines[1])
+    assert_eq(c[0], "7")
+    assert_eq(c[5], "3", "the response count")
+    assert_eq(c[6], "100")
+    assert_eq(c[10], "5", "the 1-hour cache-write bucket is its own column")
+    assert_eq(c[11], "1.2345")
+    assert_eq(c[12], "0")
+}
+
+/// The tokens were counted; only the rate is missing. A `0` in the cost
+/// cell would read as "free".
+#[test]
+fn an_unpriced_model_leaves_the_cost_cell_empty_and_says_how_many() {
+    let mut r = row()
+    r.cost = CostEstimate {
+        usd: 0.0,
+        unpriced_sessions: 1,
+        unmeasured_sessions: 0,
+        long_context_sessions: 0,
+        stale_priced_sessions: 0,
+    }
+    let csv = render_csv(&[r])
+    let lines: Vec<&str> = csv.lines().collect()
+    let c = cells(lines[1])
+    assert_eq(c[11], "", "an unpriced row has no cost, not a zero one")
+    assert_eq(c[12], "1")
+}
+
+#[test]
+fn a_title_carrying_a_comma_is_quoted() {
+    let csv = render_csv(&[row_with_title(Some("fix parser, then ship".into()))])
+    assert(
+        csv.contains("\"fix parser, then ship\""),
+        &format("a comma in a title must not become a column: {csv}"),
+    )
+}
+
+#[test]
+fn a_title_carrying_a_quote_is_escaped_by_doubling() {
+    assert_eq(csv_field("say \"hi\""), "\"say \"\"hi\"\"\"")
+    assert_eq(csv_field("plain"), "plain")
+}
+
+/// The attribution the ledger can actually make: per session, priced from
+/// the tokens it banked. It does not and cannot name the prompt behind it.
+#[test]
+fn build_rows_prices_a_session_from_its_ledger() {
+    let db = Database::open_in_memory().unwrap()
+    let project = db.upsert_project("shibaterm", "/code/shibaterm", None, false).unwrap()
+    let sid = db.create_session(project, "claude-code", None, None, "/code/shibaterm").unwrap()
+    db.set_session_title(sid, "the handoff pack").unwrap()
+    let entry = Entry {
+        id: "msg_1".to_string(),
+        totals: TokenTotals {
+            input: 1_000_000,
+            output: 0,
+            cached: 0,
+            cache_write: 0,
+            cache_write_1h: 0,
+        },
+        model: Some("claude-opus-4-6".to_string()),
+        at: None,
+        subagent: false,
+    }
+    db.bank_responses(sid, &[entry]).unwrap()
+    let rows = build_rows(&db, &PricingConfig::default()).unwrap()
+    assert_eq(rows.len(), 1)
+    let r = &rows[0]
+    assert_eq(r.session_id, sid)
+    assert_eq(r.responses, 1)
+    assert_eq(r.usage.input, 1_000_000)
+    assert_eq(r.title.as_deref(), Some("the handoff pack"))
+    assert((r.cost.usd - 5.0).abs() < 1e-9, &format("1M input at opus-4-6's $5/M: {}", r.cost.usd))
+}
+
+/// A session that made no API call is absent, not a zero row.
+#[test]
+fn build_rows_omits_a_session_that_never_made_a_response() {
+    let db = Database::open_in_memory().unwrap()
+    let project = db.upsert_project("p", "/p", None, false).unwrap()
+    db.create_session(project, "claude-code", None, None, "/p").unwrap()
+    assert(
+        build_rows(&db, &PricingConfig::default()).unwrap().is_empty(),
+        "assertion failed: build_rows(&db, &PricingConfig::default()).unwrap().is_empty()",
+    )
+}

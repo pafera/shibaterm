@@ -1,0 +1,1953 @@
+//! Shared fixtures (scripted sources, recorders, DB builders) live here and are
+//! imported by the sibling `*_tests.shiba` files.
+use std::collections::{Map, Set}
+use std::io::Write
+use std::sync::atomic::{AtomicBool, AtomicI64}
+use std::sync::{Arc, Condvar, Mutex, RwLock}
+use std::time::{DateTime, Duration, Instant}
+
+use pkg::app::pane_tracker::core::{FocusedSessionMap, HookSignal, PaneTracker, StatusEmitter, first_record_timestamp, push_hook_signal, sessions_without_a_usable_cwd_probe}
+use pkg::base::lock_ext::{MutexExt, RwLockExt}
+use pkg::base::types::{Session, SessionStatus, Tool}
+use pkg::config::loader::{Config, NotificationsConfig}
+use pkg::db::schema::Database
+use pkg::monitor::process::ProcessMonitor
+use pkg::monitor::rate_limits::CodexRateLimits
+use pkg::monitor::state_watcher::{Activity, ActivityKind, StateSource, StateWatcher, ToolState}
+use pkg::monitor::transcript_binding::Bound
+use pkg::monitor::usage::{ResponseEntry, UsageSample}
+use pkg::pty::capture::OutputCapture
+use pkg::registry::claude_hooks::{HookKind, HookReport}
+
+/// Test helper: insert a `StateWatcher` for `session_id` into the
+/// (shared, mutex-guarded) registry.
+pub fn insert_watcher(tracker: &PaneTracker, session_id: i64, watcher: StateWatcher) {
+    let mut guard = tracker.state_watchers.lock_ignore_poison()
+    let _ = guard.insert(session_id, Arc::new(Mutex::new(watcher)))
+}
+
+pub fn watcher_present(tracker: &PaneTracker, session_id: i64) -> bool {
+    tracker.state_watchers.lock_ignore_poison().contains_key(&session_id)
+}
+
+/// Insert a watcher bound to a transcript, as every Claude Code tab is: a
+/// bound source stays covered on a quiet tick, so the screen heuristic
+/// stays out of the way.
+pub fn insert_bound_watcher(tracker: &PaneTracker, sid: i64, source: Box<dyn StateSource>) {
+    let mut watcher = StateWatcher::with_source(source)
+    watcher.ensure_external_id("claude-code::-tmp::bound")
+    insert_watcher(tracker, sid, watcher)
+}
+
+/// Clear the emulated screen and draw `text` on it.
+pub fn redraw(capture: &OutputCapture, sid: i64, text: &str) {
+    capture.push(sid, format("\x1b[2J\x1b[H{text}").as_bytes())
+}
+
+/// Test-only state source with a scripted sequence of transitions.
+pub struct ScriptedSource {
+    pub script: Vec<Option<ToolState>>
+    pub idx: usize
+}
+
+impl StateSource for ScriptedSource {
+    fn try_find(&mut self) -> bool {
+        true
+    }
+    fn poll_state(&mut self) -> Option<ToolState> {
+        let v = match self.script.get(self.idx) {
+            Some(s) => *s
+            None => None
+        }
+        self.idx += 1
+        v
+    }
+}
+
+/// A source that reports a state and an activity on each poll.
+pub struct ActivitySource {
+    pub script: Vec<(Option<ToolState>, Option<Activity>)>
+    pub idx: usize
+    pub pending: Option<Activity>
+}
+
+impl StateSource for ActivitySource {
+    fn try_find(&mut self) -> bool {
+        true
+    }
+    fn poll_state(&mut self) -> Option<ToolState> {
+        let (state, activity) = match self.script.get(self.idx) {
+            Some(pair) => pair.clone()
+            None => (None, None)
+        }
+        self.idx += 1
+        self.pending = activity
+        state
+    }
+    fn take_activity(&mut self) -> Option<Activity> {
+        self.pending.take()
+    }
+}
+
+/// A source that reports one batch of token usage and nothing else, so a
+/// tick exercises the usage path — and the budget check hanging off it —
+/// without a transition muddying what is being asserted.
+pub struct SpendingSource { pub pending: Option<UsageSample> }
+
+impl SpendingSource {
+    pub fn new(tokens: pkg::base::types::TokenTotals, model: Option<&str>) -> SpendingSource {
+        SpendingSource { pending: Some(
+            UsageSample {
+                tokens,
+                model: model.map(fn(m) { m.to_string() }),
+                subagent: pkg::base::types::TokenTotals::default(),
+                by_model: Map::new(),
+            },
+        ) }
+    }
+}
+
+impl StateSource for SpendingSource {
+    fn try_find(&mut self) -> bool {
+        true
+    }
+    fn poll_state(&mut self) -> Option<ToolState> {
+        None
+    }
+    fn take_usage(&mut self) -> Option<UsageSample> {
+        self.pending.take()
+    }
+}
+
+/// A source that reports a state and a reported (self-named) cost.
+pub struct CostSource {
+    pub script: Vec<Option<ToolState>>
+    pub idx: usize
+    pub pending_cost: Option<i64>
+}
+
+impl StateSource for CostSource {
+    fn try_find(&mut self) -> bool {
+        true
+    }
+    fn poll_state(&mut self) -> Option<ToolState> {
+        let v = match self.script.get(self.idx) {
+            Some(s) => *s
+            None => None
+        }
+        self.idx += 1
+        v
+    }
+    fn take_reported_cost_cents(&mut self) -> Option<i64> {
+        self.pending_cost.take()
+    }
+    fn take_responses(&mut self) -> Vec<ResponseEntry> {
+        Vec::new()
+    }
+}
+
+/// A source that answers Active on every poll (probe-alignment fixtures).
+pub struct AlwaysActive
+
+impl StateSource for AlwaysActive {
+    fn try_find(&mut self) -> bool {
+        true
+    }
+    fn poll_state(&mut self) -> Option<ToolState> {
+        Some(ToolState::Active)
+    }
+}
+
+pub fn make_in_memory_db_with_active_session(tool: &str, cwd: &str) -> (Arc<Database>, i64) {
+    let db = Arc::new(Database::open_in_memory().unwrap())
+    // upsert_project signature: (name, path, bg_color: Option<&str>, auto_accept: bool) -> Result<i64>
+    let pid = db.upsert_project("proj", cwd, None, false).unwrap()
+    let sid = db.create_session(
+        pid,
+        tool,
+        None,
+        Some(u32::saturating_from(std::process::id())),
+        cwd,
+    ).unwrap()
+    (db, sid)
+}
+
+pub fn running(detail: &str) -> Activity {
+    Activity {
+        kind: ActivityKind::RunningTool,
+        detail: Some(detail.to_string()),
+    }
+}
+
+pub struct CollectingStatusEmitter(pub Arc<Mutex<Vec<(i64, String)>>>)
+
+impl CollectingStatusEmitter {
+    pub fn new() -> CollectingStatusEmitter {
+        CollectingStatusEmitter(Arc::new(Mutex::new(Vec::new())))
+    }
+    pub fn recorded(&self) -> Vec<(i64, String)> {
+        self.0.lock_ignore_poison().clone()
+    }
+    pub fn has(&self, session_id: i64, status: &str) -> bool {
+        for (id, s) in self.recorded().iter() {
+            if *id == session_id && s == status {
+                return true
+            }
+        }
+        false
+    }
+}
+
+impl StatusEmitter for CollectingStatusEmitter {
+    fn emit_status(&self, session_id: i64, status: &str) {
+        self.0.lock_ignore_poison().push((session_id, status.to_string()))
+    }
+}
+
+pub struct ActivityRecorder(pub Arc<Mutex<Vec<(i64, Activity)>>>)
+
+impl ActivityRecorder {
+    pub fn new() -> ActivityRecorder {
+        ActivityRecorder(Arc::new(Mutex::new(Vec::new())))
+    }
+}
+
+impl StatusEmitter for ActivityRecorder {
+    fn emit_status(&self, _session_id: i64, _status: &str) {}
+    fn emit_activity(&self, session_id: i64, activity: &Activity) {
+        self.0.lock_ignore_poison().push((session_id, activity.clone()))
+    }
+}
+
+/// Records `emit_stuck` calls so the tick-level loop signal is observable.
+pub struct StuckRecorder(pub Arc<Mutex<Vec<(i64, Option<i64>)>>>)
+
+impl StuckRecorder {
+    pub fn new() -> StuckRecorder {
+        StuckRecorder(Arc::new(Mutex::new(Vec::new())))
+    }
+    pub fn stuck_calls(&self, sid: i64) -> Vec<Option<i64>> {
+        let mut out: Vec<Option<i64>> = Vec::new()
+        for (id, since) in self.0.lock_ignore_poison().iter() {
+            if *id == sid {
+                out.push(*since)
+            }
+        }
+        out
+    }
+}
+
+impl StatusEmitter for StuckRecorder {
+    fn emit_status(&self, _session_id: i64, _status: &str) {}
+    fn emit_stuck(&self, session_id: i64, since_ms: Option<i64>) {
+        self.0.lock_ignore_poison().push((session_id, since_ms))
+    }
+}
+
+/// A recorder for every seam tick emits on, for the reaping tests.
+pub struct ReapRecorder { pub reaped: Arc<Mutex<Vec<(i64, u64)>>> }
+
+impl ReapRecorder {
+    pub fn new() -> ReapRecorder {
+        ReapRecorder { reaped: Arc::new(Mutex::new(Vec::new())) }
+    }
+    pub fn reaped_ids(&self) -> Vec<i64> {
+        let mut out: Vec<i64> = Vec::new()
+        for (id, _mins) in self.reaped.lock_ignore_poison().iter() {
+            out.push(*id)
+        }
+        out
+    }
+}
+
+impl StatusEmitter for ReapRecorder {
+    fn emit_status(&self, _session_id: i64, _status: &str) {}
+    fn emit_reaped(&self, session_id: i64, idle_mins: u64) {
+        self.reaped.lock_ignore_poison().push((session_id, idle_mins))
+    }
+}
+
+/// One emitter recording status, activity, reaped, stuck and rate limits —
+/// the combined recorder the tick-level tests assert against.
+pub struct FullRecorder {
+    pub statuses: Arc<Mutex<Vec<(i64, String)>>>
+    pub activities: Arc<Mutex<Vec<(i64, Activity)>>>
+    pub reaped: Arc<Mutex<Vec<(i64, u64)>>>
+    pub stuck: Arc<Mutex<Vec<(i64, Option<i64>)>>>
+    pub rate_limits: Arc<Mutex<Vec<(i64, CodexRateLimits)>>>
+    pub approvals: Arc<Mutex<Vec<(i64, String)>>>
+}
+
+impl FullRecorder {
+    pub fn new() -> FullRecorder {
+        FullRecorder {
+            statuses: Arc::new(Mutex::new(Vec::new())),
+            activities: Arc::new(Mutex::new(Vec::new())),
+            reaped: Arc::new(Mutex::new(Vec::new())),
+            stuck: Arc::new(Mutex::new(Vec::new())),
+            rate_limits: Arc::new(Mutex::new(Vec::new())),
+            approvals: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+    pub fn has_status(&self, session_id: i64, status: &str) -> bool {
+        for (id, s) in self.statuses.lock_ignore_poison().iter() {
+            if *id == session_id && s == status {
+                return true
+            }
+        }
+        false
+    }
+    pub fn reaped_ids(&self) -> Vec<i64> {
+        let mut out: Vec<i64> = Vec::new()
+        for (id, _m) in self.reaped.lock_ignore_poison().iter() {
+            out.push(*id)
+        }
+        out
+    }
+}
+
+impl StatusEmitter for FullRecorder {
+    fn emit_status(&self, session_id: i64, status: &str) {
+        self.statuses.lock_ignore_poison().push((session_id, status.to_string()))
+    }
+    fn emit_activity(&self, session_id: i64, activity: &Activity) {
+        self.activities.lock_ignore_poison().push((session_id, activity.clone()))
+    }
+    fn emit_reaped(&self, session_id: i64, idle_mins: u64) {
+        self.reaped.lock_ignore_poison().push((session_id, idle_mins))
+    }
+    fn emit_stuck(&self, session_id: i64, since_ms: Option<i64>) {
+        self.stuck.lock_ignore_poison().push((session_id, since_ms))
+    }
+    fn emit_rate_limits(&self, session_id: i64, limits: &CodexRateLimits) {
+        self.rate_limits.lock_ignore_poison().push((session_id, *limits))
+    }
+    fn emit_approval(&self, session_id: i64, question: &str) {
+        self.approvals.lock_ignore_poison().push((session_id, question.to_string()))
+        self.statuses.lock_ignore_poison().push((session_id, "waiting".to_string()))
+    }
+}
+
+/// A tracker with dwell-free waiting notifications over `capture`.
+pub fn notifying_tracker(db: Arc<Database>, capture: Arc<OutputCapture>) -> PaneTracker {
+    let notif_cfg = NotificationsConfig {
+        enabled: true,
+        notify_on_waiting: true,
+        waiting_dwell_secs: 0,
+        ..NotificationsConfig::default()
+    }
+    let config = Arc::new(
+        RwLock::new(
+            Config {
+                notifications: notif_cfg.clone(),
+                ..Config::default()
+            },
+        ),
+    )
+    PaneTracker::new(db, config).with_notification_manager(
+        pkg::app::notifications::NotificationManager::new(notif_cfg),
+    ).with_output_capture(capture)
+}
+
+/// Fire on the transition helper: dwell-free, everything else default.
+pub fn dwell_free_config(notif_cfg: &mut NotificationsConfig) {
+    notif_cfg.waiting_dwell_secs = 0
+}
+
+pub fn assert_waiting_and_notified(
+    tracker: &PaneTracker,
+    db: &Arc<Database>,
+    sid: i64,
+    emitted: &[(i64, String)],
+) {
+    let mut found = false
+    for (id, s) in emitted.iter() {
+        if *id == sid && s == "waiting" {
+            found = true
+        }
+    }
+    assert(found, &format("expected a waiting emit, got: {emitted:?}"))
+    assert_eq(db.get_session(sid).unwrap().status, SessionStatus::WaitingForInput)
+    assert(
+        tracker.notification_manager.as_ref().unwrap().is_waiting(sid),
+        &format("must notify once the on-screen line is confirmed stale"),
+    )
+}
+
+pub fn hook(sid: i64, kind: HookKind) -> HookSignal {
+    HookSignal {
+        session_id: sid,
+        report: HookReport {
+            kind,
+            claude_session_id: None,
+            message: Some("Claude needs your permission to use Bash".to_string()),
+            tool: Some("Bash: rm -rf build".to_string()),
+            transcript_path: None,
+            transcript_len: None,
+        },
+    }
+}
+
+pub fn active_tool_call_watcher(tracker: &PaneTracker, sid: i64) {
+    insert_bound_watcher(
+        tracker,
+        sid,
+        Box::new(
+            ActivitySource {
+                script: vec![
+                    (Some(ToolState::Active), Some(running("Bash: rm -rf build"))),
+                    (None, None),
+                    (None, None),
+                    (Some(ToolState::Active), None),
+                ],
+                idx: 0,
+                pending: None,
+            },
+        ),
+    )
+}
+
+pub fn backdate_answer(tracker: &PaneTracker, sid: i64, by: Duration) {
+    let shared = {
+        let guard = tracker.state_watchers.lock_ignore_poison()
+        guard.get(&sid).unwrap().clone()
+    }
+    shared.lock_ignore_poison().backdate_last_answer(by)
+}
+
+pub fn run_tick(tracker: &mut PaneTracker, emitter: &dyn StatusEmitter) {
+    let mut pm = ProcessMonitor::new()
+    let _ = tracker.tick(&mut pm, None, emitter)
+}
+
+/// A rendezvous for `parties` threads.
+pub struct Gate {
+    pub parties: usize
+    pub arrived: Mutex<usize>
+    pub cv: Condvar
+}
+
+impl Gate {
+    pub fn new(parties: usize) -> Gate {
+        Gate { parties, arrived: Mutex::new(0), cv: Condvar::new() }
+    }
+    pub fn wait(&self) {
+        let mut guard = self.arrived.lock_ignore_poison()
+        *guard += 1
+        if *guard >= self.parties {
+            self.cv.notify_all()
+            return
+        }
+        while *guard < self.parties {
+            self.cv.wait(&mut guard)
+        }
+    }
+}
+
+/// A source that rendezvous-es with `n - 1` siblings inside `poll_state`:
+/// only a concurrent probe pass lets every probe be inside at once.
+pub struct BarrierSource { pub gate: Arc<Gate> }
+
+impl StateSource for BarrierSource {
+    fn try_find(&mut self) -> bool {
+        true
+    }
+    fn poll_state(&mut self) -> Option<ToolState> {
+        self.gate.wait()
+        Some(ToolState::Active)
+    }
+}
+
+pub fn sessions_for(ids: &[i64]) -> Vec<Session> {
+    let mut out: Vec<Session> = Vec::new()
+    for id in ids.iter() {
+        out.push(
+            Session {
+                id: *id,
+                project_id: 1,
+                tool: Tool::ClaudeCode,
+                pane_id: None,
+                pid: None,
+                cwd: "/tmp".to_string(),
+                bg_color: None,
+                started_at: DateTime::from_system_time_utc(std::time::SystemTime::now()),
+                ended_at: None,
+                status: SessionStatus::Active,
+                external_id: None,
+                title: None,
+                exit_code: None,
+                tab_position: None,
+                auto_accept: false,
+                input_tokens: 0,
+                output_tokens: 0,
+                cached_tokens: 0,
+                cache_write_tokens: 0,
+                subagent_tokens: 0,
+                model: None,
+                git_branch: None,
+                git_head_start: None,
+                parent_session_id: None,
+                remote_host: None,
+                fan_out_group: None,
+                tags: None,
+                transcript_missing: false,
+                pending_approval: None,
+            },
+        )
+    }
+    out
+}
+
+pub fn probe_session(id: i64, tool: Tool, cwd: &str) -> Session {
+    let mut s = sessions_for(&[id])[0].clone()
+    s.tool = tool
+    s.cwd = cwd.to_string()
+    s
+}
+
+// ── tests ────────────────────────────────────────────────────────────────
+#[test]
+fn test_pane_tracker_new() {
+    let db = Arc::new(Database::open_in_memory().unwrap())
+    let config = Arc::new(RwLock::new(Config::default()))
+    let tracker = PaneTracker::new(db, config)
+    assert(tracker.title_watchers.is_empty(), "assertion failed: tracker.title_watchers.is_empty()")
+    assert(
+        tracker.state_watchers.lock_ignore_poison().is_empty(),
+        "assertion failed: tracker.state_watchers.lock_ignore_poison().is_empty()",
+    )
+    assert(
+        tracker.last_terminal_active_process.is_empty(),
+        "assertion failed: tracker.last_terminal_active_process.is_empty()",
+    )
+}
+
+#[test]
+fn collecting_status_emitter_records_calls() {
+    let e = CollectingStatusEmitter::new()
+    e.emit_status(1, "waiting")
+    e.emit_status(2, "ended")
+    let rec = e.recorded()
+    assert_eq(rec, vec![(1, "waiting".to_string()), (2, "ended".to_string())])
+}
+
+#[test]
+fn tick_publishes_the_activity_a_source_reports() {
+    let (db, sid) = make_in_memory_db_with_active_session("claude", "/tmp")
+    let mut tracker = PaneTracker::new(db.clone(), Arc::new(RwLock::new(Config::default())))
+    insert_watcher(
+        &tracker,
+        sid,
+        StateWatcher::with_source(
+            Box::new(
+                ActivitySource {
+                    script: vec![(Some(ToolState::Active), Some(running("Bash: cargo test")))],
+                    idx: 0,
+                    pending: None,
+                },
+            ),
+        ),
+    )
+    let emitter = FullRecorder::new()
+    run_tick(&mut tracker, &emitter)
+    let published = tracker.session_activity.lock_ignore_poison().get(&sid).cloned()
+    assert_eq(published, Some(running("Bash: cargo test")))
+}
+
+#[test]
+fn an_unchanged_activity_is_not_re_emitted() {
+    let (db, sid) = make_in_memory_db_with_active_session("claude", "/tmp")
+    let mut tracker = PaneTracker::new(db.clone(), Arc::new(RwLock::new(Config::default())))
+    insert_watcher(
+        &tracker,
+        sid,
+        StateWatcher::with_source(
+            Box::new(
+                ActivitySource {
+                    script: vec![
+                        (Some(ToolState::Active), Some(running("Bash: cargo build"))),
+                        (None, Some(running("Bash: cargo build"))),
+                        (None, Some(running("Edit: src/lib.rs"))),
+                    ],
+                    idx: 0,
+                    pending: None,
+                },
+            ),
+        ),
+    )
+    let emitter = ActivityRecorder::new()
+    for _ in 0..3 {
+        run_tick(&mut tracker, &emitter)
+    }
+    assert_eq(
+        emitter.0.lock_ignore_poison().clone(),
+        vec![(sid, running("Bash: cargo build")), (sid, running("Edit: src/lib.rs"))],
+    )
+}
+
+#[test]
+fn an_ended_sessions_activity_is_pruned() {
+    let (db, sid) = make_in_memory_db_with_active_session("claude", "/tmp")
+    let mut tracker = PaneTracker::new(db.clone(), Arc::new(RwLock::new(Config::default())))
+    {
+        let mut act = tracker.session_activity.lock_ignore_poison()
+        let _ = act.insert(sid, running("Bash: cargo build"))
+    }
+    db.set_session_status(sid, &SessionStatus::Ended).unwrap()
+    let emitter = FullRecorder::new()
+    run_tick(&mut tracker, &emitter)
+    assert(
+        tracker.session_activity.lock_ignore_poison().is_empty(),
+        "assertion failed: tracker.session_activity.lock_ignore_poison().is_empty()",
+    )
+}
+
+#[test]
+fn tick_emits_waiting_event_on_state_transition() {
+    let (db, sid) = make_in_memory_db_with_active_session("claude", "/tmp")
+    let config = Arc::new(RwLock::new(Config::default()))
+    let mut tracker = PaneTracker::new(db.clone(), config)
+    let scripted = ScriptedSource { script: vec![Some(ToolState::Waiting)], idx: 0 }
+    insert_watcher(&tracker, sid, StateWatcher::with_source(Box::new(scripted)))
+    let emitter = CollectingStatusEmitter::new()
+    run_tick(&mut tracker, &emitter)
+    assert(
+        emitter.has(sid, "waiting"),
+        &format("expected a waiting emit, got: {:?}", emitter.recorded()),
+    )
+}
+
+#[test]
+fn tick_keeps_status_active_while_waiting_on_background_agents() {
+    // Claude Code emits `stop_reason == "end_turn"` (→ Waiting) while
+    // background sub-agents still run and the terminal shows "Waiting for N
+    // background agent(s) to finish…". The sidebar status must stay Active
+    // and no notification may fire until the sub-agents actually finish.
+    let (db, sid) = make_in_memory_db_with_active_session("claude", "/tmp")
+    let config = Arc::new(RwLock::new(Config::default()))
+    let capture = Arc::new(OutputCapture::new())
+    capture.push(
+        sid,
+        b"Running tool...\n\xe2\x9c\xb3 Waiting for 2 background agents to finish... (esc to interrupt)\n",
+    )
+    let mut notif_cfg = NotificationsConfig {
+        enabled: true,
+        notify_on_waiting: true,
+        waiting_dwell_secs: 0,
+        ..NotificationsConfig::default()
+    }
+    dwell_free_config(&mut notif_cfg)
+    let nm = pkg::app::notifications::NotificationManager::new(notif_cfg)
+    let mut tracker = PaneTracker::new(db.clone(), config).with_notification_manager(
+        nm,
+    ).with_output_capture(capture)
+    // Active first, then Waiting on the second tick — so the Waiting is a
+    // real (non-first) transition that also exercises the notification path.
+    let scripted = ScriptedSource {
+        script: vec![Some(ToolState::Active), Some(ToolState::Waiting)],
+        idx: 0,
+    }
+    insert_watcher(&tracker, sid, StateWatcher::with_source(Box::new(scripted)))
+    let emitter = CollectingStatusEmitter::new()
+    run_tick(&mut tracker, &emitter)
+    run_tick(&mut tracker, &emitter)
+    assert(
+        !emitter.has(sid, "waiting"),
+        &format(
+            "status must not flip to waiting during background-agent run, got: {:?}",
+            emitter.recorded(),
+        ),
+    )
+    let session = db.get_session(sid).unwrap()
+    assert_eq(
+        session.status,
+        SessionStatus::Active,
+        "persisted status must stay Active during background-agent run",
+    )
+    let nm_ref = tracker.notification_manager.as_ref().unwrap()
+    assert(!nm_ref.is_waiting(sid), &format("must not notify while waiting on background agents"))
+}
+
+#[test]
+fn background_agent_work_keeps_its_progress_line() {
+    let (db, sid) = make_in_memory_db_with_active_session("claude", "/tmp")
+    let config = Arc::new(RwLock::new(Config::default()))
+    let capture = Arc::new(OutputCapture::new())
+    capture.push(sid, "✻ Waiting for 2 background agents to finish\r\n".as_bytes())
+    let mut tracker = PaneTracker::new(db.clone(), config).with_output_capture(capture)
+    // Active, then the `end_turn` Waiting the background run produces.
+    let scripted = ScriptedSource {
+        script: vec![Some(ToolState::Active), Some(ToolState::Waiting)],
+        idx: 0,
+    }
+    insert_watcher(&tracker, sid, StateWatcher::with_source(Box::new(scripted)))
+    let emitter = FullRecorder::new()
+    run_tick(&mut tracker, &emitter)
+    run_tick(&mut tracker, &emitter)
+    assert_eq(
+        tracker.last_progress.get(&sid).cloned(),
+        Some(Some("✻ Waiting for 2 background agents to finish".to_string())),
+        "the suppressed Waiting must not clear the line the user is looking at",
+    )
+}
+
+#[test]
+fn tick_keeps_status_active_while_the_next_turn_is_streaming() {
+    // A fresh turn is running the "Pollinating…" counter spinner on
+    // screen, but Claude Code has not yet appended its assistant message
+    // to the JSONL — so the classifier's newest input is still the prior
+    // turn's `end_turn`, which maps to Waiting. The visible spinner must
+    // override: the tool is working, not asking the user.
+    let (db, sid) = make_in_memory_db_with_active_session("claude", "/tmp")
+    let config = Arc::new(RwLock::new(Config::default()))
+    let capture = Arc::new(OutputCapture::new())
+    // A counter line — the shape `progress::extract_progress_line`
+    // recognizes for a streaming turn.
+    capture.push(sid, "\r\n·Pollinating… (39m 45s · \u{2193} 53.7k tokens)\r\n".as_bytes())
+    let mut notif_cfg = NotificationsConfig {
+        enabled: true,
+        notify_on_waiting: true,
+        waiting_dwell_secs: 0,
+        ..NotificationsConfig::default()
+    }
+    dwell_free_config(&mut notif_cfg)
+    let nm = pkg::app::notifications::NotificationManager::new(notif_cfg)
+    let mut tracker = PaneTracker::new(db.clone(), config).with_notification_manager(
+        nm,
+    ).with_output_capture(capture.clone())
+    let scripted = ScriptedSource {
+        script: vec![Some(ToolState::Active), Some(ToolState::Waiting)],
+        idx: 0,
+    }
+    insert_watcher(&tracker, sid, StateWatcher::with_source(Box::new(scripted)))
+    let emitter = CollectingStatusEmitter::new()
+    run_tick(&mut tracker, &emitter)
+    // The redraw a real tick between polls would see: the counter moved,
+    // so `screen_spinner_is_live` must see it as still working.
+    capture.push(sid, "\r·Pollinating… (39m 46s · \u{2193} 53.9k tokens)\r\n".as_bytes())
+    run_tick(&mut tracker, &emitter)
+    assert(
+        !emitter.has(sid, "waiting"),
+        &format(
+            "status must not flip to waiting while a spinner is on screen, got: {:?}",
+            emitter.recorded(),
+        ),
+    )
+    let session = db.get_session(sid).unwrap()
+    assert_eq(
+        session.status,
+        SessionStatus::Active,
+        "persisted status must stay Active while the next turn streams",
+    )
+    let nm_ref = tracker.notification_manager.as_ref().unwrap()
+    assert(!nm_ref.is_waiting(sid), &format("must not notify while a live spinner is on screen"))
+}
+
+#[test]
+fn tick_flips_to_waiting_when_the_screen_spinner_is_stale() {
+    let (db, sid) = make_in_memory_db_with_active_session("claude", "/tmp")
+    let mut notif_cfg = NotificationsConfig {
+        enabled: true,
+        notify_on_waiting: true,
+        waiting_dwell_secs: 0,
+        ..NotificationsConfig::default()
+    }
+    dwell_free_config(&mut notif_cfg)
+    let config = Arc::new(
+        RwLock::new(
+            Config {
+                notifications: notif_cfg.clone(),
+                ..Config::default()
+            },
+        ),
+    )
+    let capture = Arc::new(OutputCapture::new())
+    capture.push(sid, "\r\n\u{23fa} Tests pass (12s).\r\n".as_bytes())
+    let nm = pkg::app::notifications::NotificationManager::new(notif_cfg)
+    let mut tracker = PaneTracker::new(db.clone(), config).with_notification_manager(
+        nm,
+    ).with_output_capture(capture)
+    let scripted = ScriptedSource {
+        script: vec![Some(ToolState::Active), Some(ToolState::Waiting)],
+        idx: 0,
+    }
+    insert_watcher(&tracker, sid, StateWatcher::with_source(Box::new(scripted)))
+    let emitter = CollectingStatusEmitter::new()
+    run_tick(&mut tracker, &emitter)
+    run_tick(&mut tracker, &emitter)
+    assert(
+        emitter.has(sid, "waiting"),
+        &format(
+            "a stale finished-turn line must not suppress the waiting transition, got: {:?}",
+            emitter.recorded(),
+        ),
+    )
+    let session = db.get_session(sid).unwrap()
+    assert_eq(
+        session.status,
+        SessionStatus::WaitingForInput,
+        "persisted status must flip to waiting once the line stops changing",
+    )
+    let nm_ref = tracker.notification_manager.as_ref().unwrap()
+    assert(
+        nm_ref.is_waiting(sid),
+        &format("must notify once the on-screen line is confirmed stale"),
+    )
+}
+
+#[test]
+fn a_held_back_waiting_lands_once_the_background_line_leaves_the_screen() {
+    let (db, sid) = make_in_memory_db_with_active_session("claude", "/tmp")
+    let capture = Arc::new(OutputCapture::new())
+    redraw(
+        &capture,
+        sid,
+        "\u{2733} Waiting for 2 background agents to finish... (esc to interrupt)\r\n",
+    )
+    let mut tracker = notifying_tracker(db.clone(), capture.clone())
+    let scripted = ScriptedSource {
+        script: vec![Some(ToolState::Active), Some(ToolState::Waiting)],
+        idx: 0,
+    }
+    insert_bound_watcher(&tracker, sid, Box::new(scripted))
+    let emitter = CollectingStatusEmitter::new()
+    run_tick(&mut tracker, &emitter)
+    run_tick(&mut tracker, &emitter)
+    run_tick(&mut tracker, &emitter)
+    assert_eq(db.get_session(sid).unwrap().status, SessionStatus::Active)
+    redraw(&capture, sid, "\u{23fa} All agents done.\r\n> ")
+    run_tick(&mut tracker, &emitter)
+    assert_waiting_and_notified(&tracker, &db, sid, &emitter.recorded())
+    assert(tracker.waiting_since.contains_key(&sid), &format("the reaper's clock starts"))
+}
+
+#[test]
+fn a_background_line_only_in_history_does_not_hold_back_waiting() {
+    let (db, sid) = make_in_memory_db_with_active_session("claude", "/tmp")
+    let capture = Arc::new(OutputCapture::new())
+    capture.push(
+        sid,
+        "\u{2733} Waiting for 1 background agent to finish (esc to interrupt)\r\n".as_bytes(),
+    )
+    redraw(&capture, sid, "\u{23fa} Done.\r\n> ")
+    let mut tracker = notifying_tracker(db.clone(), capture)
+    let scripted = ScriptedSource {
+        script: vec![Some(ToolState::Active), Some(ToolState::Waiting)],
+        idx: 0,
+    }
+    insert_bound_watcher(&tracker, sid, Box::new(scripted))
+    let emitter = CollectingStatusEmitter::new()
+    run_tick(&mut tracker, &emitter)
+    run_tick(&mut tracker, &emitter)
+    assert_waiting_and_notified(&tracker, &db, sid, &emitter.recorded())
+}
+
+#[test]
+fn an_approval_dialog_after_a_silent_tool_call_reads_as_waiting() {
+    let (db, sid) = make_in_memory_db_with_active_session("claude", "/tmp")
+    let capture = Arc::new(OutputCapture::new())
+    redraw(
+        &capture,
+        sid,
+        "Bash command\r\n  rm -rf build\r\n\r\nDo you want to proceed?\r\n\u{276f} 1. Yes\r\n  2. No, and tell Claude what to do differently (esc)\r\n",
+    )
+    let mut tracker = notifying_tracker(db.clone(), capture)
+    insert_bound_watcher(
+        &tracker,
+        sid,
+        Box::new(
+            ActivitySource {
+                script: vec![
+                    (Some(ToolState::Active), Some(running("Bash: rm -rf build"))),
+                    (None, None),
+                    (None, None),
+                    (Some(ToolState::Active), None),
+                ],
+                idx: 0,
+                pending: None,
+            },
+        ),
+    )
+    let emitter = CollectingStatusEmitter::new()
+    run_tick(&mut tracker, &emitter)
+    run_tick(&mut tracker, &emitter)
+    assert_eq(
+        db.get_session(sid).unwrap().status,
+        SessionStatus::Active,
+        "a fresh tool call is not yet a question",
+    )
+    backdate_answer(&tracker, sid, Duration::from_secs(60))
+    run_tick(&mut tracker, &emitter)
+    assert_waiting_and_notified(&tracker, &db, sid, &emitter.recorded())
+    // The user approves: the tool result lands and the session is Active again.
+    run_tick(&mut tracker, &emitter)
+    assert_eq(db.get_session(sid).unwrap().status, SessionStatus::Active)
+}
+
+#[test]
+fn an_approval_hook_marks_the_session_waiting_on_that_tool_call() {
+    let (db, sid) = make_in_memory_db_with_active_session("claude", "/tmp")
+    let capture = Arc::new(OutputCapture::new())
+    let mut tracker = notifying_tracker(db.clone(), capture)
+    active_tool_call_watcher(&tracker, sid)
+    let emitter = CollectingStatusEmitter::new()
+    run_tick(&mut tracker, &emitter)
+    push_hook_signal(&tracker.hook_signals, hook(sid, HookKind::Approval))
+    run_tick(&mut tracker, &emitter)
+    assert_waiting_and_notified(&tracker, &db, sid, &emitter.recorded())
+    assert_eq(db.get_session(sid).unwrap().pending_approval.as_deref(), Some("Bash: rm -rf build"))
+    // A plain Stop or idle report must not downgrade the approval.
+    push_hook_signal(&tracker.hook_signals, hook(sid, HookKind::Idle))
+    run_tick(&mut tracker, &emitter)
+    assert(
+        db.get_session(sid).unwrap().pending_approval.is_some(),
+        "assertion failed: db.get_session(sid).unwrap().pending_approval.is_some()",
+    )
+    run_tick(&mut tracker, &emitter)
+    let row = db.get_session(sid).unwrap()
+    assert_eq(row.status, SessionStatus::Active)
+    assert_eq(row.pending_approval, None)
+    assert(
+        !tracker.pending_approvals.contains_key(&sid),
+        "assertion failed: !tracker.pending_approvals.contains_key(&sid)",
+    )
+}
+
+#[test]
+fn a_hook_from_another_claude_conversation_is_ignored() {
+    let (db, sid) = make_in_memory_db_with_active_session("claude", "/tmp")
+    db.bind_session_external_id(sid, "claude-code::-tmp::parent").unwrap()
+    let capture = Arc::new(OutputCapture::new())
+    let mut tracker = notifying_tracker(db.clone(), capture)
+    active_tool_call_watcher(&tracker, sid)
+    let emitter = CollectingStatusEmitter::new()
+    run_tick(&mut tracker, &emitter)
+    let mut child = hook(sid, HookKind::TurnEnded)
+    child.report.claude_session_id = Some("child".to_string())
+    push_hook_signal(&tracker.hook_signals, child)
+    run_tick(&mut tracker, &emitter)
+    assert_eq(db.get_session(sid).unwrap().status, SessionStatus::Active)
+    let mut own = hook(sid, HookKind::TurnEnded)
+    own.report.claude_session_id = Some("parent".to_string())
+    push_hook_signal(&tracker.hook_signals, own)
+    run_tick(&mut tracker, &emitter)
+    assert_eq(db.get_session(sid).unwrap().status, SessionStatus::WaitingForInput)
+}
+
+#[test]
+fn a_hook_the_transcript_has_moved_past_is_dropped() {
+    let (db, sid) = make_in_memory_db_with_active_session("claude", "/tmp")
+    let capture = Arc::new(OutputCapture::new())
+    let mut tracker = notifying_tracker(db.clone(), capture)
+    active_tool_call_watcher(&tracker, sid)
+    let emitter = CollectingStatusEmitter::new()
+    run_tick(&mut tracker, &emitter)
+    let dir = std::fs::TempDir::new().unwrap()
+    let transcript = dir.path().join("t.jsonl")
+    std::fs::write(&transcript, "tool_use\ntool_result\n").unwrap()
+    let mut stale = hook(sid, HookKind::Approval)
+    stale.report.transcript_path = Some(transcript.to_string_lossy())
+    stale.report.transcript_len = Some(9)
+    push_hook_signal(&tracker.hook_signals, stale)
+    run_tick(&mut tracker, &emitter)
+    assert_eq(db.get_session(sid).unwrap().status, SessionStatus::Active)
+}
+
+#[test]
+fn a_screen_detected_approval_names_the_tool_call() {
+    let (db, sid) = make_in_memory_db_with_active_session("claude", "/tmp")
+    let capture = Arc::new(OutputCapture::new())
+    redraw(&capture, sid, "Do you want to proceed?\r\n\u{276f} 1. Yes\r\n  2. No\r\n")
+    let mut tracker = notifying_tracker(db.clone(), capture)
+    active_tool_call_watcher(&tracker, sid)
+    let emitter = CollectingStatusEmitter::new()
+    run_tick(&mut tracker, &emitter)
+    backdate_answer(&tracker, sid, Duration::from_secs(60))
+    run_tick(&mut tracker, &emitter)
+    assert_eq(db.get_session(sid).unwrap().pending_approval.as_deref(), Some("Bash: rm -rf build"))
+}
+
+#[test]
+fn a_silent_active_session_is_marked_stuck_and_cleared_when_it_moves() {
+    let (db, sid) = make_in_memory_db_with_active_session("claude", "/tmp")
+    let capture = Arc::new(OutputCapture::new())
+    let mut tracker = notifying_tracker(db.clone(), capture)
+    insert_bound_watcher(
+        &tracker,
+        sid,
+        Box::new(
+            ActivitySource {
+                script: vec![
+                    (Some(ToolState::Active), None),
+                    (None, None),
+                    (Some(ToolState::Active), None),
+                ],
+                idx: 0,
+                pending: None,
+            },
+        ),
+    )
+    let emitter = CollectingStatusEmitter::new()
+    run_tick(&mut tracker, &emitter)
+    assert(
+        tracker.stuck.lock_ignore_poison().is_empty(),
+        "assertion failed: tracker.stuck.lock_ignore_poison().is_empty()",
+    )
+    backdate_answer(&tracker, sid, Duration::from_secs(11 * 60))
+    run_tick(&mut tracker, &emitter)
+    let since = *tracker.stuck.lock_ignore_poison().get(&sid).expect("stuck")
+    let age_ms = pkg::app::pane_tracker::core::unix_ms_now() - since
+    assert(age_ms >= 11 * 60 * 1000, &format("since is the last write: {age_ms}"))
+    run_tick(&mut tracker, &emitter)
+    assert(
+        !tracker.stuck.lock_ignore_poison().contains_key(&sid),
+        "assertion failed: !tracker.stuck.lock_ignore_poison().contains_key(&sid)",
+    )
+}
+
+#[test]
+fn a_zero_threshold_never_marks_a_session_stuck() {
+    let (db, sid) = make_in_memory_db_with_active_session("claude", "/tmp")
+    let capture = Arc::new(OutputCapture::new())
+    let mut tracker = notifying_tracker(db.clone(), capture)
+    {
+        let mut cfg = tracker.config.write_ignore_poison()
+        cfg.notifications.stuck_after_mins = 0
+    }
+    active_tool_call_watcher(&tracker, sid)
+    let emitter = CollectingStatusEmitter::new()
+    run_tick(&mut tracker, &emitter)
+    backdate_answer(&tracker, sid, Duration::from_secs(24 * 3600))
+    run_tick(&mut tracker, &emitter)
+    assert(
+        tracker.stuck.lock_ignore_poison().is_empty(),
+        "assertion failed: tracker.stuck.lock_ignore_poison().is_empty()",
+    )
+}
+
+/// A tracker wired for loop-detection tests: notifications on, including
+/// the opt-in stuck kind, and an output capture to hold the tail.
+pub fn loop_tracker(db: Arc<Database>, capture: Arc<OutputCapture>) -> PaneTracker {
+    let notif_cfg = NotificationsConfig {
+        enabled: true,
+        notify_on_stuck: true,
+        ..NotificationsConfig::default()
+    }
+    let config = Arc::new(
+        RwLock::new(
+            Config {
+                notifications: notif_cfg.clone(),
+                ..Config::default()
+            },
+        ),
+    )
+    PaneTracker::new(db, config).with_notification_manager(
+        pkg::app::notifications::NotificationManager::new(notif_cfg),
+    ).with_output_capture(capture)
+}
+
+#[test]
+fn a_repeating_transcript_tail_is_reported_stuck_once() {
+    let (db, sid) = make_in_memory_db_with_active_session("claude", "/tmp")
+    let capture = Arc::new(OutputCapture::new())
+    capture.push(sid, b"$ cargo test\n$ cargo test\n$ cargo test\n$ cargo test\n")
+    let mut tracker = loop_tracker(db.clone(), capture)
+    active_tool_call_watcher(&tracker, sid)
+    let emitter = StuckRecorder::new()
+    run_tick(&mut tracker, &emitter)
+    run_tick(&mut tracker, &emitter)
+    let calls = emitter.stuck_calls(sid)
+    assert_eq(calls, vec![calls[0]], "one stuck notice per episode, not one per tick: {calls:?}")
+    assert(calls[0].is_some(), &format("the notice carries a since timestamp"))
+    assert(tracker.loop_gate.is_stuck(sid), "assertion failed: tracker.loop_gate.is_stuck(sid)")
+    assert(
+        tracker.notification_manager.as_ref().unwrap().was_notified(sid),
+        &format("the loop must reach the notification path"),
+    )
+}
+
+#[test]
+fn a_session_waiting_for_the_user_is_never_reported_stuck() {
+    let (db, sid) = make_in_memory_db_with_active_session("claude", "/tmp")
+    let capture = Arc::new(OutputCapture::new())
+    capture.push(sid, b"$ cargo test\n$ cargo test\n$ cargo test\n$ cargo test\n")
+    let mut tracker = loop_tracker(db.clone(), capture)
+    insert_bound_watcher(
+        &tracker,
+        sid,
+        Box::new(ScriptedSource { script: vec![Some(ToolState::Waiting)], idx: 0 }),
+    )
+    let emitter = StuckRecorder::new()
+    run_tick(&mut tracker, &emitter)
+    let calls = emitter.stuck_calls(sid)
+    let mut any_some = false
+    for c in calls.iter() {
+        if c.is_some() {
+            any_some = true
+        }
+    }
+    assert(!any_some, &format("a waiting session must never read as stuck: {calls:?}"))
+    assert(!tracker.loop_gate.is_stuck(sid), "assertion failed: !tracker.loop_gate.is_stuck(sid)")
+}
+
+#[test]
+fn a_cleared_loop_is_announced_stuck_then_unstuck() {
+    let (db, sid) = make_in_memory_db_with_active_session("claude", "/tmp")
+    let capture = Arc::new(OutputCapture::new())
+    capture.push(sid, b"$ cargo test\n$ cargo test\n$ cargo test\n$ cargo test\n")
+    let mut tracker = loop_tracker(db.clone(), capture.clone())
+    active_tool_call_watcher(&tracker, sid)
+    let emitter = StuckRecorder::new()
+    run_tick(&mut tracker, &emitter)
+    let mut any_some = false
+    for c in emitter.stuck_calls(sid).iter() {
+        if c.is_some() {
+            any_some = true
+        }
+    }
+    assert(any_some, "assertion failed: any_some")
+    // Progress: the tail is no longer a repeat.
+    capture.push(sid, b"all tests passed\n> ready\n")
+    run_tick(&mut tracker, &emitter)
+    let calls = emitter.stuck_calls(sid)
+    assert_eq(calls.last().cloned(), Some(None), "recovery must clear the badge: {calls:?}")
+    assert(!tracker.loop_gate.is_stuck(sid), "assertion failed: !tracker.loop_gate.is_stuck(sid)")
+}
+
+#[test]
+fn a_silent_tool_call_without_a_dialog_stays_active() {
+    let (db, sid) = make_in_memory_db_with_active_session("claude", "/tmp")
+    let capture = Arc::new(OutputCapture::new())
+    redraw(&capture, sid, "\u{23fa} Bash(cargo build)\r\n  Compiling foo\r\n")
+    let mut tracker = notifying_tracker(db.clone(), capture)
+    insert_bound_watcher(
+        &tracker,
+        sid,
+        Box::new(
+            ActivitySource {
+                script: vec![(Some(ToolState::Active), Some(running("Bash: cargo build")))],
+                idx: 0,
+                pending: None,
+            },
+        ),
+    )
+    let emitter = CollectingStatusEmitter::new()
+    run_tick(&mut tracker, &emitter)
+    backdate_answer(&tracker, sid, Duration::from_secs(60))
+    run_tick(&mut tracker, &emitter)
+    assert_eq(db.get_session(sid).unwrap().status, SessionStatus::Active)
+}
+
+#[test]
+fn tick_emits_sequence_across_multiple_calls() {
+    let (db, sid) = make_in_memory_db_with_active_session("claude", "/tmp")
+    let config = Arc::new(RwLock::new(Config::default()))
+    let mut tracker = PaneTracker::new(db.clone(), config)
+    let scripted = ScriptedSource {
+        script: vec![Some(ToolState::Active), Some(ToolState::Waiting), Some(ToolState::Active)],
+        idx: 0,
+    }
+    insert_watcher(&tracker, sid, StateWatcher::with_source(Box::new(scripted)))
+    let emitter = CollectingStatusEmitter::new()
+    for _ in 0..3 {
+        run_tick(&mut tracker, &emitter)
+    }
+    let emits: Vec<String> = {
+        let mut out: Vec<String> = Vec::new()
+        for (id, s) in emitter.recorded().iter() {
+            if *id == sid {
+                out.push(s.clone())
+            }
+        }
+        out
+    }
+    assert_eq(emits, vec!["active".to_string(), "waiting".to_string(), "active".to_string()])
+}
+
+#[test]
+fn tick_engages_heuristic_fallback_when_no_authoritative_signal() {
+    let (db, sid) = make_in_memory_db_with_active_session("bash", "/tmp")
+    let mut notif_cfg = NotificationsConfig {
+        enabled: true,
+        notify_on_waiting: true,
+        idle_threshold_secs: 0,
+        ..NotificationsConfig::default()
+    }
+    notif_cfg.waiting_dwell_secs = 0
+    let config = Arc::new(
+        RwLock::new(
+            Config {
+                notifications: notif_cfg.clone(),
+                ..Config::default()
+            },
+        ),
+    )
+    let capture = Arc::new(OutputCapture::new())
+    capture.push(sid, b"$ ")
+    let nm = pkg::app::notifications::NotificationManager::new(notif_cfg)
+    let mut tracker = PaneTracker::new(db.clone(), config).with_notification_manager(
+        nm,
+    ).with_output_capture(capture)
+    let emitter = CollectingStatusEmitter::new()
+    run_tick(&mut tracker, &emitter)
+    run_tick(&mut tracker, &emitter)
+    let nm_ref = tracker.notification_manager.as_ref().unwrap()
+    assert(
+        nm_ref.is_waiting(sid),
+        &format("heuristic fallback should mark bash session as waiting"),
+    )
+}
+
+#[test]
+fn heuristic_does_not_fire_while_the_authoritative_source_keeps_answering() {
+    let (db, sid) = make_in_memory_db_with_active_session("bash", "/tmp")
+    let mut notif_cfg = NotificationsConfig {
+        enabled: true,
+        notify_on_waiting: true,
+        idle_threshold_secs: 0,
+        waiting_dwell_secs: 0,
+        ..NotificationsConfig::default()
+    }
+    let config = Arc::new(
+        RwLock::new(
+            Config {
+                notifications: notif_cfg.clone(),
+                ..Config::default()
+            },
+        ),
+    )
+    let capture = Arc::new(OutputCapture::new())
+    capture.push(sid, b"$ ")
+    let nm = pkg::app::notifications::NotificationManager::new(notif_cfg.clone())
+    let mut tracker = PaneTracker::new(db.clone(), config).with_notification_manager(
+        nm,
+    ).with_output_capture(capture)
+    // A source that keeps answering Active: covered, so the backstop stands down.
+    insert_watcher(&tracker, sid, StateWatcher::with_source(Box::new(AlwaysActive)))
+    let emitter = CollectingStatusEmitter::new()
+    run_tick(&mut tracker, &emitter)
+    run_tick(&mut tracker, &emitter)
+    assert(
+        !tracker.notification_manager.as_ref().unwrap().is_waiting(sid),
+        &format(
+            "the authoritative source answered Active on both ticks — the backstop must stand down",
+        ),
+    )
+    let _ = notif_cfg
+}
+
+#[test]
+fn heuristic_takes_over_the_tick_the_authoritative_source_goes_stale() {
+    let (db, sid) = make_in_memory_db_with_active_session("bash", "/tmp")
+    let mut notif_cfg = NotificationsConfig {
+        enabled: true,
+        notify_on_waiting: true,
+        idle_threshold_secs: 0,
+        waiting_dwell_secs: 0,
+        ..NotificationsConfig::default()
+    }
+    let config = Arc::new(
+        RwLock::new(
+            Config {
+                notifications: notif_cfg.clone(),
+                ..Config::default()
+            },
+        ),
+    )
+    let capture = Arc::new(OutputCapture::new())
+    capture.push(sid, b"$ ")
+    let nm = pkg::app::notifications::NotificationManager::new(notif_cfg.clone())
+    let mut tracker = PaneTracker::new(db.clone(), config).with_notification_manager(
+        nm,
+    ).with_output_capture(capture)
+    // Answers once, then goes silent (unbound): uncovered from tick 2.
+    insert_watcher(
+        &tracker,
+        sid,
+        StateWatcher::with_source(
+            Box::new(
+                ScriptedSource {
+                    script: vec![Some(ToolState::Active)],
+                    idx: 0,
+                },
+            ),
+        ),
+    )
+    let emitter = CollectingStatusEmitter::new()
+    run_tick(&mut tracker, &emitter)
+    assert(
+        !tracker.notification_manager.as_ref().unwrap().is_waiting(sid),
+        &format("covered on the answering tick"),
+    )
+    run_tick(&mut tracker, &emitter)
+    assert(
+        tracker.notification_manager.as_ref().unwrap().is_waiting(sid),
+        &format("uncovered on the silent tick — the backstop fires"),
+    )
+    let _ = notif_cfg
+}
+
+#[test]
+fn tick_survives_poisoned_capture_lock() {
+    // A capture shard is held by that session's PTY reader thread; if one
+    // panics while holding it, the Mutex stays poisoned forever. Poison
+    // recovery must keep the tick running rather than panicking every tick.
+    let (db, sid) = make_in_memory_db_with_active_session("bash", "/tmp")
+    let mut config = Config::default()
+    config.notifications.enabled = true
+    config.notifications.notify_on_waiting = true
+    config.notifications.idle_threshold_secs = 0
+    let config = Arc::new(RwLock::new(config))
+    let capture = Arc::new(OutputCapture::new())
+    capture.push(sid, b"idle terminal screen\n")
+    // Poison this session's capture shard exactly as a panicking PTY reader
+    // thread would.
+    capture.poison_shard_for_test(sid)
+    assert(capture.shard_is_poisoned(sid), &format("capture shard should be poisoned for the test"))
+    let nm = pkg::app::notifications::NotificationManager::new(
+        config.read_ignore_poison().notifications.clone(),
+    )
+    let mut tracker = PaneTracker::new(db.clone(), config).with_notification_manager(
+        nm,
+    ).with_output_capture(capture)
+    let emitter = CollectingStatusEmitter::new()
+    let mut pm = ProcessMonitor::new()
+    let r1 = tracker.tick(&mut pm, None, &emitter)
+    let r2 = tracker.tick(&mut pm, None, &emitter)
+    assert(r1.is_ok(), &format("tick 1 must succeed over a poisoned capture lock: {r1:?}"))
+    assert(r2.is_ok(), &format("tick 2 must succeed over a poisoned capture lock: {r2:?}"))
+    let nm_ref = tracker.notification_manager.as_ref().unwrap()
+    assert(
+        nm_ref.is_waiting(sid),
+        &format("monitoring must keep working after recovering a poisoned capture lock"),
+    )
+}
+
+#[test]
+fn tick_removes_state_watcher_when_process_exits() {
+    let (db, sid) = make_in_memory_db_with_active_session("claude", "/tmp")
+    let mut tracker = PaneTracker::new(db.clone(), Arc::new(RwLock::new(Config::default())))
+    insert_watcher(
+        &tracker,
+        sid,
+        StateWatcher::with_source(Box::new(pkg::monitor::state_watcher::NullStateSource)),
+    )
+    db.set_session_status(sid, &SessionStatus::Ended).unwrap()
+    let emitter = CollectingStatusEmitter::new()
+    run_tick(&mut tracker, &emitter)
+    assert(!watcher_present(&tracker, sid), &format("watcher for ended session must be pruned"))
+}
+
+#[test]
+fn authoritative_active_transition_clears_waiting_state() {
+    let (db, sid) = make_in_memory_db_with_active_session("claude", "/tmp")
+    let mut notif_cfg = NotificationsConfig {
+        enabled: true,
+        notify_on_waiting: true,
+        waiting_dwell_secs: 0,
+        ..NotificationsConfig::default()
+    }
+    dwell_free_config(&mut notif_cfg)
+    let config = Arc::new(
+        RwLock::new(
+            Config {
+                notifications: notif_cfg.clone(),
+                ..Config::default()
+            },
+        ),
+    )
+    let config = Arc::new(
+        RwLock::new(
+            Config {
+                notifications: notif_cfg.clone(),
+                ..Config::default()
+            },
+        ),
+    )
+    let nm = pkg::app::notifications::NotificationManager::new(notif_cfg)
+    let mut tracker = PaneTracker::new(db.clone(), config).with_notification_manager(nm)
+    let scripted = ScriptedSource { script: vec![Some(ToolState::Active)], idx: 0 }
+    insert_watcher(&tracker, sid, StateWatcher::with_source(Box::new(scripted)))
+    // Directly populate waiting_sessions to simulate a prior authoritative Waiting.
+    {
+        let session = db.get_session(sid).unwrap()
+        let subject = pkg::app::notifications::NotifySubject {
+            session: session.clone(),
+            project_name: "proj".to_string(),
+            project_mode: None,
+        }
+        let surface = pkg::app::notifications::NotifySurface { sink: None, is_banner: false }
+        tracker.notification_manager.as_mut().unwrap().on_authoritative_waiting(
+            subject,
+            "",
+            Instant::now(),
+            surface,
+        )
+        assert(
+            tracker.notification_manager.as_ref().unwrap().is_waiting(sid),
+            &format("pre-condition: session is waiting"),
+        )
+    }
+    // Tick — the watcher emits Active, which should call clear_waiting.
+    let emitter = CollectingStatusEmitter::new()
+    run_tick(&mut tracker, &emitter)
+    assert(
+        !tracker.notification_manager.as_ref().unwrap().is_waiting(sid),
+        &format("Active transition must clear waiting state"),
+    )
+}
+
+#[test]
+fn tick_prunes_watcher_for_session_ended_this_tick() {
+    // Unlike `tick_removes_state_watcher_when_process_exits` (which ends the session
+    // before tick), this test puts the session into `active_sessions`, then lets the
+    // process-exit pass END it, and verifies the watcher is pruned SAME TICK.
+    let db = Arc::new(Database::open_in_memory().unwrap())
+    let proj_id = db.upsert_project("proj", "/tmp", None, false).unwrap()
+    // Use a bogus high PID that is almost certainly not running.
+    let sid = db.create_session(proj_id, "claude", None, Some(999_999), "/tmp").unwrap()
+    let config = Arc::new(RwLock::new(Config::default()))
+    let mut tracker = PaneTracker::new(db.clone(), config)
+    insert_watcher(
+        &tracker,
+        sid,
+        StateWatcher::with_source(Box::new(pkg::monitor::state_watcher::NullStateSource)),
+    )
+    let emitter = CollectingStatusEmitter::new()
+    run_tick(&mut tracker, &emitter)
+    assert(
+        !watcher_present(&tracker, sid),
+        &format("watcher for session ended this tick must be pruned same-tick"),
+    )
+}
+
+#[test]
+fn the_idle_skip_needs_both_signals_and_releases_on_a_new_session() {
+    let db = Arc::new(Database::open_in_memory().unwrap())
+    let config = Arc::new(RwLock::new(Config::default()))
+    let mut tracker = PaneTracker::new(db.clone(), config)
+    let emitter = CollectingStatusEmitter::new()
+    // First tick always runs — nothing has been observed yet.
+    assert(tracker.saw_sessions_last_tick, &format("starts unskippable"))
+    run_tick(&mut tracker, &emitter)
+    assert(!tracker.saw_sessions_last_tick, &format("an empty table must be recorded as such"))
+    // Now both signals agree on idle, so the tick skips and leaves the
+    // observation alone.
+    run_tick(&mut tracker, &emitter)
+    assert(!tracker.saw_sessions_last_tick, &format("still idle"))
+    // A spawn bumps the counter, which is enough on its own to resume.
+    let proj_id = db.upsert_project("proj", "/tmp", None, false).unwrap()
+    db.create_session(proj_id, "claude", None, Some(999_999), "/tmp").unwrap()
+    tracker.active_session_count.fetch_add(1)
+    run_tick(&mut tracker, &emitter)
+    assert(tracker.saw_sessions_last_tick, &format("a counter bump must put the tick back to work"))
+}
+
+#[test]
+fn recorded_zero_exit_code_ends_tool_session_cleanly() {
+    let db = Arc::new(Database::open_in_memory().unwrap())
+    let proj_id = db.upsert_project("proj", "/tmp", None, false).unwrap()
+    // Bogus high PID: almost certainly not running, so the exit pass fires.
+    let sid = db.create_session(proj_id, "claude", None, Some(999_999), "/tmp").unwrap()
+    let config = Arc::new(RwLock::new(Config::default()))
+    let mut tracker = PaneTracker::new(db.clone(), config)
+    tracker.record_reaped_exits(&[(sid, Some(0))])
+    let emitter = CollectingStatusEmitter::new()
+    run_tick(&mut tracker, &emitter)
+    let session = db.get_session(sid).unwrap()
+    assert_eq(
+        session.status,
+        SessionStatus::Ended,
+        "a tool that exited 0 must be recorded as ended, not crashed",
+    )
+    assert_eq(session.exit_code, Some(0))
+    assert(
+        emitter.has(sid, "ended"),
+        &format("frontend must be told 'ended': {:?}", emitter.recorded()),
+    )
+    assert(
+        !tracker.reaped_exit_codes.contains_key(&sid),
+        &format("consumed exit code must not linger"),
+    )
+}
+
+#[test]
+fn tool_session_without_recorded_exit_code_still_crashes() {
+    let db = Arc::new(Database::open_in_memory().unwrap())
+    let proj_id = db.upsert_project("proj", "/tmp", None, false).unwrap()
+    let sid = db.create_session(proj_id, "claude", None, Some(999_999), "/tmp").unwrap()
+    let config = Arc::new(RwLock::new(Config::default()))
+    let mut tracker = PaneTracker::new(db.clone(), config)
+    let emitter = CollectingStatusEmitter::new()
+    run_tick(&mut tracker, &emitter)
+    assert_eq(
+        db.get_session(sid).unwrap().status,
+        SessionStatus::Crashed,
+        "an unobservable tool exit must remain a crash",
+    )
+}
+
+#[test]
+fn record_reaped_exits_keeps_failures_and_ignores_shell_pty_keys() {
+    let db = Arc::new(Database::open_in_memory().unwrap())
+    let proj_id = db.upsert_project("proj", "/tmp", None, false).unwrap()
+    let sid = db.create_session(proj_id, "claude", None, Some(999_999), "/tmp").unwrap()
+    let config = Arc::new(RwLock::new(Config::default()))
+    let mut tracker = PaneTracker::new(db.clone(), config)
+    // -3 is a supporting-terminal shell PTY key, not a session id; None is
+    // an exit ShibaTerm could not observe.
+    tracker.record_reaped_exits(&[(sid, Some(137)), (-3, Some(0)), (42, None)])
+    assert(
+        !tracker.reaped_exit_codes.contains_key(&-3),
+        "assertion failed: !tracker.reaped_exit_codes.contains_key(&-3)",
+    )
+    assert(
+        !tracker.reaped_exit_codes.contains_key(&42),
+        "assertion failed: !tracker.reaped_exit_codes.contains_key(&42)",
+    )
+    let emitter = CollectingStatusEmitter::new()
+    run_tick(&mut tracker, &emitter)
+    let session = db.get_session(sid).unwrap()
+    assert_eq(session.status, SessionStatus::Crashed)
+    assert_eq(session.exit_code, Some(137), "the real failure code must reach the DB")
+}
+
+#[test]
+fn tick_process_exit_triggers_finish_notification() {
+    let db = Arc::new(Database::open_in_memory().unwrap())
+    let proj_id = db.upsert_project("proj", "/tmp", None, false).unwrap()
+    let sid = db.create_session(proj_id, "claude", None, Some(999_999), "/tmp").unwrap()
+    let config = Arc::new(RwLock::new(Config::default()))
+    let notif_cfg = NotificationsConfig {
+        enabled: true,
+        notify_on_finish: true,
+        cooldown_secs: 0,
+        ..NotificationsConfig::default()
+    }
+    let nm = pkg::app::notifications::NotificationManager::new(notif_cfg)
+    let mut tracker = PaneTracker::new(db.clone(), config).with_notification_manager(nm)
+    let emitter = CollectingStatusEmitter::new()
+    run_tick(&mut tracker, &emitter)
+    let nm_ref = tracker.notification_manager.as_ref().unwrap()
+    assert(nm_ref.was_notified(sid), &format("process exit should trigger a finish notification"))
+}
+
+#[test]
+fn tick_applies_live_notification_config_without_restart() {
+    let (db, sid) = make_in_memory_db_with_active_session("bash", "/tmp")
+    let mut config = Config::default()
+    config.notifications.enabled = false
+    config.notifications.notify_on_waiting = false
+    let config = Arc::new(RwLock::new(config))
+    let capture = Arc::new(OutputCapture::new())
+    capture.push(sid, b"$ ")
+    let notif_cfg = NotificationsConfig {
+        enabled: true,
+        notify_on_waiting: true,
+        idle_threshold_secs: 0,
+        ..NotificationsConfig::default()
+    }
+    let nm = pkg::app::notifications::NotificationManager::new(notif_cfg)
+    let mut tracker = PaneTracker::new(db.clone(), config.clone()).with_notification_manager(
+        nm,
+    ).with_output_capture(capture)
+    let emitter = CollectingStatusEmitter::new()
+    run_tick(&mut tracker, &emitter)
+    run_tick(&mut tracker, &emitter)
+    assert(
+        !tracker.notification_manager.as_ref().unwrap().is_waiting(sid),
+        &format("disabled runtime config should suppress waiting notifications"),
+    )
+    {
+        let mut cfg = config.write_ignore_poison()
+        cfg.notifications.enabled = true
+        cfg.notifications.notify_on_waiting = true
+        cfg.notifications.idle_threshold_secs = 0
+    }
+    run_tick(&mut tracker, &emitter)
+    run_tick(&mut tracker, &emitter)
+    assert(
+        tracker.notification_manager.as_ref().unwrap().is_waiting(sid),
+        &format(
+            "enabling notifications in shared runtime config should take effect without restart",
+        ),
+    )
+}
+
+#[test]
+fn sweep_dead_terminal_dedup_removes_unlisted_ids() {
+    let mut dedup: Map<i64, Option<String>> = Map::new()
+    let _ = dedup.insert(1, Some("vim".to_string()))
+    let _ = dedup.insert(2, None)
+    let _ = dedup.insert(3, Some("make".to_string()))
+    let mut live: Set<i64> = Set::new()
+    live.insert(2)
+    PaneTracker::sweep_dead_terminal_dedup(&mut dedup, &live)
+    assert_eq(dedup.len(), 1, "only one live terminal should remain")
+    assert(dedup.contains_key(&2), &format("terminal 2 is still live; must be kept"))
+    assert(!dedup.contains_key(&1), "assertion failed: !dedup.contains_key(&1)")
+    assert(!dedup.contains_key(&3), "assertion failed: !dedup.contains_key(&3)")
+}
+
+#[test]
+fn ensure_state_watcher_is_idempotent_and_persists_through_tick() {
+    let (db, sid) = make_in_memory_db_with_active_session("claude", "/tmp")
+    let config = Arc::new(RwLock::new(Config::default()))
+    let mut tracker = PaneTracker::new(db.clone(), config)
+    let tool = Tool::ClaudeCode
+    pkg::app::pane_tracker::core::ensure_state_watcher(
+        &tracker.state_watchers,
+        sid,
+        &tool,
+        "/tmp",
+        None,
+    )
+    assert(watcher_present(&tracker, sid), &format("watcher must exist after ensure_state_watcher"))
+    // A pre-registered scripted watcher at the same id drives the tick; the
+    // ensure above must not have replaced it.
+    let emitter = CollectingStatusEmitter::new()
+    run_tick(&mut tracker, &emitter)
+    assert(watcher_present(&tracker, sid), &format("watcher must persist through tick"))
+}
+
+#[test]
+fn tick_extracts_live_progress_line_from_capture_buffer() {
+    let (db, sid) = make_in_memory_db_with_active_session("claude", "/tmp")
+    let config = Arc::new(RwLock::new(Config::default()))
+    let capture = Arc::new(OutputCapture::new())
+    capture.push(sid, "· Determining… (16s · 582 tokens)\r\n".as_bytes())
+    let mut tracker = PaneTracker::new(db.clone(), config).with_output_capture(capture)
+    let emitter = FullRecorder::new()
+    run_tick(&mut tracker, &emitter)
+    assert_eq(
+        tracker.last_progress.get(&sid).cloned(),
+        Some(Some("· Determining… (16s · 582 tokens)".to_string())),
+    )
+    run_tick(&mut tracker, &emitter)
+    assert_eq(
+        tracker.last_progress.get(&sid).cloned(),
+        Some(Some("· Determining… (16s · 582 tokens)".to_string())),
+    )
+}
+
+#[test]
+fn tick_extracts_progress_from_supporting_terminal_grid() {
+    let (db, sid) = make_in_memory_db_with_active_session("shell", "/tmp")
+    let term_id = db.insert_supporting_terminal(sid, "pty-shell", "").unwrap()
+    let config = Arc::new(RwLock::new(Config::default()))
+    let capture = Arc::new(OutputCapture::new())
+    // Push to the NEGATIVE key; the session's own grid stays empty.
+    capture.push(
+        0 - term_id,
+        "working...\r· Determining\u{2026} (16s · 582 tokens · esc to interrupt)\r".as_bytes(),
+    )
+    let mut tracker = PaneTracker::new(db.clone(), config).with_output_capture(capture.clone())
+    let emitter = FullRecorder::new()
+    run_tick(&mut tracker, &emitter)
+    assert_eq(
+        tracker.last_progress.get(&sid).cloned(),
+        Some(Some("· Determining… (16s · 582 tokens)".to_string())),
+    )
+}
+
+#[test]
+fn tick_progress_prefers_primary_pty_over_supporting_terminal() {
+    let (db, sid) = make_in_memory_db_with_active_session("claude", "/tmp")
+    let term_id = db.insert_supporting_terminal(sid, "pty-shell", "").unwrap()
+    let config = Arc::new(RwLock::new(Config::default()))
+    let capture = Arc::new(OutputCapture::new())
+    capture.push(sid, "· Determining… (16s · 582 tokens)\r\n".as_bytes())
+    capture.push(0 - term_id, "· Thinking… (5s · 100 tokens)\r\n".as_bytes())
+    let mut tracker = PaneTracker::new(db.clone(), config).with_output_capture(capture)
+    let _ = db.insert_supporting_terminal(sid, "tmux-7", "shell")
+    let emitter = FullRecorder::new()
+    run_tick(&mut tracker, &emitter)
+    assert_eq(
+        tracker.last_progress.get(&sid).cloned(),
+        Some(Some("· Determining… (16s · 582 tokens)".to_string())),
+    )
+}
+
+#[test]
+fn tick_clears_progress_when_authoritative_state_is_waiting() {
+    let (db, sid) = make_in_memory_db_with_active_session("claude", "/tmp")
+    let config = Arc::new(RwLock::new(Config::default()))
+    let capture = Arc::new(OutputCapture::new())
+    capture.push(sid, "· Determining… (16s · 582 tokens · esc to interrupt)\r".as_bytes())
+    // Clear screen + cursor home: the spinner leaves the emulated grid,
+    // stays in the append-only buffer (the exact case this test pins).
+    redraw(&capture, sid, "")
+    let mut tracker = PaneTracker::new(db.clone(), config).with_output_capture(capture)
+    insert_watcher(
+        &tracker,
+        sid,
+        StateWatcher::with_source(
+            Box::new(
+                ScriptedSource {
+                    script: vec![Some(ToolState::Waiting)],
+                    idx: 0,
+                },
+            ),
+        ),
+    )
+    let emitter = FullRecorder::new()
+    run_tick(&mut tracker, &emitter)
+    // A waiting session's stale spinner is cleared exactly once.
+    assert_eq(tracker.last_progress.get(&sid).cloned(), Some(None))
+}
+
+#[test]
+fn a_session_that_rotated_its_transcript_is_rebound_to_the_new_one() {
+    let db = Arc::new(Database::open_in_memory().unwrap())
+    let pid = db.upsert_project("proj", "/code/proj", None, false).unwrap()
+    let sid = db.create_session(
+        pid,
+        "claude",
+        None,
+        Some(u32::saturating_from(std::process::id())),
+        "/code/proj",
+    ).unwrap()
+    db.bind_session_external_id(sid, "claude-code::-code-proj::before").unwrap()
+    let dir = std::fs::TempDir::new().unwrap()
+    // The directory is named as Claude Code names it, because the id this
+    // builds has to be the one a later discovery scan would build.
+    let project_dir = dir.path().join("-code-proj")
+    std::fs::create_dir(&project_dir).unwrap()
+    // Claude Code's real head: an undated bookkeeping line, then the date.
+    let head = fn(text: &str) -> String {
+        format("{{\"type\":\"mode\"}}\n{{\"type\":\"user\",\"timestamp\":\"{text}\"}}\n")
+    }
+    std::fs::write(project_dir.join("before.jsonl"), head("2026-01-01T00:00:00Z")).unwrap()
+    let config = Arc::new(RwLock::new(Config::default()))
+    let mut tracker = PaneTracker::new(db.clone(), config)
+    let mut pass = fn(tracker: &mut PaneTracker) {
+        let mut by_dir: Map<String, Vec<Bound>> = Map::new()
+        let _ = by_dir.insert(
+            project_dir.to_string_lossy(),
+            vec![
+                Bound {
+                    session_id: sid,
+                    stem: Some("before".to_string()),
+                    bound_at: std::time::SystemTime::UNIX_EPOCH,
+                },
+            ],
+        )
+        tracker.rebind_in_dirs(by_dir)
+    }
+    assert(pass(&mut tracker).is_empty(), &format("the first pass only records"))
+    let after = project_dir.join("after.jsonl")
+    std::fs::write(&after, head("2026-01-01T00:05:00Z")).unwrap()
+    pass(&mut tracker)
+    assert_eq(
+        db.get_session(sid).unwrap().external_id.as_deref(),
+        Some("claude-code::-code-proj::after"),
+    )
+}
+
+#[test]
+fn two_sessions_on_one_tool_and_cwd_both_lose_the_probe() {
+    let sessions = vec![
+        probe_session(1, Tool::ClaudeCode, "/code/proj"),
+        probe_session(2, Tool::ClaudeCode, "/code/proj"),
+    ]
+    let denied = sessions_without_a_usable_cwd_probe(&sessions)
+    assert(
+        denied.contains(&1) && denied.contains(&2),
+        "assertion failed: denied.contains(&1) && denied.contains(&2)",
+    )
+}
+
+#[test]
+fn a_lone_session_keeps_its_probe() {
+    let sessions = [probe_session(1, Tool::ClaudeCode, "/code/proj")]
+    assert(
+        sessions_without_a_usable_cwd_probe(&sessions).is_empty(),
+        "assertion failed: sessions_without_a_usable_cwd_probe(&sessions).is_empty()",
+    )
+}
+
+#[test]
+fn two_tools_in_one_directory_do_not_collide() {
+    let sessions = [
+        probe_session(1, Tool::ClaudeCode, "/code/proj"),
+        probe_session(2, Tool::Codex, "/code/proj"),
+    ]
+    assert(
+        sessions_without_a_usable_cwd_probe(&sessions).is_empty(),
+        "assertion failed: sessions_without_a_usable_cwd_probe(&sessions).is_empty()",
+    )
+}
+
+#[test]
+fn the_same_tool_in_two_directories_does_not_collide() {
+    let sessions = [
+        probe_session(1, Tool::ClaudeCode, "/code/proj"),
+        probe_session(2, Tool::ClaudeCode, "/code/two"),
+    ]
+    assert(
+        sessions_without_a_usable_cwd_probe(&sessions).is_empty(),
+        "assertion failed: sessions_without_a_usable_cwd_probe(&sessions).is_empty()",
+    )
+}
+
+#[test]
+fn probes_above_the_threshold_actually_run_concurrently() {
+    // A `Barrier` sized to the session count only
+    // releases when every probe is inside `poll_state` at once, so a serial
+    // implementation hangs here and the test times out rather than passing
+    // for the wrong reason.
+    let n = pkg::app::pane_tracker::core::PARALLEL_PROBE_MIN_SESSIONS
+    let gate = Arc::new(Gate::new(n))
+    let db = Arc::new(Database::open_in_memory().unwrap())
+    let tracker = PaneTracker::new(db.clone(), Arc::new(RwLock::new(Config::default())))
+    let mut ids: Vec<i64> = Vec::new()
+    for i in 1..n as i64 + 1 {
+        ids.push(i)
+        let _ = tracker.state_watchers.lock_ignore_poison()
+    }
+    for id in ids.iter() {
+        insert_watcher(
+            &tracker,
+            *id,
+            StateWatcher::with_source(Box::new(BarrierSource { gate: gate.clone() })),
+        )
+    }
+    let sessions = sessions_for(&ids)
+    let probes = tracker.probe_state_watchers(&sessions)
+    assert_eq(probes.len(), n)
+    let mut all_answered = true
+    for p in probes.iter() {
+        if !p.answered {
+            all_answered = false
+        }
+    }
+    assert(
+        all_answered,
+        &format("every watcher answered, so the backstop must stand down for all of them"),
+    )
+}
+
+#[test]
+fn results_stay_aligned_with_the_sessions_that_produced_them() {
+    // The apply phase zips positionally, so a reordered or short result
+    // vector would attribute one session's state to another — the worst
+    // possible failure of this refactor, and a silent one.
+    let n = pkg::app::pane_tracker::core::PARALLEL_PROBE_MIN_SESSIONS + 3
+    let db = Arc::new(Database::open_in_memory().unwrap())
+    let tracker = PaneTracker::new(db, Arc::new(RwLock::new(Config::default())))
+    let mut ids: Vec<i64> = Vec::new()
+    for i in 1..n as i64 + 1 {
+        ids.push(i)
+    }
+    // Only the even-numbered sessions get a source that answers.
+    for id in ids.iter() {
+        let source: Box<dyn StateSource> = if *id % 2 == 0 {
+            Box::new(AlwaysActive)
+        } else {
+            Box::new(pkg::monitor::state_watcher::NullStateSource)
+        }
+        insert_watcher(&tracker, *id, StateWatcher::with_source(source))
+    }
+    let sessions = sessions_for(&ids)
+    let probes = tracker.probe_state_watchers(&sessions)
+    assert_eq(probes.len(), sessions.len())
+    for (pi, session) in sessions.iter().enumerate() {
+        let probe = &probes[pi]
+        assert_eq(
+            probe.answered,
+            session.id % 2 == 0,
+            "session {} got another session's probe result",
+            session.id,
+        )
+    }
+}
+
+#[test]
+fn a_single_session_takes_the_serial_path() {
+    // Below the threshold the probes run inline — spawning threads for one
+    // filesystem stat is slower than doing it.
+    let db = Arc::new(Database::open_in_memory().unwrap())
+    let tracker = PaneTracker::new(db, Arc::new(RwLock::new(Config::default())))
+    insert_watcher(&tracker, 1, StateWatcher::with_source(Box::new(AlwaysActive)))
+    let probes = tracker.probe_state_watchers(&sessions_for(&[1]))
+    assert_eq(probes.len(), 1)
+    assert(probes[0].answered, "assertion failed: probes[0].answered")
+}
+
+#[test]
+fn no_sessions_probes_nothing() {
+    let db = Arc::new(Database::open_in_memory().unwrap())
+    let tracker = PaneTracker::new(db, Arc::new(RwLock::new(Config::default())))
+    assert(
+        tracker.probe_state_watchers(&[]).is_empty(),
+        "assertion failed: tracker.probe_state_watchers(&[]).is_empty()",
+    )
+}
+
+/// A tick racing the shutdown drain must not classify every live child as
+/// crashed.
+#[test]
+fn monitor_tick_races_close_all() {
+    let db = Arc::new(Database::open_in_memory().unwrap())
+    let proj_id = db.upsert_project("proj", "/tmp", None, false).unwrap()
+    // Bogus PID: `is_process_alive` will report gone, which without the
+    // shutting-down check would classify this AI-tool session as crashed.
+    let sid = db.create_session(proj_id, "claude", None, Some(999_999), "/tmp").unwrap()
+    let pty = pkg::pty::manager::PtyManager::new()
+    // Race: shutdown began; the map is being drained; a tick fires next.
+    pty.begin_shutdown()
+    pty.close_all()
+    assert(pty.is_shutting_down(), "assertion failed: pty.is_shutting_down()")
+    let config = Arc::new(RwLock::new(Config::default()))
+    let mut tracker = PaneTracker::new(db.clone(), config).with_pty_manager(pty)
+    let emitter = CollectingStatusEmitter::new()
+    run_tick(&mut tracker, &emitter)
+    let row = db.get_session(sid).unwrap()
+    assert(
+        row.status == SessionStatus::Active || row.status == SessionStatus::WaitingForInput,
+        &format(
+            "shutting-down flag must short-circuit the exit-detection pass; got {:?}",
+            row.status,
+        ),
+    )
+    assert(row.ended_at.is_none(), &format("no terminal timestamp may be written during shutdown"))
+    assert(
+        !emitter.has(sid, "crashed") && !emitter.has(sid, "ended"),
+        &format("no terminal status may be emitted during shutdown"),
+    )
+}
+
+// Unused-import guards for fixtures shared with sibling test files.
+#[allow(dead_code)]
+fn _fixture_anchors() {
+    let _ = AtomicBool::new(false)
+    let _ = AtomicI64::new(0)
+    let _ = FocusedSessionMap::default
+    let _ = Instant::now()
+}
+
+#[test]
+fn dating_a_transcript_reads_its_head_not_the_file() {
+    let dir = std::fs::TempDir::new().unwrap()
+    let path = dir.path().join("t.jsonl")
+    let made = std::process::Command::new("mkfifo").arg(&path.display().to_string()).status()
+    assert(made.unwrap().success(), "mkfifo")
+    // Counts the bytes taken instead of timing the read.
+    let total: usize = 8 * 1024 * 1024
+    let target = path.clone()
+    let writer = std::thread::spawn(
+        move fn() -> usize {
+            let mut pipe = std::fs::OpenOptions::new().write(true).open(&target).unwrap()
+            let mut sent = 0usize
+            let mut chunk = b"{\"type\":\"user\",\"timestamp\":\"2026-01-01T00:00:00Z\"}\n".to_vec()
+            while sent < total && pipe.write_all(&chunk).is_ok() {
+                sent += chunk.len()
+                chunk = vec![b' '; 4096]
+            }
+            sent
+        },
+    )
+    assert(first_record_timestamp(&path).is_some(), "dated")
+    let sent = writer.join().unwrap()
+    assert(sent < total / 2, &format("read {sent} bytes to date a transcript"))
+}

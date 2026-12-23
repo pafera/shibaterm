@@ -1,0 +1,591 @@
+//! The user-editable model price table, and the cost estimate derived from it.
+//!
+//! Prices live in `config.toml`, not the binary. Deliberately incomplete: a
+//! model with no entry reports its tokens with no cost attached rather than a
+//! guessed number.
+use std::collections::Map
+
+use pkg::base::types::{CostEstimate, ModelSpend, ModelUsage, RepricedEstimate, TokenTotals}
+use pkg::config::pricing_table
+
+/// Multiplier applied to the input rate when a model states no cache-write
+/// rate of its own (the published 5-minute-TTL premium).
+pub const DERIVED_CACHE_WRITE_MULTIPLIER: f64 = 1.25
+
+/// Multiplier applied to the input rate when a model states no cache-*read*
+/// rate of its own.
+pub const DERIVED_CACHE_READ_MULTIPLIER: f64 = 0.1
+
+/// Multiplier applied to the input rate for cache-write tokens written with
+/// the 1-hour TTL.
+pub const DERIVED_CACHE_WRITE_1H_MULTIPLIER: f64 = 2.0
+
+/// Multiplier applied to a request's rates when the tool reports it ran in
+/// fast mode.
+pub const FAST_MODE_MULTIPLIER: f64 = 2.0
+
+/// Multiplier applied to a request's rates when the tool reports it was
+/// served from US data residency. Stacks with every other modifier.
+pub const US_RESIDENCY_MULTIPLIER: f64 = 1.1
+
+/// The qualifier token naming fast mode inside a model id's surcharge suffix.
+pub const SURCHARGE_FAST_TAG: &str = "fast"
+
+/// The qualifier token naming US data residency inside a surcharge suffix.
+pub const SURCHARGE_US_TAG: &str = "us"
+
+/// The qualifier token naming a request billed at its family's prompt-length
+/// tier inside a surcharge suffix.
+pub const SURCHARGE_LP_TAG: &str = "lp"
+
+fn none_f64(v: &Option<f64>) -> bool {
+    v.is_none()
+}
+
+fn none_i64(v: &Option<i64>) -> bool {
+    v.is_none()
+}
+
+fn none_lp(v: &Option<LongPromptTier>) -> bool {
+    v.is_none()
+}
+
+/// A family's prompt-length tier: the boundary, and the multiplier above it.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct LongPromptTier {
+    pub above_tokens: i64
+    pub multiplier: f64
+}
+
+/// USD per million tokens for one model family. Absent cache rates mean
+/// "derive it" via `cached_rate`/`cache_write_rate`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ModelPrice {
+    pub input: f64
+    pub output: f64
+    #[json(default, skip_if = "none_f64")]
+    pub cached: Option<f64>
+    #[json(default, skip_if = "none_f64")]
+    pub cache_write: Option<f64>
+    #[json(default, skip_if = "none_lp")]
+    pub long_prompt: Option<LongPromptTier>
+    #[json(default, skip_if = "none_i64")]
+    pub context_window: Option<i64>
+}
+
+impl ModelPrice {
+    /// Construct a row that derives both cache rates from `input`.
+    pub const fn per_million(input: f64, output: f64) -> Self {
+        ModelPrice {
+            input,
+            output,
+            cached: None,
+            cache_write: None,
+            long_prompt: None,
+            context_window: None,
+        }
+    }
+    /// The rate to charge cache-*read* tokens at.
+    pub fn cached_rate(&self) -> f64 {
+        match self.cached {
+            Some(v) => v
+            None => self.input * DERIVED_CACHE_READ_MULTIPLIER
+        }
+    }
+    /// The rate to charge cache-write tokens at.
+    pub fn cache_write_rate(&self) -> f64 {
+        match self.cache_write {
+            Some(v) => v
+            None => self.input * DERIVED_CACHE_WRITE_MULTIPLIER
+        }
+    }
+    /// The rate to charge 1-hour-TTL cache-write tokens at.
+    pub fn cache_write_1h_rate(&self) -> f64 {
+        self.input * DERIVED_CACHE_WRITE_1H_MULTIPLIER
+    }
+}
+
+/// How the user pays for the tokens ShibaTerm counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[json(rename_all = "snake_case")]
+pub enum BillingMode {
+    /// Billed per token at the provider's published rates.
+    #[default]
+    Api
+    /// A flat periodic fee covers usage.
+    Subscription
+}
+
+impl BillingMode {
+    /// Whether a dollar figure from the price table is what this user pays.
+    pub fn dollars_are_billed(&self) -> bool {
+        match self {
+            BillingMode::Api => true
+            BillingMode::Subscription => false
+        }
+    }
+    /// The noun to put in front of a dollar figure.
+    pub fn cost_label(&self) -> &str {
+        match self {
+            BillingMode::Api => "estimated spend"
+            BillingMode::Subscription => "API-equivalent"
+        }
+    }
+}
+
+/// The shipped table as a map — the source both the load-time overlay and
+/// the save-time override filter compare against.
+pub fn shipped_prices() -> Map<String, ModelPrice> {
+    let mut models = Map::new()
+    for row in pricing_table::price_rows() {
+        let lp = match (row.lp_above, row.lp_multiplier) {
+            (Some(above), Some(mult)) => Some(
+                LongPromptTier { above_tokens: above, multiplier: mult },
+            )
+            _ => None
+        }
+        models.insert(
+            row.prefix.to_string(),
+            ModelPrice {
+                input: row.input,
+                output: row.output,
+                cached: row.cached,
+                cache_write: row.cache_write,
+                long_prompt: lp,
+                context_window: None,
+            },
+        )
+    }
+    models
+}
+
+/// `models` field codec: serialises only overrides (rows differing from
+/// the shipped table, computed from the map alone as `overrides()` does
+/// from `self`); deserialises by overlaying file rows on the shipped
+/// defaults, so a file saved by an older build never hides families
+/// added since.
+pub mod overlay_models {
+    use std::collections::Map
+    use std::json::{JsonError, Value}
+
+    use pkg::config::pricing::{ModelPrice, shipped_prices}
+
+    pub fn to_json(models: &Map<String, ModelPrice>) -> Value {
+        let shipped = shipped_prices()
+        let mut keys = Vec::new()
+        for key in models.keys() {
+            keys.push(key.clone())
+        }
+        keys.sort()
+        let mut obj = std::json::Object::new()
+        for key in keys {
+            if let Some(price) = models.get(&key) {
+                let differs = match shipped.get(&key) {
+                    None => true
+                    Some(s) => s != price
+                }
+                if differs {
+                    obj.insert(key, price.to_json())
+                }
+            }
+        }
+        Value::object(obj)
+    }
+
+    pub fn from_json(v: &Value) -> Result<Map<String, ModelPrice>, JsonError> {
+        let Some(obj) = v.as_object() else {
+            return Err(JsonError::of("expected a table for `models`"))
+        }
+        let mut models = shipped_prices()
+        for (key, row) in obj.iter() {
+            let price = ModelPrice::from_json(row)?
+            models.insert(key.clone(), price)
+        }
+        Ok(models)
+    }
+}
+
+/// Per-million-token prices keyed by a model-id prefix (longest match wins).
+///
+/// Serialisation writes only overrides (rows differing from the shipped
+/// table); deserialisation overlays file rows on the shipped defaults, so a
+/// file saved by an older build never hides families added since.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PricingConfig {
+    #[json(default = "shipped_prices", with = "overlay_models")]
+    pub models: Map<String, ModelPrice>
+    #[json(default)]
+    pub billing_mode: BillingMode
+    #[json(default, skip_if_none)]
+    pub monthly_fee_usd: Option<f64>
+}
+
+impl Default for PricingConfig {
+    fn default() -> Self {
+        PricingConfig {
+            models: shipped_prices(),
+            billing_mode: BillingMode::Api,
+            monthly_fee_usd: None,
+        }
+    }
+}
+
+/// Whether `tag` names only surcharge qualifiers.
+pub fn is_surcharge_tag(tag: &str) -> bool {
+    if tag.is_empty() {
+        return false
+    }
+    for part in tag.split('+') {
+        if part != SURCHARGE_FAST_TAG && part != SURCHARGE_US_TAG && part != SURCHARGE_LP_TAG {
+            return false
+        }
+    }
+    true
+}
+
+/// Split a model id into the family id a price row resolves against and the
+/// surcharge qualifier a request carried, if any. A `#` whose tail is not a
+/// known qualifier is left alone.
+pub fn split_surcharge(model: &str) -> (String, Option<String>) {
+    match model.rfind('#') {
+        None => (model.to_string(), None)
+        Some(hash) => {
+            let tag = &model[hash + 1..]
+            if is_surcharge_tag(tag) {
+                (model[..hash].to_string(), Some(tag.to_string()))
+            } else {
+                (model.to_string(), None)
+            }
+        }
+    }
+}
+
+/// The multiplier a surcharge qualifier applies to a row's rates.
+pub fn surcharge_multiplier(tag: &Option<String>, row: &Option<ModelPrice>) -> f64 {
+    let Some(t) = tag else {
+        return 1.0
+    }
+    let tag = t.as_str()
+    let mut multiplier = 1.0
+    for part in tag.split('+') {
+        if part == SURCHARGE_FAST_TAG {
+            multiplier *= FAST_MODE_MULTIPLIER
+        } else if part == SURCHARGE_US_TAG {
+            multiplier *= US_RESIDENCY_MULTIPLIER
+        } else if part == SURCHARGE_LP_TAG {
+            multiplier *= match row {
+                Some(r) => match r.long_prompt {
+                    Some(t) => t.multiplier
+                    None => 1.0
+                }
+                None => 1.0
+            }
+        } else {
+            return 1.0
+        }
+    }
+    multiplier
+}
+
+/// Strip a trailing context-tier suffix, returning family and tier tag.
+pub fn split_context_tier(model: &str) -> (String, Option<String>) {
+    let (stripped, _) = split_surcharge(model)
+    let Some(open) = stripped.rfind('[') else {
+        return (stripped, None)
+    }
+    if !stripped.ends_with(']') {
+        return (stripped, None)
+    }
+    let tag = &stripped[open + 1..stripped.len() - 1]
+    if tag.is_empty() || !tag.chars().all(fn(c) { c.is_ascii_alphanumeric() }) {
+        return (stripped, None)
+    }
+    (stripped[..open].to_string(), Some(tag.to_string()))
+}
+
+/// Copilot writes Claude ids with dots; the table keys them with dashes.
+pub fn canonical_model_id(model: &str) -> String {
+    let (family, _) = split_surcharge(model)
+    if family.starts_with("claude-") && family.contains('.') {
+        family.replace('.', "-")
+    } else {
+        family
+    }
+}
+
+/// Whether `model` belongs to a family that bills a long-context premium.
+pub fn bills_long_context_premium(model: &str, premium: &[String]) -> bool {
+    let family = canonical_model_id(model)
+    for p in premium {
+        if family.starts_with(p.as_str()) {
+            return true
+        }
+    }
+    false
+}
+
+/// Id tokens naming a sibling model at another size, not a snapshot.
+pub const SIZE_TIERS: &[&str] = &["mini", "nano", "pro"]
+
+/// The dash- or dot-separated generation numbers (tokens of one or two digits).
+/// A parse failure among the short tokens stops the scan entirely (it does not
+/// skip).
+pub fn generation_numbers(id: &str) -> Vec<i64> {
+    let mut out = Vec::new()
+    for tok in id.split(['-', '.']) {
+        if tok.len() > 2 {
+            continue
+        }
+        if tok.starts_with('-') {
+            break
+        }
+        let Ok(n) = tok.parse::<i64>() else {
+            break
+        }
+        out.push(n)
+    }
+    out
+}
+
+impl PricingConfig {
+    /// Longest-prefix lookup. A row never claims an id whose remainder
+    /// names a size tier the row doesn't (`gpt-4o` does not price
+    /// `gpt-4o-mini`).
+    pub fn resolved_row(&self, model: &str) -> Option<(String, ModelPrice)> {
+        let model = canonical_model_id(model)
+        let mut best: Option<(String, ModelPrice)> = None
+        for (prefix, price) in self.models.iter() {
+            if let Some(rest) = model.strip_prefix(prefix.as_str()) {
+                let mut blocked = false
+                for tok in rest.split(['-', '[']) {
+                    for tier in SIZE_TIERS {
+                        if tok == *tier {
+                            blocked = true
+                        }
+                    }
+                }
+                if !blocked {
+                    let better = match &best {
+                        None => true
+                        Some((bp, _)) => prefix.len() > bp.len()
+                    }
+                    if better {
+                        best = Some((prefix.clone(), *price))
+                    }
+                }
+            }
+        }
+        best
+    }
+    /// Longest-prefix lookup.
+    pub fn price_for(&self, model: &str) -> Option<ModelPrice> {
+        match self.resolved_row(model) {
+            Some((_, price)) => Some(price)
+            None => None
+        }
+    }
+    /// Whether `model` resolved to a row whose generation is older than
+    /// the id itself names.
+    pub fn resolved_generation_is_stale(&self, model: &str) -> bool {
+        let (family, _) = split_context_tier(model)
+        let Some((prefix, _)) = self.resolved_row(&family) else {
+            return false
+        }
+        let model_gen = generation_numbers(&canonical_model_id(&family))
+        let row_gen = generation_numbers(&prefix)
+        if model_gen.len() <= row_gen.len() {
+            return false
+        }
+        for (a, b) in model_gen.iter().zip(row_gen.iter()) {
+            if *a != *b {
+                return false
+            }
+        }
+        true
+    }
+    /// Context window of `model`'s row; `None` if unstated or the row is an older generation's.
+    pub fn context_window_for(&self, model: &str) -> Option<i64> {
+        if self.resolved_generation_is_stale(model) {
+            return None
+        }
+        self.price_for(model)?.context_window.filter(fn(w) { *w > 0 })
+    }
+    /// The model id to bank a response under, `#lp`-tagged when the prompt
+    /// passed its family's tier boundary.
+    pub fn tag_long_prompt(&self, model: &str, tokens: TokenTotals) -> String {
+        let (family, existing) = split_surcharge(model)
+        let Some(p) = self.price_for(&family) else {
+            return model.to_string()
+        }
+        let Some(tier) = p.long_prompt else {
+            return model.to_string()
+        }
+        if let Some(tag) = &existing {
+            for part in tag.split('+') {
+                if part == SURCHARGE_LP_TAG {
+                    return model.to_string()
+                }
+            }
+        }
+        let prompt = tokens.input + tokens.cached + tokens.cache_write + tokens.cache_write_1h
+        if prompt <= tier.above_tokens {
+            return model.to_string()
+        }
+        match existing {
+            Some(tag) => format("{family}#{tag}+{SURCHARGE_LP_TAG}")
+            None => format("{family}#{SURCHARGE_LP_TAG}")
+        }
+    }
+    /// Whether this table prices `model` at a rate accounting for its tier.
+    pub fn tier_is_explicitly_priced(&self, model: &str) -> bool {
+        for prefix in self.models.keys() {
+            if model.starts_with(prefix.as_str()) && prefix.contains('[') {
+                return true
+            }
+        }
+        false
+    }
+    /// USD for one bucket at one model's rates, times its surcharge.
+    pub fn cost_of(&self, model: &str, tokens: TokenTotals) -> Option<f64> {
+        let (family, surcharge) = split_surcharge(model)
+        let p = self.price_for(&family)?
+        const PER_MILLION: f64 = 1_000_000.0
+        let base = (tokens.input as f64 * p.input +
+            tokens.output as f64 * p.output +
+            tokens.cached as f64 * p.cached_rate() +
+            tokens.cache_write as f64 * p.cache_write_rate() +
+            tokens.cache_write_1h as f64 * p.cache_write_1h_rate()) /
+            PER_MILLION
+        Some(base * surcharge_multiplier(&surcharge, &Some(p)))
+    }
+    /// Net USD caching saved: reads discounted, minus the write premium.
+    pub fn cache_savings_usd(&self, model: &str, tokens: TokenTotals) -> Option<f64> {
+        let (family, surcharge) = split_surcharge(model)
+        let p = self.price_for(&family)?
+        const PER_MILLION: f64 = 1_000_000.0
+        let read_savings = tokens.cached as f64 * (p.input - p.cached_rate())
+        let write_premium = tokens.cache_write as f64 * (p.cache_write_rate() - p.input) +
+            tokens.cache_write_1h as f64 * (p.cache_write_1h_rate() - p.input)
+        Some(
+            (read_savings - write_premium) /
+                PER_MILLION *
+                surcharge_multiplier(&surcharge, &Some(p)),
+        )
+    }
+    /// Price one `ModelUsage` bucket into a `ModelSpend` row.
+    pub fn model_spend(&self, bucket: ModelUsage) -> ModelSpend {
+        let cache_savings = match &bucket.model {
+            None => None
+            Some(m) => self.cache_savings_usd(m, bucket.usage)
+        }
+        let ledger = vec![bucket.clone()]
+        ModelSpend {
+            cost: self.estimate(&ledger),
+            cache_hit_rate: bucket.usage.cache_hit_rate(),
+            cache_savings_usd: cache_savings,
+            model: bucket.model,
+            sessions: bucket.sessions,
+            usage: bucket.usage,
+        }
+    }
+    /// USD across a ledger; `Some` only when every model is priced.
+    pub fn cost_of_ledger(&self, ledger: &[ModelUsage]) -> Option<f64> {
+        let mut total = 0.0
+        for entry in ledger {
+            let Some(m) = &entry.model else {
+                return None
+            }
+            let model = m.as_str()
+            total += self.cost_of(model, entry.usage)?
+        }
+        Some(total)
+    }
+    /// What `ledger`'s pooled tokens would cost at `target_model`'s rates.
+    pub fn reprice_ledger(
+        &self,
+        ledger: &[ModelUsage],
+        target_model: &str,
+    ) -> Option<RepricedEstimate> {
+        let mut pooled = TokenTotals::default()
+        for entry in ledger {
+            pooled.add(entry.usage)
+        }
+        let reprice_usd = self.cost_of(target_model, pooled)?
+        let current_usd = self.cost_of_ledger(ledger).unwrap_or(0.0)
+        Some(
+            RepricedEstimate {
+                current_usd,
+                reprice_usd,
+                delta_usd: reprice_usd - current_usd,
+            },
+        )
+    }
+    /// The rows that are not what this build ships.
+    pub fn overrides(&self) -> Vec<(String, ModelPrice)> {
+        let shipped = shipped_prices()
+        let mut keys = Vec::new()
+        for prefix in self.models.keys() {
+            keys.push(prefix.clone())
+        }
+        keys.sort()
+        let mut out = Vec::new()
+        for prefix in keys {
+            if let Some(price) = self.models.get(&prefix) {
+                let differs = match shipped.get(&prefix) {
+                    None => true
+                    Some(s) => s != price
+                }
+                if differs {
+                    out.push((prefix, *price))
+                }
+            }
+        }
+        out
+    }
+    /// One warning per recent model that has no price row.
+    pub fn unpriced_recent_model_warnings(&self, recent_models: &[String]) -> Vec<String> {
+        let mut out = Vec::new()
+        for m in recent_models {
+            if self.price_for(m).is_none() {
+                out.push(
+                    format(
+                        "`{m}` has recent recorded usage and no price — add a [pricing.models.\"{m}\"] block, or set one from Settings → Pricing.",
+                    ),
+                )
+            }
+        }
+        out
+    }
+    /// Roll a per-model breakdown up into one estimate.
+    pub fn estimate(&self, by_model: &[ModelUsage]) -> CostEstimate {
+        let mut out = CostEstimate::default()
+        let premium = pricing_table::long_context_premium_prefixes()
+        for bucket in by_model {
+            if bucket.usage.is_empty() {
+                out.unmeasured_sessions += bucket.sessions
+                continue
+            }
+            let priced = match &bucket.model {
+                None => None
+                Some(m) => self.cost_of(m, bucket.usage)
+            }
+            match priced {
+                Some(usd) => {
+                    out.usd += usd
+                    if let Some(model) = &bucket.model {
+                        if self.resolved_generation_is_stale(model) {
+                            out.stale_priced_sessions += bucket.sessions
+                        }
+                        let (_, tier) = split_context_tier(model)
+                        if tier.is_some() && bills_long_context_premium(model, &premium) &&
+                            !self.tier_is_explicitly_priced(model) {
+                            out.long_context_sessions += bucket.sessions
+                        }
+                    }
+                }
+                None => out.unpriced_sessions += bucket.sessions
+            }
+        }
+        out
+    }
+}

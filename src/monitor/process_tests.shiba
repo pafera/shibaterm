@@ -1,0 +1,159 @@
+//! Tests for `process.shiba`. Children are killed and reaped; no wall-clock
+//! asserts.
+use std::process
+use std::thread
+
+use pkg::monitor::process::ProcessMonitor
+
+#[test]
+fn is_process_alive_detects_pid_reuse_via_start_time() {
+    // Must reject a PID whose start_time no longer matches the baseline —
+    // the signature of OS PID recycling.
+    let monitor = ProcessMonitor::new()
+    let pid = u32::saturating_from(process::id())
+    let real_start = monitor.process_start_time(pid).unwrap()
+    // Matching baseline -> alive.
+    assert(monitor.is_process_alive(pid, Some(real_start)), "matching baseline")
+    // No baseline -> plain liveness check -> alive.
+    assert(monitor.is_process_alive(pid, None), "no baseline")
+    // Mismatched start_time (simulated PID reuse) -> treated as dead.
+    assert(!monitor.is_process_alive(pid, Some(real_start.wrapping_add(1))), "pid reuse")
+    // A PID that is almost certainly not running is dead regardless.
+    assert(!monitor.is_process_alive(4294967294, None), "huge pid dead")
+    assert_eq(monitor.process_start_time(4294967294), None)
+}
+
+/// Targeted refresh must still answer liveness for given PIDs, including
+/// evicting one that has since exited.
+#[test]
+fn refresh_pids_answers_liveness_for_the_pids_it_was_given() {
+    let mut monitor = ProcessMonitor::new()
+    let mut cmd = process::Command::new("/bin/sleep")
+    cmd.arg("30")
+    let mut child = cmd.spawn().unwrap()
+    let child_pid = child.id()
+    let own_pid = u32::saturating_from(process::id())
+    monitor.refresh_pids(&[own_pid, child_pid])
+    assert(monitor.is_pid_running(own_pid), "own pid running")
+    assert(monitor.is_pid_running(child_pid), "child running")
+    child.kill().unwrap()
+    child.wait().unwrap()
+    monitor.refresh_pids(&[own_pid, child_pid])
+    assert(monitor.is_pid_running(own_pid), "own pid still running")
+    assert(
+        !monitor.is_pid_running(child_pid),
+        "an exited PID in the refresh set must be evicted, not held live",
+    )
+}
+
+/// A PID listed twice must not evict itself: sysinfo 0.39 treats a
+/// repeated PID in the update list as going away, so without dedup this
+/// reads as dead.
+#[test]
+fn refresh_pids_with_a_duplicate_pid_still_reports_it_alive() {
+    let mut monitor = ProcessMonitor::new()
+    let own_pid = u32::saturating_from(process::id())
+    monitor.refresh_pids(&[own_pid, own_pid])
+    assert(monitor.is_pid_running(own_pid), "duplicate pid alive")
+}
+
+#[test]
+fn command_line_names_a_listed_pid_without_its_path() {
+    let mut cmd = process::Command::new("/bin/sleep")
+    cmd.arg("30")
+    let mut child = cmd.spawn().unwrap()
+    let monitor = ProcessMonitor::for_pids(&[child.id()])
+    let line = monitor.command_line(child.id())
+    let _ = child.kill()
+    let _ = child.wait()
+    assert_eq(line.as_deref(), Some("sleep 30"))
+    assert_eq(monitor.command_line(4294967294), None)
+}
+
+#[test]
+fn refresh_pids_with_no_pids_is_a_no_op() {
+    let mut monitor = ProcessMonitor::new()
+    let own_pid = u32::saturating_from(process::id())
+    monitor.refresh_pids(&[])
+    assert(monitor.is_pid_running(own_pid), "own pid after empty refresh")
+}
+
+/// `ProcessMonitor::new` must populate the table in one walk; a second
+/// `refresh_all` must not lose the pid we care about.
+#[test]
+fn new_populates_the_process_table_in_one_walk() {
+    let mut monitor = ProcessMonitor::new()
+    let own_pid = u32::saturating_from(process::id())
+    assert(
+        monitor.is_pid_running(own_pid),
+        "the single refresh_all in new() must populate the table",
+    )
+    monitor.refresh_all()
+    assert(monitor.is_pid_running(own_pid), "own pid after second walk")
+}
+
+/// Dividing by 4 silently dropped 3/4 of the table — recently spawned children
+/// (the highest PIDs, i.e. the tail of the list) vanished.
+#[test]
+fn refresh_all_sees_recently_spawned_pids() {
+    let mut children: Vec<process::Child> = Vec::new()
+    let mut pids: Vec<u32> = Vec::new()
+    for _ in 0..8 {
+        let mut cmd = process::Command::new("/bin/sleep")
+        cmd.arg("30")
+        let mut child = cmd.spawn().unwrap()
+        pids.push(child.id())
+        children.push(child)
+    }
+    let mut monitor = ProcessMonitor::new()
+    assert(monitor.table_len_for_test() >= pids.len(), "whole-table walk must populate many rows")
+    for pid in &pids {
+        assert(monitor.is_pid_running(*pid), "recently spawned pid must be in the table")
+    }
+    for child in &mut children {
+        let _ = child.kill()
+        let _ = child.wait()
+    }
+}
+
+/// A short-lived python3 that sleeps then execs `sleep` makes the change
+/// observable from outside.
+///
+/// Both refresh paths (`refresh_pids` and `refresh_all`) are exercised.
+#[test]
+fn argv_is_cached_across_refresh_after_exec() {
+    let mut cmd = process::Command::new("/usr/bin/python3")
+    cmd.arg("-c")
+    cmd.arg("import os,time; time.sleep(0.5); os.execv('/bin/sleep', ['sleep','30'])")
+    let mut child = cmd.spawn().unwrap()
+    let pid = child.id()
+    let mut monitor = ProcessMonitor::for_pids(&[pid])
+    let first = monitor.command_line(pid)
+    // Poll with a FRESH monitor (its table holds no cache for this pid)
+    // until the exec is externally visible, bounded at ~5 s.
+    let mut exec_seen = false
+    let mut attempts = 0
+    while attempts < 100 && !exec_seen {
+        let probe = ProcessMonitor::for_pids(&[pid])
+        if probe.command_line(pid).as_deref() == Some("sleep 30") {
+            exec_seen = true
+        } else {
+            thread::sleep(std::time::Duration::from_millis(50))
+        }
+        attempts += 1
+    }
+    monitor.refresh_pids(&[pid])
+    let after_pids = monitor.command_line(pid)
+    monitor.refresh_all()
+    let after_all = monitor.command_line(pid)
+    let _ = child.kill()
+    let _ = child.wait()
+    assert(first.is_some(), &format("first argv captured: {first:?}"))
+    assert(
+        first.as_deref().unwrap().contains("python3"),
+        &format("first argv is the pre-exec python3: {first:?}"),
+    )
+    assert(exec_seen, "the exec to `sleep` must be observed before asserting the cache")
+    assert_eq(after_pids, first, "argv must be cached across refresh_pids (OnlyIfNotSet)")
+    assert_eq(after_all, first, "argv must be cached across refresh_all (OnlyIfNotSet)")
+}

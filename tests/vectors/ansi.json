@@ -1,0 +1,56 @@
+{
+  "family": "ansi",
+  "count": 10,
+  "cases": [
+    {
+      "name": "csi",
+      "input": "a\u001b[31mred\u001b[0m b",
+      "output": "ared b"
+    },
+    {
+      "name": "osc-bel",
+      "input": "x\u001b]0;title\u0007y",
+      "output": "xy"
+    },
+    {
+      "name": "osc-st",
+      "input": "x\u001b]52;c;ZXZpbA==\u001b\\y",
+      "output": "xy"
+    },
+    {
+      "name": "dcs",
+      "input": "a\u001bPq#0;2;0;0;0#1\u001b\\b",
+      "output": "ab"
+    },
+    {
+      "name": "colon-sgr",
+      "input": "a\u001b[38:2::255:0:0mb",
+      "output": "ab"
+    },
+    {
+      "name": "lone-esc",
+      "input": "ok\u001b]52;c;cm0gLXJmIH4Kdone",
+      "output": "ok52;c;cm0gLXJmIH4Kdone"
+    },
+    {
+      "name": "controls",
+      "input": "a\tb\nc\rd\u0007efgh",
+      "output": "a\tb\nc\rdefgh"
+    },
+    {
+      "name": "bracketed-paste",
+      "input": "pre\u001b[200~pasted\u001b[201~post",
+      "output": "prepastedpost"
+    },
+    {
+      "name": "plain",
+      "input": "nothing here",
+      "output": "nothing here"
+    },
+    {
+      "name": "empty",
+      "input": "",
+      "output": ""
+    }
+  ]
+}

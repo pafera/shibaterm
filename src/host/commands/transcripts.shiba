@@ -1,0 +1,712 @@
+//! Transcript IPC handlers: read one session's stored output, search across
+//! every session that has one, and export one or many as Markdown.
+//!
+//! `MIN_QUERY_LEN` is `transcript_search_min_query_len` from
+//! `shared/runtime-constants.json`. Return structs serialise in field order.
+use std::collections::Map
+use std::collections::Set
+use std::fs
+use std::io::Write
+use std::path::Path
+use std::time::{DateTime, SystemTime}
+
+use pkg::app::state::AppState
+use pkg::base::error::ShibatermError
+use pkg::base::types::{Session, SessionLabel, datetime_json}
+use pkg::db::sessions::SessionLabelFilters
+use pkg::host::commands::helpers::{TRANSCRIPT_EXPORT_FILE, db_error, validate_user_dir_path, validate_user_file_path, write_validated_user_file}
+use pkg::monitor::transcript::{Matcher, TranscriptSnippet, TranscriptStore}
+use pkg::redact::redact::{RedactionReport, SecretKind, locate_secrets, redact_secrets, redact_with_report}
+
+/// How many recent sessions a search will consider. Intersected with the
+/// transcript directory, so cost is bounded by whichever is smaller.
+///
+/// The full-text index made reach cost one wider SQLite query rather than
+/// more gunzip, so what this bounds today is how far back "search
+/// everything" honestly means — 5000 sessions is years of history.
+///
+/// Still a bound, not "all": the index is an accelerator, not a guarantee —
+/// a corpus the backfill hasn't reached is scanned, and that scan stays finite.
+pub const SEARCH_CANDIDATE_LIMIT: u32 = 5000
+
+/// Shortest query worth running.
+const MIN_QUERY_LEN: usize = 3
+
+/// Ceiling on the scrollback handed back to a remounting terminal.
+///
+/// xterm trims to its own line cap the moment this lands, so a larger slice
+/// would be decompressed, base64'd, parsed, then discarded. 128 KiB exceeds any
+/// scrollback setting and stays small enough to cross the wire without a
+/// visible pause.
+pub const SCROLLBACK_RESTORE_LIMIT: usize = 128 * 1024
+
+/// Upper bound on sessions one bulk export writes. A thousand files is
+/// already past the point where anyone reads the index rather than
+/// searching it. Reported back, not silently applied — see
+/// [`BulkExportSummary`].
+pub const BULK_EXPORT_LIMIT: u32 = 1000
+
+/// Cap on a slug, so a tool that writes a paragraph-long title cannot push a
+/// file name past what a filesystem accepts.
+pub const SLUG_LIMIT: usize = 48
+
+/// One session whose transcript matched, with the session metadata a palette
+/// row needs to label it. The transcript store supplies the match; the DB
+/// supplies the label.
+#[derive(Debug, Clone, Serialize)]
+pub struct TranscriptSearchHit {
+    pub session_id: i64
+    pub project_id: i64
+    pub project_name: String
+    pub tool: String
+    pub title: Option<String>
+    #[json(with = "datetime_json")]
+    pub started_at: DateTime
+    pub match_count: usize
+    pub snippets: Vec<TranscriptSnippet>
+}
+
+/// Where one session's transcript holds credential-shaped runs, for the
+/// "secrets seen" panel.
+///
+/// Line numbers only, never the values: handing the renderer the strings a
+/// heuristic believes are secrets would leak a missed one into a second place.
+/// Deliberately not part of any export — this is a local view of what is on
+/// disk, not a document.
+#[derive(Debug, Clone, Serialize)]
+pub struct SessionSecretReport {
+    /// Lines a rule matched, or that already carry a `[redacted]` marker.
+    pub redacted: usize
+    /// Lines credential-shaped but unmatched — still present, flagged only.
+    pub suspected: usize
+    pub locations: Vec<pkg::redact::redact::SecretLocation>
+}
+
+/// What a bulk export produced.
+///
+/// `skipped` is not an error count: discovery-imported sessions and
+/// recording-off sessions legitimately have no transcript, and the user
+/// needs to be told rather than left to notice the gaps.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct BulkExportSummary {
+    /// The directory that was created, which is a *sub*directory of the one
+    /// the user picked.
+    pub path: String
+    pub exported: usize
+    /// Sessions in scope with no stored transcript.
+    pub skipped: usize
+    /// True when the scope held more than [`BULK_EXPORT_LIMIT`] sessions.
+    pub truncated: bool
+}
+
+fn io_error(path: &str, e: &std::io::Error) -> ShibatermError {
+    ShibatermError::Io {
+        path: Some(path.to_string()),
+        message: format("{e}"),
+    }
+}
+
+fn read_body(transcripts: &TranscriptStore, session_id: i64) -> Result<String, ShibatermError> {
+    match transcripts.read(session_id) {
+        Ok(Some(body)) => Ok(body)
+        Ok(None) => Err(
+            ShibatermError::NotFound { resource: format("transcript for session {session_id}") },
+        )
+        Err(e) => Err(
+            ShibatermError::Io {
+                path: None,
+                message: format("{e}"),
+            },
+        )
+    }
+}
+
+/// The stored transcript for one session, or `None` when it has none — no
+/// output, a deleted transcript, or a discovery-imported session (output
+/// happened in another terminal, no record here).
+pub fn get_session_transcript(state: &AppState, session_id: i64) -> Result<
+    Option<String>,
+    ShibatermError,
+> {
+    match state.storage.transcripts.read(session_id) {
+        Ok(body) => Ok(body)
+        Err(e) => Err(
+            ShibatermError::Io {
+                path: None,
+                message: format("{e}"),
+            },
+        )
+    }
+}
+
+/// The tail of a session's stored transcript, for repainting a terminal's
+/// scrollback when its pane mounts.
+///
+/// A terminal's contents live only in its xterm instance. `get_pty_replay`
+/// repaints the *current screen* from the monitor's emulator, fine for a
+/// pane that never went away — but the LRU cap unmounting a background tab,
+/// or reopening a dormant session, destroys the instance entirely, and
+/// everything above the visible grid is simply gone. This recovers it from
+/// the gzipped transcript on disk.
+///
+/// Returns plain text, not a byte replay: the stored transcript is already
+/// ANSI-stripped and carriage-return repaints collapsed to their final frame
+/// at write time, so this cannot inject escape sequences into the pane.
+pub fn get_pty_scrollback(state: &AppState, session_id: i64) -> Result<
+    Option<String>,
+    ShibatermError,
+> {
+    match state.storage.transcripts.tail(session_id, SCROLLBACK_RESTORE_LIMIT) {
+        Ok(body) => Ok(body)
+        Err(e) => Err(
+            ShibatermError::Io {
+                path: None,
+                message: format("{e}"),
+            },
+        )
+    }
+}
+
+/// What redaction will do to this session's transcript, without writing
+/// anything. Called before the save dialog opens, so the user learns what's
+/// about to leave the machine while they can still decide not to.
+///
+/// Returns counts only, never the values — handing the renderer the exact
+/// strings a heuristic believes are secrets would leak a missed one into a
+/// second place.
+pub fn preview_transcript_redaction(state: &AppState, session_id: i64) -> Result<
+    RedactionReport,
+    ShibatermError,
+> {
+    let session = state.storage.db.get_session(session_id).map_err(db_error)?
+    let project_name = match state.storage.db.get_project_by_id(session.project_id) {
+        Ok(project) => project.map(fn(p) { p.name })
+        Err(e) => return Err(db_error(e))
+    }
+    let body = read_body(&state.storage.transcripts, session_id)?
+    // Same function the export uses, so the preview counts what the file will
+    // actually contain, header included.
+    let (_, report) = redact_with_report(
+        &render_markdown_document(&session, project_name.as_deref(), &body),
+    )
+    Ok(report)
+}
+
+/// Where this session's transcript holds credential-shaped runs, so the user
+/// can find and purge it. Line numbers only — never the values.
+///
+/// Distinct from [`preview_transcript_redaction`]: that counts what an
+/// *export* would do to the document, this locates what is *stored*, on the
+/// raw lines a viewer can jump to.
+pub fn session_secret_report(state: &AppState, session_id: i64) -> Result<
+    SessionSecretReport,
+    ShibatermError,
+> {
+    let body = read_body(&state.storage.transcripts, session_id)?
+    let locations = locate_secrets(&body)
+    // Line counts, not value counts: the panel lists lines, and a stored
+    // transcript is already redacted, so `redact_with_report` would report
+    // zero. A line is `redacted` if it matched a rule or already carries a
+    // marker; everything else located is only suspected.
+    let mut redacted = 0usize
+    for l in locations.iter() {
+        if l.kind == SecretKind::Redacted {
+            redacted += 1
+        }
+    }
+    let total = locations.len()
+    Ok(
+        SessionSecretReport {
+            redacted,
+            suspected: total - redacted,
+            locations,
+        },
+    )
+}
+
+/// Delete one session's stored transcript, leaving the session row — and its
+/// history and cost — intact. The purge half of the secrets panel.
+///
+/// A session still running begins a fresh transcript from its next output, so
+/// the caller should only offer this for a session that has ended; the file
+/// this removes is the one that held the credential.
+pub fn purge_session_transcript(state: &AppState, session_id: i64) -> Result<(), ShibatermError> {
+    state.storage.transcripts.delete(session_id)
+    // The row stops claiming a transcript the viewer can no longer open. The
+    // next discovery scan would reach the same conclusion, but not until it
+    // runs, and until then the UI offers a transcript that is gone.
+    state.storage.db.mark_transcript_missing(session_id).map_err(db_error)?
+    Ok(())
+}
+
+/// Render one session's transcript as a Markdown document and write it to a
+/// user-chosen path.
+///
+/// The stored transcript is already clean text (ANSI stripped,
+/// carriage-return repaints collapsed at write time — see
+/// `monitor::transcript`), so the export is a metadata header plus the
+/// stored body in a fenced block. Nothing re-derived, keeping the exported
+/// file identical to what the viewer showed.
+///
+/// Path validated exactly as a settings backup: no `..`, `.md`/`.txt`
+/// extension, containment inside Downloads/Documents/Desktop/the config dir
+/// after canonicalisation. See `validate_user_file_path` for the threat model.
+///
+/// Returns the resolved path actually written, not always the one passed in
+/// (symlinked directories resolve to their real location).
+pub fn export_session_transcript(state: &AppState, session_id: i64, path: &str) -> Result<
+    String,
+    ShibatermError,
+> {
+    let validated = validate_user_file_path(path, true, &TRANSCRIPT_EXPORT_FILE)?
+    let session = state.storage.db.get_session(session_id).map_err(db_error)?
+    let project_name = match state.storage.db.get_project_by_id(session.project_id) {
+        Ok(project) => project.map(fn(p) { p.name })
+        Err(e) => return Err(db_error(e))
+    }
+    let body = read_body(&state.storage.transcripts, session_id)?
+    let document = render_markdown(&session, project_name.as_deref(), &body)
+    write_validated_user_file(&validated, &document, &TRANSCRIPT_EXPORT_FILE)?
+    Ok(validated.display().to_string())
+}
+
+/// IPC: the same transcript document, returned rather than written.
+///
+/// The clipboard is an export destination like any other, so this runs the
+/// identical `render_markdown`. A separate command, not a flag on
+/// `export_session_transcript`: this one names no path, so no write-path
+/// validation applies or is bypassed.
+pub fn session_transcript_markdown(state: &AppState, session_id: i64) -> Result<
+    String,
+    ShibatermError,
+> {
+    let session = state.storage.db.get_session(session_id).map_err(db_error)?
+    let project_name = match state.storage.db.get_project_by_id(session.project_id) {
+        Ok(project) => project.map(fn(p) { p.name })
+        Err(e) => return Err(db_error(e))
+    }
+    let body = read_body(&state.storage.transcripts, session_id)?
+    Ok(render_markdown(&session, project_name.as_deref(), &body))
+}
+
+/// Export every session in a scope as a folder of Markdown files plus an
+/// index.
+///
+/// The scope is the same [`SessionLabelFilters`] a search uses, so "this
+/// project, in March, Claude Code only" needs no second grammar. Each file
+/// is [`render_markdown`] — the identical document the single-session export
+/// writes, redaction included.
+///
+/// `dir` is a directory the user picked; the export creates its *own*
+/// subdirectory inside it and writes only there. The caller-supplied string
+/// is validated and never joined with anything else caller-supplied; every
+/// file name is generated here from a slug that cannot contain a separator.
+/// A pre-existing directory at the generated name is an error, not a merge.
+pub fn export_transcripts(
+    state: &AppState,
+    dir: &str,
+    project_id: Option<i64>,
+    tool: Option<String>,
+    since: Option<DateTime>,
+    until: Option<DateTime>,
+) -> Result<BulkExportSummary, ShibatermError> {
+    let root = validate_user_dir_path(dir)?
+    let filters = SessionLabelFilters {
+        project_id,
+        tool,
+        since,
+        until,
+        tag: None,
+        branch: None,
+        ..SessionLabelFilters::default()
+    }
+    let stamp = DateTime::from_system_time_utc(SystemTime::now())
+    export_blocking(&root, state, &filters, stamp)
+}
+
+fn is_no_transcript(e: &ShibatermError) -> bool {
+    match e {
+        ShibatermError::NotFound { resource } => resource.starts_with("transcript for session")
+        _ => false
+    }
+}
+
+/// `export_blocking` against `state`'s store/db. `state` is the seam
+/// (tests build an `AppState` over the fixture db/store — see the tests'
+/// header).
+pub fn export_blocking(
+    root: Path,
+    state: &AppState,
+    filters: &SessionLabelFilters,
+    stamp: DateTime,
+) -> Result<BulkExportSummary, ShibatermError> {
+    let db = &state.storage.db
+    let transcripts = &state.storage.transcripts
+    // One over the cap, so "there were more" is observed, not assumed from a
+    // full page.
+    let mut labels = db.list_recent_session_labels(BULK_EXPORT_LIMIT + 1, filters).map_err(
+        db_error,
+    )?
+    let truncated = labels.len() > BULK_EXPORT_LIMIT as usize
+    labels.truncate(BULK_EXPORT_LIMIT as usize)
+    if labels.is_empty() {
+        return Err(
+            ShibatermError::NotFound { resource: "sessions matching the export scope".to_string() },
+        )
+    }
+    // DB orders newest-first for search; an export reads as a chronology,
+    // so numbered files ascend with time.
+    labels.reverse()
+    let scope_slug = match labels.first() {
+        Some(first) if filters.project_id.is_some() => slugify(&first.project_name)
+        _ => "sessions".to_string()
+    }
+    let out = root.join(format("shibaterm-{scope_slug}-{}", stamp.format("%Y%m%d-%H%M%S")))
+    // `create_dir`, not `create_dir_all`: fails rather than following a
+    // planted symlink or writing into an existing directory.
+    create_private_dir_exclusive(&out)?
+    // One query for every session in the batch, not one per label: the loop
+    // below already gunzips per label, and a connection per iteration on top
+    // is up to BULK_EXPORT_LIMIT round-trips for rows one `IN (...)` returns.
+    let mut ids: Vec<i64> = Vec::new()
+    for label in labels.iter() {
+        ids.push(label.id)
+    }
+    let sessions = db.get_sessions_by_ids(&ids).map_err(db_error)?
+    let mut written: Vec<(String, SessionLabel)> = Vec::new()
+    let mut skipped = 0usize
+    for (i, label) in labels.iter().enumerate() {
+        let body = match read_body(transcripts, label.id) {
+            Ok(body) => body
+            Err(e) => {
+                if is_no_transcript(&e) {
+                    skipped += 1
+                    continue
+                }
+                return Err(e)
+            }
+        }
+        // A vanished session row has nothing to render a header from;
+        // skipped like the missing-body branch above, not a full failure.
+        let Some(session) = sessions.get(&label.id) else {
+            skipped += 1
+            continue
+        }
+        let session = session.clone()
+        let title_or_tool = match &label.title {
+            Some(t) => t.clone()
+            None => label.tool.clone()
+        }
+        let name = format("{:03}-{}-{}.md", i + 1, slugify(&title_or_tool), label.id)
+        let document = render_markdown(&session, Some(&label.project_name), &body)
+        write_new_file(&out.join(&name), &document)?
+        written.push((name, label.clone()))
+    }
+    let index_path = out.join("index.md")
+    write_new_file(&index_path, &render_index(&written, &stamp, skipped))?
+    Ok(
+        BulkExportSummary {
+            path: out.display().to_string(),
+            exported: written.len(),
+            skipped,
+            truncated,
+        },
+    )
+}
+
+/// The index that makes a folder of transcripts navigable: one row per
+/// exported session, linking to its file. A folder of numbered files is a
+/// pile until something says what order and which project they came from.
+pub fn render_index(
+    written: &[(String, SessionLabel)],
+    stamp: &DateTime,
+    skipped: usize,
+) -> String {
+    let mut out = String::new()
+    out.push_str("# ShibaTerm transcript export\n\n")
+    out.push_str(&format("- **Exported:** {}\n", stamp.to_rfc3339()))
+    out.push_str(&format("- **Sessions:** {}\n", written.len()))
+    if skipped > 0 {
+        out.push_str(
+            &format(
+                "- **Not exported:** {skipped} session(s) in this range have no stored transcript (recording was off, or they were imported from another terminal)\n",
+            ),
+        )
+    }
+    out.push_str(
+        "\n> Values matching common API-key, token, and password shapes were replaced with `[redacted]` in every file here. Shape matching is not exhaustive — read before sharing.\n\n",
+    )
+    for (name, label) in written.iter() {
+        let title = match &label.title {
+            Some(t) if !t.trim().is_empty() => t.clone()
+            _ => "(untitled)".to_string()
+        }
+        out.push_str(
+            &format(
+                "- [{title}]({name}) — {} · {} · {}\n",
+                label.project_name,
+                label.tool,
+                label.started_at.to_rfc3339(),
+            ),
+        )
+    }
+    // Link text is a scraped title, project name a directory basename —
+    // same influenced text the bodies carry, so it leaves the same way.
+    redact_secrets(&out)
+}
+
+/// Create `dir` owner-only, failing if anything is already there.
+///
+/// Exclusive, like the single-file export's `O_EXCL`: the parent is a
+/// user-writable directory, and an existing name could be a symlink
+/// pointing anywhere.
+pub fn create_private_dir_exclusive(dir: Path) -> Result<(), ShibatermError> {
+    match fs::create_dir_with_mode(dir, 0o700) {
+        Ok(()) => Ok(())
+        Err(e) => Err(io_error(&dir.display().to_string(), &e))
+    }
+}
+
+/// Write a file that must not already exist.
+///
+/// `create_new` is `O_CREAT|O_EXCL`, refusing to follow a symlink. Every
+/// caller writes into a directory this export just created exclusively, so
+/// a collision means something raced us — stop.
+pub fn write_new_file(path: Path, contents: &str) -> Result<(), ShibatermError> {
+    let mut opts = fs::OpenOptions::new()
+    opts.write(true).create_new(true)
+    let mut file = match opts.open(path) {
+        Ok(f) => f
+        Err(e) => return Err(io_error(&path.display().to_string(), &e))
+    }
+    match file.write_all(contents.as_bytes()) {
+        Ok(()) => Ok(())
+        Err(e) => Err(io_error(&path.display().to_string(), &e))
+    }
+}
+
+/// Reduce arbitrary text to something safe and readable as a file-name
+/// segment.
+///
+/// Inputs (a scraped title, a directory basename) aren't trusted to be a
+/// path component. Keeping only ASCII alphanumerics and collapsing
+/// everything else to hyphens makes that true by construction rather than
+/// enumerating three platforms' separators and specials: the result can
+/// only ever be `[a-z0-9-]`.
+pub fn slugify(text: &str) -> String {
+    let mut out = String::new()
+    let mut pending_sep = false
+    for c in text.chars() {
+        if c.is_ascii_alphanumeric() {
+            if pending_sep && !out.is_empty() {
+                out.push('-')
+            }
+            pending_sep = false
+            out.push(c.to_ascii_lowercase())
+            if out.len() >= SLUG_LIMIT {
+                break
+            }
+        } else {
+            pending_sep = true
+        }
+    }
+    if out.is_empty() {
+        // Never empty: `001--142.md` reads as a bug, and an emoji/CJK title
+        // produces exactly that.
+        out.push_str("session")
+    }
+    out
+}
+
+/// Build the exported document: a metadata header, then the transcript
+/// inside a fence with credential-shaped values replaced by `[redacted]`.
+///
+/// Redaction is unconditional; no "export raw" affordance. Export is the
+/// moment the record leaves the machine, and the viewer/stored file remain
+/// verbatim, so nothing is lost — see `redact` for why this layer.
+///
+/// Fence opens with however many backticks it takes to exceed the longest
+/// run already in the body: a fixed three-backtick fence would be closed
+/// early by fenced code in the transcript, silently rendering the rest as
+/// Markdown.
+pub fn render_markdown_document(
+    session: &Session,
+    project_name: Option<&str>,
+    body: &str,
+) -> String {
+    let fence = "`".repeat(longest_backtick_run(body).max(2) + 1)
+    let mut out = String::new()
+    let heading_project = project_name.unwrap_or("Session")
+    let mut out = String::new()
+    out.push_str(&format("# {heading_project} — {}\n\n", session.tool))
+    if let Some(title) = &session.title {
+        field_line(&mut out, "Summary", title.clone())
+    }
+    field_line(&mut out, "Working directory", format("`{}`", session.cwd))
+    field_line(&mut out, "Started", session.started_at.to_rfc3339())
+    match &session.ended_at {
+        Some(ended) => field_line(&mut out, "Ended", ended.to_rfc3339())
+        None => field_line(&mut out, "Ended", "still running".to_string())
+    }
+    field_line(&mut out, "Status", format("{}", session.status))
+    if let Some(branch) = &session.git_branch {
+        field_line(&mut out, "Branch", format("`{branch}`"))
+    }
+    let usage = session.usage()
+    if !usage.is_empty() {
+        field_line(
+            &mut out,
+            "Tokens",
+            format("{} in · {} out · {} cached", usage.input, usage.output, usage.cached),
+        )
+    }
+    if let Some(model) = &session.model {
+        field_line(&mut out, "Model", format("`{model}`"))
+    }
+    out.push_str(
+        "\n> Values matching common API-key, token, and password shapes were replaced with `[redacted]` on export. Shape matching is not exhaustive — read before sharing.\n",
+    )
+    out.push_str("\n## Transcript\n\n")
+    out.push_str(&fence)
+    out.push('\n')
+    out.push_str(body)
+    if !body.ends_with('\n') {
+        out.push('\n')
+    }
+    out.push_str(&fence)
+    out.push('\n')
+    out
+}
+
+fn field_line(out: &mut String, label: &str, value: String) {
+    out.push_str(&format("- **{label}:** {value}\n"))
+}
+
+/// The exported document, redacted.
+///
+/// Redacts the whole document, not just the body: `session.title` is
+/// scraped and `cwd` is a real path, so the header carries the same
+/// influenced text the body does. See `redact`.
+///
+/// Split from [`render_markdown_document`] so `preview_transcript_redaction`
+/// counts what redaction *will* do to the exact bytes this writes, not an
+/// approximation that could disagree.
+pub fn render_markdown(session: &Session, project_name: Option<&str>, body: &str) -> String {
+    redact_secrets(&render_markdown_document(session, project_name, body))
+}
+
+/// Length of the longest consecutive run of backticks in `s`.
+pub fn longest_backtick_run(s: &str) -> usize {
+    let mut longest = 0usize
+    let mut run = 0usize
+    for c in s.chars() {
+        if c == '`' {
+            run += 1
+            if run > longest {
+                longest = run
+            }
+        } else {
+            run = 0
+        }
+    }
+    longest
+}
+
+/// Substring or regex search across recent sessions' transcripts, newest
+/// first, capped at `limit` matching sessions.
+///
+/// Substring by default, not the palette's fuzzy matcher: `fuzzyScore` looks
+/// for a subsequence, which over a megabyte of output matches essentially
+/// every session and ranks by accident. Fuzzy suits short titles, not a
+/// corpus.
+///
+/// `regex` and `case_sensitive` are what in-terminal search (`Cmd+F`,
+/// xterm's `SearchAddon`) has had all along. See
+/// `monitor::transcript::Matcher`.
+///
+/// An uncompilable pattern is an error, not an empty result: silently
+/// returning nothing for a typo is indistinguishable from a real non-match.
+///
+/// `project_id`/`tool`/`since` narrow the *candidate* query, not the
+/// results — a filtered search decompresses fewer transcripts, so it's
+/// faster and more precise, and the fixed candidate cap reaches further
+/// back into a filtered history than an unfiltered one.
+pub fn search_transcripts(
+    state: &AppState,
+    query: &str,
+    limit: usize,
+    project_id: Option<i64>,
+    tool: Option<String>,
+    since: Option<DateTime>,
+    tag: Option<String>,
+    branch: Option<String>,
+    regex: Option<bool>,
+    case_sensitive: Option<bool>,
+) -> Result<Vec<TranscriptSearchHit>, ShibatermError> {
+    if query.trim().len() < MIN_QUERY_LEN {
+        return Ok(Vec::new())
+    }
+    let matcher = Matcher::compile(
+        query,
+        regex.unwrap_or(false),
+        case_sensitive.unwrap_or(false),
+    ).map_err(fn(message) { ShibatermError::Other { message } })?
+    let filters = SessionLabelFilters {
+        project_id,
+        tool,
+        since,
+        until: None,
+        tag,
+        branch,
+        ..SessionLabelFilters::default()
+    }
+    search_blocking(state, &matcher, limit, &filters)
+}
+
+/// `search_blocking` against `state`'s store/db (see `export_blocking`).
+pub fn search_blocking(
+    state: &AppState,
+    matcher: &Matcher,
+    limit: usize,
+    filters: &SessionLabelFilters,
+) -> Result<Vec<TranscriptSearchHit>, ShibatermError> {
+    let db = &state.storage.db
+    let transcripts = &state.storage.transcripts
+    let labels = db.list_recent_session_labels(SEARCH_CANDIDATE_LIMIT, filters).map_err(db_error)?
+    let mut with_transcripts: Set<i64> = Set::new()
+    for id in transcripts.session_ids_with_transcripts() {
+        let _ = with_transcripts.insert(id)
+    }
+    // Filter before searching, keeping the DB's ordering: decompressing a
+    // file to discover it doesn't exist is the expensive way to learn what
+    // `read_dir` already said.
+    let mut candidates: Vec<i64> = Vec::new()
+    let mut by_id: Map<i64, SessionLabel> = Map::new()
+    for label in labels.iter() {
+        let _ = by_id.insert(label.id, label.clone())
+        if with_transcripts.contains(&label.id) {
+            candidates.push(label.id)
+        }
+    }
+    let raw_hits = transcripts.search_with(matcher, &candidates, limit)
+    let mut out: Vec<TranscriptSearchHit> = Vec::new()
+    for hit in raw_hits.into_iter() {
+        let Some(label) = by_id.get(&hit.session_id) else {
+            continue
+        }
+        let label = label.clone()
+        out.push(
+            TranscriptSearchHit {
+                session_id: hit.session_id,
+                project_id: label.project_id,
+                project_name: label.project_name.clone(),
+                tool: label.tool.clone(),
+                title: label.title.clone(),
+                started_at: label.started_at.clone(),
+                match_count: hit.match_count,
+                snippets: hit.snippets.clone(),
+            },
+        )
+    }
+    Ok(out)
+}

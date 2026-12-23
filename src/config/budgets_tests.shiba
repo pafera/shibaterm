@@ -1,0 +1,550 @@
+//! Tests for `budgets` plus the `budgets` vector family, a partial-section
+//! parse pin, and two extra pins (non-finite warnings, forecast JSON
+//! round-trip).
+use std::collections::Map
+use std::env
+use std::fs
+use std::path::PathBuf
+
+use pkg::config::budgets::{BudgetForecast, BudgetsConfig, expand_tilde, forecast_crossing}
+use pkg::config::pricing::{BillingMode, PricingConfig}
+
+fn with_projects(entries: Vec<(String, f64)>) -> BudgetsConfig {
+    let mut b = BudgetsConfig::default()
+    for (k, v) in entries {
+        b.projects.insert(k, v)
+    }
+    b
+}
+
+/// A genuinely empty price table (only reachable in memory).
+fn empty_pricing() -> PricingConfig {
+    let mut p = PricingConfig::default()
+    p.models = Map::new()
+    p
+}
+
+fn subscription_pricing() -> PricingConfig {
+    let mut p = PricingConfig::default()
+    p.billing_mode = BillingMode::Subscription
+    p
+}
+
+fn any_contains(warnings: &[String], needle: &str) -> bool {
+    for w in warnings {
+        if w.contains(needle) {
+            return true
+        }
+    }
+    false
+}
+
+#[test]
+fn a_fresh_config_enforces_no_ceiling_but_rate_alerts_still_run() {
+    let b = BudgetsConfig::default()
+    assert(b.is_active(), "assertion failed: b.is_active()")
+    assert_eq(b.session_ceiling(), None)
+    assert_eq(b.daily_ceiling(), None)
+    assert_eq(b.monthly_for("/code/anything"), None)
+}
+
+/// Zero means off, like the others; switching it on alone activates the config.
+#[test]
+fn a_daily_only_configuration_is_active_and_respects_zero() {
+    let mut b = BudgetsConfig::default()
+    b.daily_usd = Some(25.0)
+    assert(b.is_active(), "assertion failed: b.is_active()")
+    assert_eq(b.daily_ceiling(), Some(25.0))
+    let mut off = BudgetsConfig::default()
+    off.daily_usd = Some(0.0)
+    assert(off.is_active(), "assertion failed: off.is_active()")
+    assert_eq(off.daily_ceiling(), None)
+}
+
+#[test]
+fn a_per_project_entry_overrides_the_global_default() {
+    let mut b = with_projects(vec![("/code/expensive".to_string(), 200.0)])
+    b.monthly_usd = Some(50.0)
+    assert_eq(b.monthly_for("/code/expensive"), Some(200.0))
+    assert_eq(b.monthly_for("/code/other"), Some(50.0))
+}
+
+/// Overrides replace rather than add, so a project can get a *tighter* ceiling.
+#[test]
+fn a_per_project_entry_can_be_smaller_than_the_default() {
+    let mut b = with_projects(vec![("/code/careful".to_string(), 5.0)])
+    b.monthly_usd = Some(100.0)
+    assert_eq(b.monthly_for("/code/careful"), Some(5.0))
+}
+
+#[test]
+fn a_non_positive_budget_disables_rather_than_fires_constantly() {
+    // Zero means "off"; treating it as a limit would fire on every session.
+    let mut b = with_projects(vec![("/code/zero".to_string(), 0.0)])
+    b.monthly_usd = Some(-1.0)
+    b.session_usd = Some(0.0)
+    assert_eq(b.monthly_for("/code/zero"), None)
+    assert_eq(b.monthly_for("/code/other"), None)
+    assert_eq(b.session_ceiling(), None)
+    assert(b.is_active(), "assertion failed: b.is_active()")
+}
+
+#[test]
+fn a_tilde_keyed_project_matches_the_absolute_path_the_database_stores() {
+    let home = Some(PathBuf::from("/Users/dev"))
+    assert_eq(expand_tilde("~/code/shibaterm", &home), "/Users/dev/code/shibaterm".to_string())
+    // Only a leading `~/`.
+    assert_eq(expand_tilde("/code/~backup", &home), "/code/~backup".to_string())
+    assert_eq(expand_tilde("~/code", &None), "~/code".to_string())
+}
+
+#[test]
+fn is_active_notices_a_projects_only_configuration() {
+    assert(
+        with_projects(vec![("/code/x".to_string(), 10.0)]).is_active(),
+        "assertion failed: with_projects(vec![(\\\"/code/x\\\".to_string(), 10.0)]).is_active()",
+    )
+}
+
+/// A config with every ceiling off and only `rate_alerts`
+/// set must still be active, or the monitor tick never runs it.
+#[test]
+fn is_active_notices_a_rate_alerts_only_configuration() {
+    let mut b = BudgetsConfig::default()
+    b.rate_alerts = true
+    assert(b.is_active(), "assertion failed: b.is_active()")
+    let mut off = BudgetsConfig::default()
+    off.rate_alerts = false
+    assert(!off.is_active(), "assertion failed: !off.is_active()")
+}
+
+#[test]
+fn warnings_name_a_budget_that_cannot_fire_because_it_is_zero() {
+    let mut b = BudgetsConfig::default()
+    b.session_usd = Some(0.0)
+    b.projects.insert("/code/x".to_string(), -3.0)
+    let warnings = b.warnings(&PricingConfig::default())
+    assert(any_contains(&warnings, "budgets.session_usd"), &format("{warnings:?}"))
+    assert(any_contains(&warnings, "budgets.projects.\"/code/x\""), &format("{warnings:?}"))
+}
+
+#[test]
+fn warnings_name_a_budget_that_cannot_fire_because_nothing_is_priced() {
+    // The silent case: correctly configured but structurally can't fire.
+    let mut b = BudgetsConfig::default()
+    b.monthly_usd = Some(50.0)
+    let empty = empty_pricing()
+    let warnings = b.warnings(&empty)
+    assert_eq(warnings.len(), 1)
+    assert(warnings[0].contains("[pricing.models] is empty"), &format("{warnings:?}"))
+}
+
+#[test]
+fn a_usable_budget_warns_about_nothing() {
+    let mut b = BudgetsConfig::default()
+    b.monthly_usd = Some(50.0)
+    b.session_usd = Some(10.0)
+    b.daily_usd = Some(20.0)
+    b.session_tokens = Some(5_000_000)
+    b.rate_alerts = true
+    assert(
+        b.warnings(&PricingConfig::default()).is_empty(),
+        "assertion failed: b.warnings(&PricingConfig::default()).is_empty()",
+    )
+}
+
+#[test]
+fn a_config_with_no_budgets_warns_about_the_empty_price_table_either() {
+    // Gated on a budget actually being set.
+    let empty = empty_pricing()
+    assert(
+        BudgetsConfig::default().warnings(&empty).is_empty(),
+        "assertion failed: BudgetsConfig::default().warnings(&empty).is_empty()",
+    )
+}
+
+/// A token ceiling activates the config without a dollar ceiling or the price table.
+#[test]
+fn a_token_only_budget_is_active_but_needs_no_price_table() {
+    let mut b = BudgetsConfig::default()
+    b.session_tokens = Some(2_000_000)
+    assert(b.is_active(), "assertion failed: b.is_active()")
+    assert(!b.has_usd_ceiling(), "assertion failed: !b.has_usd_ceiling()")
+    assert_eq(b.session_token_ceiling(), Some(2_000_000))
+    // The empty-table warning is about dollar ceilings, not this.
+    let empty = empty_pricing()
+    assert(b.warnings(&empty).is_empty(), "assertion failed: b.warnings(&empty).is_empty()")
+}
+
+/// Zero means off, matching every dollar ceiling, and says so.
+#[test]
+fn a_zero_token_budget_is_off_and_complains() {
+    let mut b = BudgetsConfig::default()
+    b.session_tokens = Some(0)
+    assert(b.is_active(), "assertion failed: b.is_active()")
+    assert_eq(b.session_token_ceiling(), None)
+    let warnings = b.warnings(&PricingConfig::default())
+    assert(any_contains(&warnings, "session_tokens"), &format("{warnings:?}"))
+}
+
+/// A dollar ceiling under a subscription quietly destroys the feature, so it's named.
+#[test]
+fn a_dollar_budget_under_a_subscription_recommends_the_token_ceiling() {
+    let mut b = BudgetsConfig::default()
+    b.session_usd = Some(10.0)
+    let subscription = subscription_pricing()
+    let warnings = b.warnings(&subscription)
+    let mut named = false
+    for w in &warnings {
+        if w.contains("billing_mode") && w.contains("session_tokens") {
+            named = true
+        }
+    }
+    assert(named, &format("{warnings:?}"))
+}
+
+/// ...and it goes away once the remedy is applied.
+#[test]
+fn adding_a_token_ceiling_retires_the_subscription_warning() {
+    let mut b = BudgetsConfig::default()
+    b.session_usd = Some(10.0)
+    b.session_tokens = Some(2_000_000)
+    let subscription = subscription_pricing()
+    assert(
+        b.warnings(&subscription).is_empty(),
+        "assertion failed: b.warnings(&subscription).is_empty()",
+    )
+}
+
+/// Correct under API billing and must not be second-guessed.
+#[test]
+fn a_dollar_budget_under_api_billing_warns_about_nothing() {
+    let mut b = BudgetsConfig::default()
+    b.session_usd = Some(10.0)
+    assert(
+        b.warnings(&PricingConfig::default()).is_empty(),
+        "assertion failed: b.warnings(&PricingConfig::default()).is_empty()",
+    )
+}
+
+#[test]
+fn the_section_round_trips_through_toml() {
+    // Hand-edited file: must survive a write/read round trip.
+    let mut b = BudgetsConfig::default()
+    b.session_usd = Some(12.5)
+    b.monthly_usd = Some(200.0)
+    b.daily_usd = Some(30.0)
+    b.session_tokens = Some(5_000_000)
+    b.rate_alerts = true
+    b.projects.insert("~/code/shibaterm".to_string(), 40.0)
+    let text = toml::to_string_pretty(&b).unwrap()
+    let back: BudgetsConfig = toml::from_str(&text).unwrap()
+    assert_eq(back, b)
+}
+
+#[test]
+fn a_config_written_before_budgets_existed_still_parses() {
+    let b: BudgetsConfig = toml::from_str("").unwrap()
+    assert_eq(b, BudgetsConfig::default())
+}
+
+/// Extra pin: an explicit `false` in the file survives the `true` default.
+#[test]
+fn an_explicit_false_rate_alerts_is_honoured_on_parse() {
+    let b: BudgetsConfig = toml::from_str("rate_alerts = false\ndaily_usd = 25.0\n").unwrap()
+    assert(!b.rate_alerts, "assertion failed: !b.rate_alerts")
+    assert_eq(b.daily_ceiling(), Some(25.0))
+    assert(b.is_active(), "assertion failed: b.is_active()")
+}
+
+/// Extra pin: the non-finite branch of `warnings`.
+#[test]
+fn a_non_finite_budget_warns_it_is_not_a_usable_number() {
+    let mut b = BudgetsConfig::default()
+    b.session_usd = Some(f64::INFINITY)
+    b.monthly_usd = Some(f64::NAN)
+    let warnings = b.warnings(&PricingConfig::default())
+    assert_eq(warnings.len(), 2)
+    assert_eq(
+        warnings[0],
+        "budgets.session_usd is not a usable number — no budget is being enforced for it.".to_string(),
+    )
+    assert_eq(
+        warnings[1],
+        "budgets.monthly_usd is not a usable number — no budget is being enforced for it.".to_string(),
+    )
+}
+
+#[test]
+fn budget_forecast_round_trips_through_json_with_its_kind_tag() {
+    let will = BudgetForecast::WillCross { days_from_now: 20 }
+    let value = will.to_json()
+    assert_eq(value.get_str("kind"), Some("will_cross"))
+    assert_eq(value.get_i64("days_from_now"), Some(20))
+    let back: BudgetForecast = std::json::from_value(&value).unwrap()
+    assert_eq(back, will)
+    let over: BudgetForecast = std::json::from_str("{\"kind\":\"already_over\"}").unwrap()
+    assert_eq(over, BudgetForecast::AlreadyOver)
+    let burn: BudgetForecast = std::json::from_str("{\"kind\":\"no_burn\"}").unwrap()
+    assert_eq(burn, BudgetForecast::NoBurn)
+    let none: BudgetForecast = std::json::from_str("{\"kind\":\"no_budget\"}").unwrap()
+    assert_eq(none, BudgetForecast::NoBudget)
+}
+
+#[test]
+fn forecast_crossing_with_no_limit_is_no_budget() {
+    assert_eq(forecast_crossing(10.0, 5.0, 30.0, None), BudgetForecast::NoBudget)
+}
+
+#[test]
+fn forecast_crossing_already_at_or_past_the_limit_is_already_over() {
+    assert_eq(forecast_crossing(50.0, 10.0, 30.0, Some(50.0)), BudgetForecast::AlreadyOver)
+    assert_eq(forecast_crossing(60.0, 10.0, 30.0, Some(50.0)), BudgetForecast::AlreadyOver)
+}
+
+#[test]
+fn forecast_crossing_with_zero_spend_is_no_burn() {
+    assert_eq(forecast_crossing(0.0, 10.0, 30.0, Some(50.0)), BudgetForecast::NoBurn)
+}
+
+#[test]
+fn forecast_crossing_at_the_start_of_the_month_is_no_burn() {
+    // Zero (or negative) elapsed days can't yield a rate.
+    assert_eq(forecast_crossing(5.0, 0.0, 30.0, Some(50.0)), BudgetForecast::NoBurn)
+    assert_eq(forecast_crossing(5.0, -1.0, 30.0, Some(50.0)), BudgetForecast::NoBurn)
+}
+
+#[test]
+fn forecast_crossing_projects_a_linear_burn_rate() {
+    // $10 over 5 days is $2/day; $40 left to the $50 ceiling crosses in 20 days.
+    assert_eq(
+        forecast_crossing(10.0, 5.0, 30.0, Some(50.0)),
+        BudgetForecast::WillCross { days_from_now: 20 },
+    )
+}
+
+#[test]
+fn forecast_crossing_will_not_date_a_crossing_past_the_windows_reset() {
+    // $10 over 5 days is $2/day; $40 left crosses in 20 days — but the
+    // window resets in 10, so the projection is past its own horizon and
+    // the crossing never happens.
+    assert_eq(forecast_crossing(10.0, 5.0, 10.0, Some(50.0)), BudgetForecast::NoBurn)
+    // The same burn with a horizon that reaches the crossing still dates it.
+    assert_eq(
+        forecast_crossing(10.0, 5.0, 25.0, Some(50.0)),
+        BudgetForecast::WillCross { days_from_now: 20 },
+    )
+}
+
+fn check_opt_f64(
+    got: Option<f64>,
+    want: &std::json::Value,
+    failures: &mut Vec<String>,
+    case_name: &str,
+    field: &str,
+) {
+    if got != want.as_f64() && failures.len() < 5 {
+        failures.push(format("{case_name}: {field}"))
+    }
+}
+
+fn check_warnings(
+    got: &[String],
+    want: &std::json::Value,
+    failures: &mut Vec<String>,
+    case_name: &str,
+) {
+    let arr = want.as_array().unwrap()
+    let mut ok = got.len() == arr.len()
+    if ok {
+        for (g, w) in got.iter().zip(arr.iter()) {
+            if *g != w.as_str().unwrap() {
+                ok = false
+            }
+        }
+    }
+    if !ok && failures.len() < 5 {
+        failures.push(format("{case_name}: warnings {got:?}"))
+    }
+}
+
+fn forecast_inputs(name: &str) -> (f64, f64, f64, Option<f64>) {
+    if name == "will-cross" {
+        (50.0, 10.0, 20.0, Some(100.0))
+    } else if name == "already-over" {
+        (100.0, 10.0, 20.0, Some(100.0))
+    } else if name == "no-burn" {
+        (0.0, 10.0, 20.0, Some(100.0))
+    } else if name == "past-reset" {
+        (10.0, 10.0, 5.0, Some(100.0))
+    } else if name == "no-budget" {
+        (10.0, 10.0, 5.0, None)
+    } else {
+        // zero-elapsed
+        (10.0, 0.0, 5.0, Some(100.0))
+    }
+}
+
+#[test]
+fn budgets_vectors_match() {
+    let text = fs::read_to_string("tests/vectors/budgets.json").unwrap()
+    let root: std::json::Value = std::json::from_str(&text).unwrap()
+    let cases = root.get("cases").unwrap().as_array().unwrap()
+    let pricing = PricingConfig::default()
+    let empty = empty_pricing()
+    let mut n = 0usize
+    let mut failures: Vec<String> = Vec::new()
+    let mut fail = fn(failures: &mut Vec<String>, msg: String) {
+        if failures.len() < 5 {
+            failures.push(msg)
+        }
+    }
+    let _home = env::scoped_var("HOME", "/oracle/home")
+    let mut full = BudgetsConfig::default()
+    full.session_usd = Some(5.0)
+    full.monthly_usd = Some(100.0)
+    full.daily_usd = Some(20.0)
+    full.projects.insert("/oracle/work".to_string(), 50.0)
+    full.projects.insert("~/proj".to_string(), 10.0)
+    full.session_tokens = Some(100000)
+    full.rate_alerts = true
+    for case in cases {
+        n += 1
+        let name = case.get_str("name").unwrap()
+        if name == "default" {
+            let def = BudgetsConfig::default()
+            if def.is_active() != case.get_bool("is_active").unwrap() {
+                fail(&mut failures, format("{name}: is_active"))
+            }
+            if def.has_usd_ceiling() != case.get_bool("has_usd").unwrap() {
+                fail(&mut failures, format("{name}: has_usd"))
+            }
+            check_opt_f64(
+                def.session_ceiling(),
+                case.get("session_ceiling").unwrap(),
+                &mut failures,
+                name,
+                "session_ceiling",
+            )
+            check_opt_f64(
+                def.daily_ceiling(),
+                case.get("daily_ceiling").unwrap(),
+                &mut failures,
+                name,
+                "daily_ceiling",
+            )
+            if def.session_token_ceiling() != case.get("session_token_ceiling").unwrap().as_i64() {
+                fail(&mut failures, format("{name}: session_token_ceiling"))
+            }
+            check_warnings(
+                &def.warnings(&pricing),
+                case.get("warnings").unwrap(),
+                &mut failures,
+                name,
+            )
+        } else if name == "full" {
+            if full.is_active() != case.get_bool("is_active").unwrap() {
+                fail(&mut failures, format("{name}: is_active"))
+            }
+            if full.has_usd_ceiling() != case.get_bool("has_usd").unwrap() {
+                fail(&mut failures, format("{name}: has_usd"))
+            }
+            check_opt_f64(
+                full.session_ceiling(),
+                case.get("session_ceiling").unwrap(),
+                &mut failures,
+                name,
+                "session_ceiling",
+            )
+            check_opt_f64(
+                full.daily_ceiling(),
+                case.get("daily_ceiling").unwrap(),
+                &mut failures,
+                name,
+                "daily_ceiling",
+            )
+            check_opt_f64(
+                full.monthly_for("/oracle/work"),
+                case.get("monthly_for_work").unwrap(),
+                &mut failures,
+                name,
+                "monthly_for_work",
+            )
+            check_opt_f64(
+                full.monthly_for("/elsewhere"),
+                case.get("monthly_for_other").unwrap(),
+                &mut failures,
+                name,
+                "monthly_for_other",
+            )
+            // Extra pin beyond the vector: the `~/proj` entry (10.0) wins
+            // for the expanded path under the scoped HOME.
+            if full.monthly_for("/oracle/home/proj") != Some(10.0) {
+                fail(&mut failures, format("{name}: monthly_for tilde proj"))
+            }
+            if full.session_token_ceiling() != case.get("session_token_ceiling").unwrap().as_i64() {
+                fail(&mut failures, format("{name}: session_token_ceiling"))
+            }
+            check_warnings(
+                &full.warnings(&pricing),
+                case.get("warnings").unwrap(),
+                &mut failures,
+                name,
+            )
+        } else if name == "bad-values" {
+            let mut bad = BudgetsConfig::default()
+            bad.session_usd = Some(0.0)
+            bad.session_tokens = Some(-5)
+            bad.projects.insert("/x".to_string(), -1.0)
+            check_warnings(
+                &bad.warnings(&pricing),
+                case.get("warnings").unwrap(),
+                &mut failures,
+                name,
+            )
+            check_opt_f64(
+                bad.session_ceiling(),
+                case.get("session_ceiling").unwrap(),
+                &mut failures,
+                name,
+                "session_ceiling",
+            )
+            if bad.session_token_ceiling() != case.get("session_token_ceiling").unwrap().as_i64() {
+                fail(&mut failures, format("{name}: session_token_ceiling"))
+            }
+        } else if name == "empty-pricing" {
+            check_warnings(
+                &full.warnings(&empty),
+                case.get("warnings").unwrap(),
+                &mut failures,
+                name,
+            )
+        } else {
+            let (mtd, elapsed, remain, limit) = forecast_inputs(name)
+            let got = forecast_crossing(mtd, elapsed, remain, limit)
+            let want = case.get("output").unwrap()
+            let value = got.to_json()
+            if value.get_str("kind") != want.get_str("kind") {
+                fail(&mut failures, format("{name}: kind"))
+            }
+            if value.get_i64("days_from_now") != want.get_i64("days_from_now") {
+                fail(
+                    &mut failures,
+                    format(
+                        "{name}: days_from_now {} want {}",
+                        value.get_i64("days_from_now").unwrap_or(-1),
+                        want.get_i64("days_from_now").unwrap_or(-1),
+                    ),
+                )
+            }
+        }
+    }
+    assert(n > 0, "assertion failed: n > 0")
+    assert_eq(n, 10)
+    if !failures.is_empty() {
+        for f in &failures {
+            println("{f}")
+        }
+    }
+    assert(failures.is_empty(), "assertion failed: failures.is_empty()")
+}

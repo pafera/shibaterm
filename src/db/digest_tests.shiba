@@ -1,0 +1,387 @@
+//! Tests for `digest.shiba`.
+use std::time::DateTime
+
+use pkg::base::types::{ModelUsage, TokenTotals}
+use pkg::db::schema::Database
+use pkg::db::test_support::{create_session_fixture_for_tests, seed_finished_session, setup}
+
+/// `days_ago` back from now, which is how the fixtures date their rows.
+fn days_ago(n: i64) -> DateTime {
+    DateTime::from_unix(now_secs() - n * 86400, 0)
+}
+
+fn now_secs() -> i64 {
+    DateTime::from_system_time_utc(std::time::SystemTime::now()).unix_seconds()
+}
+
+fn now_dt() -> DateTime {
+    DateTime::from_system_time_utc(std::time::SystemTime::now())
+}
+
+fn exec(db: &Database, sql: &str, params: &[sqlite::Value]) {
+    let conn = db.conn().unwrap()
+    conn.execute(sql, params).unwrap()
+    db.pool.put(conn)
+}
+
+fn create(db: &Database, proj: i64) -> i64 {
+    create_session_fixture_for_tests(db, proj, "claude-code", None, None, "/code/testproj").unwrap()
+}
+
+/// The budget meter's read is the same arithmetic over the same rows as
+/// the samples, served from the rollup: a token-for-token match.
+#[test]
+fn the_budget_meter_agrees_with_the_samples_it_rolls_up() {
+    let (db, proj) = setup().unwrap()
+    let id = create(&db, proj)
+    {
+        let conn = db.conn().unwrap()
+        for (days, model, input) in [
+            (1_i64, "claude-opus-4-6", 100),
+            (2, "claude-haiku-5-5", 200),
+            (3, "claude-opus-4-6", 300),
+        ] {
+            conn.execute(
+                "INSERT INTO session_usage_samples
+                     (session_id, bucket_start, model, tokens,
+                      input, output, cached, cache_write, cache_write_1h)
+                 VALUES (?1, CAST(strftime('%s','now') AS INTEGER) - ?2 * 86400,
+                         ?3, ?4, ?4, 0, 0, 0, 0)",
+                &[
+                    sqlite::Value::Integer(id),
+                    sqlite::Value::Integer(days),
+                    sqlite::Value::Text(model.to_string()),
+                    sqlite::Value::Integer(input),
+                ],
+            ).unwrap()
+        }
+        db.pool.put(conn)
+    }
+    db.rebuild_usage_daily().unwrap()
+    let since = days_ago(30)
+    let sorted = fn(mut v: Vec<ModelUsage>) {
+        v.sort_by(fn(a, b) { a.model.cmp(&b.model) })
+        let mut out: Vec<(Option<String>, TokenTotals)> = Vec::new()
+        for m in v {
+            out.push((m.model, m.usage))
+        }
+        out
+    }
+    let rolled = sorted(db.usage_by_model_since(&since).unwrap())
+    let sampled = sorted(db.samples_models(since.unix_seconds(), 253402300799, None).unwrap())
+    assert_eq(rolled, sampled)
+    assert_eq(rolled.len(), 2, "both models are present: {rolled:?}")
+}
+
+#[test]
+fn the_rollup_counts_only_sessions_inside_the_window() {
+    let (db, proj) = setup().unwrap()
+    seed_finished_session(&db, proj, "claude-code", 2, 30).unwrap()
+    seed_finished_session(&db, proj, "claude-code", 3, 30).unwrap()
+    // Outside: a month old.
+    seed_finished_session(&db, proj, "claude-code", 30, 30).unwrap()
+    let rollup = db.digest_rollup(&days_ago(7), &now_dt()).unwrap()
+    assert_eq(rollup.len(), 1)
+    assert_eq(rollup[0].sessions, 2, "the 30-day-old session is excluded")
+    assert_eq(rollup[0].ended, 2)
+    assert_eq(rollup[0].total_duration_secs, 60 * 60)
+}
+
+#[test]
+fn a_project_with_no_sessions_in_the_window_is_absent() {
+    let (db, busy) = setup().unwrap()
+    let idle = db.upsert_project("idle", "/code/idle", None, true).unwrap()
+    seed_finished_session(&db, busy, "claude-code", 1, 10).unwrap()
+    seed_finished_session(&db, idle, "codex", 40, 10).unwrap()
+    let rollup = db.digest_rollup(&days_ago(7), &now_dt()).unwrap()
+    assert_eq(rollup.len(), 1)
+    assert_eq(rollup[0].name, "testproj")
+}
+
+#[test]
+fn projects_are_ordered_most_active_first() {
+    let (db, quiet) = setup().unwrap()
+    let busy = db.upsert_project("busy", "/code/busy", None, true).unwrap()
+    seed_finished_session(&db, quiet, "codex", 1, 10).unwrap()
+    for _ in 0..3 {
+        seed_finished_session(&db, busy, "claude-code", 1, 10).unwrap()
+    }
+    let rollup = db.digest_rollup(&days_ago(7), &now_dt()).unwrap()
+    assert_eq(rollup[0].name, "busy")
+    assert_eq(rollup[0].sessions, 3)
+    assert_eq(rollup[1].name, "testproj")
+}
+
+#[test]
+fn crashed_sessions_are_counted_separately() {
+    let (db, proj) = setup().unwrap()
+    seed_finished_session(&db, proj, "claude-code", 1, 10).unwrap()
+    let sid = create_session_fixture_for_tests(
+        &db,
+        proj,
+        "codex",
+        None,
+        None,
+        "/code/testproj",
+    ).unwrap()
+    exec(
+        &db,
+        "UPDATE sessions SET status = 'crashed', ended_at = datetime('now') WHERE id = ?1",
+        &[sqlite::Value::Integer(sid)],
+    )
+    let rollup = db.digest_rollup(&days_ago(7), &now_dt()).unwrap()
+    assert_eq(rollup[0].sessions, 2)
+    assert_eq(rollup[0].crashed, 1)
+    assert_eq(rollup[0].ended, 1)
+}
+
+#[test]
+fn tools_ride_along_most_used_first() {
+    let (db, proj) = setup().unwrap()
+    seed_finished_session(&db, proj, "codex", 1, 10).unwrap()
+    seed_finished_session(&db, proj, "claude-code", 1, 10).unwrap()
+    seed_finished_session(&db, proj, "claude-code", 1, 10).unwrap()
+    let rollup = db.digest_rollup(&days_ago(7), &now_dt()).unwrap()
+    assert_eq(rollup[0].tools, vec!["claude-code".to_string(), "codex".to_string()])
+}
+
+#[test]
+fn tokens_are_summed_per_project_and_bucketed_by_model_for_pricing() {
+    let (db, proj) = setup().unwrap()
+    let other = db.upsert_project("other", "/code/o", None, true).unwrap()
+    let mine = create(&db, proj)
+    let theirs = create_session_fixture_for_tests(
+        &db,
+        other,
+        "codex",
+        None,
+        None,
+        "/code/o",
+    ).unwrap()
+    // Recorded nothing: excluded from the model buckets.
+    let _idle = create_session_fixture_for_tests(
+        &db,
+        proj,
+        "shell",
+        None,
+        None,
+        "/code/testproj",
+    ).unwrap()
+    let spend = TokenTotals {
+        input: 100,
+        output: 50,
+        cached: 900,
+        cache_write_1h: 0,
+        cache_write: 0,
+    }
+    db.add_session_usage(mine, spend, Some("claude-opus-4-6"), 0).unwrap()
+    db.add_session_usage(theirs, spend, None, 0).unwrap()
+    let rollup = db.digest_rollup(&days_ago(1), &now_dt()).unwrap()
+    let mine_row = rollup.iter().find(fn(p) { p.project_id == proj }).unwrap().clone()
+    assert_eq(mine_row.usage.input, 100)
+    assert_eq(mine_row.usage.cached, 900)
+    assert_eq(mine_row.by_model.len(), 1, "the idle shell is excluded")
+    assert_eq(mine_row.by_model[0].model.as_deref(), Some("claude-opus-4-6"))
+    let their_row = rollup.iter().find(fn(p) { p.project_id == other }).unwrap().clone()
+    assert_eq(their_row.by_model.len(), 1)
+    assert(
+        their_row.by_model[0].model.is_none(),
+        &format("a session with tokens but no model id keeps its own bucket"),
+    )
+}
+
+#[test]
+fn a_session_that_started_before_the_window_but_ended_inside_it_counts() {
+    let (db, proj) = setup().unwrap()
+    let sid = create(&db, proj)
+    exec(
+        &db,
+        "UPDATE sessions
+            SET started_at = datetime('now', '-10 days'),
+                ended_at   = datetime('now', '-1 days'),
+                status     = 'ended'
+          WHERE id = ?1",
+        &[sqlite::Value::Integer(sid)],
+    )
+    let rollup = db.digest_rollup(&days_ago(3), &now_dt()).unwrap()
+    assert_eq(rollup.len(), 1)
+    assert_eq(rollup[0].sessions, 1)
+}
+
+#[test]
+fn an_empty_window_rolls_up_to_nothing() {
+    let (db, proj) = setup().unwrap()
+    seed_finished_session(&db, proj, "claude-code", 1, 10).unwrap()
+    assert(
+        db.digest_rollup(&days_ago(90), &days_ago(60)).unwrap().is_empty(),
+        "assertion failed: db\n        .digest_rollup(&days_ago(90), &days_ago(60))\n        .unwrap()\n        .is_empty()",
+    )
+}
+
+#[test]
+fn month_to_date_usage_is_scoped_by_when_tokens_were_banked_and_has_no_upper_bound() {
+    let (db, proj) = setup().unwrap()
+    let old = create(&db, proj)
+    let recent = create(&db, proj)
+    let spend = TokenTotals {
+        input: 10,
+        output: 10,
+        cached: 0,
+        cache_write_1h: 0,
+        cache_write: 0,
+    }
+    db.add_session_usage(old, spend, Some("m"), 0).unwrap()
+    db.add_session_usage(recent, spend, Some("m"), 0).unwrap()
+    // Push `old`'s *spend* into the past — bucket_start is the dimension
+    // that now governs the window, not sessions.started_at.
+    exec(
+        &db,
+        "UPDATE session_usage_samples
+            SET bucket_start = strftime('%s', 'now', '-40 days')
+          WHERE session_id = ?1",
+        &[sqlite::Value::Integer(old)],
+    )
+    let since = db.project_usage_by_model_since(proj, &days_ago(30)).unwrap()
+    assert_eq(since.len(), 1)
+    assert_eq(since[0].sessions, 1, "the 40-day-old spend is out of scope")
+    assert_eq(since[0].usage.input, 10)
+}
+
+#[test]
+fn a_session_started_yesterday_but_spending_today_counts_in_todays_window() {
+    let (db, proj) = setup().unwrap()
+    let sid = create(&db, proj)
+    exec(
+        &db,
+        "UPDATE sessions SET started_at = datetime('now', '-1 days') WHERE id = ?1",
+        &[sqlite::Value::Integer(sid)],
+    )
+    let spend = TokenTotals {
+        input: 10,
+        output: 10,
+        cached: 0,
+        cache_write_1h: 0,
+        cache_write: 0,
+    }
+    // `add_session_usage` always books the bucket at "now" — this
+    // session's tokens were spent today, whatever `started_at` says.
+    db.add_session_usage(sid, spend, Some("m"), 0).unwrap()
+    let today_start = DateTime::from_unix(now_secs() - 12 * 3600, 0)
+    let since = db.project_usage_by_model_since(proj, &today_start).unwrap()
+    assert_eq(since.len(), 1)
+    assert_eq(since[0].sessions, 1, "spent today, so counted today, despite starting yesterday")
+    assert_eq(since[0].usage.input, 10)
+    let global = db.usage_by_model_since(&today_start).unwrap()
+    assert_eq(global.len(), 1)
+    assert_eq(global[0].usage.input, 10)
+}
+
+#[test]
+fn month_to_date_usage_is_scoped_to_one_project() {
+    let (db, mine) = setup().unwrap()
+    let theirs = db.upsert_project("t", "/code/t", None, true).unwrap()
+    let spend = TokenTotals {
+        input: 5,
+        output: 0,
+        cached: 0,
+        cache_write_1h: 0,
+        cache_write: 0,
+    }
+    for project in [mine, theirs] {
+        let sid = create_session_fixture_for_tests(
+            &db,
+            project,
+            "claude-code",
+            None,
+            None,
+            "/code/x",
+        ).unwrap()
+        db.add_session_usage(sid, spend, Some("m"), 0).unwrap()
+    }
+    let scoped = db.project_usage_by_model_since(mine, &days_ago(1)).unwrap()
+    assert_eq(scoped.len(), 1)
+    assert_eq(scoped[0].sessions, 1)
+}
+
+/// A session started 20 days ago, never ended, spending tokens today: the
+/// window-defining query dates it at `COALESCE(ended_at, started_at)` —
+/// day -20, outside a 7-day digest — so the project used to be entirely
+/// absent from the rollup even though it spent tokens inside the window.
+#[test]
+fn digest_rollup_finds_a_long_running_sessions_spend_by_bucket_not_start() {
+    let (db, proj) = setup().unwrap()
+    let sid = create(&db, proj)
+    exec(
+        &db,
+        "UPDATE sessions SET started_at = datetime('now', '-20 days') WHERE id = ?1",
+        &[sqlite::Value::Integer(sid)],
+    )
+    db.add_session_usage(
+        sid,
+        TokenTotals {
+            input: 1000000,
+            output: 1,
+            cached: 0,
+            cache_write_1h: 0,
+            cache_write: 0,
+        },
+        Some("claude-opus-4-6"),
+        0,
+    ).unwrap()
+    let rollup = db.digest_rollup(&days_ago(7), &now_dt()).unwrap()
+    let row = rollup.iter().find(fn(p) { p.project_id == proj }).expect(
+        "project must appear once it has spent tokens in the window",
+    ).clone()
+    assert_eq(row.usage.input, 1000000)
+    assert_eq(row.by_model[0].model.as_deref(), Some("claude-opus-4-6"))
+}
+
+/// The budget's month-to-date read is identical whether it comes from the
+/// daily rollup (its complete UTC days) or straight from the samples —
+/// the rule the rollup must hold to be a cache.
+#[test]
+fn the_budget_month_window_matches_a_pure_sample_scan() {
+    let (db, proj) = setup().unwrap()
+    let spend = fn(input: i64) {
+        TokenTotals {
+            input,
+            output: 1,
+            cached: 0,
+            cache_write: 0,
+            cache_write_1h: 0,
+        }
+    }
+    for (days, model, input) in [(12, "claude-opus-4-6", 1000), (6, "claude-haiku-4-5", 200)] {
+        let sid = create(&db, proj)
+        db.add_session_usage(sid, spend(input), Some(model), 0).unwrap()
+        // Off today, so the sample sits in the rollup-served interior.
+        exec(
+            &db,
+            "UPDATE session_usage_samples
+                SET bucket_start = strftime('%s', 'now', ?1)
+              WHERE session_id = ?2",
+            &[sqlite::Value::Text(format("-{days} days")), sqlite::Value::Integer(sid)],
+        )
+    }
+    db.rebuild_usage_daily().unwrap()
+    let since = days_ago(20)
+    let served = db.project_usage_by_model_since(proj, &since).unwrap()
+    let samples = db.samples_models(since.unix_seconds(), 253402300799, Some(proj)).unwrap()
+    let tokens = fn(models: &[ModelUsage]) {
+        let mut v: Vec<(Option<String>, i64)> = Vec::new()
+        for m in models.iter() {
+            v.push((m.model.clone(), m.usage.total()))
+        }
+        v.sort()
+        v
+    }
+    assert_eq(
+        tokens(&served),
+        tokens(&samples),
+        "the budget window must be identical from the rollup or the samples",
+    )
+    assert(
+        !db.usage_daily().unwrap().is_empty(),
+        &format("the rollup served the window, not the sample fallback"),
+    )
+}

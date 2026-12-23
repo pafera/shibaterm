@@ -1,0 +1,33 @@
+//! Tests for `updates` plus a TOML round-trip pin.
+use pkg::config::updates::UpdatesConfig
+
+#[test]
+fn checking_is_on_unless_the_user_turns_it_off() {
+    assert(
+        UpdatesConfig::default().check_enabled,
+        "assertion failed: UpdatesConfig::default().check_enabled",
+    )
+}
+
+/// An absent `[updates]` block must deserialise to the default, not
+/// `false` — that would silently disable the feature for every install.
+#[test]
+fn an_absent_section_keeps_the_default() {
+    let cfg: UpdatesConfig = toml::from_str("").unwrap()
+    assert_eq(cfg, UpdatesConfig::default())
+}
+
+#[test]
+fn an_explicit_false_is_honoured() {
+    let cfg: UpdatesConfig = toml::from_str("check_enabled = false").unwrap()
+    assert(!cfg.check_enabled, "assertion failed: !cfg.check_enabled")
+}
+
+/// Extra pin: the off switch survives a write/read round trip.
+#[test]
+fn the_section_round_trips_through_toml() {
+    let off = UpdatesConfig { check_enabled: false }
+    let text = toml::to_string_pretty(&off).unwrap()
+    let back: UpdatesConfig = toml::from_str(&text).unwrap()
+    assert_eq(back, off)
+}

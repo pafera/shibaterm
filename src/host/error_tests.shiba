@@ -1,0 +1,39 @@
+//! Router rejections are the pinned `ShibatermError` JSON verbatim, and the
+//! transport's own not-found text rides that same object.
+use pkg::base::error::ShibatermError
+use pkg::host::error::{err_value, not_found, CmdResult}
+
+#[test]
+fn a_text_rejection_is_a_bare_string_and_a_tagged_one_is_an_object() {
+    // The not-found refusal: the bare-string text, carried as the
+    // router's Other object (see error.shiba's module doc).
+    let err = not_found("plugin:dialog|save")
+    match err_value(&err) {
+        std::json::Value::Object(o) => match o.get("kind") {
+            Some(std::json::Value::String(k)) => assert_eq(k.as_str(), "other")
+            other => panic(&format("kind must be other, got {other:?}"))
+        }
+        other => panic(&format("the rejection must be an object, got {other:?}"))
+    }
+    // The frontend matches on this text.
+    match &err {
+        ShibatermError::Other { message } => {
+            assert_eq(message.as_str(), "Command plugin:dialog|save not found")
+        }
+        other => panic(&format("must be Other, got {other:?}"))
+    }
+}
+
+#[test]
+fn a_router_rejection_crosses_as_its_pinned_object() {
+    // A real router error serializes exactly as base::error pins it (the
+    // same bytes the in-process router tests assert).
+    let err = ShibatermError::Other { message: "unknown command: nope".to_string() }
+    let text = std::json::to_string(&err_value(&err))
+    assert_eq(
+        text.as_str(),
+        "{\"kind\":\"other\",\"details\":{\"message\":\"unknown command: nope\"}}",
+    )
+    let ok: CmdResult = Ok(std::json::Value::Null)
+    assert(ok.is_ok(), "CmdResult carries a plain ok")
+}

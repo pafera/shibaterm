@@ -1,0 +1,85 @@
+{
+  "family": "rate_limits",
+  "count": 8,
+  "cases": [
+    {
+      "name": "both",
+      "input": "{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"rate_limits\":{\"primary\":{\"used_percent\":4.0,\"window_minutes\":300,\"resets_at\":1776255257},\"secondary\":{\"used_percent\":1.0,\"window_minutes\":10080,\"resets_at\":1776860057}}}}",
+      "output": {
+        "primary": {
+          "used_percent": 4.0,
+          "window_minutes": 300,
+          "resets_at": 1776255257
+        },
+        "secondary": {
+          "used_percent": 1.0,
+          "window_minutes": 10080,
+          "resets_at": 1776860057
+        }
+      }
+    },
+    {
+      "name": "ms-epoch",
+      "input": "{\"payload\":{\"rate_limits\":{\"primary\":{\"used_percent\":4.0,\"window_minutes\":300,\"resets_at\":1776255257000}}}}",
+      "output": {
+        "primary": {
+          "used_percent": 4.0,
+          "window_minutes": 300,
+          "resets_at": 1776255257
+        },
+        "secondary": null
+      }
+    },
+    {
+      "name": "no-resets",
+      "input": "{\"payload\":{\"rate_limits\":{\"primary\":{\"used_percent\":4.0,\"window_minutes\":300}}}}",
+      "output": {
+        "primary": {
+          "used_percent": 4.0,
+          "window_minutes": 300,
+          "resets_at": null
+        },
+        "secondary": null
+      }
+    },
+    {
+      "name": "null-primary",
+      "input": "{\"payload\":{\"rate_limits\":{\"primary\":null,\"secondary\":{\"used_percent\":2.0,\"window_minutes\":10080}}}}",
+      "output": {
+        "primary": null,
+        "secondary": {
+          "used_percent": 2.0,
+          "window_minutes": 10080,
+          "resets_at": null
+        }
+      }
+    },
+    {
+      "name": "empty",
+      "input": "{\"payload\":{\"rate_limits\":{}}}",
+      "output": null
+    },
+    {
+      "name": "none",
+      "input": "{\"type\":\"event_msg\"}",
+      "output": null
+    },
+    {
+      "name": "top-level",
+      "input": "{\"rate_limits\":{\"primary\":{\"used_percent\":9.0,\"window_minutes\":60}}}",
+      "output": {
+        "primary": {
+          "used_percent": 9.0,
+          "window_minutes": 60,
+          "resets_at": null
+        },
+        "secondary": null
+      }
+    },
+    {
+      "name": "not-json",
+      "input": "not json",
+      "output": null
+    }
+  ]
+}

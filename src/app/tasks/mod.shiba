@@ -1,0 +1,58 @@
+//! Background task loops.
+//!
+//! Sibling files land as `pkg::app::tasks::<stem>` by auto-discovery:
+//! `monitor` (tick loop + supervision), `discovery` (bench purge, startup
+//! scan, rescan watcher), `fs_wake` (filesystem wakes for monitor/config),
+//! `config_watch` (hot reload), `mcp_inbox` (MCP mailbox drain),
+//! `renderer_watchdog` (stale-webview reload), `transcripts` (flush +
+//! orphan sweep + index backfill), `trash` (undo-window expiry),
+//! `db_maintenance` (WAL checkpoint + one-shot repairs), `pty_health`
+//! (diagnostics snapshot), `conversation_index` (FTS feed + orphan sweep).
+//!
+//! Layering: `app`, above `pty`/`monitor`, below `host`.
+use std::sync::Arc
+
+use pkg::app::memory_sample
+use pkg::app::notifications::NotificationSink
+use pkg::app::state::AppState
+use pkg::app::tasks::{config_watch, conversation_index, db_maintenance, discovery, fs_wake, mcp_inbox, monitor, pty_health, renderer_watchdog, transcripts, trash}
+
+/// Start every background task.
+///
+/// Order is not significant: none of them observes another, and each reads what
+/// it needs from `AppState` itself.
+pub fn spawn_all(
+    state: Arc<AppState>,
+    sink: Arc<dyn NotificationSink>,
+    show_dialog: mcp_inbox::PromptDialogFn,
+    labels: renderer_watchdog::WindowLabelsFn,
+    reload: renderer_watchdog::ReloadFn,
+) {
+    discovery::spawn_bench_purge(state.clone(), sink.clone())
+    discovery::spawn_startup_scan(state.clone(), sink.clone())
+    // Rescan on `fs_wake` events and on the palette action. Startup owns the
+    // first pass; this owns every one after.
+    discovery::spawn_rescan_watcher(state.clone(), sink.clone())
+    transcripts::spawn(state.clone())
+    transcripts::spawn_orphan_sweep(state.clone())
+    transcripts::spawn_index_backfill(state.clone())
+    conversation_index::spawn(state.clone())
+    conversation_index::spawn_orphan_sweep(state.clone())
+    monitor::spawn(state.clone(), sink.clone())
+    // After the monitor, which owns the `Notify` this produces events for.
+    // Ordering is not load-bearing — a wake with no listener is dropped — but
+    // starting the producer second keeps the dependency readable.
+    fs_wake::spawn(state.clone())
+    trash::spawn(state.clone())
+    db_maintenance::spawn(state.clone())
+    db_maintenance::spawn_backup(state.clone())
+    db_maintenance::spawn_usage_repair(state.clone())
+    db_maintenance::spawn_tool_id_audit(state.clone())
+    pty_health::spawn(state.clone())
+    db_maintenance::spawn_timestamp_backfill(state.clone())
+    db_maintenance::spawn_shibacode_dedupe(state.clone())
+    mcp_inbox::spawn(state.clone(), sink.clone(), show_dialog)
+    config_watch::spawn(state.clone(), sink.clone())
+    renderer_watchdog::spawn(state.clone(), labels, reload)
+    memory_sample::spawn()
+}

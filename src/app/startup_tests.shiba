@@ -1,0 +1,145 @@
+//! Tests for `startup.shiba`.
+//!
+//! `AppState::new_with_db` loads the real config, so every fixture scopes a
+//! throwaway `HOME` for the duration of construction.
+use std::env
+use std::fs
+use std::sync::Arc
+use std::time::SystemTime
+
+use pkg::app::startup::{reconcile_previous_run, retention_cutoff, sweep_transcripts}
+use pkg::app::state::AppState
+use pkg::base::lock_ext::RwLockExt
+use pkg::base::types::SessionStatus
+use pkg::db::schema::Database
+
+/// Isolated `AppState`, as `state`'s tests build one: an in-memory DB and
+/// a throwaway transcript directory, never the user's own.
+fn test_state() -> (AppState, fs::TempDir) {
+    let home = fs::TempDir::new().unwrap()
+    let db = Arc::new(Database::open_in_memory().unwrap())
+    let tmp = fs::TempDir::new().unwrap()
+    let state = {
+        let _guard = env::scoped_var("HOME", home.path().to_string_lossy().as_str())
+        AppState::new_with_db(db, tmp.path().join("transcripts"))
+    }
+    (state, tmp)
+}
+
+fn set_retention(state: &AppState, days: Option<u32>) {
+    state.config.current.write_ignore_poison().transcripts.retain_days = days
+}
+
+/// "Not configured" and "configured to zero" are different instructions;
+/// a `Some(cutoff)` of `now` would delete everything the moment someone
+/// typed 0 meaning "off".
+#[test]
+fn no_retention_configured_means_no_cutoff_at_all() {
+    let (state, _tmp) = test_state()
+    set_retention(&state, None)
+    assert(retention_cutoff(&state.config).is_none())
+    set_retention(&state, Some(0))
+    assert(retention_cutoff(&state.config).is_none(), "0 days means 'off', not 'delete everything'")
+}
+
+#[test]
+fn a_configured_retention_yields_a_cutoff_that_many_days_back() {
+    let (state, _tmp) = test_state()
+    set_retention(&state, Some(7))
+    let cutoff = retention_cutoff(&state.config).unwrap()
+    let age = SystemTime::now().duration_since(cutoff).unwrap()
+    let week: u64 = 7 * 24 * 60 * 60
+    let diff = age.as_secs().abs_diff(week)
+    assert(diff < 60, &format("expected ~{week}s ago, got {}s", age.as_secs()))
+}
+
+/// A `retention_days` large enough to underflow the epoch means "keep
+/// everything" — the `UNIX_EPOCH` floor produces that, not a panic.
+#[test]
+fn an_absurd_retention_does_not_panic_the_startup_path() {
+    let (state, _tmp) = test_state()
+    set_retention(&state, Some(u32::MAX))
+    // Either outcome is fine; what must not happen is a subtraction
+    // overflow before the first window.
+    let _ = retention_cutoff(&state.config)
+}
+
+/// The sweep's whole job: a transcript no session row claims is collected,
+/// and one that a live session still claims is not.
+#[test]
+fn the_sweep_collects_orphaned_transcripts_and_keeps_claimed_ones() {
+    let (state, _tmp) = test_state()
+    set_retention(&state, None)
+    let (project_id, _) = state.storage.db.upsert_project_returning_id(
+        "demo",
+        "/tmp/shibaterm-sweep-demo",
+    ).unwrap()
+    let live = state.storage.db.create_session(
+        project_id,
+        "claude-code",
+        None,
+        None,
+        "/tmp/shibaterm-sweep-demo",
+    ).unwrap()
+    state.storage.transcripts.record(live, b"claimed\n")
+    // An id no `sessions` row will ever have.
+    state.storage.transcripts.record(987_654, b"orphaned\n")
+    state.storage.transcripts.flush_all()
+    sweep_transcripts(&state)
+    // Reads the directory, not `read`/`session_ids_with_transcripts` —
+    // both also answer from the in-memory ring, which flush doesn't
+    // clear. The sweep unlinks files, so files are the question.
+    let mut names: Vec<String> = Vec::new()
+    for entry in fs::read_dir(state.storage.transcripts.dir()).unwrap() {
+        let entry = entry.unwrap()
+        names.push(entry.file_name().to_string_lossy())
+    }
+    let claimed_prefix = format("{live}.")
+    let mut claimed_live = false
+    let mut kept_orphan = false
+    for n in names.iter() {
+        if n.starts_with(&claimed_prefix) {
+            claimed_live = true
+        }
+        if n.starts_with("987654.") {
+            kept_orphan = true
+        }
+    }
+    assert(claimed_live, "a transcript whose session still exists must survive the sweep")
+    assert(!kept_orphan, "a transcript no session claims is exactly what the sweep collects")
+}
+
+/// Must record `ended`, not `crashed`: the app killed every PTY on quit, so
+/// "crashed" would wrongly imply the work died.
+#[test]
+fn reconcile_ends_sessions_the_previous_run_left_running() {
+    let (state, _tmp) = test_state()
+    let (project_id, _) = state.storage.db.upsert_project_returning_id(
+        "demo",
+        "/tmp/shibaterm-reconcile-demo",
+    ).unwrap()
+    let session = state.storage.db.create_session(
+        project_id,
+        "claude-code",
+        None,
+        None,
+        "/tmp/shibaterm-reconcile-demo",
+    ).unwrap()
+    reconcile_previous_run(&state)
+    let row = state.storage.db.get_session(session).unwrap()
+    assert_eq(row.status, SessionStatus::Ended, "not Crashed — the app killed the PTY itself")
+}
+
+/// The counter is the monitor tick's sleep hint; seeding from the DB
+/// (not a literal 0) keeps "counter mirrors live rows" true here.
+#[test]
+fn reconcile_seeds_the_active_session_counter_from_the_database() {
+    let (state, _tmp) = test_state()
+    state.monitor.active_session_count.store(42)
+    reconcile_previous_run(&state)
+    assert_eq(
+        state.monitor.active_session_count.load(),
+        0,
+        "every session was just reconciled, so nothing is live",
+    )
+}

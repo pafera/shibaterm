@@ -1,0 +1,530 @@
+//! One-shot re-tally of Claude Code token totals from the transcripts.
+//!
+//! The rebind path used to re-read a whole transcript from byte 0 every time
+//! a session's `external_id` moved, with the response-id window cleared — so
+//! a conversation Claude Code had copied forward (an in-TUI resume or fork)
+//! was banked again in full, once per move. The totals in `sessions` are
+//! therefore not a number that any code can now derive; they are a sum of an
+//! unknown number of re-readings.
+//!
+//! The transcripts are the only surviving evidence, so this recomputes each
+//! session's totals from the file its row names, and from that session's
+//! subagent transcripts. A session whose transcript the tool has since pruned
+//! cannot be measured at all: its totals are left alone, which is how an
+//! untallied session already reads everywhere in the app.
+//!
+//! Every prior value is copied into `session_usage_pre_repair` first. The
+//! repair is not reversible from the transcripts — a pruned file is gone —
+//! so it is made reversible from the database instead.
+//!
+//! **Copy of the transcript parser.** This is the DB layer's
+//! ONLY transcript read, and it re-implements the minimal Claude JSONL scan
+//! inline: layering (db=4 < monitor/discovery=5) forbids importing
+//! `monitor::usage::claude_code_usage`,
+//! `discovery::claude_code::record_timestamp`,
+//! `monitor::title_watcher::{claude_code_path_from_external_id,
+//! find_claude_subagent_files}`.
+use std::fs
+use std::path::{Path, PathBuf}
+use std::time::{DateTime, SystemTime}
+
+use pkg::base::paths::resolved_home
+use pkg::base::types::TokenTotals
+use pkg::db::metrics::usage_bucket_start
+use pkg::db::r#import::ResponseUsage
+use pkg::db::schema::query_all
+use pkg::db::schema::{Database, chrono_rfc3339, meta_get, meta_set}
+
+/// `app_meta` key marking the repair as spent. A crash mid-repair re-runs it
+/// whole.
+pub const MARKER: &str = "usage_repair::claude_code_rebind"
+
+/// Totals for one session, and where they came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Retally {
+    pub totals: TokenTotals
+    pub per_model: Map<String, TokenTotals>
+    /// The same tokens, split by `(bucket_start, model)` from each record's
+    /// own `timestamp`. Empty when no record carried one; the totals above
+    /// are still trustworthy. `model` is `""` for a response the transcript
+    /// didn't name one for.
+    pub per_bucket: Map<(i64, String), TokenTotals>
+    /// One entry per deduplicated response, in the same pass that produced
+    /// the totals above.
+    pub per_response: Vec<ResponseUsage>
+    /// False when the transcript the row names is not on disk, which makes
+    /// the totals unknowable rather than zero.
+    pub measurable: bool
+}
+
+impl Default for Retally {
+    fn default() -> Retally {
+        Retally {
+            totals: TokenTotals::default(),
+            per_model: Map::new(),
+            per_bucket: Map::new(),
+            per_response: Vec::new(),
+            measurable: false,
+        }
+    }
+}
+
+/// What one run of [`run`] did, for the log line and for tests.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RepairTally {
+    pub retallied: usize
+    /// Left untouched because its transcript couldn't be read — not zeroed,
+    /// so the totals it already has stay the best evidence until a later
+    /// run can measure it for real.
+    pub skipped: usize
+    pub already_done: bool
+}
+
+/// Read a JSON field as `i64`, tolerating the float encoding some writers
+/// use for whole numbers. Missing / null / non-numeric reads as 0. Copy
+/// of `monitor::usage::as_i64` (see module docs).
+fn as_i64(value: Option<&std::json::Value>) -> i64 {
+    match value {
+        Some(v) => match v.as_i64() {
+            Some(n) => n
+            None => v.as_f64().map(fn(f) { f as i64 }).unwrap_or(0)
+        }
+        None => 0
+    }
+}
+
+/// Negative counts are not a thing any provider emits; treating one as zero
+/// keeps a corrupt record from subtracting from a running total.
+fn non_negative(n: i64) -> i64 {
+    if n > 0 {
+        n
+    } else {
+        0
+    }
+}
+
+/// Is this a model id a provider would bill for? Copy of
+/// `monitor::usage::is_real_model`.
+fn is_real_model(id: &str) -> bool {
+    let placeholder = id.starts_with('<') && id.ends_with('>')
+    !id.is_empty() && !placeholder
+}
+
+/// Split a Claude Code usage block's cache writes by TTL. Copy of
+/// `monitor::usage::cache_write_split`.
+fn cache_write_split(usage: &std::json::Value) -> (i64, i64) {
+    let total = non_negative(as_i64(usage.get("cache_creation_input_tokens")))
+    let creation_five = usage.pointer("/cache_creation/ephemeral_5m_input_tokens")
+    let creation_one = usage.pointer("/cache_creation/ephemeral_1h_input_tokens")
+    let five_minute = non_negative(as_i64(creation_five))
+    let one_hour = non_negative(as_i64(creation_one))
+    if five_minute == 0 && one_hour == 0 {
+        (total, 0)
+    } else {
+        (five_minute, one_hour)
+    }
+}
+
+/// The surcharge qualifier a usage block names. Copy of
+/// `monitor::usage::surcharge_tag`; the tag spellings live in
+/// `config::pricing` (one layer down, so importable).
+fn surcharge_tag(usage: &std::json::Value) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::new()
+    if usage.get_str("speed") == Some("fast") {
+        parts.push(pkg::config::pricing::SURCHARGE_FAST_TAG)
+    }
+    if usage.get_str("inference_geo") == Some("us") {
+        parts.push(pkg::config::pricing::SURCHARGE_US_TAG)
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("+"))
+    }
+}
+
+/// One parsed assistant line: its `message.id`, tokens, and model.
+struct UsageSample {
+    tokens: TokenTotals
+    model: Option<String>
+}
+
+impl UsageSample {
+    fn is_empty(&self) -> bool {
+        self.tokens.is_empty() && self.model.is_none()
+    }
+}
+
+/// Keep both copies equal.
+///
+/// `{"type":"assistant","message":{"model":…,"usage":{…}}}`. Returns the
+/// line's `message.id` alongside the sample: there is one line per content
+/// block, each repeating the whole `message.usage` under the same id.
+fn claude_code_usage(line: &str) -> Option<(Option<String>, UsageSample)> {
+    let val: std::json::Value = match std::json::from_str(line) {
+        Ok(v) => v
+        Err(_) => return None
+    }
+    if val.get_str("type") != Some("assistant") {
+        return None
+    }
+    let usage = val.pointer("/message/usage")?
+    let (cache_write, cache_write_1h) = cache_write_split(usage)
+    let model = match val.pointer("/message/model").and_then(fn(v) { v.as_str() }) {
+        Some(s) if is_real_model(s) => Some(
+            match surcharge_tag(usage) {
+                Some(tag) => format("{s}#{tag}")
+                None => s.to_string()
+            },
+        )
+        _ => None
+    }
+    let sample = UsageSample {
+        tokens: TokenTotals {
+            input: non_negative(as_i64(usage.get("input_tokens"))),
+            output: non_negative(as_i64(usage.get("output_tokens"))),
+            cached: non_negative(as_i64(usage.get("cache_read_input_tokens"))),
+            cache_write,
+            cache_write_1h,
+        },
+        model,
+    }
+    let id = match val.pointer("/message/id").and_then(fn(v) { v.as_str() }) {
+        Some(s) if !s.is_empty() => Some(s.to_string())
+        _ => None
+    }
+    if sample.is_empty() {
+        return None
+    }
+    Some((id, sample))
+}
+
+/// Keep both copies equal. Parse a record's `timestamp` field (RFC
+/// 3339), as unix seconds.
+fn record_timestamp_secs(value: &std::json::Value) -> Option<i64> {
+    let raw = value.get("timestamp")?.as_str()?
+    match DateTime::parse_rfc3339(raw) {
+        Ok(dt) => Some(dt.to_utc().unix_seconds())
+        Err(_) => None
+    }
+}
+
+/// Keep both copies equal.
+///
+/// `claude-code::<enc>::<stem>` → `~/.claude/projects/<enc>/<stem>.jsonl`.
+/// `None` for any other id shape or a missing home dir.
+pub fn claude_code_path_from_external_id(external_id: &str) -> Option<PathBuf> {
+    let rest = external_id.strip_prefix("claude-code::")?
+    let (enc, stem) = rest.split_once("::")?
+    let home = resolved_home()?
+    Some(home.join(".claude").join("projects").join(enc).join(format("{stem}.jsonl")))
+}
+
+/// Keep both copies equal.
+///
+/// Transcripts of the subagents dispatched by the conversation in `main`:
+/// `<project>/<session-uuid>/subagents/*.jsonl`. Empty for every failure.
+fn find_claude_subagent_files(main: Path) -> Vec<PathBuf> {
+    let Some(p) = main.parent() else {
+        return Vec::new()
+    }
+    let parent = p.to_path_buf()
+    let Some(s) = main.file_stem() else {
+        return Vec::new()
+    }
+    let stem = s.to_string()
+    let dir = parent.join(stem).join("subagents")
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Vec::new()
+    }
+    let mut out: Vec<PathBuf> = Vec::new()
+    for entry in entries {
+        // An erroneous entry is skipped.
+        let Ok(entry) = entry else {
+            continue
+        }
+        let path = entry.path()
+        if path.extension() == Some("jsonl") {
+            out.push(path)
+        }
+    }
+    out
+}
+
+/// One response's running maximum while scanning.
+struct Banked {
+    totals: TokenTotals
+    model: Option<String>
+    bucket: Option<i64>
+}
+
+/// Re-tally one Claude Code transcript and the subagent files beside it.
+///
+/// Max-wins per response id, matching the live accounting: Claude Code emits
+/// several lines per API response, each repeating the running usage for that
+/// response, so summing them multiplies a turn by its block count.
+pub fn retally_transcript(path: Path) -> Retally {
+    if !path.is_file() {
+        return Retally::default()
+    }
+    // Namespaces the synthetic id an id-less response is filed under, so it
+    // stays unique across sessions.
+    let stem = match path.file_stem() {
+        Some(s) => s.to_string()
+        None => String::new()
+    }
+    let mut banked: Map<String, Banked> = Map::new()
+    let mut files: Vec<PathBuf> = vec![path.to_path_buf()]
+    for sub in find_claude_subagent_files(path).iter() {
+        files.push(sub.clone())
+    }
+    for file in files.iter() {
+        let Ok(bytes) = fs::read(file) else {
+            continue
+        }
+        let text = String::from_utf8_lossy(&bytes)
+        for line in text.lines() {
+            let Some((id, sample)) = claude_code_usage(line) else {
+                continue
+            }
+            // One parse here is equivalent because `claude_code_usage` already
+            // validated the JSON.
+            let bucket = match std::json::from_str::<std::json::Value>(line) {
+                Ok(v) => record_timestamp_secs(&v).map(usage_bucket_start)
+                Err(_) => None
+            }
+            // An undated response with no id cannot be deduplicated against
+            // anything, so it counts once under a key of its own, namespaced
+            // by the transcript's stem.
+            let key = match id {
+                Some(i) => i
+                None => format("anon::{stem}::{}", banked.len())
+            }
+            if !banked.contains_key(&key) {
+                banked.insert(
+                    key.clone(),
+                    Banked { totals: TokenTotals::default(), model: None, bucket: None },
+                )
+            }
+            let Some(slot) = banked.get_mut(&key) else {
+                continue
+            }
+            slot.totals = TokenTotals {
+                input: slot.totals.input.max(sample.tokens.input),
+                output: slot.totals.output.max(sample.tokens.output),
+                cached: slot.totals.cached.max(sample.tokens.cached),
+                cache_write: slot.totals.cache_write.max(sample.tokens.cache_write),
+                cache_write_1h: slot.totals.cache_write_1h.max(sample.tokens.cache_write_1h),
+            }
+            if slot.model.is_none() {
+                slot.model = sample.model.clone()
+            }
+            if slot.bucket.is_none() {
+                slot.bucket = bucket
+            }
+        }
+    }
+    let mut out = Retally {
+        measurable: true,
+        ..Retally::default()
+    }
+    for (id, slot) in banked.iter() {
+        out.totals.add(slot.totals)
+        if let Some(model) = &slot.model {
+            let existing = match out.per_model.get_mut(model) {
+                Some(t) => *t
+                None => TokenTotals::default()
+            }
+            let mut merged = existing
+            merged.add(slot.totals)
+            out.per_model.insert(model.clone(), merged)
+        }
+        if let Some(bucket) = slot.bucket {
+            let model_key = match &slot.model {
+                Some(m) => m.clone()
+                None => String::new()
+            }
+            let bkey = (bucket, model_key)
+            let existing = match out.per_bucket.get_mut(&bkey) {
+                Some(t) => *t
+                None => TokenTotals::default()
+            }
+            let mut merged = existing
+            merged.add(slot.totals)
+            out.per_bucket.insert(bkey, merged)
+        }
+        out.per_response.push(
+            ResponseUsage {
+                id: id.clone(),
+                totals: slot.totals,
+                model: slot.model.clone(),
+                bucket: slot.bucket,
+            },
+        )
+    }
+    out
+}
+
+/// Run the repair once per database.
+///
+/// Cheap to call on every launch: after the first run the marker short-circuits
+/// it before any file is opened. A run that skips any session (transcript
+/// unreadable) leaves the marker unset, so the next launch retries exactly
+/// those sessions instead of giving up on them permanently.
+pub fn run(db: &Database) -> Result<RepairTally, sqlite::Error> {
+    let conn = db.conn()?
+    if meta_get(&conn, MARKER)?.is_some() {
+        db.pool.put(conn)
+        return Ok(RepairTally { retallied: 0, skipped: 0, already_done: true })
+    }
+    conn.exec(
+        "CREATE TABLE IF NOT EXISTS session_usage_pre_repair (
+             session_id        INTEGER PRIMARY KEY,
+             input_tokens      INTEGER NOT NULL,
+             output_tokens     INTEGER NOT NULL,
+             cached_tokens     INTEGER NOT NULL,
+             cache_write_tokens INTEGER NOT NULL,
+             recorded_at       TEXT NOT NULL
+         );",
+    )?
+    let rows = query_all(
+        &conn,
+        "SELECT id, external_id FROM sessions
+          WHERE external_id LIKE 'claude-code::%'
+            AND (input_tokens > 0 OR output_tokens > 0
+                 OR cached_tokens > 0 OR cache_write_tokens > 0)",
+        &[],
+        fn(r) { Ok((r.i64(0), r.text(1)?)) },
+    )
+    db.pool.put(conn)
+    let rows = rows?
+    let mut tally = RepairTally::default()
+    for (session_id, external_id) in rows.iter() {
+        let path = claude_code_path_from_external_id(external_id)
+        let result = match &path {
+            Some(p) => Some(retally_transcript(p.as_path()))
+            None => None
+        }
+        // Neither an unparsed path nor an unreadable transcript zeroes the
+        // row: the totals it already has stay the best evidence, and
+        // skipping holds the marker back below so the next launch retries.
+        let result = match result {
+            Some(r) if r.measurable => r
+            _ => {
+                tally.skipped += 1
+                continue
+            }
+        }
+        let sid = *session_id
+        let totals = result.totals
+        let per_model: Vec<(String, TokenTotals)> = {
+            let mut v: Vec<(String, TokenTotals)> = Vec::new()
+            for (m, t) in result.per_model.iter() {
+                v.push((m.clone(), *t))
+            }
+            v
+        }
+        let per_bucket: Vec<((i64, String), TokenTotals)> = {
+            let mut v: Vec<((i64, String), TokenTotals)> = Vec::new()
+            for (k, t) in result.per_bucket.iter() {
+                v.push((k.clone(), *t))
+            }
+            v
+        }
+        db.with_tx(
+            move fn(tx) -> Result<(), sqlite::Error> {
+                tx.execute(
+                    "INSERT OR IGNORE INTO session_usage_pre_repair
+                     (session_id, input_tokens, output_tokens, cached_tokens,
+                      cache_write_tokens, recorded_at)
+                 SELECT id, input_tokens, output_tokens, cached_tokens,
+                        cache_write_tokens, datetime('now')
+                   FROM sessions WHERE id = ?1",
+                    &[sqlite::Value::Integer(sid)],
+                )?
+                tx.execute(
+                    "UPDATE sessions
+                SET input_tokens = ?2, output_tokens = ?3,
+                    cached_tokens = ?4, cache_write_tokens = ?5
+              WHERE id = ?1",
+                    &[
+                        sqlite::Value::Integer(sid),
+                        sqlite::Value::Integer(totals.input),
+                        sqlite::Value::Integer(totals.output),
+                        sqlite::Value::Integer(totals.cached),
+                        sqlite::Value::Integer(totals.cache_write),
+                    ],
+                )?
+                // The per-model split is derived from the same lines, so it is
+                // rewritten from the same pass rather than left describing
+                // the old totals.
+                tx.execute(
+                    "DELETE FROM session_model_usage WHERE session_id = ?1",
+                    &[sqlite::Value::Integer(sid)],
+                )?
+                for (model, mt) in per_model.iter() {
+                    tx.execute(
+                        "INSERT INTO session_model_usage
+                     (session_id, model, input, output, cached, cache_write, cache_write_1h)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                        &[
+                            sqlite::Value::Integer(sid),
+                            sqlite::Value::Text(model.clone()),
+                            sqlite::Value::Integer(mt.input),
+                            sqlite::Value::Integer(mt.output),
+                            sqlite::Value::Integer(mt.cached),
+                            sqlite::Value::Integer(mt.cache_write),
+                            sqlite::Value::Integer(mt.cache_write_1h),
+                        ],
+                    )?
+                }
+                // The old per-bucket time series was tallied under the totals
+                // this repair just replaced, so it's rebuilt from the same
+                // pass: rescaled onto the transcript's own per-record buckets
+                // when any record carried a timestamp, dropped otherwise
+                // rather than left summing to a total that no longer exists.
+                // Same transaction as the totals above, so a crash mid-repair
+                // can't strand one without the other.
+                tx.execute(
+                    "DELETE FROM session_usage_samples WHERE session_id = ?1",
+                    &[sqlite::Value::Integer(sid)],
+                )?
+                for ((bucket, model), bt) in per_bucket.iter() {
+                    tx.execute(
+                        "INSERT INTO session_usage_samples
+                         (session_id, bucket_start, model, tokens, input, output, cached, cache_write, cache_write_1h)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                        &[
+                            sqlite::Value::Integer(sid),
+                            sqlite::Value::Integer(*bucket),
+                            sqlite::Value::Text(model.clone()),
+                            sqlite::Value::Integer(bt.total()),
+                            sqlite::Value::Integer(bt.input),
+                            sqlite::Value::Integer(bt.output),
+                            sqlite::Value::Integer(bt.cached),
+                            sqlite::Value::Integer(bt.cache_write),
+                            sqlite::Value::Integer(bt.cache_write_1h),
+                        ],
+                    )?
+                }
+                Ok(())
+            },
+        )?
+        tally.retallied += 1
+    }
+    if tally.retallied > 0 {
+        db.rebuild_usage_daily()?
+    }
+    // A skipped (unmeasurable) session left the marker unset on purpose.
+    if tally.skipped == 0 {
+        let conn = db.conn()?
+        let result = meta_set(
+            &conn,
+            MARKER,
+            &chrono_rfc3339(&DateTime::from_system_time_utc(SystemTime::now())),
+        )
+        db.pool.put(conn)
+        result?
+    }
+    Ok(tally)
+}

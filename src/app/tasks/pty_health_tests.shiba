@@ -1,0 +1,53 @@
+//! Tests for `pty_health.shiba`.
+use std::collections::Map
+use std::time::{Duration, Instant}
+
+use pkg::app::tasks::pty_health::{IdleTracker, idle_secs}
+
+fn empty() -> IdleTracker {
+    Map::new()
+}
+
+/// The first sighting of a session has no previous sample, so it reads as
+/// freshly active — not as arbitrarily idle.
+#[test]
+fn the_first_sighting_of_a_session_is_zero_idle() {
+    let mut tracked = empty()
+    let now = Instant::now()
+    assert_eq(idle_secs(&mut tracked, 1, 500, now), 0)
+}
+
+/// A session whose bytes_read has not moved accumulates idle age against
+/// the instant it last moved.
+#[test]
+fn a_stalled_session_accumulates_idle_against_its_last_change() {
+    let mut tracked = empty()
+    let start = Instant::now()
+    idle_secs(&mut tracked, 1, 500, start)
+    let later = start + Duration::from_secs(90)
+    assert_eq(idle_secs(&mut tracked, 1, 500, later), 90)
+}
+
+/// When bytes_read grows again the clock resets — the pane is not frozen.
+#[test]
+fn output_again_resets_the_idle_clock() {
+    let mut tracked = empty()
+    let start = Instant::now()
+    idle_secs(&mut tracked, 1, 500, start)
+    let later = start + Duration::from_secs(90)
+    assert_eq(idle_secs(&mut tracked, 1, 900, later), 0)
+    let later_still = later + Duration::from_secs(10)
+    assert_eq(idle_secs(&mut tracked, 1, 900, later_still), 10)
+}
+
+/// Sessions are tracked independently.
+#[test]
+fn idle_is_tracked_per_session() {
+    let mut tracked = empty()
+    let start = Instant::now()
+    idle_secs(&mut tracked, 1, 10, start)
+    idle_secs(&mut tracked, 2, 20, start)
+    let later = start + Duration::from_secs(30)
+    assert_eq(idle_secs(&mut tracked, 1, 10, later), 30)
+    assert_eq(idle_secs(&mut tracked, 2, 99, later), 0)
+}

@@ -1,0 +1,85 @@
+//! Per-tool `StateSource` implementations.
+//!
+//! Each submodule contains the JSONL/DB parser for one AI coding tool, the
+//! `StateSource` impl that drives it, and the tests covering that parser.
+//! The dispatcher (`StateWatcher`) and the `StateSource` trait live one level
+//! up in `monitor::state_watcher`.
+//!
+//! This file (`pkg::monitor::state`) carries the shared backoff state the
+//! per-tool sources retry `try_find` with.
+/// Max ticks to skip between `try_find` attempts. At the 2 s tick, 60 ticks =
+/// 2 min — bounds recovery time for a slow filesystem mount (NFS, network
+/// home dir) once the JSONL finally lands.
+pub const BACKOFF_MAX_TICKS: u32 = 60
+
+/// Next "skip this many ticks" value from the running miss count. Sequence:
+/// 1, 2, 4, 8, 16, 32, 60, 60… (capped). Pass `1` (or `0`) for the first miss.
+pub fn next_backoff_ticks(consecutive_misses: u32) -> u32 {
+    // 2^(n-1) capped; n==0 sentinel returns 1 so callers can pass 0 or 1
+    // for the first miss without overflow.
+    let n = consecutive_misses.max(1u32).saturating_sub(1)
+    let raw = if n >= 32 {
+        BACKOFF_MAX_TICKS
+    } else {
+        // `1u32.checked_shl(n)` — the shift is exact for n < 32.
+        let shifted = 1u32 << n
+        if shifted == 0 {
+            BACKOFF_MAX_TICKS
+        } else {
+            shifted
+        }
+    }
+    raw.min(BACKOFF_MAX_TICKS)
+}
+
+/// Shared per-source retry state: after each consecutive find-miss the caller
+/// waits `next_backoff_ticks(misses)` ticks before the next attempt, and resets
+/// to default on success.
+///
+/// Never gives up: a session file not existing yet is normal (the tool writes
+/// it when it feels like it), so retrying forever at a decaying rate costs one
+/// `read_dir` occasionally, while a fixed-miss cutoff would leave a session
+/// permanently untitled.
+#[derive(Debug)]
+pub struct BackoffState {
+    /// Ticks remaining before the next `try_find` attempt is allowed.
+    pub skip_ticks: u32
+    /// Number of consecutive misses since the last successful find.
+    pub consecutive_misses: u32
+}
+
+impl BackoffState {
+    pub fn new() -> Self {
+        BackoffState {
+            skip_ticks: 0,
+            consecutive_misses: 0,
+        }
+    }
+    /// Called at the top of `try_find`. Returns `true` if the caller should
+    /// attempt a find this tick; `false` if still in backoff.
+    pub fn should_attempt(&mut self) -> bool {
+        if self.skip_ticks > 0 {
+            self.skip_ticks -= 1
+            return false
+        }
+        true
+    }
+    /// Called after a failed find. Bumps the miss counter and schedules the
+    /// next attempt according to the exponential schedule.
+    pub fn record_miss(&mut self) {
+        self.consecutive_misses = self.consecutive_misses.saturating_add(1)
+        self.skip_ticks = next_backoff_ticks(self.consecutive_misses)
+    }
+    /// Called after a successful find — clears all backoff state so a
+    /// later session rotation starts from the fastest retry slot.
+    pub fn reset(&mut self) {
+        self.skip_ticks = 0
+        self.consecutive_misses = 0
+    }
+}
+
+impl Default for BackoffState {
+    fn default() -> Self {
+        BackoffState::new()
+    }
+}

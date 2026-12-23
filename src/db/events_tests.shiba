@@ -1,0 +1,182 @@
+//! Tests for `events.shiba`. The tests that need them call the real DB methods.
+use pkg::base::types::SessionStatus
+use pkg::db::events::{DETAIL_CHAR_LIMIT, TIMELINE_EVENT_LIMIT, truncate_detail}
+use pkg::db::schema::Database
+use pkg::db::test_support::{create_session_fixture_for_tests, session_fixture}
+
+fn db_with_session() -> (Database, i64) {
+    let (db, sid) = session_fixture().unwrap()
+    (db, sid)
+}
+
+fn session_status(db: &Database, session_id: i64) -> String {
+    let conn = db.conn().unwrap()
+    let out = conn.query_row(
+        "SELECT status FROM sessions WHERE id = ?1",
+        &[sqlite::Value::Integer(session_id)],
+        fn(r) { r.text(0) },
+    )
+    db.pool.put(conn)
+    out.unwrap()
+}
+
+fn pending_approval(db: &Database, session_id: i64) -> Option<String> {
+    let conn = db.conn().unwrap()
+    let out = conn.query_row(
+        "SELECT pending_approval FROM sessions WHERE id = ?1",
+        &[sqlite::Value::Integer(session_id)],
+        fn(r) -> Result<Option<String>, sqlite::Error> {
+            if r.is_null(0) {
+                Ok(None)
+            } else {
+                Ok(Some(r.text(0)?))
+            }
+        },
+    )
+    db.pool.put(conn)
+    out.unwrap()
+}
+
+fn session_exit_code(db: &Database, session_id: i64) -> Option<i64> {
+    let conn = db.conn().unwrap()
+    let out = conn.query_row(
+        "SELECT exit_code FROM sessions WHERE id = ?1",
+        &[sqlite::Value::Integer(session_id)],
+        fn(r) -> Result<Option<i64>, sqlite::Error> {
+            if r.is_null(0) {
+                Ok(None)
+            } else {
+                Ok(Some(r.i64(0)))
+            }
+        },
+    )
+    db.pool.put(conn)
+    out.unwrap()
+}
+
+fn tombstone_count(db: &Database, external_id: &str) -> i64 {
+    let conn = db.conn().unwrap()
+    let out = conn.query_row(
+        "SELECT COUNT(*) FROM deleted_external_ids WHERE external_id = ?1",
+        &[sqlite::Value::Text(external_id.to_string())],
+        fn(r) { Ok(r.i64(0)) },
+    )
+    db.pool.put(conn)
+    out.unwrap()
+}
+
+#[test]
+fn events_come_back_oldest_first() {
+    let (db, sid) = db_with_session()
+    db.record_session_event(sid, "active", None).unwrap()
+    db.record_session_event(sid, "waiting", Some("asked a question")).unwrap()
+    db.record_session_event(sid, "active", None).unwrap()
+    let events = db.list_session_events(sid).unwrap()
+    let mut kinds: Vec<String> = Vec::new()
+    for e in events.iter() {
+        kinds.push(e.kind.clone())
+    }
+    assert_eq(kinds, vec!["active".to_string(), "waiting".to_string(), "active".to_string()])
+    assert_eq(events[1].detail.as_deref(), Some("asked a question"))
+}
+
+#[test]
+fn a_session_with_no_history_returns_an_empty_timeline() {
+    let (db, sid) = db_with_session()
+    assert(
+        db.list_session_events(sid).unwrap().is_empty(),
+        "assertion failed: db.list_session_events(sid).unwrap().is_empty()",
+    )
+}
+
+#[test]
+fn events_are_scoped_to_their_own_session() {
+    let (db, first) = db_with_session()
+    let second = create_session_fixture_for_tests(&db, 1, "codex", None, None, "/p").unwrap()
+    db.record_session_event(first, "active", None).unwrap()
+    db.record_session_event(second, "waiting", None).unwrap()
+    assert_eq(db.list_session_events(first).unwrap().len(), 1)
+    assert_eq(db.list_session_events(second).unwrap()[0].kind, "waiting")
+}
+
+#[test]
+fn deleting_a_session_takes_its_history_with_it() {
+    // The cascade is what keeps every purge path correct without a new
+    // step in each of them.
+    let (db, sid) = db_with_session()
+    // Canonical side-effect: `delete_session` tombstones the external id so
+    // discovery cannot resurrect the row.
+    assert(db.bind_session_external_id(sid, "claude-code::events-test").unwrap(), "bind")
+    db.record_session_event(sid, "active", None).unwrap()
+    db.delete_session(sid).unwrap()
+    assert(
+        db.list_session_events(sid).unwrap().is_empty(),
+        "assertion failed: db.list_session_events(sid).unwrap().is_empty()",
+    )
+    assert_eq(
+        tombstone_count(&db, "claude-code::events-test"),
+        1,
+        "delete_session must leave a deleted_external_ids tombstone",
+    )
+    assert(db.get_session(sid).is_err(), "the session row itself must be gone")
+}
+
+#[test]
+fn a_long_timeline_keeps_its_most_recent_events() {
+    let (db, sid) = db_with_session()
+    for i in 0..TIMELINE_EVENT_LIMIT + 50 {
+        db.record_session_event(sid, "active", Some(&i.to_string())).unwrap()
+    }
+    let events = db.list_session_events(sid).unwrap()
+    assert_eq(events.len(), TIMELINE_EVENT_LIMIT)
+    let last = events.last().unwrap()
+    assert_eq(
+        last.detail.as_deref(),
+        Some((TIMELINE_EVENT_LIMIT + 49).to_string().as_str()),
+        "the newest event must survive the cap",
+    )
+}
+
+#[test]
+fn an_overlong_detail_is_trimmed_on_a_character_boundary() {
+    let long = "é".repeat(DETAIL_CHAR_LIMIT + 100)
+    let trimmed = truncate_detail(&long)
+    assert(
+        trimmed.chars().count() <= DETAIL_CHAR_LIMIT + 1,
+        "assertion failed: trimmed.chars().count() <= DETAIL_CHAR_LIMIT + 1",
+    )
+    assert(trimmed.ends_with('…'), "assertion failed: trimmed.ends_with('…')")
+    // Must also round-trip through SQLite.
+    let (db, sid) = db_with_session()
+    db.record_session_event(sid, "active", Some(&long)).unwrap()
+    let stored = db.list_session_events(sid).unwrap()
+    assert_eq(stored[0].detail.as_deref(), Some(trimmed.as_str()))
+}
+
+#[test]
+fn a_detail_within_the_limit_is_stored_verbatim() {
+    assert_eq(truncate_detail("running cargo test"), "running cargo test")
+}
+
+#[test]
+fn an_approval_is_waiting_with_its_question_until_any_other_write() {
+    let (db, sid) = db_with_session()
+    db.record_approval(sid, "Bash: rm -rf build").unwrap()
+    assert_eq(session_status(&db, sid), "waiting")
+    assert_eq(pending_approval(&db, sid).as_deref(), Some("Bash: rm -rf build"))
+    let events = db.list_session_events(sid).unwrap()
+    let last = events.last().unwrap()
+    assert_eq(last.detail.as_deref(), Some("Bash: rm -rf build"))
+    db.record_status_transition(sid, &SessionStatus::Active, None).unwrap()
+    assert_eq(pending_approval(&db, sid), None)
+    db.record_approval(sid, "Edit: lib.rs").unwrap()
+    db.record_status_transition(sid, &SessionStatus::WaitingForInput, None).unwrap()
+    assert_eq(pending_approval(&db, sid), None, "a plain Waiting is not an approval")
+    db.record_approval(sid, "Edit: lib.rs").unwrap()
+    db.end_session(sid, Some(0)).unwrap()
+    assert_eq(pending_approval(&db, sid), None)
+    // Canonical side-effects: a clean exit ends the session with its exit code
+    // recorded.
+    assert_eq(session_status(&db, sid), "ended")
+    assert_eq(session_exit_code(&db, sid), Some(0))
+}

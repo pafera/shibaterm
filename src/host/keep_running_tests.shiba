@@ -1,0 +1,54 @@
+//! "Keep Running" on the last window brings the main window back.
+use std::fs
+use std::sync::Arc
+use std::sync::Mutex
+
+use pkg::app::state::AppState
+use pkg::db::schema::Database
+use pkg::host::ctx::GuiCtx
+use pkg::host::helper
+use pkg::host::helper::{Event}
+
+fn test_state() -> (Arc<AppState>, fs::TempDir) {
+    let home = fs::TempDir::new().unwrap()
+    let db = Arc::new(Database::open_in_memory().unwrap())
+    let tmp = fs::TempDir::new().unwrap()
+    let state = {
+        let _guard = std::env::scoped_var("HOME", home.path().to_string_lossy().as_str())
+        Arc::new(AppState::new_with_db(db, tmp.path().join("transcripts")))
+    }
+    (state, tmp)
+}
+
+static OPENED: Mutex<Vec<String>> = Mutex::new(Vec::new())
+
+fn fake_open(label: &str, _url: &str) -> Result<(), String> {
+    OPENED.lock().push(label.to_string())
+    Ok(())
+}
+
+fn keep_running(
+    _d: &pkg::host::commands::sessions::ImportedToolDialog,
+) -> pkg::app::shutdown::DialogResult {
+    pkg::app::shutdown::DialogResult::Custom("Keep Running".to_string())
+}
+
+#[test]
+fn keep_running_brings_the_main_window_back() {
+    let (state, _t) = test_state()
+    let mut ctx = GuiCtx::new(state)
+    ctx.dialog.show_dialog = Some(keep_running)
+    ctx.open_window = Some(fake_open)
+    let ctx = Arc::new(ctx)
+    ctx.state.monitor.session_activity.lock().insert(
+        7,
+        pkg::monitor::state_watcher::Activity {
+            kind: pkg::monitor::state_watcher::ActivityKind::Thinking,
+            detail: None,
+        },
+    )
+    helper::handle_event(&ctx, &Event::CloseRequested { window: "main".to_string() })
+    helper::handle_event(&ctx, &Event::Closed { window: "main".to_string() })
+    let opened = OPENED.lock().clone()
+    assert_eq(opened, vec!["main".to_string()])
+}

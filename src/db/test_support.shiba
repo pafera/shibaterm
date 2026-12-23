@@ -1,0 +1,78 @@
+//! Fixtures shared by the `db` module's tests, so tests across files build the
+//! same rows the same way instead of drifting apart.
+//!
+//! Shiba has no `cfg(test)` gate, so these are plain pub fns. The two row
+//! constructors delegate to the full ports (`Database::upsert_project`,
+//! `Database::create_session`); the fixture names and signatures here stay.
+use pkg::db::schema::Database
+
+/// `INSERT … ON CONFLICT(name/path)` upsert returning the project id:
+/// delegates to the full port in `projects.shiba`.
+pub fn upsert_project_for_tests(
+    db: &Database,
+    name: &str,
+    path: &str,
+    bg_color: Option<&str>,
+    discovered: bool,
+) -> Result<i64, sqlite::Error> {
+    db.upsert_project(name, path, bg_color, discovered)
+}
+
+/// Session insert returning the rowid: delegates to the full port in
+/// `sessions.shiba` (which stamps `started_at` itself). AI tools start
+/// `waiting`, shells `active`.
+pub fn create_session_fixture_for_tests(
+    db: &Database,
+    project_id: i64,
+    tool: &str,
+    pane_id: Option<u32>,
+    pid: Option<u32>,
+    cwd: &str,
+) -> Result<i64, sqlite::Error> {
+    db.create_session(project_id, tool, pane_id, pid, cwd)
+}
+
+/// An in-memory database with one project, and that project's id.
+pub fn setup() -> Result<(Database, i64), sqlite::Error> {
+    let db = Database::open_in_memory()?
+    let proj_id = upsert_project_for_tests(&db, "testproj", "/code/testproj", None, true)?
+    Ok((db, proj_id))
+}
+
+/// An in-memory database with one project and one live `claude-code`
+/// session, and that session's id.
+pub fn session_fixture() -> Result<(Database, i64), sqlite::Error> {
+    let db = Database::open_in_memory()?
+    let project = upsert_project_for_tests(&db, "p", "/tmp/p", None, false)?
+    let sid = create_session_fixture_for_tests(&db, project, "claude-code", None, None, "/tmp/p")?
+    Ok((db, sid))
+}
+
+/// Backdate a session and give it a duration, since `create_session` stamps
+/// now and metrics are about history.
+pub fn seed_finished_session(
+    db: &Database,
+    project_id: i64,
+    tool: &str,
+    days_ago: i64,
+    mins: i64,
+) -> Result<(), sqlite::Error> {
+    let id = create_session_fixture_for_tests(db, project_id, tool, None, None, "/code/testproj")?
+    let conn = db.conn()?
+    let result = conn.execute(
+        "UPDATE sessions
+             SET started_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?1),
+                 ended_at   = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?1, ?2),
+                 status     = 'ended',
+                 exit_code  = 0
+             WHERE id = ?3",
+        &[
+            sqlite::Value::Text(format("-{days_ago} days")),
+            sqlite::Value::Text(format("+{mins} minutes")),
+            sqlite::Value::Integer(id),
+        ],
+    )
+    db.pool.put(conn)
+    result?
+    Ok(())
+}

@@ -1,0 +1,61 @@
+//! tests for `monitor.shiba`. The tests pin the hydration reads against the seeded
+//! maps (fixture per `src/app/state_tests.shiba`: scoped HOME + in-memory DB).
+use std::env
+use std::fs
+use std::sync::Arc
+
+use pkg::app::state::AppState
+use pkg::base::lock_ext::MutexExt
+use pkg::db::schema::Database
+use pkg::host::commands::monitor::{list_session_activity, list_stuck_sessions, wake_monitor}
+use pkg::monitor::state_watcher::{Activity, ActivityKind}
+
+fn test_state() -> (AppState, fs::TempDir) {
+    let home = fs::TempDir::new().unwrap()
+    let db = Arc::new(Database::open_in_memory().unwrap())
+    let tmp = fs::TempDir::new().unwrap()
+    let state = {
+        let _guard = env::scoped_var("HOME", home.path().display().to_string())
+        AppState::new_with_db(db, tmp.path().join("transcripts"))
+    }
+    (state, tmp)
+}
+
+#[test]
+fn list_session_activity_reads_the_seeded_map() {
+    let (state, _tmp) = test_state()
+    {
+        let mut map = state.monitor.session_activity.lock_ignore_poison()
+        let _ = map.insert(
+            7,
+            Activity { kind: ActivityKind::RunningTool, detail: Some("make test".to_string()) },
+        )
+    }
+    let got = list_session_activity(&state)
+    assert_eq(got.len(), 1)
+    assert_eq(
+        got.get(&7),
+        Some(&Activity { kind: ActivityKind::RunningTool, detail: Some("make test".to_string()) }),
+    )
+}
+
+#[test]
+fn list_stuck_sessions_reads_the_seeded_map() {
+    let (state, _tmp) = test_state()
+    {
+        let mut map = state.monitor.stuck_sessions.lock_ignore_poison()
+        let _ = map.insert(9, 1_234_567)
+    }
+    assert_eq(list_stuck_sessions(&state).get(&9), Some(&1_234_567))
+    assert_eq(list_stuck_sessions(&state).len(), 1)
+}
+
+#[test]
+fn wake_monitor_stores_a_permit_when_nothing_waits() {
+    let (state, _tmp) = test_state()
+    wake_monitor(&state)
+    // The stored permit is consumed immediately by the next wait (0 timeout
+    // probe in shiba's Notify shape: `notified_timeout` returns true when a
+    // permit was already stored).
+    assert(state.monitor.wake.notified_timeout(std::time::Duration::ZERO))
+}

@@ -1,0 +1,289 @@
+//! pi JSONL parser + `StateSource`.
+//!
+//! Modeled after `CodexSource`: tail an append-only session file, classify
+//! each `type:"message"` line as Active/Waiting, and pull the per-message
+//! `usage` block out for cost accounting.
+use std::fs
+use std::json
+use std::path::PathBuf
+use std::time::SystemTime
+
+use pkg::base::paths::resolved_home
+use pkg::base::types::{TokenTotals, Tool}
+use pkg::discovery::pi::parse_session_header as discovery_parse_session_header
+use pkg::monitor::conversation::find_conversation_file
+use pkg::monitor::jsonl_tail::JsonlTailFollower
+use pkg::monitor::state::BackoffState
+use pkg::monitor::state_watcher::{open_cwd_probe_gate, CwdProbeGate, StateSource, ToolState}
+use pkg::monitor::usage::UsageSample
+
+fn val_i64(value: Option<&json::Value>) -> i64 {
+    match value {
+        Some(v) => v.as_i64().or_else(fn() { v.as_f64().map(fn(f) { f as i64 }) }).unwrap_or(0).max(
+            0,
+        )
+        None => 0
+    }
+}
+
+/// Classify a single pi JSONL line.
+///
+/// pi writes `{"type":"message","message":{"role":"user"|"assistant"|"toolResult",...}}`.
+/// An assistant message carries `stopReason`: `"stop"` at end-of-turn,
+/// `"toolUse"` mid-turn; the mid-turn signal must not flip Waiting.
+pub fn classify_pi_line(line: &str) -> Option<ToolState> {
+    let val: json::Value = match json::from_str(line) {
+        Ok(v) => v
+        Err(_) => return None
+    }
+    if val.get("type").and_then(fn(v) { v.as_str() }) != Some("message") {
+        return None
+    }
+    let role = val.pointer("/message/role").and_then(fn(v) { v.as_str() })?
+    match role {
+        "user" => Some(ToolState::Active)
+        "assistant" => match val.pointer("/message/stopReason").and_then(fn(v) { v.as_str() }) {
+            Some("stop") => Some(ToolState::Waiting)
+            _ => Some(ToolState::Active)
+        }
+        _ => None
+    }
+}
+
+/// Extract per-message usage from one pi assistant line.
+///
+/// pi records `message.usage` as `{"input":…,"output":…,"cacheRead":…,
+/// "cacheWrite":…,"totalTokens":…,"cost":{…}}` — per-message, not
+/// cumulative, so no differencing tracker is needed and each line's
+/// sample is emitted as-is.
+pub fn pi_usage(line: &str) -> Option<UsageSample> {
+    let val: json::Value = match json::from_str(line) {
+        Ok(v) => v
+        Err(_) => return None
+    }
+    if val.get("type").and_then(fn(v) { v.as_str() }) != Some("message") {
+        return None
+    }
+    let msg = val.get("message")?
+    if msg.get("role").and_then(fn(v) { v.as_str() }) != Some("assistant") {
+        return None
+    }
+    let usage = msg.get("usage")?
+    let tokens = TokenTotals {
+        input: val_i64(usage.get("input")),
+        output: val_i64(usage.get("output")),
+        cached: val_i64(usage.get("cacheRead")),
+        cache_write_1h: 0,
+        cache_write: val_i64(usage.get("cacheWrite")),
+    }
+    let model = msg.get("model").and_then(fn(v) { v.as_str() }).and_then(
+        fn(s) {
+            if s.is_empty() {
+                None
+            } else {
+                Some(s.to_string())
+            }
+        },
+    )
+    let sample = UsageSample {
+        tokens,
+        model,
+        subagent: TokenTotals::default(),
+        by_model: Default::default(),
+    }
+    if sample.is_empty() {
+        None
+    } else {
+        Some(sample)
+    }
+}
+
+fn strip_pi_prefix(external_id: &str) -> Option<String> {
+    if external_id.starts_with("pi::") {
+        Some(external_id[4..].to_string())
+    } else {
+        None
+    }
+}
+
+pub struct PiSource {
+    cwd: String
+    /// External id (`pi::<uuid>`) stripped to the raw header id. Preferred over
+    /// the cwd probe in `try_find`.
+    bound_id: Option<String>
+    path: Option<PathBuf>
+    backoff: BackoffState
+    poll_count: u32
+    /// Shared JSONL tail-follower: cursor, mtime fast-path, seek-to-EOF,
+    /// truncation reset, partial-line buffering. Re-armed on `path` rotation.
+    tail: JsonlTailFollower
+    pending_usage: Option<UsageSample>
+    /// Whether `locate`'s cwd fallback may answer. Closed while another
+    /// live session shares this cwd. See `CwdProbeGate`.
+    cwd_probe: CwdProbeGate
+    /// When this session was first seen; a file last written more than
+    /// `MTIME_SLACK` before it belongs to an earlier conversation.
+    not_before: Option<SystemTime>
+}
+
+impl PiSource {
+    pub fn new(cwd: String, external_id: Option<String>) -> Self {
+        PiSource {
+            cwd,
+            bound_id: external_id.and_then(fn(id) { strip_pi_prefix(&id) }),
+            path: None,
+            backoff: BackoffState::new(),
+            poll_count: 0,
+            cwd_probe: open_cwd_probe_gate(),
+            tail: JsonlTailFollower::new(),
+            pending_usage: None,
+            not_before: None,
+        }
+    }
+    pub fn new_with_path(cwd: String, path: PathBuf) -> Self {
+        let mut s = PiSource::new(cwd, None)
+        s.path = Some(path)
+        s
+    }
+    /// Find the pi session file bound to `bound_id`, or the newest one for `cwd`.
+    fn locate(&self) -> Option<PathBuf> {
+        if let Some(id) = &self.bound_id {
+            let root = resolved_home()?.join(".pi").join("agent").join("sessions")
+            if !root.exists() {
+                return None
+            }
+            let projects = fs::read_dir(&root).ok()?
+            for project_entry in projects {
+                let Ok(project_entry) = project_entry else {
+                    continue
+                }
+                let dir = project_entry.path()
+                if !dir.is_dir() {
+                    continue
+                }
+                let Ok(files) = fs::read_dir(&dir) else {
+                    continue
+                }
+                for file_entry in files {
+                    let Ok(file_entry) = file_entry else {
+                        continue
+                    }
+                    let p = file_entry.path()
+                    if p.extension() != Some("jsonl") {
+                        continue
+                    }
+                    if let Some((header_id, _, _)) = discovery_parse_session_header(&p) {
+                        if &header_id == id {
+                            return Some(p)
+                        }
+                    }
+                }
+            }
+            return None
+        }
+        find_conversation_file(&Tool::Pi, &self.cwd, self.not_before)
+    }
+    fn cwd_probe_allowed(&self) -> bool {
+        self.cwd_probe.load()
+    }
+}
+
+impl StateSource for PiSource {
+    fn set_cwd_probe_gate(&mut self, gate: CwdProbeGate) {
+        self.cwd_probe = gate
+    }
+    fn set_external_id(&mut self, external_id: &str) {
+        let Some(id) = strip_pi_prefix(external_id) else {
+            return
+        }
+        if self.bound_id.as_deref() == Some(id.as_str()) {
+            return
+        }
+        self.bound_id = Some(id)
+        self.path = None
+        self.tail.rearm()
+        self.backoff.reset()
+    }
+    fn set_session_start(&mut self, first_seen: Option<SystemTime>) {
+        if self.not_before == first_seen {
+            return
+        }
+        self.not_before = first_seen
+        // Same reasoning as `CodexSource::set_session_start`: re-resolve an
+        // unbound path under the new cutoff, never a bound one.
+        if self.bound_id.is_none() {
+            self.path = None
+            self.tail.rearm()
+            self.backoff.reset()
+        }
+    }
+    fn diagnosis(&self) -> &'static str {
+        if self.path.is_some() {
+            "following its session file"
+        } else if self.bound_id.is_some() {
+            "the session file this row names is not on disk yet"
+        } else if !self.cwd_probe_allowed() {
+            "cwd probe paused: another live session shares this directory"
+        } else {
+            "waiting for its session file to appear"
+        }
+    }
+    fn try_find(&mut self) -> bool {
+        if self.path.is_some() {
+            return true
+        }
+        if !self.backoff.should_attempt() {
+            return false
+        }
+        if self.bound_id.is_none() && !self.cwd_probe_allowed() {
+            // Nothing was attempted, so no `record_miss`. See `CwdProbeGate`.
+            return false
+        }
+        if let Some(p) = self.locate() {
+            self.path = Some(p)
+            self.backoff.reset()
+            return true
+        }
+        self.backoff.record_miss()
+        false
+    }
+    fn poll_state(&mut self) -> Option<ToolState> {
+        self.poll_count = self.poll_count.wrapping_add(1)
+        if self.poll_count % 30 == 0 && self.bound_id.is_none() && self.cwd_probe_allowed() {
+            if let Some(p) = self.locate() {
+                let changed = match &self.path {
+                    Some(cur) => cur != &p
+                    None => true
+                }
+                if changed {
+                    self.path = Some(p)
+                    self.tail.rearm()
+                }
+            }
+        }
+        let path = self.path.clone()?
+        let mut last_state: Option<ToolState> = None
+        for line in self.tail.poll(&path) {
+            if let Some(s) = classify_pi_line(&line) {
+                last_state = Some(s)
+            }
+            if let Some(sample) = pi_usage(&line) {
+                // Merging into a default seeds `by_model` attribution for the
+                // first sample too; assigning it directly would leave
+                // `by_model` empty until a second sample arrives.
+                match &mut self.pending_usage {
+                    Some(u) => u.merge(sample)
+                    None => {
+                        let mut u = UsageSample::default()
+                        u.merge(sample)
+                        self.pending_usage = Some(u)
+                    }
+                }
+            }
+        }
+        last_state
+    }
+    fn take_usage(&mut self) -> Option<UsageSample> {
+        self.pending_usage.take()
+    }
+}

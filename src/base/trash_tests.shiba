@@ -1,0 +1,226 @@
+//! Tests for `trash.shiba`. The three cwd-matching tests drive `commit_with`
+//! through a fake `cwd_of` seam and a recording no-op `delete_many`.
+use std::fs
+use std::path::{Path, PathBuf}
+use std::time::{Duration, Instant}
+
+use pkg::base::trash::{SessionLedgers, ToolDir, Trash, TrashEntry, UNDO_WINDOW}
+
+fn put_one(trash: &Trash, transcript_ids: Vec<i64>) -> u64 {
+    trash.put(
+        "session",
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        SessionLedgers::default(),
+        transcript_ids,
+        None,
+    )
+}
+
+fn noop_delete(_ids: &[i64]) {}
+
+/// Fake `cwd_from_transcript`: reads the `"cwd"` string out of the
+/// transcript's first JSON line, the way the discovery layer does.
+fn fake_cwd_of(path: Path) -> Option<String> {
+    let text = fs::read_to_string(path).ok()?
+    let first = text.lines().next()?
+    let value: std::json::Value = std::json::from_str(first).ok()?
+    match value.get_str("cwd") {
+        Some(s) => Some(String::from(s))
+        None => None
+    }
+}
+
+fn entry_with_tool_dir(
+    dir: std::path::PathBuf,
+    root: std::path::PathBuf,
+    project_path: &str,
+) -> TrashEntry {
+    TrashEntry {
+        token: 1,
+        label: String::new(),
+        projects: Vec::new(),
+        favorites: Vec::new(),
+        sessions: Vec::new(),
+        terminals: Vec::new(),
+        ledgers: SessionLedgers::default(),
+        transcript_ids: Vec::new(),
+        tool_dir: Some(
+            ToolDir {
+                dir,
+                root,
+                project_path: String::from(project_path),
+            },
+        ),
+        expires_at: Instant::now(),
+    }
+}
+
+#[test]
+fn a_contained_dir_keeps_its_root_for_the_deferred_check() {
+    let root = std::fs::TempDir::new().unwrap()
+    let inside = root.path().join("proj")
+    fs::create_dir(&inside).unwrap()
+    let checked = ToolDir::contained(&inside, root.path(), "/a/proj").unwrap()
+    assert_eq(checked.dir, fs::canonicalize(&inside).unwrap())
+    assert_eq(checked.root, fs::canonicalize(root.path()).unwrap())
+}
+
+#[test]
+fn a_symlink_out_of_the_root_is_refused() {
+    // The TOCTOU this closes: the path was inside the root when the delete
+    // was staged, and points elsewhere by the time the window expires.
+    let root = std::fs::TempDir::new().unwrap()
+    let elsewhere = std::fs::TempDir::new().unwrap()
+    let link = root.path().join("proj")
+    fs::symlink(elsewhere.path(), &link).unwrap()
+    assert(
+        ToolDir::contained(&link, root.path(), "/a/proj").is_none(),
+        &format("symlink escape refused"),
+    )
+}
+
+#[test]
+fn the_root_itself_is_never_contained() {
+    // The bug this closes: an encoded name of "", "." or ".." all
+    // canonicalize a claimed project directory to the root itself, and
+    // `starts_with` alone can't tell that apart from a real subdirectory.
+    let root = std::fs::TempDir::new().unwrap()
+    assert(
+        ToolDir::contained(root.path(), root.path(), "/a/proj").is_none(),
+        &format("root itself"),
+    )
+    assert(
+        ToolDir::contained(&root.path().join("."), root.path(), "/a/proj").is_none(),
+        &format("root dot"),
+    )
+    assert(
+        ToolDir::contained(&root.path().join(".."), root.path(), "/a/proj").is_none(),
+        &format("root dotdot"),
+    )
+}
+
+/// The bug this closes: Claude Code encodes both `/a/foo-bar` and
+/// `/a/foo/bar` as the same directory `-a-foo-bar`. Deleting the project
+/// at `/a/foo-bar` must remove only its own transcript, leave the
+/// sibling project's transcript and the shared directory in place, and
+/// only remove the directory once it holds nothing else.
+#[test]
+fn deleting_one_project_leaves_a_shared_directory_sibling_untouched() {
+    let root = std::fs::TempDir::new().unwrap()
+    let shared = root.path().join("-a-foo-bar")
+    fs::create_dir(&shared).unwrap()
+    fs::write(shared.join("session-a.jsonl"), "{\"cwd\": \"/a/foo-bar\"}").unwrap()
+    fs::write(shared.join("session-b.jsonl"), "{\"cwd\": \"/a/foo/bar\"}").unwrap()
+    // A hand-built entry standing in for one staged while the path really
+    // was contained, then re-pointed during the undo window.
+    let entry = entry_with_tool_dir(
+        shared.clone(),
+        PathBuf::from(&root.path().to_string_lossy()),
+        "/a/foo-bar",
+    )
+    entry.commit_with(noop_delete, fake_cwd_of)
+    assert(
+        !shared.join("session-a.jsonl").exists(),
+        &format("the deleted project's own transcript must be gone"),
+    )
+    assert(
+        shared.join("session-b.jsonl").exists(),
+        &format("the other project sharing this directory must keep its transcript"),
+    )
+    assert(
+        shared.exists(),
+        &format("a directory still holding another project's transcript must not be removed"),
+    )
+}
+
+#[test]
+fn a_dir_that_stopped_being_contained_is_not_removed() {
+    let root = std::fs::TempDir::new().unwrap()
+    let elsewhere = std::fs::TempDir::new().unwrap()
+    let victim = elsewhere.path().join("keepme")
+    fs::create_dir(&victim).unwrap()
+    fs::write(victim.join("session.jsonl"), "{\"cwd\": \"/a/proj\"}").unwrap()
+    let entry = entry_with_tool_dir(
+        victim.clone(),
+        PathBuf::from(&root.path().to_string_lossy()),
+        "/a/proj",
+    )
+    entry.commit_with(noop_delete, fake_cwd_of)
+    assert(victim.join("session.jsonl").exists(), &format("commit removed files outside its root"))
+}
+
+/// Once the last file belonging to any project is gone, the now-empty
+/// shared directory is cleaned up rather than left as litter.
+#[test]
+fn a_shared_directory_is_removed_once_every_project_in_it_is_deleted() {
+    let root = std::fs::TempDir::new().unwrap()
+    let shared = root.path().join("-a-foo-bar")
+    fs::create_dir(&shared).unwrap()
+    fs::write(shared.join("session-a.jsonl"), "{\"cwd\": \"/a/foo-bar\"}").unwrap()
+    let entry = entry_with_tool_dir(
+        shared.clone(),
+        PathBuf::from(&root.path().to_string_lossy()),
+        "/a/foo-bar",
+    )
+    entry.commit_with(noop_delete, fake_cwd_of)
+    assert(
+        !shared.exists(),
+        &format("an empty shared directory left behind after the last project is litter"),
+    )
+}
+
+#[test]
+fn tokens_are_unique_and_never_zero() {
+    // 0 is reserved so a frontend sending a default-initialised id can't
+    // accidentally undo somebody else's delete.
+    let trash = Trash::new()
+    let a = put_one(&trash, vec![1])
+    let b = put_one(&trash, vec![2])
+    assert_ne(a, b)
+    assert(a > 0 && b > 0, "tokens are never zero")
+}
+
+#[test]
+fn take_returns_the_entry_once() {
+    let trash = Trash::new()
+    let token = put_one(&trash, vec![7])
+    let taken = trash.take(token)
+    assert_eq(taken.map(fn(e) { e.transcript_ids }), Some(vec![7]))
+    // Second take is None: an undo must not be applicable twice, or a
+    // double-clicked banner would try to re-insert rows that already
+    // exist.
+    assert(trash.take(token).is_none(), &format("second take is none"))
+}
+
+#[test]
+fn take_of_an_unknown_token_is_none() {
+    let trash = Trash::new()
+    put_one(&trash, vec![1])
+    assert(trash.take(9999).is_none(), &format("unknown token"))
+}
+
+#[test]
+fn take_expired_leaves_live_entries_alone() {
+    let trash = Trash::new()
+    let token = put_one(&trash, vec![1])
+    // Nothing is expired at the moment of insertion.
+    assert(trash.take_expired(Instant::now()).is_empty(), &format("nothing expired yet"))
+    // Everything is, once the window has passed.
+    let expired = trash.take_expired(Instant::now() + UNDO_WINDOW + Duration::from_secs(1))
+    assert_eq(expired.len(), 1)
+    assert_eq(expired[0].token, token)
+    // And a committed entry is no longer undoable.
+    assert(trash.take(token).is_none(), &format("committed entry is gone"))
+}
+
+#[test]
+fn take_all_drains_unexpired_entries() {
+    let trash = Trash::new()
+    put_one(&trash, vec![1])
+    put_one(&trash, vec![2])
+    assert_eq(trash.take_all().len(), 2)
+    assert(trash.take_all().is_empty(), &format("second drain is empty"))
+}

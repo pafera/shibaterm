@@ -1,0 +1,47 @@
+//! Tests for `notifications.shiba`.
+use pkg::base::notifications::{NoticeGate, StuckKind}
+
+/// The rule the feature exists for: a session stuck across many polls is
+/// announced once, not once per poll.
+#[test]
+fn a_persistent_stuck_episode_is_announced_once_not_once_per_poll() {
+    let mut gate = NoticeGate::new()
+    assert_eq(gate.observe(1, Some(StuckKind::RepeatedToolCall)), Some(StuckKind::RepeatedToolCall))
+    for _ in 0..5 {
+        assert_eq(gate.observe(1, Some(StuckKind::RepeatedToolCall)), None)
+    }
+}
+
+/// A session that recovers and gets stuck again is a new episode, so the
+/// second one is announced too.
+#[test]
+fn a_second_episode_after_recovery_is_announced_again() {
+    let mut gate = NoticeGate::new()
+    assert(gate.observe(1, Some(StuckKind::RisingErrorTokens)).is_some(), &format("first episode"))
+    assert_eq(gate.observe(1, None), None)
+    assert_eq(
+        gate.observe(1, Some(StuckKind::RisingErrorTokens)),
+        Some(StuckKind::RisingErrorTokens),
+    )
+}
+
+/// Drifting between two loop shapes while never recovering is one
+/// episode, not one notice per shape.
+#[test]
+fn a_kind_change_without_recovery_stays_one_episode() {
+    let mut gate = NoticeGate::new()
+    assert(gate.observe(1, Some(StuckKind::RepeatedToolCall)).is_some(), &format("first shape"))
+    assert_eq(gate.observe(1, Some(StuckKind::RisingErrorTokens)), None)
+}
+
+/// Sessions are tracked independently.
+#[test]
+fn episodes_are_per_session() {
+    let mut gate = NoticeGate::new()
+    assert(gate.observe(1, Some(StuckKind::RepeatedToolCall)).is_some(), &format("session 1"))
+    assert(gate.observe(2, Some(StuckKind::RepeatedToolCall)).is_some(), &format("session 2"))
+    assert(gate.is_stuck(1) && gate.is_stuck(2), "both stuck")
+    gate.forget(1)
+    assert(!gate.is_stuck(1), "session 1 forgotten")
+    assert(gate.is_stuck(2), "session 2 still stuck")
+}

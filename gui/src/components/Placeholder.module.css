@@ -1,0 +1,18 @@
+/*
+ * One dim line where a panel would be. Sized so the detail column does not
+ * visibly jump when the real content replaces it — the shape change was half
+ * the problem these placeholders exist to fix.
+ */
+.placeholder {
+  color: var(--ui-text-dim);
+  font-size: var(--fs-9);
+  padding: 6px 0;
+  line-height: 1.5;
+}
+
+/* A loading line is quieter than an empty one: "wait" is transient and "there
+   is nothing" is the answer. */
+.placeholder[data-state='loading'] {
+  opacity: 0.7;
+  font-style: italic;
+}

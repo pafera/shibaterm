@@ -1,0 +1,418 @@
+//! IPC wrappers for settings export/import. The heavy lifting (envelope
+//! construction, schema-version checks, merge vs replace logic) lives in
+//! `pkg::backup`; these handlers just plumb the bytes through.
+use std::collections::{Map, Set}
+use std::fs
+use std::json
+use std::time::{DateTime, SystemTime}
+
+use pkg::app::state::AppState
+use pkg::backup::ExportEnvelope
+use pkg::backup::{apply_envelope, build_envelope, check_import_compatibility, distinct_project_paths, sanitize_import_paths}
+use pkg::base::error::ShibatermError
+use pkg::base::lock_ext::RwLockExt
+use pkg::config::loader::{Config, ConfigMergeReport}
+use pkg::db::schema::Database
+use pkg::host::commands::helpers::{BACKUP_FILE, DATA_EXPORT_FILE, save_config_section, validate_backup_path, validate_user_file_path, write_validated_user_file}
+use pkg::registry::tool_registry::{IMPORTED_SOURCE, without_builtin_overrides}
+
+/// Build a JSON envelope of the loaded `Config` plus a full DB snapshot
+/// (projects, favourites, sessions, supporting terminals). With
+/// `redact_for_sharing`, home directories become `~/…` and credential-shaped
+/// values become `[redacted]` — see `backup::build_envelope`. Returns
+/// compact JSON (it must fit one IPC message); frontend writes it via `write_export_to_path`.
+///
+/// Wire args: `redactForSharing`.
+pub fn export_settings(state: &AppState, redact_for_sharing: bool) -> Result<
+    String,
+    ShibatermError,
+> {
+    let config = state.config.current.read_ignore_poison().clone()
+    let envelope = build_envelope(&state.storage.db, &config, redact_for_sharing).map_err(
+        fn(e) { ShibatermError::BackupFormat { message: format("{e}") } },
+    )?
+    Ok(json::to_string(&envelope))
+}
+
+/// Persist a JSON envelope string to `path` on disk.
+///
+/// `path` must be `.json`/`.toml` inside a small allowlist of user dirs
+/// (Downloads/Documents/Desktop/ShibaTerm config dir) — defense-in-depth on
+/// top of the CSP. See `validate_backup_path` for the threat model.
+///
+/// Wire args: `path`, `contents`.
+pub fn write_export_to_path(path: String, contents: String) -> Result<(), ShibatermError> {
+    let validated = validate_backup_path(&path, true)?
+    write_validated_user_file(&validated, &contents, &BACKUP_FILE)
+}
+
+/// `export_settings` written by the host, so the backup never enters the page.
+///
+/// Wire args: `path`, `redactForSharing`.
+pub fn export_settings_to_path(state: &AppState, path: String, redact_for_sharing: bool) -> Result<
+    (),
+    ShibatermError,
+> {
+    let json = export_settings(state, redact_for_sharing)?
+    write_export_to_path(path, json)
+}
+
+/// Persist a Trends/Digest CSV or JSON data export to `path`. Same plumbing
+/// as `write_export_to_path` — `validate_user_file_path` then
+/// `write_validated_user_file` — parameterised on `DATA_EXPORT_FILE` instead
+/// of `BACKUP_FILE` so `.csv`/`.json` are accepted and rejections name the
+/// right file. The frontend builds `contents`; nothing here parses it.
+///
+/// Wire args: `path`, `contents`.
+pub fn write_data_export_to_path(path: String, contents: String) -> Result<(), ShibatermError> {
+    let validated = validate_user_file_path(&path, true, &DATA_EXPORT_FILE)?
+    write_validated_user_file(&validated, &contents, &DATA_EXPORT_FILE)
+}
+
+/// Read a previously-written export file back from disk. Same rationale as
+/// `write_export_to_path`, including the path allowlist and offload.
+///
+/// Wire args: `path`.
+pub fn read_import_from_path(path: String) -> Result<String, ShibatermError> {
+    let validated = validate_backup_path(&path, false)?
+    fs::read_to_string(&validated).map_err(
+        fn(e) {
+            ShibatermError::Io {
+                path: Some(validated.display().to_string()),
+                message: format("{e}"),
+            }
+        },
+    )
+}
+
+/// Normalise and validate the filesystem paths an envelope would import, and
+/// return the distinct project directories it names.
+///
+/// Called before the Merge/Replace buttons: `Project.path`/`Session.cwd`
+/// become `CommandBuilder::cwd()` for a spawned AI tool, so "12 projects" is
+/// not enough to consent to, and a malformed path should surface before a
+/// destructive replace, not after.
+///
+/// Returned paths are post-normalisation — a redacted backup's `~/…` shows
+/// as the real directory it imports to. Same function that gates the import
+/// itself, so the preview can't disagree with what lands.
+///
+/// Wire args: `json`.
+pub fn inspect_import_paths(json: String) -> Result<Vec<String>, ShibatermError> {
+    inspect_import_paths_blocking(json)
+}
+
+pub fn inspect_import_paths_blocking(json: String) -> Result<Vec<String>, ShibatermError> {
+    let mut envelope: ExportEnvelope = parse_envelope(&json)?
+    sanitize_import_paths(&mut envelope).map_err(
+        fn(reason) { ShibatermError::PathRejected { reason } },
+    )?
+    Ok(distinct_project_paths(&envelope))
+}
+
+/// Parse an envelope, refusing non-envelope JSON before anything else.
+fn parse_envelope(json: &str) -> Result<ExportEnvelope, ShibatermError> {
+    json::from_str(json).map_err(
+        fn(e) { ShibatermError::BackupFormat { message: format("invalid envelope JSON: {e}") } },
+    )
+}
+
+/// What this envelope's `[settings]` would do to the live config in *merge*
+/// mode, for the import preview: what it adds, what it declines because the
+/// local value wins, and — called out separately — which `[[ai_tools]]`
+/// declarations collide with a tool that already exists.
+///
+/// Mirrors [`inspect_import_paths`]: the preview asks the same code the
+/// import will run, so what the modal shows is what happens rather than a
+/// second description of it.
+///
+/// Wire args: `json`, `mode`.
+pub fn inspect_import_config(state: &AppState, json: String, mode: String) -> Result<
+    ConfigMergeReport,
+    ShibatermError,
+> {
+    let envelope: ExportEnvelope = parse_envelope(&json)?
+    let local = state.config.current.read_ignore_poison().clone()
+    // Mode-aware: Merge takes only the collection sections, Replace takes the
+    // envelope's config wholesale, so the loosening diff — and the tool
+    // collisions — differ. A replace preview asked of `merge_additively` used
+    // to describe a merge the Replace button would not perform.
+    let report = if mode == "replace" {
+        local.replace_report(&envelope.config)
+    } else {
+        local.merge_additively(&envelope.config).1
+    }
+    Ok(report)
+}
+
+/// The config a Replace import writes: the envelope's config as-is, except
+/// `[[ai_tools]]` entries whose id names a built-in — those are always
+/// stripped — and `terminal_permissions`, which stay local. Split out of
+/// `import_settings` so this rule is testable without a live `State<AppState>`;
+/// see the call site's comment for why it exists.
+///
+/// Every tool that survives is marked `IMPORTED_SOURCE`, so its first spawn
+/// shows the exact argv before the program runs — a Replace is exactly when an
+/// envelope's launch commands arrive unseen.
+pub fn config_for_replace(local: &Config, mut cfg: Config) -> Config {
+    let (kept, _skipped) = without_builtin_overrides(cfg.ai_tools)
+    let mut tools = Vec::new()
+    for mut spec in kept {
+        spec.source = IMPORTED_SOURCE.to_string()
+        tools.push(spec)
+    }
+    cfg.ai_tools = tools
+    // A restore must not silently loosen what the app may do outside the pane
+    // — OSC 52 clipboard writes and `file:` links — from a teammate's backup.
+    // Those are a local decision, so they stay whatever this install had.
+    cfg.terminal_permissions = local.terminal_permissions.clone()
+    // Nor may it drop the user's own secret patterns: keep them, add new ones.
+    if let Some(mut kept) = local.redaction.clone() {
+        for pattern in cfg.redaction_patterns() {
+            if !kept.patterns.contains(pattern) {
+                kept.patterns.push(pattern.clone())
+            }
+        }
+        cfg.redaction = Some(kept)
+    }
+    cfg
+}
+
+/// Write a timestamped export of the *current* install beside `config.toml`,
+/// before a Replace import overwrites it.
+///
+/// The modal's click-twice confirm is a speed bump, not an undo; this is the
+/// undo. Returns where it landed, or why it could not — the caller reports a
+/// failure through the summary rather than refusing the import over it.
+pub fn write_pre_import_backup(db: &Database, config: &Config) -> Result<String, String> {
+    let cfg_path = Config::config_path().map_err(fn(e) { format("{e}") })?
+    let Some(dir) = cfg_path.parent() else {
+        return Err("config.toml has no parent directory".to_string())
+    }
+    let stamp = DateTime::from_system_time_utc(SystemTime::now()).format("%Y%m%dT%H%M%SZ")
+    let path = dir.join(&format("shibaterm-pre-import-{stamp}.json"))
+    let envelope = build_envelope(db, config, false).map_err(fn(e) { format("{e}") })?
+    let text = json::to_string(&envelope)
+    fs::write(&path, &text).map_err(fn(e) { format("{e}") })?
+    Ok(path.display().to_string())
+}
+
+/// id -> what makes it the same session across a replace import.
+fn session_identities(db: &Database) -> Result<Map<i64, String>, sqlite::Error> {
+    let conn = db.conn()?
+    let rows: Result<Vec<(i64, String)>, sqlite::Error> = conn.query_map_rows(
+        "SELECT id, tool || '|' || unixepoch(started_at) FROM sessions",
+        &[],
+        fn(r) { Ok((r.i64(0), r.text_lossy(1))) },
+    ).into_iter().collect()
+    db.pool.put(conn)
+    let mut out: Map<i64, String> = Map::new()
+    for (id, identity) in rows? {
+        out.insert(id, identity)
+    }
+    Ok(out)
+}
+
+/// Everything `import_settings` must be satisfied of before it touches the
+/// database: envelope parses, this build can read it, every path is one
+/// we're willing to `chdir` into, and the mode is one of the two implemented.
+///
+/// Split out so it's testable without a live `State<AppState>` — this is the
+/// half that decides whether the most destructive IPC operation proceeds.
+pub fn prepare_import(json: &str, mode: &str) -> Result<ExportEnvelope, ShibatermError> {
+    // `mut`: `apply_envelope` later forces `auto_accept = false` on every
+    // imported project — a malicious backup must not pre-arm dangerous CLI
+    // flags the user never consented to.
+    let mut envelope: ExportEnvelope = parse_envelope(json)?
+    // Forward-compat guard: refuse a newer envelope shape or DB schema —
+    // either can carry unmappable fields, and partial import is worse than
+    // refusal. See `backup::check_import_compatibility`.
+    check_import_compatibility(&envelope).map_err(
+        fn(message) { ShibatermError::BackupFormat { message } },
+    )?
+    // Normalise + validate every path before any DB work. Expansion is
+    // load-bearing too: a redacted export's `~/…` is a literal directory
+    // name to `chdir` otherwise. See `backup::normalize_import_path`.
+    sanitize_import_paths(&mut envelope).map_err(
+        fn(reason) { ShibatermError::PathRejected { reason } },
+    )?
+    // Last, deliberately: when both are true, "envelope is from a newer
+    // build" is more useful than "unknown mode: mrege".
+    if mode != "merge" && mode != "replace" {
+        return Err(ShibatermError::BackupFormat { message: format("unknown import mode: {mode}") })
+    }
+    Ok(envelope)
+}
+
+/// Apply an export envelope to the live install. `mode` is `"merge"` or
+/// `"replace"`; replace truncates all user-data tables then bulk-inserts with
+/// PKs preserved, merge dedupes by natural keys (project path, session
+/// external_id, favourite project_id, terminal `(session_id, pty_key)`).
+///
+/// Tears down all live PTYs in replace mode: otherwise PtyManager points at
+/// session ids gone from the DB, and `close_all` is the simplest reset.
+/// Config is then written via the same `Config::save_to` path
+/// `save_appearance`/etc use, and swapped into `state.config.current`.
+///
+/// Refuses any envelope with `shibaterm_export_version` greater than the
+/// running build's `EXPORT_VERSION`: forward-compat-only by design.
+///
+/// Wire args: `json`, `mode`.
+pub fn import_settings(state: &AppState, json: String, mode: String) -> Result<
+    pkg::backup::ImportSummary,
+    ShibatermError,
+> {
+    let mut envelope = prepare_import(&json, &mode)?
+    let db = &state.storage.db
+    // A Replace overwrites the DB and the config; snapshot the local
+    // install beside `config.toml` first so the modal can offer "Restore
+    // previous". Written before anything is torn down, and a failure is
+    // reported through the summary rather than refusing the import over it
+    // — a missing undo is better than a blocked restore.
+    let mut pre_import_backup: Option<String> = None
+    if mode == "replace" {
+        let cfg = state.config.current.read_ignore_poison().clone()
+        match write_pre_import_backup(db, &cfg) {
+            Ok(path) => pre_import_backup = Some(path)
+            Err(e) => {
+                eprintln("[import] could not write a pre-import backup: {e}")
+            }
+        }
+    }
+    let mut before: Map<i64, String> = Map::new()
+    if mode == "replace" {
+        before = session_identities(db).map_err(
+            fn(e) { ShibatermError::Database { message: format("{e}") } },
+        )?
+        // PTY ids are about to orphan from a wiped DB; kill them up front
+        // to avoid dangling shells. Not `begin_shutdown`: the app keeps
+        // running and still needs exit detection.
+        state.terminals.pty.close_all()
+        for id in before.keys() {
+            state.storage.transcripts.finish(*id)
+        }
+        state.terminals.capture.clear_memory()
+    }
+    let mut summary = apply_envelope(db, &mut envelope, &mode).map_err(
+        fn(e) { ShibatermError::BackupFormat { message: format("{e}") } },
+    )?
+    summary.pre_import_backup = pre_import_backup
+    if mode == "replace" {
+        // Ids are preserved: keep a transcript only if it is still the same session.
+        let after = session_identities(db).unwrap_or_default()
+        let mut keep: Set<i64> = Set::new()
+        for (id, identity) in before.iter() {
+            if after.get(id) == Some(identity) {
+                keep.insert(*id)
+            }
+        }
+        let _ = state.storage.transcripts.retain_sessions(&keep)
+    }
+    // Merge mode keeps the live config and only takes what it doesn't
+    // already have: the modal promises "keep existing rows untouched",
+    // and writing the envelope's config wholesale kept that promise for
+    // the tables while breaking it for every setting. Replace is the
+    // restore, so it takes the envelope's config as-is — except
+    // `[[ai_tools]]` entries whose id names a built-in, which are always
+    // stripped: a built-in id is a promise about what a *trusted* label
+    // ("Claude Code", …) launches, and Replace taking it verbatim from an
+    // imported file would let a shared backup redefine that silently.
+    // Same rule Merge already applies per-entry in `merge_additively`.
+    // Under the one config lock, and re-read from disk: a concurrent section
+    // save is not undone, and a config.toml that no longer parses is kept aside.
+    save_config_section(
+        &state.config,
+        fn(c) {
+            let next = if mode == "replace" {
+                config_for_replace(c, envelope.config.clone())
+            } else {
+                c.merge_additively(&envelope.config).0
+            }
+            *c = next
+        },
+    )?
+    Ok(summary)
+}
+
+fn sha256_hex(text: &str) -> String {
+    let mut hash = digest::Sha256::new()
+    hash.update(text.as_bytes())
+    digest::to_hex(&hash.finish())
+}
+
+/// The file, only if it still is what `inspect_import_file` showed.
+fn read_reviewed(path: String, sha256: &str) -> Result<String, ShibatermError> {
+    let json = read_import_from_path(path)?
+    if sha256_hex(&json) != sha256 {
+        return Err(
+            ShibatermError::BackupFormat { message: "the file changed after it was reviewed; choose it again".to_string() },
+        )
+    }
+    Ok(json)
+}
+
+/// `sha256` ties the import to the reviewed content; only "Restore previous"
+/// has none.
+///
+/// Wire args: `path`, `mode`, `sha256?`.
+pub fn import_settings_from_path(
+    state: &AppState,
+    path: String,
+    mode: String,
+    sha256: Option<String>,
+) -> Result<pkg::backup::ImportSummary, ShibatermError> {
+    let json = match sha256 {
+        Some(sum) => read_reviewed(path, &sum)?
+        None => read_import_from_path(path)?
+    }
+    import_settings(state, json, mode)
+}
+
+/// What the import modal shows before the user confirms.
+#[derive(Clone, Debug, Serialize)]
+pub struct ImportFileInfo {
+    pub sha256: String
+    pub shibaterm_export_version: i64
+    pub exported_at: String
+    pub schema_version: i64
+    pub projects: usize
+    pub favorites: usize
+    pub sessions: usize
+    pub terminals: usize
+}
+
+/// Wire args: `path`.
+pub fn inspect_import_file(path: String) -> Result<ImportFileInfo, ShibatermError> {
+    let json = read_import_from_path(path)?
+    let envelope = prepare_import(&json, "merge")?
+    Ok(
+        ImportFileInfo {
+            sha256: sha256_hex(&json),
+            shibaterm_export_version: envelope.shibaterm_export_version,
+            exported_at: envelope.exported_at.clone(),
+            schema_version: envelope.db.schema_version,
+            projects: envelope.db.projects.len(),
+            favorites: envelope.db.favorites.len(),
+            sessions: envelope.db.sessions.len(),
+            terminals: envelope.db.supporting_terminals.len(),
+        },
+    )
+}
+
+/// Wire args: `path`, `sha256`.
+pub fn inspect_import_paths_from_path(path: String, sha256: String) -> Result<
+    Vec<String>,
+    ShibatermError,
+> {
+    inspect_import_paths(read_reviewed(path, &sha256)?)
+}
+
+/// Wire args: `path`, `mode`, `sha256`.
+pub fn inspect_import_config_from_path(
+    state: &AppState,
+    path: String,
+    mode: String,
+    sha256: String,
+) -> Result<ConfigMergeReport, ShibatermError> {
+    inspect_import_config(state, read_reviewed(path, &sha256)?, mode)
+}

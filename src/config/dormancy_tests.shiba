@@ -1,0 +1,254 @@
+//! Tests for `dormancy` plus one extra pin for the `SLEEP_WAKE_GAP_MIN`
+//! constant.
+use std::time::{Duration, Instant, SystemTime}
+
+use pkg::config::dormancy::{DormancyConfig, SLEEP_WAKE_GAP_MIN, SleepGap, SleepWakeDetector, awake_time, past_sleep, should_reap}
+
+const THRESHOLD: Duration = Duration::from_secs(60)
+
+fn at(now: Instant, secs: u64) -> Option<Instant> {
+    now.checked_sub(Duration::from_secs(secs))
+}
+
+/// `should_reap` is pure, so anchor it far enough past boot that the
+/// largest offsets below (99,999 s) stay representable even on a
+/// freshly booted machine: a real `Instant::now()` on a ~5 h-uptime
+/// host underflows `checked_sub`.
+fn anchored_now() -> Instant {
+    Instant::now() + Duration::from_secs(100_000)
+}
+
+/// Far longer than any threshold, so these cases turn on the session's
+/// own clock alone.
+fn away(now: Instant) -> Instant {
+    now.checked_sub(Duration::from_secs(99_999)).unwrap()
+}
+
+#[test]
+fn a_session_that_is_not_waiting_is_never_reaped() {
+    let now = anchored_now()
+    assert(
+        !should_reap(now, None, None, away(now), THRESHOLD),
+        "assertion failed: !should_reap(now, None, None, away(now), THRESHOLD)",
+    )
+    // Not even silent for hours: no waiting stamp means no authoritative evidence.
+    assert(
+        !should_reap(now, None, at(now, 9999), away(now), THRESHOLD),
+        "assertion failed: !should_reap(now, None, at(now, 9999), away(now), THRESHOLD)",
+    )
+}
+
+#[test]
+fn a_fresh_wait_is_not_reaped() {
+    let now = anchored_now()
+    assert(
+        !should_reap(now, at(now, 59), None, away(now), THRESHOLD),
+        "assertion failed: !should_reap(now, at(now, 59), None, away(now), THRESHOLD)",
+    )
+}
+
+#[test]
+fn a_stale_wait_with_no_input_is_reaped() {
+    let now = anchored_now()
+    assert(
+        should_reap(now, at(now, 60), None, away(now), THRESHOLD),
+        "assertion failed: should_reap(now, at(now, 60), None, away(now), THRESHOLD)",
+    )
+}
+
+/// The half-typed prompt: the tool's state has not moved, but the user has.
+#[test]
+fn recent_input_holds_off_an_otherwise_stale_wait() {
+    let now = anchored_now()
+    assert(
+        !should_reap(now, at(now, 9999), at(now, 30), away(now), THRESHOLD),
+        "assertion failed: !should_reap(\n        now,\n        at(now, 9999),\n        at(now, 30),\n        away(now),\n        THRESHOLD,\n    )",
+    )
+}
+
+#[test]
+fn input_older_than_the_threshold_does_not_hold_it_off() {
+    let now = anchored_now()
+    assert(
+        should_reap(now, at(now, 9999), at(now, 60), away(now), THRESHOLD),
+        "assertion failed: should_reap(\n        now,\n        at(now, 9999),\n        at(now, 60),\n        away(now),\n        THRESHOLD,\n    )",
+    )
+}
+
+/// The case a bare frontmost check gets wrong: a session read a minute
+/// ago must not go the instant the window loses focus.
+#[test]
+fn a_wait_that_ran_while_the_window_was_in_front_does_not_count() {
+    let now = anchored_now()
+    assert(
+        !should_reap(
+            now,
+            at(now, 7200),
+            None,
+            now.checked_sub(Duration::from_secs(2)).unwrap(),
+            THRESHOLD,
+        ),
+        "assertion failed: !should_reap(\n        now,\n        at(now, 7200),\n        None,\n        now.checked_sub(Duration::from_secs(2)).unwrap(),\n        THRESHOLD,\n    )",
+    )
+}
+
+#[test]
+fn the_clock_starts_at_whichever_came_last() {
+    let now = anchored_now()
+    // Backgrounded first, then waiting started: the shorter wait governs.
+    assert(
+        !should_reap(
+            now,
+            at(now, 30),
+            None,
+            now.checked_sub(Duration::from_secs(9999)).unwrap(),
+            THRESHOLD,
+        ),
+        "assertion failed: !should_reap(\n        now,\n        at(now, 30),\n        None,\n        now.checked_sub(Duration::from_secs(9999)).unwrap(),\n        THRESHOLD,\n    )",
+    )
+    // Both past the threshold — the only case that reaps.
+    assert(
+        should_reap(
+            now,
+            at(now, 61),
+            None,
+            now.checked_sub(Duration::from_secs(61)).unwrap(),
+            THRESHOLD,
+        ),
+        "assertion failed: should_reap(\n        now,\n        at(now, 61),\n        None,\n        now.checked_sub(Duration::from_secs(61)).unwrap(),\n        THRESHOLD,\n    )",
+    )
+}
+
+#[test]
+fn zero_is_refused_rather_than_obeyed() {
+    let cfg = DormancyConfig { end_idle_sessions_after_mins: Some(0) }
+    assert_eq(cfg.idle_threshold(), None)
+    let warnings = cfg.warnings()
+    assert_eq(warnings.len(), 1)
+    assert_eq(
+        warnings[0],
+        "dormancy.end_idle_sessions_after_mins = 0 would end every waiting session on the next tick — reaping is disabled until it is at least 1.".to_string(),
+    )
+}
+
+#[test]
+fn absent_means_off_and_says_nothing() {
+    let cfg = DormancyConfig::default()
+    assert_eq(cfg.idle_threshold(), None)
+    assert(cfg.warnings().is_empty(), "assertion failed: cfg.warnings().is_empty()")
+}
+
+/// Unbounded input; an overflow that wrapped small would reap everything.
+#[test]
+fn an_absurd_threshold_saturates_rather_than_wrapping() {
+    let cfg = DormancyConfig { end_idle_sessions_after_mins: Some(u64::MAX) }
+    assert_eq(cfg.idle_threshold(), Some(Duration::from_secs(u64::MAX)))
+}
+
+#[test]
+fn minutes_are_read_as_minutes() {
+    let cfg = DormancyConfig { end_idle_sessions_after_mins: Some(120) }
+    assert_eq(cfg.idle_threshold(), Some(Duration::from_secs(7200)))
+}
+
+/// Normal ticks — wall and monotonic advance together — report no
+/// gap. A big monotonic step (long tick) with the same wall step is
+/// still normal.
+#[test]
+fn ordinary_ticks_report_no_sleep_gap() {
+    let mono = Instant::now()
+    let wall = SystemTime::now()
+    let mut det = SleepWakeDetector::new(wall, mono)
+    assert(
+        det.tick(
+            wall.checked_add(Duration::from_secs(5)).unwrap(),
+            mono.checked_add(Duration::from_secs(5)).unwrap(),
+        ).is_none(),
+        "assertion failed: det.tick(\n        wall.checked_add(Duration::from_secs(5)).unwrap(),\n        mono.checked_add(Duration::from_secs(5)).unwrap(),\n    ).is_none()",
+    )
+}
+
+/// The Linux case: wall clock advanced by 3600 s, monotonic advanced by
+/// milliseconds (the process was suspended). The gap is the sleep duration.
+#[test]
+fn a_wall_clock_jump_larger_than_monotonic_reports_the_sleep_gap() {
+    let mono = Instant::now()
+    let wall = SystemTime::now()
+    let mut det = SleepWakeDetector::new(wall, mono)
+    let gap = det.tick(
+        wall.checked_add(Duration::from_secs(3600)).unwrap(),
+        mono.checked_add(Duration::from_millis(50)).unwrap(),
+    ).unwrap()
+    // ~3600 s ± the 50 ms the mono clock advanced.
+    assert(
+        gap >= Duration::from_secs(3599) && gap <= Duration::from_secs(3600),
+        &format("sleep gap {gap:?} outside expected band"),
+    )
+}
+
+/// Sub-second wall/mono divergence is ordinary scheduling noise, not sleep.
+#[test]
+fn small_divergences_are_ignored() {
+    let mono = Instant::now()
+    let wall = SystemTime::now()
+    let mut det = SleepWakeDetector::new(wall, mono)
+    assert(
+        det.tick(
+            wall.checked_add(Duration::from_millis(500)).unwrap(),
+            mono.checked_add(Duration::from_millis(10)).unwrap(),
+        ).is_none(),
+        "assertion failed: det.tick(\n        wall.checked_add(Duration::from_millis(500)).unwrap(),\n        mono.checked_add(Duration::from_millis(10)).unwrap(),\n    ).is_none()",
+    )
+}
+
+/// A backwards wall clock (NTP slew, manual set) must not report a
+/// negative gap — callers extend cooldowns by the value.
+#[test]
+fn a_backwards_wall_clock_step_reports_no_gap() {
+    let mono = Instant::now()
+    let wall = SystemTime::now().checked_add(Duration::from_secs(10)).unwrap()
+    let mut det = SleepWakeDetector::new(wall, mono)
+    // Wall goes backwards while mono still advances.
+    assert(
+        det.tick(
+            wall.checked_sub(Duration::from_secs(5)).unwrap(),
+            mono.checked_add(Duration::from_secs(1)).unwrap(),
+        ).is_none(),
+        "assertion failed: det.tick(\n        wall.checked_sub(Duration::from_secs(5)).unwrap(),\n        mono.checked_add(Duration::from_secs(1)).unwrap(),\n    ).is_none()",
+    )
+}
+
+/// Extra pin: the threshold constant itself.
+#[test]
+fn the_sleep_wake_gap_threshold_is_one_second() {
+    assert_eq(SLEEP_WAKE_GAP_MIN, Duration::from_secs(1))
+}
+
+#[test]
+fn a_night_asleep_is_a_gap_and_a_night_awake_is_not() {
+    let t0 = Instant::now()
+    let up = Duration::from_secs(1000)
+    let night = Duration::from_secs(8 * 3600)
+    let mut clock = SleepGap::new(t0, up)
+    assert_eq(
+        clock.tick(t0 + night, up + Duration::from_secs(2)),
+        Some(night - Duration::from_secs(2)),
+    )
+    assert_eq(clock.tick(t0 + night + night, up + Duration::from_secs(2) + night), None)
+}
+
+#[test]
+fn the_awake_clock_keeps_pace_with_instant_while_awake() {
+    let mut clock = SleepGap::new(Instant::now(), awake_time())
+    std::thread::sleep(Duration::from_millis(1200))
+    assert_eq(clock.tick(Instant::now(), awake_time()), None)
+}
+
+#[test]
+fn a_stamp_never_moves_past_now() {
+    let t0 = Instant::now()
+    let night = Duration::from_secs(8 * 3600)
+    let wake = t0 + night
+    assert_eq(past_sleep(t0, night - Duration::from_secs(60), wake), wake - Duration::from_secs(60))
+    assert_eq(past_sleep(wake, night, wake), wake)
+}

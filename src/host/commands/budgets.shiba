@@ -1,0 +1,206 @@
+//! Spend against the ceilings the user set.
+//!
+//! Deliberately cheap: `usage_by_model_since` is one grouped scan of
+//! `session_model_spend` (the same query the monitor's daily check runs) — no
+//! git, no per-project rollup, no transcript reads — which is what makes it
+//! safe behind a status-bar readout that refreshes while the user works.
+//! `get_session_digest` is not that cheap, hence a separate command.
+use std::time::{DateTime, SystemTime}
+
+use pkg::app::state::AppState
+use pkg::base::error::ShibatermError
+use pkg::base::lock_ext::RwLockExt
+use pkg::config::budgets::{BudgetForecast, forecast_crossing}
+use pkg::config::pricing::PricingConfig
+use pkg::db::trends::floor_div
+use pkg::host::commands::helpers::offload
+
+/// One ceiling and the spend measured against it.
+#[derive(Serialize, Debug, Clone, PartialEq)]
+pub struct BudgetMeter {
+    /// The configured ceiling in USD.
+    pub limit_usd: f64
+    /// Estimated spend in the window, in USD.
+    pub spent_usd: f64
+    /// Sessions in the window whose model has no published rate.
+    ///
+    /// Carried rather than dropped: silently omitting these would show "40%"
+    /// when the true spend is unknown, and a budget is a number people act on.
+    pub unpriced_sessions: i64
+    /// Linear projection of when this ceiling will be crossed, from the same
+    /// `spent_usd`/`limit_usd` above.
+    pub forecast: BudgetForecast
+}
+
+#[derive(Serialize, Debug, Clone, PartialEq, Default)]
+pub struct BudgetStatus {
+    /// `None` when no daily ceiling is configured — the meter is not rendered
+    /// rather than rendered against an invented limit.
+    pub daily: Option<BudgetMeter>
+    /// Spend this calendar month against `monthly_usd`, the global default.
+    /// Per-project overrides are not folded in here: they are per-project, and
+    /// a status bar has one line.
+    pub monthly: Option<BudgetMeter>
+    /// True when the config sets no ceiling at all, so the caller can offer the
+    /// settings section rather than an empty readout.
+    pub unconfigured: bool
+}
+
+/// The local UTC offset (minutes) in force at unix second `secs`.
+/// `std::time::local_offset_at` takes a `SystemTime`; the probe seam the
+/// boundary helpers are written against.
+pub fn local_offset_minutes_at(secs: i64) -> i64 {
+    let t = SystemTime::from_unix(secs, 0)
+    std::time::local_offset_at(t) as i64 / 60
+}
+
+/// Unix seconds of local midnight on the local day containing `now_secs`,
+/// at the offset in force at that midnight — or `None` where local midnight
+/// doesn't exist (DST skip), matching chrono's `earliest()` returning
+/// `None` there. The probe is evaluated at the candidate midnight; the
+/// fixed-point check below is what refuses a skipped midnight rather than
+/// silently landing on a later instant.
+pub fn day_start_utc(now_secs: i64, off: fn(i64) -> i64) -> Option<i64> {
+    let local = now_secs + off(now_secs) * 60
+    let day = floor_div(local, 86_400)
+    let candidate = day * 86_400 - off(now_secs) * 60
+    // The offset in force at the candidate must reproduce it: a midnight
+    // skipped (or repeated into ambiguity) by a transition fails this, the
+    // way chrono's `from_local_datetime(..).earliest()` is `None` there.
+    if candidate + off(candidate) * 60 == day * 86_400 {
+        Some(candidate)
+    } else {
+        // One re-probe at the candidate (transition between now and
+        // midnight): accept only if it is stable there.
+        let c2 = day * 86_400 - off(candidate) * 60
+        if c2 + off(c2) * 60 == day * 86_400 {
+            Some(c2)
+        } else {
+            None
+        }
+    }
+}
+
+/// Unix seconds of local midnight on the first of `now_secs`'s local month,
+/// at the offset in force at that midnight (same probe rule and `None`
+/// contract as [`day_start_utc`]).
+pub fn month_start_utc(now_secs: i64, off: fn(i64) -> i64) -> Option<i64> {
+    let local = now_secs + off(now_secs) * 60
+    let days = floor_div(local, 86_400)
+    let (y, m, _d) = std::time::civil_from_days(days)
+    let first_local = std::time::days_from_civil(y, m, 1) * 86_400
+    let candidate = first_local - off(now_secs) * 60
+    if candidate + off(candidate) * 60 == first_local {
+        Some(candidate)
+    } else {
+        let c2 = first_local - off(candidate) * 60
+        if c2 + off(c2) * 60 == first_local {
+            Some(c2)
+        } else {
+            None
+        }
+    }
+}
+
+/// `(day start, month start)` unix seconds: the monitor's own window
+/// functions, so the meter and the alert agree. Local, not UTC — a UTC
+/// boundary resets the figure mid-day for anyone far from Greenwich.
+/// `None` where local midnight doesn't exist (DST skip): no readout beats
+/// a wrong one.
+pub fn windows(now_secs: i64, off: fn(i64) -> i64) -> (Option<i64>, Option<i64>) {
+    (day_start_utc(now_secs, off), month_start_utc(now_secs, off))
+}
+
+/// IPC: spend so far today and this month, against the configured ceilings.
+pub fn get_budget_status(state: &AppState) -> Result<BudgetStatus, ShibatermError> {
+    offload(state, get_budget_status_blocking)
+}
+
+pub fn get_budget_status_blocking(state: &AppState) -> Result<BudgetStatus, ShibatermError> {
+    let (budgets, pricing) = {
+        let config = state.config.current.read_ignore_poison()
+        (config.budgets.clone(), config.pricing.clone())
+    }
+    if budgets.daily_usd.is_none() && budgets.monthly_usd.is_none() {
+        return Ok(
+            BudgetStatus {
+                daily: None,
+                monthly: None,
+                unconfigured: true,
+            },
+        )
+    }
+    let now_secs = DateTime::from_system_time_utc(SystemTime::now()).unix_seconds()
+    let (day, month) = windows(now_secs, local_offset_minutes_at)
+    // Each window's own end, so the forecast knows how long it has before the
+    // meter restarts at zero.
+    let day_end = day_start_utc(now_secs + 86_400, local_offset_minutes_at)
+    let month_end = match month {
+        Some(m) => add_one_month(m, local_offset_minutes_at)
+        None => None
+    }
+    // `meter` closes over `pricing`/`state`; shiba closures capture by
+    // value where the capture is used after — call the helper instead.
+    let daily = meter_for(state, &pricing, budgets.daily_usd, day, day_end, now_secs)
+    let monthly = meter_for(state, &pricing, budgets.monthly_usd, month, month_end, now_secs)
+    Ok(BudgetStatus { daily, monthly, unconfigured: false })
+}
+
+fn meter_for(
+    state: &AppState,
+    pricing: &PricingConfig,
+    limit: Option<f64>,
+    since: Option<i64>,
+    until: Option<i64>,
+    now_secs: i64,
+) -> Option<BudgetMeter> {
+    let limit = limit?
+    let since = since?
+    let until = until?
+    let since_dt = DateTime::from_unix(since, 0)
+    let usage = state.storage.db.usage_by_model_since(&since_dt).ok()?
+    let estimate = pricing.estimate(&usage)
+    let days_elapsed = (now_secs - since) as f64 / 86_400.0
+    let remaining = until - now_secs
+    let days_remaining = if remaining > 0 {
+        remaining
+    } else {
+        0
+    } as f64 /
+        86_400.0
+    Some(
+        BudgetMeter {
+            limit_usd: limit,
+            spent_usd: estimate.usd,
+            unpriced_sessions: estimate.unpriced_sessions,
+            forecast: forecast_crossing(estimate.usd, days_elapsed, days_remaining, Some(limit)),
+        },
+    )
+}
+
+/// The month start one local month later: the first of next month at that
+/// day's own local-midnight offset.
+fn add_one_month(month_start_secs: i64, off: fn(i64) -> i64) -> Option<i64> {
+    // Probe just past the start so the month this instant belongs to is read
+    // at its own offset rather than the previous month's last instant.
+    let probe = month_start_utc(month_start_secs + 86_400, off)?
+    let local = probe + off(probe) * 60
+    let (y, m, _d) = std::time::civil_from_days(floor_div(local, 86_400))
+    let (ny, nm) = if m == 12 {
+        (y + 1, 1)
+    } else {
+        (y, m + 1)
+    }
+    let first_local = std::time::days_from_civil(ny, nm, 1) * 86_400
+    let candidate = first_local - off(probe) * 60
+    if candidate + off(candidate) * 60 == first_local {
+        Some(candidate)
+    } else {
+        let c2 = first_local - off(candidate) * 60
+        if c2 + off(c2) * 60 == first_local {
+            Some(c2)
+        } else {
+            None
+        }
+    }
+}

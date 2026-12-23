@@ -1,0 +1,240 @@
+{
+  "family": "resume",
+  "count": 21,
+  "cases": [
+    {
+      "name": "claude-existing",
+      "tool": "claude-code",
+      "external_id": "claude-code::-oracle-work::11111111-2222-3333-4444-555555555555",
+      "auto_accept": false,
+      "title_arg": null,
+      "launch": {
+        "cmd": [
+          "claude",
+          "--resume",
+          "11111111-2222-3333-4444-555555555555"
+        ],
+        "minted": null,
+        "lost_conversation": false
+      }
+    },
+    {
+      "name": "claude-existing-auto",
+      "tool": "claude-code",
+      "external_id": "claude-code::-oracle-work::11111111-2222-3333-4444-555555555555",
+      "auto_accept": true,
+      "title_arg": null,
+      "launch": {
+        "cmd": [
+          "claude",
+          "--resume",
+          "11111111-2222-3333-4444-555555555555",
+          "--dangerously-skip-permissions"
+        ],
+        "minted": null,
+        "lost_conversation": false
+      }
+    },
+    {
+      "name": "claude-existing-title",
+      "tool": "claude-code",
+      "external_id": "claude-code::-oracle-work::11111111-2222-3333-4444-555555555555",
+      "auto_accept": false,
+      "title_arg": "My Title",
+      "launch": {
+        "cmd": [
+          "claude",
+          "--resume",
+          "11111111-2222-3333-4444-555555555555",
+          "--name",
+          "My Title"
+        ],
+        "minted": null,
+        "lost_conversation": false
+      }
+    },
+    {
+      "name": "claude-no-id",
+      "tool": "claude-code",
+      "external_id": null,
+      "auto_accept": false,
+      "title_arg": null,
+      "launch": {
+        "cmd": [
+          "claude",
+          "--session-id",
+          "<minted>"
+        ],
+        "minted": "claude-code::-oracle-work::<minted>",
+        "lost_conversation": false
+      }
+    },
+    {
+      "name": "claude-lost",
+      "tool": "claude-code",
+      "external_id": "claude-code::-oracle-work::99999999-8888-7777-6666-555555555555",
+      "auto_accept": false,
+      "title_arg": null,
+      "launch": {
+        "cmd": [
+          "claude",
+          "--session-id",
+          "<minted>"
+        ],
+        "minted": "claude-code::-oracle-work::<minted>",
+        "lost_conversation": true
+      }
+    },
+    {
+      "name": "codex-no-id",
+      "tool": "codex",
+      "external_id": null,
+      "auto_accept": false,
+      "title_arg": null,
+      "launch": {
+        "cmd": [
+          "codex"
+        ],
+        "minted": null,
+        "lost_conversation": false
+      }
+    },
+    {
+      "name": "codex-auto",
+      "tool": "codex",
+      "external_id": "codex::abc-123",
+      "auto_accept": true,
+      "title_arg": null,
+      "launch": {
+        "cmd": [
+          "codex",
+          "resume",
+          "abc-123",
+          "--dangerously-bypass-approvals-and-sandbox"
+        ],
+        "minted": null,
+        "lost_conversation": false
+      }
+    },
+    {
+      "name": "copilot-inline",
+      "tool": "copilot",
+      "external_id": "copilot::uuid-1",
+      "auto_accept": false,
+      "title_arg": null,
+      "launch": {
+        "cmd": [
+          "copilot",
+          "--resume=uuid-1"
+        ],
+        "minted": null,
+        "lost_conversation": false
+      }
+    },
+    {
+      "name": "opencode",
+      "tool": "opencode",
+      "external_id": "opencode::ses_1",
+      "auto_accept": false,
+      "title_arg": null,
+      "launch": {
+        "cmd": [
+          "opencode",
+          "--session",
+          "ses_1"
+        ],
+        "minted": null,
+        "lost_conversation": false
+      }
+    },
+    {
+      "name": "pi",
+      "tool": "pi",
+      "external_id": "pi::uuid-2",
+      "auto_accept": false,
+      "title_arg": null,
+      "launch": {
+        "cmd": [
+          "pi",
+          "--session",
+          "uuid-2"
+        ],
+        "minted": null,
+        "lost_conversation": false
+      }
+    },
+    {
+      "name": "shell",
+      "tool": "shell",
+      "external_id": null,
+      "auto_accept": false,
+      "title_arg": null,
+      "launch": {
+        "cmd": [
+          "/bin/zsh"
+        ],
+        "minted": null,
+        "lost_conversation": false
+      }
+    },
+    {
+      "name": "custom-unknown",
+      "tool": "nosuchtool",
+      "external_id": "nosuchtool::x",
+      "auto_accept": false,
+      "title_arg": null,
+      "launch": {
+        "error": "tool not found: nosuchtool"
+      }
+    },
+    {
+      "name": "claude-fork",
+      "launch": {
+        "cmd": [
+          "claude",
+          "--resume",
+          "parent-uuid-1",
+          "--fork-session",
+          "--session-id",
+          "<minted>"
+        ],
+        "minted": "claude-code::-oracle-work::<minted>",
+        "lost_conversation": false
+      }
+    },
+    {
+      "name": "id-claude",
+      "output": "11111111-2222-3333-4444-555555555555"
+    },
+    {
+      "name": "id-codex",
+      "output": "abc-123"
+    },
+    {
+      "name": "id-none",
+      "output": null
+    },
+    {
+      "name": "id-plain",
+      "output": "plain-id"
+    },
+    {
+      "name": "exe-on-path-sh",
+      "output": true
+    },
+    {
+      "name": "exe-on-path-missing",
+      "output": false
+    },
+    {
+      "name": "resume-command-for",
+      "output": "cd /oracle/work && claude --resume 11111111-2222-3333-4444-555555555555"
+    },
+    {
+      "name": "resume-command-for-missing",
+      "output": {
+        "error": "database error: Query returned no rows"
+      }
+    }
+  ]
+}

@@ -1,0 +1,778 @@
+//! Dialogs are helper-first: the native helper answers `dialog.open` /
+//! `dialog.save` / `dialog.alert` (the alert request carries the
+//! `default`/`decline` fields the helper spells its buttons by), and the
+//! osascript fallback below runs only when the helper is absent, times
+//! out, or refuses. Clipboard text deliberately stays pbcopy/pbpaste: a
+//! direct webview pasteboard would link AppKit/webview into this headless
+//! host, while pbcopy is trivial and reliable; clipboard images come from
+//! the helper as PNG. The opener is `/usr/bin/open`, notification
+//! permission is the `usernotify` centre's state. Every OS helper runs by
+//! absolute path with argv arrays -- never a shell -- in a scrubbed
+//! environment and under a timeout ceiling (`run_os_helper`), so a stuck
+//! picker cannot hang a socket thread forever.
+//!
+//! Dialog options parsing is lenient (absent/mistyped key = default), the
+//! picker's stdout is the answer, and a cancel or a helper that printed
+//! nothing is `null`, not an error -- the shim's `string | string[] | null`.
+use std::collections::Map
+use std::encoding::base64::Engine
+use std::io::Write
+use std::json::Value
+use std::time::Duration
+
+use usernotify::AuthStatus
+use usernotify::NotifyError
+
+use pkg::base::error::ShibatermError
+use pkg::base::limits::{GUI_HELPER_TIMEOUT_SECS, GUI_HOST_EMIT_MAX_PAYLOAD_BYTES}
+use pkg::base::version::VERSION
+use pkg::host::ctx::{GuiCtx, HelperError, HelperLink}
+use pkg::host::error::{not_found, CmdResult}
+use pkg::host::helper
+
+/// Legacy helpers answered `dialog.*` with this err instead of showing a
+/// native panel. Current helpers show panels/alerts (see header), but a
+/// still-deployed older helper may send it: the osascript fallback then
+/// runs silently (any other refusal is logged). Wire-visible bytes from
+/// the helper -- keep verbatim.
+pub const HELPER_DIALOGS_UNAVAILABLE: &str = "native dialogs unavailable"
+
+/// `@tauri-apps/plugin-dialog` `open(options)` / `save(options)`, lenient.
+#[derive(Clone, Default)]
+pub struct DialogOptions {
+    pub directory: bool
+    pub multiple: bool
+    pub title: Option<String>
+    pub default_path: Option<String>
+}
+
+fn opt_bool(args: &Map<String, Value>, key: &str) -> bool {
+    match args.get(key) {
+        Some(v) => v.as_bool().unwrap_or(false)
+        None => false
+    }
+}
+
+fn opt_text(args: &Map<String, Value>, key: &str) -> Option<String> {
+    match args.get(key) {
+        Some(v) => v.as_str().map(fn(s) { s.to_string() })
+        None => None
+    }
+}
+
+impl DialogOptions {
+    /// The `options` object; an absent or non-object `options` is the default.
+    pub fn from_args(args: &Map<String, Value>) -> DialogOptions {
+        match args.get("options") {
+            Some(Value::Object(o)) => {
+                let mut out = Map::new()
+                for (k, v) in o.iter() {
+                    let _ = out.insert(k.clone(), v.clone())
+                }
+                DialogOptions {
+                    directory: opt_bool(&out, "directory"),
+                    multiple: opt_bool(&out, "multiple"),
+                    title: opt_text(&out, "title"),
+                    default_path: opt_text(&out, "defaultPath"),
+                }
+            }
+            _ => DialogOptions::default()
+        }
+    }
+    /// The helper-wire `options` object, verbatim: what the frontend sent is
+    /// what the helper receives.
+    pub fn wire_value(args: &Map<String, Value>) -> Value {
+        match args.get("options") {
+            Some(v) => v.clone()
+            None => Value::Null
+        }
+    }
+}
+
+/// Answer a reserved name. An unknown one is the not-found refusal.
+pub fn dispatch(
+    ctx: &GuiCtx,
+    cmd: &str,
+    args: &Map<String, Value>,
+    source_label: &str,
+) -> CmdResult {
+    match cmd {
+        "plugin:dialog|open" => dialog_open(ctx, args, false)
+        "plugin:dialog|save" => dialog_open(ctx, args, true)
+        "plugin:dialog|message" => dialog_message(ctx, args)
+        "plugin:dialog|ask" => dialog_ask(ctx, args)
+        "plugin:dialog|confirm" => dialog_confirm(ctx, args)
+        "plugin:clipboard-manager|write_text" => clipboard_write(args)
+        "plugin:clipboard-manager|read_text" => clipboard_read()
+        // The shim's readImage() is built from navigator.clipboard first; this
+        // arm is its host fallback, answered by the helper.
+        "plugin:clipboard-manager|read_image" => clipboard_read_image(ctx)
+        "plugin:notification|is_permission_granted" => Ok(Value::boolean(is_permission_granted()))
+        "plugin:notification|request_permission" => Ok(Value::text(request_permission()))
+        "plugin:opener|open_url" => open_url(args)
+        "host:app_version" => Ok(Value::text(VERSION))
+        "host:path_home_dir" => host_home_dir()
+        "host:window_set_title" => window_set_title(ctx, args)
+        "host:emit" => host_emit(ctx, args, source_label)
+        _ => Err(not_found(cmd))
+    }
+}
+
+fn err_text(message: String) -> ShibatermError {
+    ShibatermError::Other { message }
+}
+
+fn req_str<'a>(args: &'a Map<String, Value>, cmd: &str, key: &str) -> Result<
+    &'a str,
+    ShibatermError,
+> {
+    match args.get(key) {
+        Some(Value::String(s)) => Ok(s.as_str())
+        _ => Err(err_text(format("{cmd}: missing or non-string argument `{key}`")))
+    }
+}
+
+/// `plugin:dialog|open` / `|save`: helper panel request first, osascript
+/// fallback second. A refusal or timeout on every path is `null` (cancel),
+/// never an error the picker can act on -- except that a helper err other
+/// than the legacy-unavailable one is logged, so a real bug stays visible.
+fn dialog_open(ctx: &GuiCtx, args: &Map<String, Value>, save: bool) -> CmdResult {
+    let options = DialogOptions::from_args(args)
+    if ctx.helper.attached() {
+        let cmd = if save {
+            "dialog.save"
+        } else {
+            "dialog.open"
+        }
+        let mut fields = std::json::Object::new()
+        let _ = fields.insert("options".to_string(), DialogOptions::wire_value(args))
+        match ctx.helper.request_human(cmd, fields) {
+            Ok(v) => return Ok(v)
+            Err(HelperError::Failed(m)) => {
+                if m != HELPER_DIALOGS_UNAVAILABLE {
+                    eprintln("[gui] helper {cmd} refused: {m}")
+                }
+            }
+            Err(HelperError::TimedOut) => {
+                eprintln("[gui] helper {cmd} timed out; using the osascript fallback")
+            }
+            Err(HelperError::Gone) => {}
+        }
+    }
+    Ok(dialog_fallback(&options, save))
+}
+
+/// The osascript picker's stdout as the answer: one path, an array of paths,
+/// or `null`. Exported for the tests (shibacode precedent).
+pub fn dialog_answer(stdout: &str, multiple: bool) -> Value {
+    if stdout.trim().is_empty() {
+        return Value::Null
+    }
+    if !multiple {
+        return Value::text(stdout.trim())
+    }
+    let mut picked: Vec<Value> = Vec::new()
+    for line in stdout.lines() {
+        let path = line.trim()
+        if !path.is_empty() {
+            picked.push(Value::text(path))
+        }
+    }
+    if picked.is_empty() {
+        return Value::Null
+    }
+    Value::array(picked)
+}
+
+/// `s` as an AppleScript string literal's body.
+fn applescript_text(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// The osascript picker script: `choose file`/`choose folder` for open,
+/// `choose file name default name` for save; multiple selections are joined
+/// by the script itself. Titles become the prompt; a default path seeds
+/// `default location` (open) or the name (save).
+pub fn applescript(options: &DialogOptions, save: bool) -> String {
+    if save {
+        let mut name = String::new()
+        if let Some(p) = &options.default_path {
+            let base = p.rsplit('/').next().unwrap_or_else(fn() { p.as_str() })
+            name = applescript_text(base)
+        }
+        let mut script = format("choose file name with prompt \"{}\"", prompt_of(options))
+        let mut picked = String::from("POSIX path of (")
+        picked.push_str(&script)
+        if !name.is_empty() {
+            picked.push_str(&format(" default name \"{name}\""))
+        }
+        picked.push(')')
+        return picked
+    }
+    let mut picker = String::from(
+        if options.directory {
+            "choose folder"
+        } else {
+            "choose file"
+        },
+    )
+    picker.push_str(&format(" with prompt \"{}\"", prompt_of(options)))
+    if let Some(p) = &options.default_path {
+        let dir = parent_of(p)
+        picker.push_str(&format(" default location (POSIX file \"{}\")", applescript_text(&dir)))
+    }
+    if !options.multiple {
+        return format("POSIX path of ({picker})")
+    }
+    picker.push_str(" with multiple selections allowed")
+    format(
+        "set out to \"\"\nrepeat with f in ({picker})\nset out to out & (POSIX path of f) & \"\n\"\nend repeat\nreturn out",
+    )
+}
+
+fn prompt_of(options: &DialogOptions) -> String {
+    match &options.title {
+        Some(t) => applescript_text(t)
+        None => String::new()
+    }
+}
+
+fn parent_of(path: &str) -> String {
+    match path.rfind('/') {
+        Some(at) => {
+            if at == 0 {
+                "/".to_string()
+            } else {
+                path[..at].to_string()
+            }
+        }
+        None => ".".to_string()
+    }
+}
+
+/// Run the osascript picker. Any failure (cancel, timeout, no osascript) is
+/// `null`: nothing was picked.
+fn dialog_fallback(options: &DialogOptions, save: bool) -> Value {
+    let argv = vec!["/usr/bin/osascript".to_string(), "-e".to_string(), applescript(options, save)]
+    match run_os_helper_with(argv, None, None) {
+        Ok(stdout) => dialog_answer(&stdout, options.multiple && !save)
+        Err(_) => Value::Null
+    }
+}
+
+/// `plugin:dialog|message`: the pressed button's label (`string`). Helper
+/// `dialog.alert` first, osascript `display dialog` fallback second; any
+/// failure answers the decline button, never the confirm one.
+fn dialog_message(ctx: &GuiCtx, args: &Map<String, Value>) -> CmdResult {
+    dialog_message_with(ctx, args, "Ok", "Cancel")
+}
+
+fn dialog_message_with(
+    ctx: &GuiCtx,
+    args: &Map<String, Value>,
+    def_ok: &str,
+    def_cancel: &str,
+) -> CmdResult {
+    let message = match args.get("message") {
+        Some(Value::String(s)) => s.clone()
+        _ => String::new()
+    }
+    let (title, kind, ok_label, cancel_label) = message_options_with(args, def_ok, def_cancel)
+    let buttons: Vec<String> = vec![cancel_label.clone(), ok_label.clone()]
+    let pressed = show_dialog_impl(
+        &ctx.helper,
+        &title,
+        &message,
+        &kind,
+        &buttons,
+        &cancel_label,
+        &ok_label,
+    )
+    Ok(Value::text(&pressed))
+}
+
+fn message_options_with(args: &Map<String, Value>, def_ok: &str, def_cancel: &str) -> (
+    String,
+    String,
+    String,
+    String,
+) {
+    let (mut title, mut kind, mut ok, mut cancel) = (
+        String::new(),
+        "info".to_string(),
+        def_ok.to_string(),
+        def_cancel.to_string(),
+    )
+    if let Some(Value::Object(o)) = args.get("options") {
+        if let Some(Value::String(t)) = o.get("title") {
+            title = t.clone()
+        }
+        if let Some(Value::String(k)) = o.get("kind") {
+            kind = k.clone()
+        }
+        if let Some(Value::String(v)) = o.get("okLabel") {
+            ok = v.clone()
+        }
+        if let Some(Value::String(v)) = o.get("cancelLabel") {
+            cancel = v.clone()
+        }
+    }
+    (title, kind, ok, cancel)
+}
+
+/// `plugin:dialog|ask`: `true` only when the user pressed the confirm button.
+fn dialog_ask(ctx: &GuiCtx, args: &Map<String, Value>) -> CmdResult {
+    let (_title, _kind, ok_label, _cancel_label) = message_options_with(args, "Yes", "No")
+    let value = dialog_message_with(ctx, args, "Yes", "No")?
+    let pressed = match &value {
+        Value::String(s) => s.clone()
+        _ => String::new()
+    }
+    Ok(Value::boolean(!pressed.is_empty() && pressed == ok_label))
+}
+
+/// `plugin:dialog|confirm`: `true` only when the confirm button was pressed.
+fn dialog_confirm(ctx: &GuiCtx, args: &Map<String, Value>) -> CmdResult {
+    let (_title, _kind, ok_label, _cancel_label) = message_options_with(args, "Ok", "Cancel")
+    let value = dialog_message_with(ctx, args, "Ok", "Cancel")?
+    let pressed = match &value {
+        Value::String(s) => s.clone()
+        _ => String::new()
+    }
+    Ok(Value::boolean(!pressed.is_empty() && pressed == ok_label))
+}
+
+/// The dialog seam: helper `dialog.alert` request, osascript `display dialog`
+/// fallback, and on any failure the decline button -- never the
+/// destructive/confirm default. `buttons` is `[decline, destructive]` (shutdown
+/// order); `decline` names the safe answer explicitly.
+pub fn show_dialog_impl(
+    helper: &HelperLink,
+    title: &str,
+    message: &str,
+    kind: &str,
+    buttons: &[String],
+    decline: &str,
+    enter_default: &str,
+) -> String {
+    if helper.attached() {
+        let mut fields = std::json::Object::new()
+        let _ = fields.insert("title".to_string(), Value::text(title))
+        let _ = fields.insert("message".to_string(), Value::text(message))
+        let _ = fields.insert("kind".to_string(), Value::text(kind))
+        let mut list: Vec<Value> = Vec::new()
+        for b in buttons.iter() {
+            list.push(Value::text(b))
+        }
+        let _ = fields.insert("buttons".to_string(), Value::array(list))
+        let default_field = match default_index(buttons, enter_default) {
+            Some(i) => i.to_json()
+            None => Value::Null
+        }
+        let _ = fields.insert("default".to_string(), default_field)
+        let _ = fields.insert("decline".to_string(), Value::text(decline))
+        match helper.request_human("dialog.alert", fields) {
+            Ok(Value::String(s)) => return s
+            Ok(other) => {
+                let text = match &other {
+                    Value::String(s) => s.clone()
+                    _ => std::json::to_string(&other)
+                }
+                return text
+            }
+            Err(HelperError::Failed(m)) => {
+                if m != HELPER_DIALOGS_UNAVAILABLE {
+                    eprintln("[gui] helper dialog.alert refused: {m}")
+                }
+            }
+            Err(HelperError::TimedOut) => {
+                eprintln("[gui] helper dialog.alert timed out; using the osascript fallback")
+            }
+            Err(HelperError::Gone) => {}
+        }
+    }
+    osascript_alert(title, message, buttons, decline, enter_default)
+}
+
+/// The wire `default` field: the index of the Return (`enter_default`)
+/// button within `buttons`, else `None` (sent as JSON null; the helper
+/// then makes the decline button the default). Pure, so a test pins it.
+pub fn default_index(buttons: &[String], enter_default: &str) -> Option<usize> {
+    for (i, b) in buttons.iter().enumerate() {
+        if b.as_str() == enter_default {
+            return Some(i)
+        }
+    }
+    None
+}
+
+/// The osascript `display dialog` fallback. `enter_default` is the button
+/// Return activates (message/ask/confirm: the confirm label);
+/// safety-critical seams (quit/imported-tool prompts) pass their decline
+/// button there instead. Any failure answers decline.
+pub fn osascript_alert(
+    title: &str,
+    message: &str,
+    buttons: &[String],
+    decline: &str,
+    enter_default: &str,
+) -> String {
+    let script = osascript_alert_script(title, message, buttons, decline, enter_default)
+    let argv = vec!["/usr/bin/osascript".to_string(), "-e".to_string(), script]
+    match run_os_helper_with(argv, None, None) {
+        Ok(stdout) => {
+            let clicked = stdout.trim().strip_prefix("button returned:").unwrap_or("").trim()
+            for b in buttons.iter() {
+                if clicked == b.as_str() {
+                    return b.clone()
+                }
+            }
+            decline.to_string()
+        }
+        Err(_) => decline.to_string()
+    }
+}
+
+/// The `display dialog` script: buttons in the caller's order with
+/// `enter_default` named as the default (Return) button. Pure, so a test
+/// pins the shape without opening a modal.
+pub fn osascript_alert_script(
+    title: &str,
+    message: &str,
+    buttons: &[String],
+    decline: &str,
+    enter_default: &str,
+) -> String {
+    let _ = decline
+    let cancel = applescript_text(enter_default)
+    let mut listed = String::new()
+    for (i, b) in buttons.iter().enumerate() {
+        if i > 0 {
+            listed.push_str(", ")
+        }
+        listed.push_str(&format("\"{}\"", applescript_text(b)))
+    }
+    format(
+        "display dialog \"{}\" with title \"{}\" buttons {{{listed}}} default button \"{cancel}\"",
+        applescript_text(message),
+        applescript_text(title),
+    )
+}
+
+/// `plugin:clipboard-manager|write_text`: pbcopy with the text on stdin.
+fn clipboard_write(args: &Map<String, Value>) -> CmdResult {
+    let text = req_str(args, "plugin:clipboard-manager|write_text", "text")?
+    let argv = vec!["/usr/bin/pbcopy".to_string()]
+    match run_os_helper(
+        argv,
+        Some(text.to_string()),
+        Duration::from_secs(GUI_HELPER_TIMEOUT_SECS),
+    ) {
+        Ok(_) => Ok(Value::Null)
+        Err(e) => Err(err_text(e))
+    }
+}
+
+/// `plugin:clipboard-manager|read_text`: pbpaste stdout verbatim (no newline is
+/// added by pbpaste); a missing helper or failure is an error.
+fn clipboard_read() -> CmdResult {
+    let argv = vec!["/usr/bin/pbpaste".to_string()]
+    match run_os_helper(argv, None, Duration::from_secs(GUI_HELPER_TIMEOUT_SECS)) {
+        Ok(text) => Ok(Value::text(&text))
+        Err(e) => Err(err_text(e))
+    }
+}
+
+/// `plugin:clipboard-manager|read_image`: the helper's PNG (base64), decoded
+/// to RGBA here, as `{rgba: <base64>, width, height}`. Any failure (no
+/// helper, helper err, bad PNG) is `no image on the clipboard` — the shim
+/// swallows host errors and throws its own web-shape error.
+fn clipboard_read_image(ctx: &GuiCtx) -> CmdResult {
+    let no_image = fn() { err_text("no image on the clipboard".to_string()) }
+    if !ctx.helper.attached() {
+        return Err(no_image())
+    }
+    let Ok(reply) = helper::read_clipboard_image(
+        &ctx.helper,
+        Duration::from_secs(GUI_HELPER_TIMEOUT_SECS),
+    ) else {
+        return Err(no_image())
+    }
+    let Some(png) = reply.get_str("png") else {
+        return Err(no_image())
+    }
+    decode_clipboard_png(png)
+}
+
+/// Decode a helper clipboard PNG (base64) to the shim's
+/// `{rgba: <base64>, width, height}` reply. Pure apart from the image
+/// decode, so a test pins the happy path with a fixture PNG.
+pub fn decode_clipboard_png(png: &str) -> CmdResult {
+    let no_image = fn() { err_text("no image on the clipboard".to_string()) }
+    let Ok(bytes) = Engine::Standard.decode(png) else {
+        return Err(no_image())
+    }
+    let Ok(image) = image::load_from_memory(&bytes) else {
+        return Err(no_image())
+    }
+    let rgba = image.to_rgba8()
+    let mut out = std::json::Object::new()
+    let _ = out.insert("png".to_string(), Value::text(png))
+    let _ = out.insert("rgba".to_string(), Value::text(&Engine::Standard.encode(&rgba.data)))
+    let _ = out.insert("width".to_string(), rgba.width.to_json())
+    let _ = out.insert("height".to_string(), rgba.height.to_json())
+    Ok(Value::object(out))
+}
+
+/// `plugin:notification|is_permission_granted`: the centre's state. Only
+/// an unavailable centre (an unbundled process, no centre to ask) keeps
+/// the old constant-true answer; any other failure answers false rather
+/// than claiming a grant it could not confirm.
+fn is_permission_granted() -> bool {
+    match usernotify::authorization_status() {
+        Ok(AuthStatus::Authorized) => true
+        Ok(AuthStatus::Provisional) => true
+        Ok(_) => false
+        Err(NotifyError::Unavailable(_)) => true
+        Err(_) => false
+    }
+}
+
+/// `plugin:notification|request_permission`, spelled `granted`/`denied`.
+/// Only an unavailable centre (unbundled) keeps the old constant-`granted`
+/// answer; any other failure answers `denied`.
+fn request_permission() -> &'static str {
+    match usernotify::request_authorization() {
+        Ok(true) => "granted"
+        Ok(false) => "denied"
+        Err(NotifyError::Unavailable(_)) => "granted"
+        Err(_) => "denied"
+    }
+}
+
+/// `plugin:opener|open_url`: `/usr/bin/open <url>` by argv, scheme-checked;
+/// a non-empty `with` opens the URL in that application
+/// (`/usr/bin/open -a <app> <url>`). A `with` that is present but empty or
+/// non-string is refused explicitly rather than silently ignored.
+fn open_url(args: &Map<String, Value>) -> CmdResult {
+    // The `with` shape is refused before the URL is even read (the old
+    // error precedence): a present-but-unusable `with` is explicit.
+    if let Some(v) = args.get("with") {
+        match v {
+            Value::String(app) if !app.is_empty() => {}
+            _ => {
+                return Err(
+                    err_text(
+                        "plugin:opener|open_url: `with` must be a non-empty string".to_string(),
+                    ),
+                )
+            }
+        }
+    }
+    let url = req_str(args, "plugin:opener|open_url", "url")?
+    if !url_allowed(url) {
+        return Err(err_text(format("invalid URL: {url}")))
+    }
+    let argv = open_url_argv(args, url).map_err(err_text)?
+    match run_os_helper(argv, None, Duration::from_secs(GUI_HELPER_TIMEOUT_SECS)) {
+        Ok(_) => Ok(Value::Null)
+        Err(e) => Err(err_text(e))
+    }
+}
+
+/// The opener argv for `url`: `/usr/bin/open [-a <app>] <url>`. A present
+/// `with` that is empty or non-string is the explicit refusal; an absent
+/// `with` is the plain open. Pure, so a test pins it without opening URLs.
+pub fn open_url_argv(args: &Map<String, Value>, url: &str) -> Result<Vec<String>, String> {
+    match args.get("with") {
+        None => Ok(vec!["/usr/bin/open".to_string(), url.to_string()])
+        Some(Value::String(app)) if !app.is_empty() => {
+            Ok(vec!["/usr/bin/open".to_string(), "-a".to_string(), app.clone(), url.to_string()])
+        }
+        Some(_) => Err("plugin:opener|open_url: `with` must be a non-empty string".to_string())
+    }
+}
+
+/// Whether `url` parses with an http/https/mailto scheme. A bare path, a
+/// `file:` URL (the opener must never point a window's page at a local
+/// file), or an unknown scheme (e.g. `javascript:`) is refused before
+/// `open` sees it.
+pub fn url_allowed(url: &str) -> bool {
+    let Some(at) = url.find(':') else {
+        return false
+    }
+    let scheme = &url[..at]
+    if scheme.is_empty() {
+        return false
+    }
+    for c in scheme.chars() {
+        if !(c.is_ascii_alphanumeric() || c == '+' || c == '-' || c == '.') {
+            return false
+        }
+    }
+    match scheme {
+        "http" | "https" | "mailto" => true
+        _ => false
+    }
+}
+
+/// `host:path_home_dir`: the process's `$HOME` (unset answers an error rather
+/// than a guessed path).
+fn host_home_dir() -> CmdResult {
+    match std::env::var("HOME") {
+        Ok(home) => Ok(Value::text(&home))
+        Err(_) => Err(err_text("HOME is not set".to_string()))
+    }
+}
+
+/// `host:window_set_title`: fire-and-forget to the helper, which sets the
+/// live window's title. Answers `null` either way.
+fn window_set_title(ctx: &GuiCtx, args: &Map<String, Value>) -> CmdResult {
+    let label = req_str(args, "host:window_set_title", "label")?.to_string()
+    let title = match req_str(args, "host:window_set_title", "title") {
+        Ok(t) => t.to_string()
+        Err(e) => return Err(e)
+    }
+    helper::set_window_title(&ctx.helper, &label, &title)
+    Ok(Value::Null)
+}
+
+/// The events a window may relay to its peers through `host:emit`: the
+/// backend event names the front end listens for (the `useTauriEvents`
+/// families plus the chrome/menu events). Anything else would let one
+/// window inject arbitrary event names into every other window.
+fn host_emit_allowed(event: &str) -> bool {
+    match event {
+        "session_status_changed" | "session_stuck_changed" | "session_rate_limits_changed" | "session_reaped" | "session_activity_changed" | "session_context_changed" | "session_title_updated" | "session_progress_updated" | "session_tags_updated" | "prompt_queued" | "app_notification" | "notification_clicked" | "config_changed" | "recent_projects_updated" | "terminal_active_process_updated" | "monitor_heartbeat" | "monitor_dead" | "open-settings" | "menu-command" => true
+        _ => false
+    }
+}
+
+/// `host:emit`: broadcast to every OTHER socket (the emitter drops a socket
+/// on its first failed write; the source window already has the event --
+/// it sent it). The event name must be relayable and the payload bounded.
+fn host_emit(ctx: &GuiCtx, args: &Map<String, Value>, source_label: &str) -> CmdResult {
+    let Some(Value::String(s)) = args.get("event") else {
+        return Err(err_text("host:emit: missing or non-string argument `event`".to_string()))
+    }
+    let event = s.clone()
+    if !host_emit_allowed(&event) {
+        return Err(err_text(format("host:emit: event `{event}` is not relayable")))
+    }
+    let payload = match args.get("payload") {
+        Some(v) => v.clone()
+        None => Value::Null
+    }
+    if std::json::to_string(&payload).len() > GUI_HOST_EMIT_MAX_PAYLOAD_BYTES {
+        return Err(err_text("host:emit: payload too large".to_string()))
+    }
+    let mut frame = std::json::Object::new()
+    let _ = frame.insert("event".to_string(), Value::text(&event))
+    let _ = frame.insert("payload".to_string(), payload.clone())
+    let text = std::json::to_string(&Value::object(frame))
+    let mut noted = false
+    for (label, sink) in ctx.all_sockets() {
+        if label.as_str() == source_label {
+            continue
+        }
+        if sink.send_text(&text) {
+            noted = true
+        }
+    }
+    let _ = noted
+    Ok(Value::Null)
+}
+
+/// Run one OS helper by absolute argv (no shell), stdin piped when given,
+/// the wait bounded by `ceiling`.
+///
+/// Unlike shibacode's channel+waiter runner (its `Child` is not `Send` in
+/// this std surface either, so the same shape is used): stdin is written
+/// from its own thread, output is collected on a waiter thread, and past
+/// the ceiling the child's whole process group is killed. A non-zero exit
+/// answers the child's stderr, trimmed.
+pub fn run_os_helper(argv: Vec<String>, stdin: Option<String>, ceiling: Duration) -> Result<
+    String,
+    String,
+> {
+    run_os_helper_with(argv, stdin, Some(ceiling))
+}
+
+/// `run_os_helper` with an optional ceiling; `None` waits indefinitely
+/// (a human-paced modal). Env scrub, stdin and absolute argv are the same.
+pub fn run_os_helper_with(
+    argv: Vec<String>,
+    stdin: Option<String>,
+    ceiling: Option<Duration>,
+) -> Result<String, String> {
+    let Some(program) = argv.first().cloned() else {
+        return Err("no helper program".to_string())
+    }
+    let mut cmd = std::process::Command::new(&program)
+    cmd.env_clear()
+    for name in ["PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "TZ"] {
+        if let Ok(value) = std::env::var(name) {
+            cmd.env(name, &value)
+        }
+    }
+    for a in argv.iter().skip(1) {
+        cmd.arg(a)
+    }
+    match stdin {
+        Some(_) => {
+            cmd.stdin(std::process::Stdio::piped())
+        }
+        None => {
+            cmd.stdin(std::process::Stdio::null())
+        }
+    }
+    cmd.stdout(std::process::Stdio::piped())
+    cmd.stderr(std::process::Stdio::piped())
+    cmd.setsid(true)
+    let mut child = match cmd.spawn() {
+        Ok(c) => c
+        Err(e) => return Err(format("{program}: {}", e.message()))
+    }
+    let pid = child.id()
+    if let Some(text) = stdin {
+        if let Some(mut si) = child.stdin.take() {
+            let owned = text.clone()
+            let _writer = std::thread::spawn(
+                move fn() {
+                    let _ = si.write_all(owned.as_bytes())
+                },
+            )
+        }
+    }
+    let (tx, rx) = std::sync::mpsc::channel()
+    let _waiter = std::thread::spawn(
+        move fn() {
+            let _ = tx.send(child.wait_with_output())
+        },
+    )
+    let out = match ceiling {
+        Some(limit) => match rx.recv_timeout(limit) {
+            Ok(Ok(o)) => o
+            Ok(Err(e)) => return Err(format("{program}: {}", e.message()))
+            Err(_) => {
+                let _ = std::process::kill_group(pid, 9)
+                return Err(format("{program} did not finish within {}s", limit.as_secs()))
+            }
+        }
+        None => match rx.recv() {
+            Ok(Ok(o)) => o
+            Ok(Err(e)) => return Err(format("{program}: {}", e.message()))
+            Err(_) => return Err(format("{program}: waiter lost"))
+        }
+    }
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout))
+    } else {
+        let complaint = String::from_utf8_lossy(&out.stderr).trim().to_string()
+        if complaint.is_empty() {
+            Err(format("{program} exited with status {}", out.status.code().unwrap_or(-1)))
+        } else {
+            Err(complaint)
+        }
+    }
+}

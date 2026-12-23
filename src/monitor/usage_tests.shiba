@@ -1,0 +1,449 @@
+//! Tests for `usage.shiba`, plus the `usage` vector family
+//! (`tests/vectors/usage.json`, 17 cases).
+use std::collections::Map
+use std::fs
+use std::json
+
+use pkg::base::types::TokenTotals
+use pkg::monitor::usage::{CumulativeUsageTracker, ResponseCollapse, UsageSample, claude_code_usage, codex_usage, opencode_cost_cents, opencode_usage}
+
+fn totals(
+    input: i64,
+    output: i64,
+    cached: i64,
+    cache_write: i64,
+    cache_write_1h: i64,
+) -> TokenTotals {
+    TokenTotals {
+        input,
+        output,
+        cached,
+        cache_write,
+        cache_write_1h,
+    }
+}
+
+fn sample(tokens: TokenTotals, model: Option<String>) -> UsageSample {
+    UsageSample {
+        tokens,
+        model,
+        subagent: TokenTotals::default(),
+        by_model: Map::new(),
+    }
+}
+
+fn output_tokens(output: i64) -> TokenTotals {
+    TokenTotals {
+        input: 0,
+        output,
+        cached: 0,
+        cache_write_1h: 0,
+        cache_write: 0,
+    }
+}
+
+#[test]
+fn claude_code_puts_each_cache_direction_in_its_own_bucket() {
+    // Three rates, three buckets: reads are ~0.1x input, writes 1.25x-2x.
+    let line = "{\"type\":\"assistant\",\"message\":{\"model\":\"claude-opus-4-6\",\"usage\":{\"input_tokens\":2,\"cache_creation_input_tokens\":532,\"cache_read_input_tokens\":137961,\"output_tokens\":607}}}"
+    let (_, s) = claude_code_usage(line).unwrap()
+    assert_eq(s.tokens.input, 2, "fresh input only")
+    assert_eq(s.tokens.output, 607)
+    assert_eq(s.tokens.cached, 137961, "cache reads")
+    assert_eq(s.tokens.cache_write, 532, "cache creation")
+    assert_eq(s.model.as_deref(), Some("claude-opus-4-6"))
+}
+
+#[test]
+fn claude_code_ignores_non_assistant_lines() {
+    assert_eq(claude_code_usage("{\"type\":\"user\",\"message\":{\"content\":\"hi\"}}"), None)
+    assert_eq(claude_code_usage("not json"), None)
+    assert_eq(claude_code_usage("{\"type\":\"assistant\",\"message\":{\"content\":\"hi\"}}"), None)
+}
+
+/// A request billed above its row's standard rates carries a qualifier
+/// suffix naming which apply; fast mode and US residency stack.
+#[test]
+fn claude_code_tags_fast_mode_and_us_residency_requests() {
+    let fast = "{\"type\":\"assistant\",\"message\":{\"model\":\"claude-opus-5-5\",\"usage\":{\"input_tokens\":1,\"output_tokens\":2,\"speed\":\"fast\"}}}"
+    assert_eq(claude_code_usage(fast).unwrap().1.model.as_deref(), Some("claude-opus-5-5#fast"))
+    let us = "{\"type\":\"assistant\",\"message\":{\"model\":\"claude-opus-5-5\",\"usage\":{\"input_tokens\":1,\"output_tokens\":2,\"inference_geo\":\"us\"}}}"
+    assert_eq(claude_code_usage(us).unwrap().1.model.as_deref(), Some("claude-opus-5-5#us"))
+    let both = "{\"type\":\"assistant\",\"message\":{\"model\":\"claude-opus-5-5\",\"usage\":{\"input_tokens\":1,\"output_tokens\":2,\"speed\":\"fast\",\"inference_geo\":\"us\"}}}"
+    assert_eq(claude_code_usage(both).unwrap().1.model.as_deref(), Some("claude-opus-5-5#fast+us"))
+}
+
+/// The meaning of a line written before the qualifier existed: standard
+/// speed and no residency add nothing, so the model id stays bare.
+#[test]
+fn a_standard_request_carries_no_surcharge_qualifier() {
+    let standard = "{\"type\":\"assistant\",\"message\":{\"model\":\"claude-opus-5-5\",\"usage\":{\"input_tokens\":1,\"output_tokens\":2,\"speed\":\"standard\",\"inference_geo\":\"not_available\"}}}"
+    assert_eq(claude_code_usage(standard).unwrap().1.model.as_deref(), Some("claude-opus-5-5"))
+    let bare = "{\"type\":\"assistant\",\"message\":{\"model\":\"claude-opus-5-5\",\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}}"
+    assert_eq(claude_code_usage(bare).unwrap().1.model.as_deref(), Some("claude-opus-5-5"))
+}
+
+#[test]
+fn claude_code_tolerates_a_missing_field_without_discarding_the_record() {
+    let line = "{\"type\":\"assistant\",\"message\":{\"usage\":{\"output_tokens\":40}}}"
+    let (_, s) = claude_code_usage(line).unwrap()
+    assert_eq(s.tokens.output, 40)
+    assert_eq(s.tokens.input, 0)
+    assert_eq(s.model, None, "no model id is None, never a placeholder")
+}
+
+#[test]
+fn codex_subtracts_cached_from_the_combined_input_figure() {
+    let line = "{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":11453,\"cached_input_tokens\":9088,\"output_tokens\":12,\"reasoning_output_tokens\":0,\"total_tokens\":11465}}}}"
+    let s = codex_usage(line).unwrap()
+    assert_eq(s.tokens.input, 11453 - 9088)
+    assert_eq(s.tokens.cached, 9088)
+    assert_eq(s.tokens.output, 12)
+}
+
+#[test]
+fn codex_picks_up_the_model_from_a_turn_context_line() {
+    let line = "{\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-5.5\",\"cwd\":\"/tmp\"}}"
+    let s = codex_usage(line).unwrap()
+    assert(s.tokens.is_empty(), "assertion failed: s.tokens.is_empty()")
+    assert_eq(s.model.as_deref(), Some("gpt-5.5"))
+}
+
+#[test]
+fn cumulative_tracker_emits_only_the_increase() {
+    let mut t = CumulativeUsageTracker::default()
+    let first = t.advance(sample(totals(100, 10, 50, 0, 0), None)).unwrap()
+    assert_eq(first.tokens.input, 100)
+    let second = t.advance(sample(totals(150, 30, 90, 0, 0), None)).unwrap()
+    assert_eq(second.tokens.input, 50)
+    assert_eq(second.tokens.output, 20)
+    assert_eq(second.tokens.cached, 40)
+}
+
+#[test]
+fn cumulative_tracker_ignores_a_repeated_total() {
+    // Codex emits several token_count events per turn with the same total.
+    let mut t = CumulativeUsageTracker::default()
+    assert(
+        t.advance(sample(totals(100, 10, 0, 0, 0), None)).is_some(),
+        "assertion failed: t.advance(sample(totals(100, 10, 0, 0, 0), None)).is_some()",
+    )
+    assert_eq(t.advance(sample(totals(100, 10, 0, 0, 0), None)), None)
+    assert_eq(t.advance(sample(totals(100, 10, 0, 0, 0), None)), None)
+}
+
+#[test]
+fn cumulative_tracker_does_not_re_add_a_regressed_total() {
+    let mut t = CumulativeUsageTracker::default()
+    let _ = t.advance(sample(totals(1000, 500, 0, 0, 0), None))
+    assert_eq(t.advance(sample(totals(10, 5, 0, 0, 0), None)), None)
+}
+
+#[test]
+fn cumulative_tracker_rearm_makes_the_next_sample_wholly_new() {
+    let mut t = CumulativeUsageTracker::default()
+    let _ = t.advance(sample(totals(1000, 0, 0, 0, 0), None))
+    t.rearm()
+    let after = t.advance(sample(totals(10, 0, 0, 0, 0), None)).unwrap()
+    assert_eq(after.tokens.input, 10)
+}
+
+#[test]
+fn opencode_folds_reasoning_into_output_and_splits_the_cache_directions() {
+    let data = "{\"role\":\"assistant\",\"cost\":0.0001722616,\"tokens\":{\"total\":19636,\"input\":279,\"output\":276,\"reasoning\":9,\"cache\":{\"write\":4,\"read\":19072}},\"modelID\":\"deepseek-v4-flash\",\"time\":{\"created\":1782711165495}}"
+    let (created, s) = opencode_usage(data).unwrap()
+    assert_eq(created, 1782711165495)
+    assert_eq(s.tokens.input, 279)
+    assert_eq(s.tokens.output, 276 + 9, "reasoning bills as output")
+    assert_eq(s.tokens.cached, 19072)
+    assert_eq(s.tokens.cache_write, 4)
+    assert_eq(s.model.as_deref(), Some("deepseek-v4-flash"))
+}
+
+#[test]
+fn opencode_ignores_user_messages_and_untokened_blobs() {
+    assert_eq(opencode_usage("{\"role\":\"user\",\"tokens\":{}}"), None)
+    assert_eq(opencode_usage("{\"role\":\"assistant\"}"), None)
+    assert_eq(opencode_usage("{"), None)
+}
+
+#[test]
+fn opencode_cost_cents_reads_the_tools_own_dollar_figure() {
+    let data = "{\"role\":\"assistant\",\"cost\":0.1234,\"tokens\":{\"input\":1,\"output\":1,\"cache\":{\"read\":0,\"write\":0}}}"
+    assert_eq(opencode_cost_cents(data), Some(12), "0.1234 USD rounds to 12c")
+    assert_eq(opencode_cost_cents("{\"role\":\"assistant\"}"), None)
+    assert_eq(
+        opencode_cost_cents("{\"role\":\"assistant\",\"cost\":-5}"),
+        Some(0),
+        "a negative cost reads as zero, never subtracting",
+    )
+}
+
+#[test]
+fn negative_counts_are_clamped_rather_than_subtracted() {
+    let line = "{\"type\":\"assistant\",\"message\":{\"usage\":{\"input_tokens\":-5,\"output_tokens\":10}}}"
+    let (_, s) = claude_code_usage(line).unwrap()
+    assert_eq(s.tokens.input, 0)
+    assert_eq(s.tokens.output, 10)
+}
+
+/// A real three-line response, whose blocks disagree and whose last line
+/// carries the finished count, folds to one entry at its maximum.
+#[test]
+fn one_response_written_as_three_blocks_collapses_to_its_maximum() {
+    let lines = [
+        "{\"type\":\"assistant\",\"message\":{\"id\":\"msg_X\",\"model\":\"claude-opus-4-6\",\"usage\":{\"input_tokens\":4,\"output_tokens\":2,\"cache_read_input_tokens\":137961,\"cache_creation_input_tokens\":532}}}",
+        "{\"type\":\"assistant\",\"message\":{\"id\":\"msg_X\",\"model\":\"claude-opus-4-6\",\"usage\":{\"input_tokens\":4,\"output_tokens\":2,\"cache_read_input_tokens\":137961,\"cache_creation_input_tokens\":532}}}",
+        "{\"type\":\"assistant\",\"message\":{\"id\":\"msg_X\",\"model\":\"claude-opus-4-6\",\"usage\":{\"input_tokens\":4,\"output_tokens\":1940,\"cache_read_input_tokens\":137961,\"cache_creation_input_tokens\":532}}}",
+    ]
+    let mut collapse = ResponseCollapse::default()
+    for line in lines {
+        let (id, sample) = claude_code_usage(line).unwrap()
+        assert_eq(id.as_deref(), Some("msg_X"))
+        collapse.accept(&id.unwrap(), sample.tokens, sample.model, None)
+    }
+    let entries = collapse.into_entries(false)
+    assert_eq(entries.len(), 1)
+    match (&entries[0].totals.output, &1940) {
+        (left, right) => {
+            assert(
+                *left == *right,
+                &format(
+                    "assertion `left == right` failed: {}\n  left: {left:?}\n right: {right:?}",
+                    format("max per id, not 2+2+1940 and not 2"),
+                ),
+            )
+        }
+    }
+    match (&entries[0].totals.input, &4) {
+        (left, right) => {
+            assert(
+                *left == *right,
+                &format(
+                    "assertion `left == right` failed: {}\n  left: {left:?}\n right: {right:?}",
+                    format("the repeated input is banked once"),
+                ),
+            )
+        }
+    }
+    assert_eq(entries[0].totals.cached, 137961)
+    assert_eq(entries[0].totals.cache_write, 532)
+    assert_eq(entries[0].model.as_deref(), Some("claude-opus-4-6"))
+    assert(!entries[0].subagent)
+}
+
+#[test]
+fn two_responses_collapse_to_two_entries() {
+    let mut collapse = ResponseCollapse::default()
+    collapse.accept("a", output_tokens(10), None, None)
+    collapse.accept("b", output_tokens(7), None, None)
+    collapse.accept("a", output_tokens(10), None, None)
+    let mut entries = collapse.into_entries(false)
+    entries.sort_by(fn(x, y) { x.id.cmp(&y.id) })
+    assert_eq(entries.len(), 2)
+    assert_eq(entries[0].totals.output, 10)
+    assert_eq(entries[1].totals.output, 7)
+}
+
+/// A block that adds no tokens leaves nothing to bank, so it produces no
+/// entry — but it is still a repeat of the id, not a second charge.
+#[test]
+fn a_zero_token_block_produces_no_entry() {
+    let mut collapse = ResponseCollapse::default()
+    collapse.accept("a", output_tokens(0), Some("m".to_string()), None)
+    assert(collapse.into_entries(false).is_empty(), "nothing to bank")
+}
+
+#[test]
+fn the_subagent_flag_is_stamped_on_every_entry_it_is_built_with() {
+    let mut collapse = ResponseCollapse::default()
+    collapse.accept("a", output_tokens(10), None, None)
+    assert(collapse.into_entries(true)[0].subagent)
+}
+
+#[test]
+fn merge_keeps_the_later_model_and_sums_the_tokens() {
+    let mut a = sample(totals(1, 2, 3, 0, 0), Some("old".to_string()))
+    a.merge(sample(totals(10, 20, 30, 0, 0), Some("new".to_string())))
+    assert_eq(a.tokens.total(), 66)
+    assert_eq(a.model.as_deref(), Some("new"))
+}
+
+#[test]
+fn merge_does_not_erase_a_known_model_with_an_unknown_one() {
+    let mut a = sample(TokenTotals::default(), Some("claude-opus-4-6".to_string()))
+    a.merge(sample(totals(5, 0, 0, 0, 0), None))
+    assert_eq(a.model.as_deref(), Some("claude-opus-4-6"))
+}
+
+#[test]
+fn merge_does_not_double_book_an_already_attributed_sample() {
+    // A sample whose `by_model` is already populated (folded from several
+    // models) must not also credit its flat `tokens` to `model` — that
+    // would count the same tokens twice under the last model's name.
+    let mut a = UsageSample::default()
+    a.merge(sample(totals(5, 0, 0, 0, 0), Some("gpt".to_string())))
+    let mut attributed = sample(totals(7, 0, 0, 0, 0), None)
+    attributed.by_model.insert("gpt".to_string(), totals(7, 0, 0, 0, 0))
+    a.merge(attributed)
+    assert_eq(a.tokens.total(), 12)
+    assert_eq(a.by_model.get("gpt").unwrap().input, 12, "not double-booked")
+}
+
+fn check_totals(got: &TokenTotals, want: &json::Value, name: &str, failures: &mut Vec<String>) {
+    if got.input != want.get_i64("input").unwrap() ||
+        got.output != want.get_i64("output").unwrap() ||
+        got.cached != want.get_i64("cached").unwrap() ||
+        got.cache_write != want.get_i64("cache_write").unwrap() ||
+        got.cache_write_1h != want.get_i64("cache_write_1h").unwrap() {
+        if failures.len() < 5 {
+            failures.push(format("{name}: totals {got:?}"))
+        }
+    }
+}
+
+fn check_sample(got: &UsageSample, want: &json::Value, name: &str, failures: &mut Vec<String>) {
+    check_totals(&got.tokens, want.get("tokens").unwrap(), name, failures)
+    if got.model.as_deref() != want.get("model").unwrap().as_str() {
+        if failures.len() < 5 {
+            failures.push(format("{name}: model {got:?}"))
+        }
+    }
+    check_totals(&got.subagent, want.get("subagent").unwrap(), name, failures)
+    let by_model = want.get("by_model").unwrap()
+    if got.by_model.len() != by_model.as_object().unwrap().len() {
+        if failures.len() < 5 {
+            failures.push(format("{name}: by_model len"))
+        }
+    }
+}
+
+/// First 5 mismatches printed before failing.
+#[test]
+fn usage_vectors_match() {
+    let text = fs::read_to_string("tests/vectors/usage.json").unwrap()
+    let root: json::Value = json::from_str(&text).unwrap()
+    let cases = root.get("cases").unwrap().as_array().unwrap()
+    let mut n = 0usize
+    let mut failures: Vec<String> = Vec::new()
+    for case in cases {
+        n += 1
+        let name = case.get_str("name").unwrap()
+        if name == "collapse" {
+            let mut collapse = ResponseCollapse::default()
+            collapse.accept(
+                "msg_a",
+                totals(10, 1, 0, 0, 0),
+                Some("claude-opus-4-6".to_string()),
+                None,
+            )
+            collapse.accept("msg_a", totals(10, 500, 20, 0, 0), None, None)
+            collapse.accept("msg_b", TokenTotals::default(), Some("gpt-5.5".to_string()), None)
+            let mut entries = collapse.into_entries(false)
+            entries.sort_by(fn(x, y) { x.id.cmp(&y.id) })
+            let want = case.get("output").unwrap().as_array().unwrap()
+            if entries.len() != want.len() {
+                if failures.len() < 5 {
+                    failures.push(format("{name}: entries {}", entries.len()))
+                }
+            } else {
+                for (entry, w) in entries.iter().zip(want.iter()) {
+                    if entry.id != w.get_str("id").unwrap() ||
+                        entry.model.as_deref() != w.get("model").unwrap().as_str() ||
+                        entry.subagent != w.get_bool("subagent").unwrap() {
+                        if failures.len() < 5 {
+                            failures.push(format("{name}: entry {}", entry.id))
+                        }
+                    }
+                    check_totals(&entry.totals, w.get("totals").unwrap(), name, &mut failures)
+                }
+            }
+        } else if name == "cumulative" {
+            let mut tracker = CumulativeUsageTracker::default()
+            let want = case.get("output").unwrap().as_array().unwrap()
+            for (i, w) in want.iter().enumerate() {
+                let (input, output) = match i {
+                    0 => (100, 10)
+                    1 => (250, 40)
+                    2 => (250, 40)
+                    _ => (200, 30)
+                }
+                let got = tracker.advance(
+                    sample(totals(input, output, 0, 0, 0), Some("gpt-5.5".to_string())),
+                )
+                match (got.as_ref(), w.is_null()) {
+                    (Some(s), false) => check_sample(s, w, name, &mut failures)
+                    (None, true) => {}
+                    _ => {
+                        if failures.len() < 5 {
+                            failures.push(format("{name}: step {i}"))
+                        }
+                    }
+                }
+            }
+        } else if name == "opencode-msg" || name == "opencode-user" ||
+            name == "opencode-no-tokens" {
+            let blob = case.get_str("input").unwrap()
+            let got = opencode_usage(blob)
+            let want = case.get("usage").unwrap()
+            match (got.as_ref(), want.is_null()) {
+                (Some((created, s)), false) => {
+                    if *created != want.get_i64("created").unwrap() {
+                        if failures.len() < 5 {
+                            failures.push(format("{name}: created"))
+                        }
+                    }
+                    check_sample(s, want.get("sample").unwrap(), name, &mut failures)
+                }
+                (None, true) => {}
+                _ => {
+                    if failures.len() < 5 {
+                        failures.push(format("{name}: presence"))
+                    }
+                }
+            }
+            if opencode_cost_cents(blob) != case.get("cost_cents").unwrap().as_i64() {
+                if failures.len() < 5 {
+                    failures.push(format("{name}: cost_cents"))
+                }
+            }
+        } else if name.starts_with("codex-") {
+            let got = codex_usage(case.get_str("input").unwrap())
+            let want = case.get("output").unwrap()
+            match (got.as_ref(), want.is_null()) {
+                (Some(s), false) => check_sample(s, want, name, &mut failures)
+                (None, true) => {}
+                _ => {
+                    if failures.len() < 5 {
+                        failures.push(format("{name}: presence"))
+                    }
+                }
+            }
+        } else {
+            // Claude cases: output is {id, sample} or null.
+            let got = claude_code_usage(case.get_str("input").unwrap())
+            let want = case.get("output").unwrap()
+            match (got.as_ref(), want.is_null()) {
+                (Some((id, s)), false) => {
+                    if id.as_deref() != want.get("id").unwrap().as_str() {
+                        if failures.len() < 5 {
+                            failures.push(format("{name}: id"))
+                        }
+                    }
+                    check_sample(s, want.get("sample").unwrap(), name, &mut failures)
+                }
+                (None, true) => {}
+                _ => {
+                    if failures.len() < 5 {
+                        failures.push(format("{name}: presence"))
+                    }
+                }
+            }
+        }
+    }
+    assert(n > 0, "no usage vectors ran")
+    for failure in &failures {
+        println("{failure}")
+    }
+    assert(failures.is_empty(), "usage vector mismatches")
+}

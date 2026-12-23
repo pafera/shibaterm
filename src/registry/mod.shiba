@@ -1,0 +1,3 @@
+//! registry: tool registry, resume argv, Claude hooks. Layering: shares the
+//! layer above `redact` with `config`, below `db` — this layer must NOT import
+//! `db`, `shell`, `monitor`, or `discovery`.

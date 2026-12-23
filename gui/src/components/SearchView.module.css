@@ -1,0 +1,248 @@
+.scrim {
+  position: fixed;
+  inset: 0;
+  background: #00000060;
+  z-index: 99;
+}
+
+.panel {
+  position: fixed;
+  inset: 6% 50% 6% 50%;
+  width: min(860px, 92vw);
+  transform: translateX(-50%);
+  display: flex;
+  flex-direction: column;
+  background: var(--chrome-bg-surface);
+  border: 1px solid var(--chrome-border);
+  border-radius: 8px;
+  box-shadow: 0 8px 40px #00000070;
+  z-index: 100;
+}
+
+.header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--chrome-border);
+  flex-shrink: 0;
+}
+
+.input {
+  flex: 1;
+  min-width: 0;
+  background: transparent;
+  border: none;
+  outline: none;
+  color: var(--ui-text-primary);
+  font: inherit;
+  font-size: var(--fs-13);
+}
+
+.input::placeholder {
+  color: var(--ui-text-dim);
+}
+
+.close {
+  background: none;
+  border: none;
+  color: var(--ui-text-dim);
+  font-size: var(--fs-16);
+  line-height: 1;
+  padding: 0 4px;
+  cursor: pointer;
+}
+
+.close:hover {
+  color: var(--ui-hover-text);
+}
+
+/* One-click shortcuts for a filter otherwise typed by hand. */
+.chips {
+  display: flex;
+  gap: 6px;
+  padding: 6px 10px 0;
+  flex-shrink: 0;
+}
+
+.chip {
+  border: 1px solid var(--chrome-border);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--ui-text-secondary);
+  font-size: var(--fs-9);
+  padding: 3px 10px;
+  cursor: pointer;
+}
+
+.chip[aria-pressed='true'] {
+  background: var(--ui-accent-selected);
+  border-color: var(--ui-accent-selected);
+  color: var(--ui-accent-selected-contrast);
+}
+
+/* The grammar, always on screen. Six filter keys existed with nothing anywhere
+   naming one of them; a malformed filter takes the same line, so nothing moves
+   when it appears. */
+.hint {
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--chrome-border);
+  color: var(--ui-text-dim);
+  font-size: var(--fs-8);
+  line-height: 1.5;
+  flex-shrink: 0;
+}
+
+.hint code {
+  font-family: inherit;
+  color: var(--ui-text-secondary);
+}
+
+.hint[data-error='true'] {
+  color: var(--ui-status-error);
+}
+
+.results {
+  flex: 1;
+  overflow-y: auto;
+  min-height: 0;
+  padding: 8px 10px 14px;
+}
+
+.notice {
+  color: var(--ui-status-waiting);
+  font-size: var(--fs-9);
+  padding: 4px 0 8px;
+}
+
+.group {
+  margin-bottom: 12px;
+}
+
+/* The whole header is the jump target: the session is what a hit belongs to,
+   and clicking any part of its label should open it. */
+.groupHeader {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  width: 100%;
+  text-align: left;
+  background: none;
+  border: none;
+  border-bottom: 1px solid var(--chrome-border);
+  padding: 3px 0;
+  cursor: pointer;
+  font: inherit;
+}
+
+.groupHeader:hover .groupTitle {
+  color: var(--ui-accent-primary);
+}
+
+.groupTitle {
+  color: var(--ui-text-primary);
+  font-size: var(--fs-11);
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.groupMeta {
+  color: var(--ui-text-dim);
+  font-size: var(--fs-8);
+  flex-shrink: 0;
+  margin-left: auto;
+}
+
+.snippets {
+  list-style: none;
+  margin: 4px 0 0;
+  padding: 0;
+}
+
+/* A hit's header plus its resume button: the header is a jump, the button
+   copies the resume command, so they can't be one nested button. */
+.headerRow {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.headerRow > .groupHeader {
+  flex: 1;
+  min-width: 0;
+}
+
+/* Each snippet is itself the jump target — clicking it opens the transcript
+   at that exact line. Reset so it reads as the plain row it replaced. */
+.snippetButton {
+  display: flex;
+  gap: 8px;
+  width: 100%;
+  text-align: left;
+  background: none;
+  border: none;
+  padding: 1px 0;
+  font: inherit;
+  font-size: var(--fs-9);
+  color: var(--ui-text-muted);
+  cursor: pointer;
+}
+
+.snippetButton:hover .snippetText {
+  color: var(--ui-text-primary);
+}
+
+.snippet {
+  display: flex;
+  gap: 8px;
+  padding: 1px 0;
+  font-size: var(--fs-9);
+  color: var(--ui-text-muted);
+}
+
+.lineNumber {
+  color: var(--ui-text-dim);
+  font-variant-numeric: tabular-nums;
+  min-width: 4ch;
+  text-align: right;
+  flex-shrink: 0;
+}
+
+.role {
+  color: var(--ui-text-dim);
+  font-size: var(--fs-8);
+  min-width: 8ch;
+  flex-shrink: 0;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.role[data-role='user'] {
+  color: var(--ui-accent-primary);
+}
+
+/* Terminal output and conversation bodies are pre-wrapped text; `pre-wrap`
+   keeps the indentation that makes a code snippet readable while still
+   wrapping a long line rather than scrolling the panel sideways. */
+.snippetText {
+  font-family: var(--ui-mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.filePath {
+  color: var(--ui-text-secondary);
+  margin-right: 6px;
+}
+
+/* Highlight as a background, not a colour swap: the snippet is monospace
+   terminal text and a recoloured run reads as ANSI output. */
+.mark {
+  background: var(--ui-status-waiting);
+  color: var(--chrome-bg-main);
+  border-radius: 2px;
+}

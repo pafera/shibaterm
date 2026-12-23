@@ -1,0 +1,189 @@
+//! Upload to a remote session, against a fake `ssh` that runs the remote
+//! command in a local `sh`. No real host is contacted.
+use std::env
+use std::fs
+use std::fs::{Permissions}
+use std::io::Write
+use std::path::PathBuf
+use std::process::{Command, Stdio}
+use std::time::Duration
+
+use pkg::base::limits::REMOTE_UPLOAD_MAX_BYTES
+use pkg::base::remote::upload_command
+use pkg::host::commands::tools::copy_to_host
+
+const RUN: &str = "while [ \"$1\" != -- ]; do shift; done; shift 2; TMPDIR=\"$FAKE/remote\"; export TMPDIR; cd \"$FAKE/cwd\" && exec sh -c \"$1\""
+
+fn fake_ssh(root: &PathBuf, body: &str) {
+    let ssh = root.join("bin/ssh")
+    fs::write(
+        &ssh,
+        format("#!/bin/sh\nFAKE='{}'\ntouch \"$FAKE/called\"\n{body}\n", root.display()),
+    ).unwrap()
+    fs::set_permissions(&ssh, Permissions::from_mode(0o755)).unwrap()
+}
+
+fn entries(dir: &PathBuf) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new()
+    for e in fs::read_dir(dir).unwrap() {
+        out.push(e.unwrap().file_name().to_str().unwrap().to_string())
+    }
+    out.sort()
+    out
+}
+
+fn copy(from: &PathBuf) -> Result<String, String> {
+    copy_to_host(
+        "box.invalid",
+        &from.display().to_string(),
+        REMOTE_UPLOAD_MAX_BYTES,
+        Duration::from_secs(20),
+    )
+}
+
+fn refused(result: Result<String, String>, needle: &str) {
+    match result {
+        Err(e) => assert(e.contains(needle), &format("wanted {needle}: {e}"))
+        Ok(p) => panic(&format("wanted {needle}, got {p}"))
+    }
+}
+
+// One test: PATH is process-wide.
+#[test]
+fn upload_over_a_fake_ssh() {
+    let tmp = fs::TempDir::new().unwrap()
+    let root = PathBuf::from(&tmp.path().display().to_string())
+    for d in ["bin", "remote", "cwd", "local"] {
+        fs::create_dir_all(root.join(d)).unwrap()
+    }
+    let path = format("{}:{}", root.join("bin").display(), env::var("PATH").unwrap())
+    env::set_var("PATH", &path)
+    let remote = root.join("remote")
+    fake_ssh(&root, RUN)
+    let name = "it's a $(touch pwned) `id`;.png"
+    let file = root.join("local").join(name)
+    let bytes: Vec<u8> = vec![0u8, 1, 10, 13, 255, 39, 10, 10]
+    fs::write(&file, &bytes).unwrap()
+    let placed = copy(&file).unwrap()
+    assert(placed.ends_with(&format("/{name}")), &placed)
+    assert(placed.starts_with(&format("{}/shibaterm-up.", remote.display())), &placed)
+    assert_eq(fs::read(&placed).unwrap(), bytes)
+    assert(entries(&root.join("cwd")).is_empty(), "something was executed")
+    let dir = PathBuf::from(placed.strip_suffix(&format("/{name}")).unwrap())
+    assert_eq(fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700)
+    fs::remove_dir_all(&dir).unwrap()
+    // Refused locally, before ssh runs.
+    fs::remove_file(root.join("called")).unwrap()
+    let big = root.join("local/big.bin")
+    fs::write(&big, vec![0u8; 33 * 1024 * 1024]).unwrap()
+    refused(copy(&big), "over the 32 MiB limit")
+    refused(copy(&root.join("local")), "file refused")
+    refused(copy(&PathBuf::from("/dev/zero")), "file refused")
+    let fifo = root.join("local/fifo")
+    assert(
+        Command::new("mkfifo").arg(&fifo.display().to_string()).status().unwrap().success(),
+        "mkfifo",
+    )
+    refused(copy(&fifo), "file refused")
+    refused(copy(&PathBuf::from("relative.png")), "file refused")
+    refused(
+        copy_to_host("-oProxyCommand=id", &file.display().to_string(), 10, Duration::from_secs(5)),
+        "may not begin",
+    )
+    assert(
+        !fs::exists(root.join("called")) && entries(&remote).is_empty(),
+        "ssh ran for a refused file",
+    )
+    fake_ssh(&root, "exec sleep 30")
+    refused(
+        copy_to_host("box.invalid", &file.display().to_string(), 100, Duration::from_millis(1500)),
+        "timed out",
+    )
+    fake_ssh(&root, "echo 'u@box: Permission denied (publickey).' >&2; exit 255")
+    refused(copy(&file), "no key login")
+    fake_ssh(&root, "echo 'ssh: connect to host box: refused' >&2; exit 255")
+    refused(copy(&file), "could not connect")
+    for reply in [
+        "printf 'banner\\n/tmp/shibaterm-up.x/a.png'",
+        "printf '/etc/a.png'",
+        "printf 'shibaterm-up.x/a.png'",
+        "printf '/tmp/shibaterm-up.x/other'",
+    ] {
+        fake_ssh(&root, &format("cat >/dev/null; {reply}"))
+        let a = root.join("local/a.png")
+        fs::write(&a, "x").unwrap()
+        refused(copy(&a), "bad reply")
+    }
+}
+
+/// Run the remote script itself; answers its exit code.
+fn remote_run(tmpdir: &PathBuf, len: usize, max: usize, input: &str) -> Option<i32> {
+    let argv = upload_command("box", len, max)
+    let mut child = Command::new("sh").arg("-c").arg(argv.last().unwrap()).env(
+        "TMPDIR",
+        &tmpdir.display().to_string(),
+    ).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap()
+    let mut stdin = child.stdin.take().unwrap()
+    let _ = stdin.write_all(input.as_bytes())
+    drop(stdin)
+    child.wait().unwrap().code()
+}
+
+#[test]
+fn the_remote_side_refuses_oversize_and_partial_files_and_keeps_nothing() {
+    let tmp = fs::TempDir::new().unwrap()
+    assert_eq(remote_run(tmp.path(), 20, 10, "f\n0123456789abcdefghij"), Some(65))
+    assert_eq(remote_run(tmp.path(), 8, 10, "f\n0123"), Some(66))
+    assert_eq(remote_run(tmp.path(), 1, 10, "../f\nx"), Some(66))
+    assert(entries(tmp.path()).is_empty(), "a refused upload left files")
+}
+
+#[test]
+fn cleanup_removes_only_old_upload_directories() {
+    let tmp = fs::TempDir::new().unwrap()
+    let remote = tmp.path().join("remote")
+    let victim = tmp.path().join("victim")
+    for d in [
+        "shibaterm-up.OLDOLD01",
+        "shibaterm-up.NEWNEW01",
+        "unrelated",
+        "shibaterm-up.toolongname",
+        "nest/shibaterm-up.NESTED01",
+    ] {
+        fs::create_dir_all(remote.join(d)).unwrap()
+        fs::write(remote.join(d).join("f"), "x").unwrap()
+    }
+    fs::create_dir_all(&victim).unwrap()
+    fs::write(victim.join("keep"), "x").unwrap()
+    fs::symlink(&victim, remote.join("shibaterm-up.SYMLINK1")).unwrap()
+    for p in [
+        "shibaterm-up.OLDOLD01",
+        "unrelated",
+        "shibaterm-up.toolongname",
+        "nest/shibaterm-up.NESTED01",
+        "nest",
+    ] {
+        let touched = Command::new("touch").args(&["-t", "202001010000"]).arg(
+            &remote.join(p).display().to_string(),
+        ).status()
+        assert(touched.unwrap().success(), "touch")
+    }
+    let touched = Command::new("touch").args(&["-h", "-t", "202001010000"]).arg(
+        &remote.join("shibaterm-up.SYMLINK1").display().to_string(),
+    ).status()
+    assert(touched.unwrap().success(), "touch -h")
+    // Refused upload: only the cleanup has an effect.
+    assert_eq(remote_run(&remote, 1, 10, "../f\nx"), Some(66))
+    assert_eq(
+        entries(&remote).join(","),
+        [
+            "nest",
+            "shibaterm-up.NEWNEW01",
+            "shibaterm-up.SYMLINK1",
+            "shibaterm-up.toolongname",
+            "unrelated",
+        ].join(","),
+    )
+    assert_eq(entries(&remote.join("nest")).join(","), ["shibaterm-up.NESTED01"].join(","))
+    assert_eq(entries(&victim).join(","), ["keep"].join(","))
+}

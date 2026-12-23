@@ -1,0 +1,126 @@
+//! An event reaches every window, so a broadcast is the primitive here:
+//! the payload is serialised once and the same string handed to every socket.
+//! A socket that fails a write is dropped on that first failure -- a closed
+//! window must not keep costing a write per event.
+use std::json::Value
+use std::sync::Arc
+use std::sync::Mutex
+
+/// One live socket, as the emitter sees it: a JSON frame or raw bytes.
+pub trait WsSink {
+    /// Send one text frame; false when the socket is gone.
+    fn send_text(&self, text: &str) -> bool
+    /// Send one binary frame; false when the socket is gone.
+    fn send_binary(&self, bytes: &[u8]) -> bool
+}
+
+/// The live IPC sockets.
+///
+/// `Clone` is a *handle* clone (the list is behind an `Arc`), so a background
+/// thread -- a PTY reader, a monitor tick -- can hold one and broadcast
+/// through the same sockets. Without it a thread could not reach the window
+/// at all: `GuiCtx` is borrowed, never moved.
+#[derive(Clone)]
+pub struct Emitter { sockets: Arc<Mutex<Vec<Arc<dyn WsSink + Send + Sync>>>> }
+
+impl Emitter {
+    pub fn new() -> Emitter {
+        Emitter { sockets: Arc::new(Mutex::new(Vec::new())) }
+    }
+    /// Register a socket. The emitter drops it on its first failed write.
+    pub fn attach(&self, sink: Arc<dyn WsSink + Send + Sync>) {
+        self.sockets.lock().push(sink)
+    }
+    /// Forget one socket (its serve loop ended). Without this every
+    /// reload/reconnect leaks a dead `Arc` until a broadcast happens to fail on
+    /// it — and a still-live old socket keeps receiving broadcasts beside its
+    /// replacement.
+    pub fn detach(&self, sink: &Arc<dyn WsSink + Send + Sync>) {
+        self.retain_live(&[sink.clone()])
+    }
+    /// How many sockets are live.
+    pub fn len(&self) -> usize {
+        self.sockets.lock().len()
+    }
+    /// Broadcast `{"event": name, "payload": payload}` to every socket.
+    pub fn emit(&self, name: &str, payload: Value) {
+        let mut frame = std::json::Object::new()
+        let _ = frame.insert("event".to_string(), Value::text(name))
+        let _ = frame.insert("payload".to_string(), payload)
+        let text = std::json::to_string(&Value::object(frame))
+        self.broadcast_text(&text)
+    }
+    /// Send one event to exactly one socket: the frame is built once for this
+    /// sink only. A failed write drops the socket from the broadcast set, as a
+    /// broadcast failure does.
+    pub fn emit_to(
+        &self,
+        sink: &Arc<dyn WsSink + Send + Sync>,
+        name: &str,
+        payload: Value,
+    ) -> bool {
+        let mut frame = std::json::Object::new()
+        let _ = frame.insert("event".to_string(), Value::text(name))
+        let _ = frame.insert("payload".to_string(), payload)
+        let text = std::json::to_string(&Value::object(frame))
+        if sink.send_text(&text) {
+            true
+        } else {
+            self.retain_live(&[sink.clone()])
+            false
+        }
+    }
+    /// Broadcast an already-built frame.
+    ///
+    /// A socket that attaches while the send is in progress must still be live
+    /// afterwards, so the dead ones are removed by identity rather than the
+    /// whole list being replaced by the survivors of a pre-send snapshot.
+    pub fn broadcast_text(&self, text: &str) {
+        let held = self.sockets.lock()
+        let snapshot: Vec<Arc<dyn WsSink + Send + Sync>> = held.clone()
+        drop(held)
+        let mut dead: Vec<Arc<dyn WsSink + Send + Sync>> = Vec::new()
+        for sink in snapshot.iter() {
+            if !sink.send_text(text) {
+                dead.push(sink.clone())
+            }
+        }
+        if !dead.is_empty() {
+            self.retain_live(dead.as_slice())
+        }
+    }
+    /// Broadcast a binary frame (a claimed tab's PTY channel frame, wrapped
+    /// by the sink that owns the socket).
+    pub fn emit_binary(&self, bytes: Vec<u8>) {
+        let held = self.sockets.lock()
+        let snapshot: Vec<Arc<dyn WsSink + Send + Sync>> = held.clone()
+        drop(held)
+        let mut dead: Vec<Arc<dyn WsSink + Send + Sync>> = Vec::new()
+        for sink in snapshot.iter() {
+            if !sink.send_binary(bytes.as_slice()) {
+                dead.push(sink.clone())
+            }
+        }
+        if !dead.is_empty() {
+            self.retain_live(dead.as_slice())
+        }
+    }
+    /// Drop exactly `dead`, keeping everything that attached meanwhile.
+    fn retain_live(&self, dead: &[Arc<dyn WsSink + Send + Sync>]) {
+        let mut held = self.sockets.lock()
+        let mut kept: Vec<Arc<dyn WsSink + Send + Sync>> = Vec::new()
+        for sink in held.iter() {
+            let mut gone = false
+            for dead_sink in dead.iter() {
+                if Arc::ptr_eq(sink, dead_sink) {
+                    gone = true
+                    break
+                }
+            }
+            if !gone {
+                kept.push(sink.clone())
+            }
+        }
+        *held = kept
+    }
+}

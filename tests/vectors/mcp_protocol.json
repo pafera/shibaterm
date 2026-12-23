@@ -1,0 +1,428 @@
+{
+  "family": "mcp_protocol",
+  "count": 24,
+  "cases": [
+    {
+      "name": "descriptors",
+      "tools": [
+        {
+          "name": "search_history",
+          "description": "Search past AI coding sessions recorded by ShibaTerm — both the structured conversation (what was asked, which tools ran, which files were edited) and the raw terminal output. Use this to find out whether something has been tried before and what happened. Covers sessions from every AI CLI the user runs, not just this one. Returns nothing about currently-running sessions.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "query": {
+                "type": "string",
+                "description": "Text to find. At least 3 characters."
+              },
+              "project": {
+                "type": "string",
+                "description": "Only projects whose name or path contains this."
+              },
+              "limit": {
+                "type": "integer",
+                "description": "Max hits (default 8, max 50)."
+              }
+            },
+            "required": [
+              "query"
+            ]
+          },
+          "annotations": {
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "openWorldHint": false
+          }
+        },
+        {
+          "name": "list_sessions",
+          "description": "Recent ShibaTerm sessions, newest first, with id, project, tool, status, start date and title. Use it to find a session without knowing any text in it.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "project": {
+                "type": "string",
+                "description": "Only projects whose name or path contains this."
+              },
+              "limit": {
+                "type": "integer",
+                "description": "Max hits (default 8, max 50)."
+              }
+            }
+          },
+          "annotations": {
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "openWorldHint": false
+          }
+        },
+        {
+          "name": "sessions_touching",
+          "description": "Find past sessions that edited or read a given file path. Matches on a substring of the path, so a bare filename works. Use this before changing a file to see what was done to it and why.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "path": {
+                "type": "string",
+                "description": "File path or a fragment of one."
+              },
+              "limit": {
+                "type": "integer",
+                "description": "Max hits (default 8, max 50)."
+              }
+            },
+            "required": [
+              "path"
+            ]
+          },
+          "annotations": {
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "openWorldHint": false
+          }
+        },
+        {
+          "name": "session_transcript",
+          "description": "The recorded terminal output of one session, by id. Ids come from search_history and sessions_touching. Returns the tail by default, which is where a session's conclusion is.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "session_id": {
+                "type": "integer"
+              },
+              "tail_chars": {
+                "type": "integer",
+                "description": "Characters from the end (default 4000)."
+              }
+            },
+            "required": [
+              "session_id"
+            ]
+          },
+          "annotations": {
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "openWorldHint": false
+          }
+        },
+        {
+          "name": "tag_session",
+          "description": "Label a ShibaTerm session with short tags, replacing whatever tags it has. Use this to leave a marker on work you want to find again — the user searches and filters by these. Ids come from search_history and sessions_touching. Tags are lowercased and hyphenated when stored, so 'Auth Refactor' is saved as 'auth-refactor'. Takes effect when the ShibaTerm app is running; it is queued for it otherwise.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "session_id": {
+                "type": "integer"
+              },
+              "tags": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Up to 12 tags. An empty list clears them."
+              }
+            },
+            "required": [
+              "session_id",
+              "tags"
+            ]
+          },
+          "annotations": {
+            "readOnlyHint": false,
+            "destructiveHint": true,
+            "openWorldHint": false
+          }
+        },
+        {
+          "name": "queue_prompt",
+          "description": "Ask to add a prompt to a running ShibaTerm session's queue. Its user is shown the session and the exact text and must approve it before anything is typed — this is the one tool here that acts on a session other than the one calling it. If approved, it is delivered when that session next finishes its turn and is waiting on its user — never typed into a session that is still working. Use this to line up the next step for another agent, or to leave yourself instructions in a session you are about to hand back to. Requires the ShibaTerm app to be running: a prompt filed while it is closed, or declined, delivers nothing.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "session_id": {
+                "type": "integer"
+              },
+              "text": {
+                "type": "string",
+                "description": "The prompt, up to 4000 characters."
+              }
+            },
+            "required": [
+              "session_id",
+              "text"
+            ]
+          },
+          "annotations": {
+            "readOnlyHint": false,
+            "destructiveHint": true,
+            "openWorldHint": false
+          }
+        },
+        {
+          "name": "spend_since",
+          "description": "Token usage and estimated cost across every project over the last N days, broken down by project. The cost is an estimate over the models the price table covers and says how many sessions it could not price.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "days": {
+                "type": "integer",
+                "description": "Window in days (default 7)."
+              }
+            }
+          },
+          "annotations": {
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "openWorldHint": false
+          }
+        }
+      ],
+      "read_only": false
+    },
+    {
+      "name": "descriptors-ro",
+      "tools": [
+        {
+          "name": "search_history",
+          "description": "Search past AI coding sessions recorded by ShibaTerm — both the structured conversation (what was asked, which tools ran, which files were edited) and the raw terminal output. Use this to find out whether something has been tried before and what happened. Covers sessions from every AI CLI the user runs, not just this one. Returns nothing about currently-running sessions.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "query": {
+                "type": "string",
+                "description": "Text to find. At least 3 characters."
+              },
+              "project": {
+                "type": "string",
+                "description": "Only projects whose name or path contains this."
+              },
+              "limit": {
+                "type": "integer",
+                "description": "Max hits (default 8, max 50)."
+              }
+            },
+            "required": [
+              "query"
+            ]
+          },
+          "annotations": {
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "openWorldHint": false
+          }
+        },
+        {
+          "name": "list_sessions",
+          "description": "Recent ShibaTerm sessions, newest first, with id, project, tool, status, start date and title. Use it to find a session without knowing any text in it.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "project": {
+                "type": "string",
+                "description": "Only projects whose name or path contains this."
+              },
+              "limit": {
+                "type": "integer",
+                "description": "Max hits (default 8, max 50)."
+              }
+            }
+          },
+          "annotations": {
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "openWorldHint": false
+          }
+        },
+        {
+          "name": "sessions_touching",
+          "description": "Find past sessions that edited or read a given file path. Matches on a substring of the path, so a bare filename works. Use this before changing a file to see what was done to it and why.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "path": {
+                "type": "string",
+                "description": "File path or a fragment of one."
+              },
+              "limit": {
+                "type": "integer",
+                "description": "Max hits (default 8, max 50)."
+              }
+            },
+            "required": [
+              "path"
+            ]
+          },
+          "annotations": {
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "openWorldHint": false
+          }
+        },
+        {
+          "name": "session_transcript",
+          "description": "The recorded terminal output of one session, by id. Ids come from search_history and sessions_touching. Returns the tail by default, which is where a session's conclusion is.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "session_id": {
+                "type": "integer"
+              },
+              "tail_chars": {
+                "type": "integer",
+                "description": "Characters from the end (default 4000)."
+              }
+            },
+            "required": [
+              "session_id"
+            ]
+          },
+          "annotations": {
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "openWorldHint": false
+          }
+        },
+        {
+          "name": "spend_since",
+          "description": "Token usage and estimated cost across every project over the last N days, broken down by project. The cost is an estimate over the models the price table covers and says how many sessions it could not price.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "days": {
+                "type": "integer",
+                "description": "Window in days (default 7)."
+              }
+            }
+          },
+          "annotations": {
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "openWorldHint": false
+          }
+        }
+      ]
+    },
+    {
+      "name": "write-tools",
+      "output": [
+        "tag_session",
+        "queue_prompt"
+      ],
+      "checks": [
+        {
+          "name": "tag_session",
+          "is_write": true
+        },
+        {
+          "name": "queue_prompt",
+          "is_write": true
+        },
+        {
+          "name": "search_history",
+          "is_write": false
+        },
+        {
+          "name": "nope",
+          "is_write": false
+        }
+      ]
+    },
+    {
+      "name": "ro-arg",
+      "output": true
+    },
+    {
+      "name": "ro-none",
+      "output": false
+    },
+    {
+      "name": "ro-env-1",
+      "output": true
+    },
+    {
+      "name": "ro-env-true",
+      "output": true
+    },
+    {
+      "name": "ro-env-yes",
+      "output": true
+    },
+    {
+      "name": "ro-env-0",
+      "output": false
+    },
+    {
+      "name": "ro-env-junk",
+      "output": false
+    },
+    {
+      "name": "protocol-version",
+      "output": "2024-11-05"
+    },
+    {
+      "name": "initialize",
+      "input": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"oracle\",\"version\":\"0\"}}}",
+      "output": "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"shibaterm\",\"version\":\"0.2.8\"}}}"
+    },
+    {
+      "name": "tools-list",
+      "input": "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}",
+      "output": "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"search_history\",\"description\":\"Search past AI coding sessions recorded by ShibaTerm — both the structured conversation (what was asked, which tools ran, which files were edited) and the raw terminal output. Use this to find out whether something has been tried before and what happened. Covers sessions from every AI CLI the user runs, not just this one. Returns nothing about currently-running sessions.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Text to find. At least 3 characters.\"},\"project\":{\"type\":\"string\",\"description\":\"Only projects whose name or path contains this.\"},\"limit\":{\"type\":\"integer\",\"description\":\"Max hits (default 8, max 50).\"}},\"required\":[\"query\"]},\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"openWorldHint\":false}},{\"name\":\"list_sessions\",\"description\":\"Recent ShibaTerm sessions, newest first, with id, project, tool, status, start date and title. Use it to find a session without knowing any text in it.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"project\":{\"type\":\"string\",\"description\":\"Only projects whose name or path contains this.\"},\"limit\":{\"type\":\"integer\",\"description\":\"Max hits (default 8, max 50).\"}}},\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"openWorldHint\":false}},{\"name\":\"sessions_touching\",\"description\":\"Find past sessions that edited or read a given file path. Matches on a substring of the path, so a bare filename works. Use this before changing a file to see what was done to it and why.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"File path or a fragment of one.\"},\"limit\":{\"type\":\"integer\",\"description\":\"Max hits (default 8, max 50).\"}},\"required\":[\"path\"]},\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"openWorldHint\":false}},{\"name\":\"session_transcript\",\"description\":\"The recorded terminal output of one session, by id. Ids come from search_history and sessions_touching. Returns the tail by default, which is where a session's conclusion is.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session_id\":{\"type\":\"integer\"},\"tail_chars\":{\"type\":\"integer\",\"description\":\"Characters from the end (default 4000).\"}},\"required\":[\"session_id\"]},\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"openWorldHint\":false}},{\"name\":\"tag_session\",\"description\":\"Label a ShibaTerm session with short tags, replacing whatever tags it has. Use this to leave a marker on work you want to find again — the user searches and filters by these. Ids come from search_history and sessions_touching. Tags are lowercased and hyphenated when stored, so 'Auth Refactor' is saved as 'auth-refactor'. Takes effect when the ShibaTerm app is running; it is queued for it otherwise.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session_id\":{\"type\":\"integer\"},\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Up to 12 tags. An empty list clears them.\"}},\"required\":[\"session_id\",\"tags\"]},\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":true,\"openWorldHint\":false}},{\"name\":\"queue_prompt\",\"description\":\"Ask to add a prompt to a running ShibaTerm session's queue. Its user is shown the session and the exact text and must approve it before anything is typed — this is the one tool here that acts on a session other than the one calling it. If approved, it is delivered when that session next finishes its turn and is waiting on its user — never typed into a session that is still working. Use this to line up the next step for another agent, or to leave yourself instructions in a session you are about to hand back to. Requires the ShibaTerm app to be running: a prompt filed while it is closed, or declined, delivers nothing.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session_id\":{\"type\":\"integer\"},\"text\":{\"type\":\"string\",\"description\":\"The prompt, up to 4000 characters.\"}},\"required\":[\"session_id\",\"text\"]},\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":true,\"openWorldHint\":false}},{\"name\":\"spend_since\",\"description\":\"Token usage and estimated cost across every project over the last N days, broken down by project. The cost is an estimate over the models the price table covers and says how many sessions it could not price.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"days\":{\"type\":\"integer\",\"description\":\"Window in days (default 7).\"}}},\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"openWorldHint\":false}}]}}"
+    },
+    {
+      "name": "ping",
+      "input": "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\",\"params\":{}}",
+      "output": "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{}}"
+    },
+    {
+      "name": "unknown-method",
+      "input": "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"resources/list\",\"params\":{}}",
+      "output": "{\"jsonrpc\":\"2.0\",\"id\":4,\"error\":{\"code\":-32601,\"message\":\"unknown method \\\"resources/list\\\"\"}}"
+    },
+    {
+      "name": "malformed",
+      "input": "not json",
+      "output": "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"could not parse request: expected ident at line 1 column 2\"}}"
+    },
+    {
+      "name": "batch",
+      "input": "[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}]",
+      "output": "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"shibaterm-mcp speaks MCP 2024-11-05 and does not implement JSON-RPC batching — batching was removed from MCP as of the 2025-06-18 revision. Send one request per line.\"}}"
+    },
+    {
+      "name": "notification",
+      "input": "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}",
+      "output": null
+    },
+    {
+      "name": "missing-method",
+      "input": "{\"jsonrpc\":\"2.0\",\"id\":5,\"params\":{}}",
+      "output": "{\"jsonrpc\":\"2.0\",\"id\":5,\"error\":{\"code\":-32600,\"message\":\"could not parse request: missing field `method`\"}}"
+    },
+    {
+      "name": "call-search",
+      "input": "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"search_history\",\"arguments\":{\"query\":\"needle\"}}}",
+      "output": "{\"jsonrpc\":\"2.0\",\"id\":6,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Nothing recorded matches \\\"needle\\\".\"}],\"isError\":false}}"
+    },
+    {
+      "name": "call-spend",
+      "input": "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"spend_since\",\"arguments\":{\"since_days\":7}}}",
+      "output": "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Estimated spend over the last 7 day(s), by project:\\n\\n  oracleproj — 1 session(s), 0 tokens, cost unknown (no price for the models it used)\\n\\nTotal: nothing in this window could be priced.\"}],\"isError\":false}}"
+    },
+    {
+      "name": "call-transcript",
+      "input": "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"session_transcript\",\"arguments\":{\"session_id\":1}}}",
+      "output": "{\"jsonrpc\":\"2.0\",\"id\":8,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Session 1 has no stored transcript. It may have been discovered from another tool's history rather than run inside ShibaTerm, or its transcript may have been deleted.\"}],\"isError\":false}}"
+    },
+    {
+      "name": "call-unknown-tool",
+      "input": "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"nope\",\"arguments\":{}}}",
+      "output": "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32601,\"message\":\"no tool named \\\"nope\\\"\"}}"
+    },
+    {
+      "name": "call-no-args",
+      "input": "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"search_history\"}}",
+      "output": "{\"jsonrpc\":\"2.0\",\"id\":10,\"error\":{\"code\":-32602,\"message\":\"query is required\"}}"
+    }
+  ]
+}

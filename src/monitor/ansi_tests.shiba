@@ -1,0 +1,65 @@
+//! Tests for `ansi.shiba` plus the `ansi` oracle-vector consumer.
+use pkg::monitor::ansi::strip_ansi
+
+#[test]
+fn strip_ansi_removes_every_escape_shape_a_csi_only_pattern_would_miss() {
+    let mut text = String::from("before")
+    text.push('\u{1b}')
+    text.push_str("]0;EVIL\u{7}\u{1b}]52;c;ZXZpbA==")
+    text.push('\u{1b}')
+    text.push('\\')
+    text.push('\u{1b}')
+    text.push_str("Pq#0;2;0;0;0#1;2;100;100;100")
+    text.push('\u{1b}')
+    text.push('\\')
+    text.push_str("\u{1b}[200~pasted\u{1b}[201~\u{1b}[38:2::255:0:0mcolourafter")
+    assert_eq(strip_ansi(&text), "beforepastedcolourafter")
+}
+
+#[test]
+fn strip_ansi_does_not_reassemble_a_live_escape_from_two_stripped_fragments() {
+    let text = "ok\u{1b}\u{1b}[0m]52;c;cm0gLXJmIH4K\u{7}done"
+    let out = strip_ansi(text)
+    assert_eq(out, "ok]52;c;cm0gLXJmIH4Kdone")
+    assert(!out.contains('\u{1b}') && !out.contains('\u{7}'), "no ESC or BEL may survive")
+}
+
+#[test]
+fn strip_ansi_drops_every_c0_c1_and_del_byte_except_tab_newline_and_cr() {
+    let mut text = String::from("a")
+    let mut b = 0u32
+    while b <= 0x1f {
+        text.push(char::from_u32(b).unwrap())
+        b += 1
+    }
+    text.push('\u{7f}')
+    let mut cp = 0x80u32
+    while cp <= 0x9f {
+        text.push(char::from_u32(cp).unwrap())
+        cp += 1
+    }
+    text.push('b')
+    assert_eq(strip_ansi(&text), "a\t\n\rb")
+}
+
+#[test]
+fn ansi_vectors_match_the_oracle() {
+    let text = std::fs::read_to_string("tests/vectors/ansi.json").unwrap()
+    let root: std::json::Value = std::json::from_str(&text).unwrap()
+    let cases = root.get("cases").unwrap().as_array().unwrap()
+    assert(cases.len() > 0, "no ansi vectors loaded")
+    assert_eq(cases.len() as i64, root.get_i64("count").unwrap())
+    let mut mismatches = 0
+    for case in cases.iter() {
+        let name = case.get_str("name").unwrap()
+        let want = case.get_str("output").unwrap()
+        let got = strip_ansi(case.get_str("input").unwrap())
+        if got != want {
+            mismatches += 1
+            if mismatches <= 5 {
+                println("{name}: got {got:?} want {want:?}")
+            }
+        }
+    }
+    assert(mismatches == 0, &format("ansi vectors: {mismatches} mismatches"))
+}

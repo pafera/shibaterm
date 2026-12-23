@@ -1,0 +1,55 @@
+//! Tests for `pty.shiba`.
+use std::env
+use std::fs
+
+use pkg::host::commands::pty::{encode_clipboard_image, shell_argv}
+
+/// macOS terminals start the user's shell as a login shell, so profile files
+/// are sourced. (Windows PowerShell/cmd must not receive `-l`; this port is
+/// macOS-only, so only the Unix arm exists.)
+#[test]
+fn supporting_shells_are_login_shells_on_unix() {
+    let argv = shell_argv("/bin/zsh".to_string())
+    assert_eq(argv, vec!["/bin/zsh".to_string(), "-l".to_string()])
+}
+
+#[test]
+fn test_save_clipboard_image_returns_distinct_paths() {
+    // A 1x1 opaque-red RGBA pixel: smallest input that passes validation.
+    // `$TMPDIR` is scoped so the paste dir (and its 0700) lands in a
+    // throwaway tree the test owns outright.
+    let tmp = fs::TempDir::new().unwrap()
+    let _guard = env::scoped_var("TMPDIR", tmp.path().display().to_string())
+    let rgba: Vec<u8> = vec![255, 0, 0, 255]
+    let p1 = encode_clipboard_image(&rgba, 1, 1).expect("first paste")
+    let p2 = encode_clipboard_image(&rgba, 1, 1).expect("second paste")
+    assert_ne(p1, p2, "two pastes must not collide on the same path")
+    assert(
+        std::path::Path::new(&p1).exists(),
+        "assertion failed: std::path::Path::new(&p1).exists()",
+    )
+    assert(
+        std::path::Path::new(&p2).exists(),
+        "assertion failed: std::path::Path::new(&p2).exists()",
+    )
+    let _ = fs::remove_file(&p1)
+    let _ = fs::remove_file(&p2)
+}
+
+/// The security property the paste path relies on: `create_new` refuses
+/// to follow a symlink and fails instead of overwriting its target.
+#[test]
+fn test_create_new_does_not_follow_symlink() {
+    let dir = fs::TempDir::new().unwrap()
+    let victim = dir.path().join("victim.txt")
+    fs::write(&victim, b"precious").unwrap()
+    let link = dir.path().join("paste-attack.png")
+    let _ = fs::remove_file(&link)
+    fs::symlink(&victim, &link).unwrap()
+    let mut opts = fs::OpenOptions::new()
+    opts.write(true).create_new(true)
+    let err = opts.open(&link).expect_err("create_new on an existing symlink must fail")
+    assert_eq(err.kind(), std::io::ErrorKind::AlreadyExists)
+    // The victim's contents are untouched — the symlink was not followed.
+    assert_eq(fs::read(&victim).unwrap(), b"precious".to_vec())
+}

@@ -1,0 +1,33 @@
+{
+  "compilerOptions": {
+    "target": "ES2021",
+    "useDefineForClassFields": true,
+    "lib": ["ES2021", "DOM", "DOM.Iterable"],
+    "module": "ESNext",
+    "skipLibCheck": true,
+    "moduleResolution": "bundler",
+    "allowImportingTsExtensions": true,
+    "resolveJsonModule": true,
+    "isolatedModules": true,
+    "noEmit": true,
+    // `tsc --noEmit` re-checked every file on every run; the pre-commit hook
+    // paid that in full each time. The build-info cache makes a warm run
+    // re-check only what changed. Cache file is gitignored.
+    "incremental": true,
+    "tsBuildInfoFile": "./node_modules/.cache/tsconfig.tsbuildinfo",
+    "jsx": "react-jsx",
+    "strict": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "noFallthroughCasesInSwitch": true,
+    // Explicitly empty. Without it TypeScript auto-includes the global types of
+    // every `@types/*` package in `node_modules`, so adding `@types/node` for
+    // `vite.config.ts` silently gave `src/` node's globals too — and
+    // `setTimeout` started returning `NodeJS.Timeout` in code that runs in a
+    // WebView and stores the handle as a number. Types reached by `import` are
+    // unaffected; this controls only what is ambient.
+    "types": []
+  },
+  "include": ["src"],
+  "references": [{ "path": "./tsconfig.node.json" }]
+}

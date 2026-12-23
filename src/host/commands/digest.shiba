@@ -1,0 +1,546 @@
+//! The date-ranged digest: what shipped, what it cost, and what failed.
+//!
+//! Every input already existed — `sessions` columns, `db::digest`'s
+//! per-project rollup, `git`'s window queries — but nothing put them on one
+//! page: the app could answer "tell me about this session" a hundred times
+//! and never "tell me about this week".
+//!
+//! Two commands, mirroring `commands::transcripts`: the view is fetched
+//! whenever the range changes, the Markdown only when someone asks for a file.
+//!
+//! ## What this module does not do
+//!
+//! It does not invent a number. A project whose sessions all ran on a model
+//! with no price-table entry reports its tokens and no cost, and how many
+//! sessions that covers — the same contract `CostEstimate` carries everywhere
+//! else.
+use std::path::PathBuf
+use std::time::DateTime
+
+use pkg::app::state::AppState
+use pkg::base::error::ShibatermError
+use pkg::base::fmt::{format_duration, group_digits}
+use pkg::base::lock_ext::RwLockExt
+use pkg::base::types::{CostEstimate, TokenTotals}
+use pkg::config::pricing::{BillingMode, PricingConfig}
+use pkg::db::digest::DigestProjectRollup
+use pkg::gitctx::{GitCommit, GitFileChange, GitWorktree}
+use pkg::host::commands::helpers::{db_error, offload, validate_user_file_path, write_validated_user_file, DIGEST_EXPORT_FILE}
+use pkg::redact::redact::redact_secrets
+
+/// One project's row in a digest: what the database recorded, priced, with what
+/// git says landed in the same window.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct DigestProject {
+    pub project_id: i64
+    pub name: String
+    pub path: String
+    pub sessions: i64
+    pub ended: i64
+    pub crashed: i64
+    pub live: i64
+    pub total_duration_secs: i64
+    pub tools: Vec<String>
+    pub usage: TokenTotals
+    pub cost: CostEstimate
+    /// The project's per-model token split, unpriced. Carried so the panel can
+    /// reprice the *same tokens* at another model's rates without a second
+    /// fetch — see `PricingConfig::reprice_ledger`.
+    pub by_model: Vec<pkg::base::types::ModelUsage>
+    /// False when the project path is not a git worktree, in which case the two
+    /// lists below are empty for a reason that is not "nothing happened".
+    pub is_repo: bool
+    pub commits: Vec<GitCommit>
+    pub commits_truncated: bool
+    pub files: Vec<GitFileChange>
+    pub files_truncated: bool
+}
+
+/// A whole digest: the window, the totals, and a row per project that did
+/// something inside it.
+#[derive(Debug, Clone, Serialize)]
+pub struct Digest {
+    #[json(with = "pkg::base::types::datetime_json")]
+    pub since: DateTime
+    #[json(with = "pkg::base::types::datetime_json")]
+    pub until: DateTime
+    pub sessions: i64
+    pub crashed: i64
+    pub total_duration_secs: i64
+    pub usage: TokenTotals
+    /// Spend across every project in the window. Summed from per-project
+    /// estimates, not re-estimated over a merged bucket list, so the header
+    /// and rows can never disagree.
+    pub cost: CostEstimate
+    /// How the user is billed, carried on the digest rather than looked up
+    /// by each reader.
+    ///
+    /// The Markdown renderer and the panel both label `cost`, in different
+    /// languages on opposite sides of the IPC boundary — the mode travels
+    /// with the number it qualifies rather than risking two answers.
+    pub billing_mode: BillingMode
+    /// The monthly plan fee, when configured.
+    ///
+    /// Lets a reader compute the effective rate (what a flat fee bought at
+    /// list prices) without a second call. `None` under API billing, or a
+    /// subscription whose fee the user hasn't named.
+    #[json(skip_if_none)]
+    pub monthly_fee_usd: Option<f64>
+    pub projects: Vec<DigestProject>
+}
+
+impl Digest {
+    /// Price a rollup and lay it out, with the git fields left empty. Split
+    /// from the git pass so the arithmetic is testable without a repository
+    /// on disk.
+    pub fn from_rollups(
+        rollups: Vec<DigestProjectRollup>,
+        pricing: &PricingConfig,
+        since: DateTime,
+        until: DateTime,
+    ) -> Digest {
+        let mut digest = Digest {
+            since,
+            until,
+            sessions: 0,
+            crashed: 0,
+            total_duration_secs: 0,
+            usage: TokenTotals::default(),
+            cost: CostEstimate::default(),
+            billing_mode: pricing.billing_mode,
+            monthly_fee_usd: pricing.monthly_fee_usd,
+            projects: Vec::new(),
+        }
+        for r in rollups {
+            let cost = pricing.estimate(&r.by_model)
+            digest.sessions += r.sessions
+            digest.crashed += r.crashed
+            digest.total_duration_secs += r.total_duration_secs
+            digest.usage.add(r.usage)
+            digest.cost.usd += cost.usd
+            digest.cost.unpriced_sessions += cost.unpriced_sessions
+            digest.cost.unmeasured_sessions += cost.unmeasured_sessions
+            digest.cost.long_context_sessions += cost.long_context_sessions
+            digest.cost.stale_priced_sessions += cost.stale_priced_sessions
+            let usage = r.usage
+            let by_model = r.by_model
+            digest.projects.push(
+                DigestProject {
+                    project_id: r.project_id,
+                    name: r.name,
+                    path: r.path,
+                    sessions: r.sessions,
+                    ended: r.ended,
+                    crashed: r.crashed,
+                    live: r.live,
+                    total_duration_secs: r.total_duration_secs,
+                    tools: r.tools,
+                    usage,
+                    cost,
+                    by_model,
+                    is_repo: false,
+                    commits: Vec::new(),
+                    commits_truncated: false,
+                    files: Vec::new(),
+                    files_truncated: false,
+                },
+            )
+        }
+        digest
+    }
+    /// Ask git what landed in each project's worktree during the window.
+    ///
+    /// Blocking and unbounded-ish (one `is_repo` plus two `git log` per
+    /// project), so every caller runs it on a blocking worker. A gone path
+    /// (deleted worktree, unmounted volume) reports `is_repo: false`;
+    /// `run_git` returns `None` for every failure and the row keeps its
+    /// session counts.
+    pub fn fill_git(&mut self) {
+        let since = pkg::db::schema::chrono_rfc3339(&self.since.clone())
+        let until = pkg::db::schema::chrono_rfc3339(&self.until.clone())
+        for project in self.projects.iter_mut() {
+            let dir = PathBuf::from(&project.path)
+            // Local by construction: `projects.path` is a directory on this
+            // machine. A project whose sessions ran elsewhere has no
+            // checkout here and falls out at `is_repo`.
+            let wt = GitWorktree::local(&dir)
+            if !pkg::gitctx::is_repo(wt.clone()) {
+                continue
+            }
+            project.is_repo = true
+            let pair = pkg::gitctx::commits_in_window(wt.clone(), &since, Some(&until))
+            project.commits = pair.0
+            project.commits_truncated = pair.1
+            let fpair = pkg::gitctx::files_in_window(wt.clone(), &since, Some(&until))
+            project.files = fpair.0
+            project.files_truncated = fpair.1
+        }
+    }
+    pub fn commit_count(&self) -> usize {
+        let mut n: usize = 0
+        for p in &self.projects {
+            n += p.commits.len()
+        }
+        n
+    }
+    pub fn file_count(&self) -> usize {
+        let mut n: usize = 0
+        for p in &self.projects {
+            n += p.files.len()
+        }
+        n
+    }
+}
+
+/// Build a digest for `[since, until]`, priced and with git context attached.
+pub fn build(state: &AppState, pricing: &PricingConfig, since: DateTime, until: DateTime) -> Result<
+    Digest,
+    ShibatermError,
+> {
+    let rollups = state.storage.db.digest_rollup(&since, &until).map_err(db_error)?
+    let mut digest = Digest::from_rollups(rollups, pricing, since, until)
+    digest.fill_git()
+    Ok(digest)
+}
+
+/// IPC: the digest for one date range.
+///
+/// Offloaded like `commands::git`: shells out to `git` once per project.
+///
+/// Price table read out of the config lock *here*, before the worker
+/// starts, so the closure never touches a lock the settings panel also writes.
+///
+/// Wire args: `since`, `until`.
+pub fn get_session_digest(state: &AppState, since: DateTime, until: DateTime) -> Result<
+    Digest,
+    ShibatermError,
+> {
+    let pricing = pricing_snapshot(state)
+    offload(state, fn(s) { build(s, &pricing, since.clone(), until.clone()) })
+}
+
+/// IPC: write the same digest to a user-chosen Markdown file.
+///
+/// Path validated exactly as a transcript export, and the document goes
+/// through the same redaction pass — commit subjects are terminal-pasted
+/// text often enough that treating them as clean would be optimistic.
+///
+/// Returns the resolved path actually written, not always the one passed in
+/// (symlinked directories resolve to their real location).
+///
+/// Wire args: `path`, `since`, `until`.
+pub fn export_digest(state: &AppState, path: &str, since: DateTime, until: DateTime) -> Result<
+    String,
+    ShibatermError,
+> {
+    let validated = validate_user_file_path(path, true, &DIGEST_EXPORT_FILE)?
+    let pricing = pricing_snapshot(state)
+    offload(
+        state,
+        fn(s) {
+            let digest = build(s, &pricing, since.clone(), until.clone())?
+            write_validated_user_file(&validated, &render_markdown(&digest), &DIGEST_EXPORT_FILE)?
+            Ok(validated.display().to_string())
+        },
+    )
+}
+
+/// IPC: the same Markdown document, returned rather than written.
+///
+/// The clipboard is an export destination like any other, so this runs the
+/// identical `render_markdown`. A separate command, not a flag on
+/// `export_digest`: this one names no path, so no write-path validation
+/// applies or is bypassed.
+///
+/// Wire args: `since`, `until`.
+pub fn digest_markdown(state: &AppState, since: DateTime, until: DateTime) -> Result<
+    String,
+    ShibatermError,
+> {
+    let pricing = pricing_snapshot(state)
+    offload(
+        state,
+        fn(s) {
+            let digest = build(s, &pricing, since.clone(), until.clone())?
+            Ok(render_markdown(&digest))
+        },
+    )
+}
+
+/// Clone the price table out from under the config lock.
+///
+/// Cheap (a `BTreeMap` of a few dozen entries), avoiding carrying the
+/// `RwLock` into a blocking closure that also shells out to `git`.
+///
+/// Shared with `commands::trends` — a second copy is how the two priced
+/// views end up disagreeing about which snapshot they took.
+pub fn pricing_snapshot(state: &AppState) -> PricingConfig {
+    state.config.current.read_ignore_poison().pricing.clone()
+}
+
+/// Render a digest as Markdown.
+///
+/// Deliberately *not* sharing number formatting with the UI: the panel
+/// abbreviates (`1.83M`) because it's glanced at; a report is quoted into an
+/// invoice, so it carries exact counts.
+pub fn render_markdown(digest: &Digest) -> String {
+    let mut out = String::new()
+    out.push_str(
+        &format(
+            "# ShibaTerm digest — {} to {}\n\n",
+            digest.since.format("%Y-%m-%d"),
+            digest.until.format("%Y-%m-%d"),
+        ),
+    )
+    if digest.projects.is_empty() {
+        out.push_str("No sessions ran in this range.\n")
+        return redact_secrets(&out)
+    }
+    out.push_str(
+        &format("- **Projects:** {}\n- **Sessions:** {}\n", digest.projects.len(), digest.sessions),
+    )
+    if digest.crashed > 0 {
+        out.push_str(&format("- **Crashed:** {}\n", digest.crashed))
+    }
+    out.push_str(
+        &format(
+            "- **Time in session:** {}\n- **Commits:** {}\n- **Files changed:** {}\n",
+            format_duration(digest.total_duration_secs),
+            digest.commit_count(),
+            digest.file_count(),
+        ),
+    )
+    if !digest.usage.is_empty() {
+        out.push_str(
+            &format(
+                "- **Tokens:** {} in · {} out · {} cached\n",
+                group_digits(digest.usage.input),
+                group_digits(digest.usage.output),
+                group_digits(digest.usage.cached),
+            ),
+        )
+        out.push_str(
+            &format(
+                "- **{}:** {}\n",
+                // One place so this label and the panel's can't disagree.
+                capitalise(digest.billing_mode.cost_label()),
+                describe_cost(&digest.cost),
+            ),
+        )
+        if let Some(line) = effective_rate_line(&digest.cost, digest.monthly_fee_usd) {
+            out.push_str(&line)
+        }
+    }
+    out.push_str(
+        "\n> Values matching common API-key, token, and password shapes were replaced with `[redacted]`. Shape matching is not exhaustive — read before sharing.\n",
+    )
+    for project in &digest.projects {
+        out.push_str(&format("\n## {}\n\n", project.name))
+        let mut line = format(
+            "- Sessions: {} · {}",
+            project.sessions,
+            format_duration(project.total_duration_secs),
+        )
+        if project.crashed > 0 {
+            line.push_str(&format(" · {} crashed", project.crashed))
+        }
+        if project.live > 0 {
+            line.push_str(&format(" · {} still running", project.live))
+        }
+        out.push_str(&line)
+        out.push('\n')
+        if !project.tools.is_empty() {
+            out.push_str(&format("- Tools: {}\n", project.tools.join(", ")))
+        }
+        if !project.usage.is_empty() {
+            out.push_str(
+                &format(
+                    "- Tokens: {} in · {} out · {} cached\n- Estimated cost: {}\n",
+                    group_digits(project.usage.input),
+                    group_digits(project.usage.output),
+                    group_digits(project.usage.cached),
+                    describe_cost(&project.cost),
+                ),
+            )
+        }
+        if !project.is_repo {
+            out.push_str("- Not a git worktree — no commit history for this range.\n")
+            continue
+        }
+        out.push_str(
+            &format(
+                "\n### Commits ({}{})\n\n",
+                project.commits.len(),
+                if project.commits_truncated {
+                    "+"
+                } else {
+                    ""
+                },
+            ),
+        )
+        if project.commits.is_empty() {
+            out.push_str("_None._\n")
+        }
+        for c in &project.commits {
+            out.push_str(&format("- `{}` {} — {}\n", c.short_sha, c.subject.trim(), c.author))
+        }
+        out.push_str(
+            &format(
+                "\n### Files changed ({}{})\n\n",
+                project.files.len(),
+                if project.files_truncated {
+                    "+"
+                } else {
+                    ""
+                },
+            ),
+        )
+        if project.files.is_empty() {
+            out.push_str("_None._\n")
+        }
+        for f in &project.files {
+            // A binary file has no line counts; `+0 -0` would claim it was untouched.
+            match (f.insertions, f.deletions) {
+                (Some(add), Some(del)) => {
+                    out.push_str(&format("- `{}` +{add} −{del}\n", f.path))
+                }
+                _ => out.push_str(&format("- `{}` (binary)\n", f.path))
+            }
+        }
+    }
+    // Project names are directory basenames, commit subjects are terminal
+    // input — same influenced text a transcript carries, leaving the same way.
+    redact_secrets(&out)
+}
+
+/// Upper-case the first character, leaving the rest alone — turns a
+/// mid-sentence label into one that starts a bullet. ASCII-only by
+/// construction, since the labels are literals in this package.
+pub fn capitalise(s: &str) -> String {
+    let mut chars = s.chars()
+    match chars.next() {
+        Some(first) => {
+            let mut out: String = first.to_uppercase().collect()
+            for c in chars {
+                out.push(c)
+            }
+            out
+        }
+        None => String::new()
+    }
+}
+
+/// `- **Effective rate:** $200.00/mo bought ~$4,700.00 at list price — 23.5x.`
+///
+/// The one number this application is uniquely positioned to produce: nobody
+/// else sees every tool's usage against one flat fee. `None` when it can't
+/// be computed honestly — no fee configured, or nothing priced in the
+/// window — since a leverage multiple over an empty numerator claims nothing.
+///
+/// The digest's window isn't necessarily a month, so the fee is stated
+/// monthly and left un-pro-rated: pro-rating would need to decide what a
+/// partial month is worth, and that depends on a plan's own rules.
+pub fn effective_rate_line(cost: &CostEstimate, monthly_fee_usd: Option<f64>) -> Option<String> {
+    let Some(f) = monthly_fee_usd else {
+        return None
+    }
+    let fee = if f.is_finite() && f > 0.0 {
+        f
+    } else {
+        return None
+    }
+    if cost.usd <= 0.0 {
+        return None
+    }
+    Some(
+        format(
+            "- **Effective rate:** ${fee:.2}/mo against ~${:.2} at list price — {:.1}x\n",
+            cost.usd,
+            cost.usd / fee,
+        ),
+    )
+}
+
+/// `~$14.20`, or the honest alternative when the table could not price it.
+/// Mirrors `describeCost` in `lib/tokens.ts`: a floor is never printed as if
+/// it were the whole answer.
+pub fn describe_cost(cost: &CostEstimate) -> String {
+    let money = if cost.usd == 0.0 {
+        "no priced sessions".to_string()
+    } else if cost.usd < 0.01 {
+        "<$0.01".to_string()
+    } else {
+        format("~${:.2}", cost.usd)
+    }
+    // Both caveats: different admissions, and a reader told only one
+    // assumes the other didn't apply.
+    let mut caveats: Vec<String> = Vec::new()
+    if cost.unpriced_sessions > 0 {
+        caveats.push(
+            format(
+                "{} session{} on a model with no price set",
+                cost.unpriced_sessions,
+                if cost.unpriced_sessions == 1 {
+                    ""
+                } else {
+                    "s"
+                },
+            ),
+        )
+    }
+    if cost.unmeasured_sessions > 0 {
+        caveats.push(
+            format(
+                "{} session{} on a tool that reports no usage",
+                cost.unmeasured_sessions,
+                if cost.unmeasured_sessions == 1 {
+                    ""
+                } else {
+                    "s"
+                },
+            ),
+        )
+    }
+    // Different in kind: these sessions ARE in the total, at a rate known
+    // to be low. "Charged at", not "missing" — a floor, not an omission.
+    if cost.long_context_sessions > 0 {
+        caveats.push(
+            format(
+                "{} long-context session{} charged at the standard rate",
+                cost.long_context_sessions,
+                if cost.long_context_sessions == 1 {
+                    ""
+                } else {
+                    "s"
+                },
+            ),
+        )
+    }
+    // Counted in the total, so not an omission — but priced on a row older
+    // than the model named, so the rate may be the wrong generation's.
+    if cost.stale_priced_sessions > 0 {
+        caveats.push(
+            format(
+                "{} session{} priced on an older model's rate",
+                cost.stale_priced_sessions,
+                if cost.stale_priced_sessions == 1 {
+                    ""
+                } else {
+                    "s"
+                },
+            ),
+        )
+    }
+    if caveats.is_empty() {
+        money
+    } else {
+        format("{money} ({})", caveats.join("; "))
+    }
+}
+
+/// Where a digest export lands when the user has not picked a name. Not
+/// used by the backend (the frontend proposes it in the save dialog), but
+/// lives here so the name and the range it describes are decided in one place.
+pub fn suggested_filename(since: DateTime, until: DateTime) -> String {
+    format("shibaterm-digest-{}-to-{}.md", since.format("%Y%m%d"), until.format("%Y%m%d"))
+}

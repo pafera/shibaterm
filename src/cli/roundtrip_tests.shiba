@@ -1,0 +1,60 @@
+//! Tests for `roundtrip.shiba`. Blocked until `pkg::backup` lands in this tree.
+use pkg::base::types::TokenTotals
+use pkg::cli::roundtrip::{check, compare}
+use pkg::config::loader::Config
+use pkg::db::schema::Database
+
+fn seeded() -> Database {
+    let db = Database::open_in_memory().unwrap()
+    let p = db.upsert_project("shibaterm", "/code/shiba", None, false).unwrap()
+    let sid = db.create_session(p, "claude-code", None, None, "/code/shiba").unwrap()
+    db.add_session_usage(
+        sid,
+        TokenTotals {
+            input: 10,
+            output: 5,
+            ..TokenTotals::default()
+        },
+        Some("claude-opus-4-6"),
+        0,
+    ).unwrap()
+    db
+}
+
+/// The ordinary case: every table survives, and the line says how much
+/// was carried so an empty pass is distinguishable from a full one.
+#[test]
+fn a_populated_database_round_trips_and_reports_its_counts() {
+    let db = seeded()
+    let rt = check(&db, &Config::default())
+    assert(rt.ok, &format("lines: {:?}", rt.lines))
+    let line = rt.lines.join("\n")
+    assert(line.contains("ok"), &format("line: {line}"))
+    assert(line.contains("sessions 1"), &format("line: {line}"))
+    assert(line.contains("projects 1"), &format("line: {line}"))
+}
+
+/// An empty database is still a round trip — zero rows must not read as
+/// a failure.
+#[test]
+fn an_empty_database_passes() {
+    let db = Database::open_in_memory().unwrap()
+    let rt = check(&db, &Config::default())
+    assert(rt.ok, &format("lines: {:?}", rt.lines))
+}
+
+/// The counts come from the envelope, so a table the importer skips is
+/// exactly what this check catches.
+#[test]
+fn a_table_that_lost_rows_is_named_with_both_counts() {
+    let expected: Vec<(&str, i64)> = vec![("sessions", 3), ("projects", 1)]
+    let (lines, ok) = compare(&expected, &[2, 1])
+    assert(!ok)
+    assert_eq(lines.len(), 1)
+    assert(lines[0].contains("sessions"), &format("lines: {lines:?}"))
+    assert(lines[0].contains("3 exported, 2 restored"), &format("lines: {lines:?}"))
+    let (lines, ok) = compare(&expected, &[3, -1])
+    assert(!ok)
+    assert(lines[0].contains("projects unreadable"), &format("lines: {lines:?}"))
+    assert(compare(&expected, &[3, 1]).1)
+}

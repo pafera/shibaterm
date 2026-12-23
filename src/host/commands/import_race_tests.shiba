@@ -1,0 +1,44 @@
+//! A settings import and a settings save share the config lock.
+use std::fs
+use std::sync::Arc
+use std::time::Duration
+
+use pkg::app::state::AppState
+use pkg::config::loader::{Config, SidebarConfig}
+use pkg::db::schema::Database
+use pkg::host::commands::appearance::save_sidebar
+use pkg::host::commands::backup::{export_settings, import_settings}
+
+#[test]
+fn an_import_does_not_undo_a_settings_save() {
+    let home = fs::TempDir::new().unwrap()
+    let _guard = std::env::scoped_var("HOME", home.path().to_string_lossy().as_str())
+    let db = Arc::new(Database::open_in_memory().unwrap())
+    let tmp = fs::TempDir::new().unwrap()
+    let state = Arc::new(AppState::new_with_db(db, tmp.path().join("transcripts")))
+    let envelope = export_settings(&state, false).unwrap()
+    let rounds = 150
+    let mut lost = 0
+    for r in 0..rounds {
+        let width = u8::saturating_from(20 + r % 40)
+        let other = state.clone()
+        let json = envelope.clone()
+        let dir = home.path().to_string_lossy()
+        let t = std::thread::spawn(
+            move fn() {
+                // `scoped_var` is per thread.
+                let _guard = std::env::scoped_var("HOME", &dir)
+                import_settings(&other, json, "merge".to_string()).map(fn(_) { () })
+            },
+        )
+        std::thread::sleep(Duration::from_micros(u64::saturating_from(r % 30) * 200))
+        save_sidebar(&state, SidebarConfig { width_percent: width }).unwrap()
+        t.join().unwrap().unwrap()
+        let disk = Config::load().unwrap().sidebar.width_percent
+        let live = state.config.current.read().sidebar.width_percent
+        if disk != width || live != width {
+            lost += 1
+        }
+    }
+    assert_eq(lost, 0)
+}

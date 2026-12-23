@@ -1,0 +1,278 @@
+//! Which windows are showing which tabs, and therefore who a tab's PTY bytes
+//! are for.
+//!
+//! An event is delivered to **every** webview window. Tab
+//! *restore* is scoped, but emit fan-out never was, so with N windows open each
+//! one decoded and buffered every session's bytes even for tabs it never showed
+//! — up to 2 MB/tab, in an app whose known failure mode is WebKit
+//! memory-killing the WebContent process.
+//!
+//! Each renderer declares its tabs via `set_pty_subscriptions`;
+//! `flush_pty_chunk` emits only to windows that claim the tab. Two rules
+//! make that safe:
+//!
+//! - **A tab no window claims is broadcast.** Claim registration is async
+//!   IPC, so there's a frame or two gap after a renderer opens a tab before
+//!   the backend hears about it, and a session's first bytes can land in it.
+//!   Broadcasting there costs a transient fan-out; dropping would cost those
+//!   bytes. `ptyBuffers.ts` gates synchronously off the store so other
+//!   windows don't retain them.
+//! - **Claims are declarative, not incremental.** `set_pty_subscriptions`
+//!   replaces a window's whole set, so a crash mid-update leaves a
+//!   consistent set, and there's no subscribe/unsubscribe pairing to leak.
+//!
+//! ## Bytes go over a channel, not an event
+//!
+//! A claimed tab's chunk goes on the claiming window's [`PtySink`] — a
+//! channel carrying a raw `ArrayBuffer`. The event path (JSON
+//! has no byte type, so the chunk was base64'd, +33% on the wire, and parsed
+//! on the same main thread that runs React/xterm) remains for the unclaimed
+//! broadcast above and for a window with no channel yet, so a missing sink
+//! degrades rather than stops printing.
+//!
+//! Each message is framed with an 8-byte little-endian session id, since one
+//! channel carries every session a window shows. One channel per *tab* was
+//! rejected: tabs open and close constantly, and that reintroduces the
+//! subscribe/unsubscribe pairing the declarative-claim rule avoids.
+//!
+//! A claim always carries a **fresh** channel, never the window's previous
+//! one — see [`TabRoutes::set_sink`] for what re-sending one costs.
+//!
+//! Only `pty_output` is routed. `session_status_changed`,
+//! `session_progress_updated` and `monitor_heartbeat` stay broadcast: every
+//! window renders its own sidebar and staleness watcher from the same
+//! session list, so all of them are the intended audience.
+use std::collections::{Map, Set}
+use std::sync::{Arc, RwLock}
+
+use pkg::base::limits::SESSION_ID_HEADER_BYTES
+use pkg::base::lock_ext::RwLockExt
+
+/// The channel a window receives raw PTY bytes on.
+///
+/// A host object with an `id()` and a send, crossing as an `ArrayBuffer`, not a
+/// JSON value.
+///
+/// Takes the frame **by value** and answers a `Result`.
+pub type PtySend = Arc<dyn Fn(Vec<u8>) -> Result<(), String> + Send + Sync>
+
+/// See [`PtySend`]: a callback id and the closure that carries the bytes.
+#[derive(Clone)]
+pub struct PtySink {
+    id: u32
+    send: PtySend
+}
+
+impl PtySink {
+    pub fn new(id: u32, send: PtySend) -> PtySink {
+        PtySink { id, send }
+    }
+    /// The channel's callback id.
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+    /// Send one framed chunk; `Err` carries the transport's message for the
+    /// caller to log.
+    pub fn send(&self, frame: Vec<u8>) -> Result<(), String> {
+        (self.send)(frame)
+    }
+}
+
+/// Frame `chunk` for a channel send: an 8-byte little-endian session id
+/// followed by the bytes verbatim.
+///
+/// Little-endian: both ends are the same machine, and the renderer reads it
+/// with `DataView.getBigInt64(0, true)`. Signed, matching `SessionId`.
+pub fn frame(session_id: i64, chunk: &[u8]) -> Vec<u8> {
+    let mut framed: Vec<u8> = Vec::with_capacity(SESSION_ID_HEADER_BYTES + chunk.len())
+    framed.extend_from_slice(&session_id.to_le_bytes())
+    framed.extend_from_slice(chunk)
+    framed
+}
+
+/// Tabs claimed by each window label, plus the inverted index the PTY reader
+/// threads actually query.
+///
+/// Two shapes because the accesses differ: `claim`/`forget` run on tab
+/// open/close; `targets` runs once per flushed chunk (~125 Hz/session at
+/// `PTY_FLUSH_WINDOW`'s ceiling) on the threads whose latency decides how
+/// live terminals feel. Precomputed on the rare path so the hot path just
+/// looks it up.
+///
+/// `Arc<Vec<Target>>` so `targets` clones one `Arc` — no allocation on the
+/// emit path. `RwLock`, not `Mutex`, so N reader threads don't serialise on
+/// a pure read.
+#[derive(Default)]
+pub struct TabRoutes { inner: RwLock<Routes> }
+
+/// One window that should receive a tab's bytes.
+///
+/// `label` is what `emit_to` needs; `sink` is set once the window hands over
+/// a channel. A window mid-startup has a claim and no sink, and must still
+/// get its output.
+#[derive(Clone)]
+pub struct Target {
+    pub label: Arc<String>
+    pub sink: Option<PtySink>
+}
+
+#[derive(Default)]
+struct Routes {
+    by_window: Map<String, Set<i64>>
+    /// Separate from `by_window`: claims change on every tab change, the
+    /// channel is sent once — folding them together would force re-sending
+    /// the channel on every claim.
+    sinks: Map<String, PtySink>
+    /// Derived from `by_window` and `sinks`, never written independently — see
+    /// [`Routes::reindex`].
+    by_tab: Map<i64, Arc<Vec<Target>>>
+}
+
+impl Routes {
+    /// Rebuild `by_tab` from `by_window`.
+    ///
+    /// Rebuilt wholesale, not patched: matches the declarative-claim rule —
+    /// a window's set is replaced, so there's no delta and no
+    /// subscribe/unsubscribe pairing to leak. O(claimed tabs), on the tab
+    /// open/close path.
+    fn reindex(&mut self) {
+        let mut by_tab: Map<i64, Vec<Target>> = Map::new()
+        for (label, tabs) in &self.by_window {
+            let target = Target {
+                label: Arc::new(label.clone()),
+                sink: self.sinks.get(label).cloned(),
+            }
+            for tab in tabs.iter() {
+                by_tab.entry(*tab).or_default().push(target.clone())
+            }
+        }
+        let mut indexed: Map<i64, Arc<Vec<Target>>> = Map::new()
+        for (tab, targets) in by_tab {
+            indexed.insert(tab, Arc::new(targets))
+        }
+        self.by_tab = indexed
+    }
+    /// Replace `window`'s claimed set and reindex; returns the newly claimed
+    /// tabs.
+    fn replace_claims(&mut self, window: &str, tabs: &[i64]) -> Vec<i64> {
+        let mut set: Set<i64> = Set::new()
+        for tab in tabs {
+            set.insert(*tab)
+        }
+        let mut added: Vec<i64> = Vec::new()
+        {
+            let prev = self.by_window.get(&window)
+            for tab in set.iter() {
+                let was_claimed = match prev {
+                    Some(p) => p.contains(tab)
+                    None => false
+                }
+                if !was_claimed {
+                    added.push(*tab)
+                }
+            }
+        }
+        self.by_window.insert(String::from(window), set)
+        self.reindex()
+        added
+    }
+    /// Store `window`'s channel, shouting if it is one already seen. Does not
+    /// reindex — the callers do, once, after whatever else they are changing.
+    fn set_sink_locked(&mut self, window: &str, sink: PtySink) {
+        let repeated = match self.sinks.get(&window) {
+            Some(old) => old.id() == sink.id()
+            None => false
+        }
+        if repeated {
+            eprintln(
+                "[pty] window {window} re-sent PTY channel {} — its callback is about to be revoked and this window's panes will stop printing",
+                sink.id(),
+            )
+            {
+                #[cfg(debug_assertions)]
+                assert(false, "a PTY claim must carry a channel it has not sent before")
+            }
+        }
+        self.sinks.insert(String::from(window), sink)
+    }
+}
+
+impl TabRoutes {
+    /// Replace `window`'s claimed set. See the module docs for why this is a
+    /// whole-set replace rather than a subscribe/unsubscribe pair.
+    ///
+    /// Returns the tabs `window` did not claim before this call.
+    pub fn claim(&self, window: &str, tabs: &[i64]) -> Vec<i64> {
+        let mut routes = self.inner.write_ignore_poison()
+        routes.replace_claims(window, tabs)
+    }
+    /// Record the channel `window` wants its bytes on.
+    ///
+    /// Separate from [`Self::claim`]: overwrites rather than accumulates. A
+    /// window that never calls this keeps receiving `pty_output` events, so
+    /// the channel is an optimisation, not a dependency.
+    ///
+    /// Must differ from the channel it replaces: dropping the old one revokes
+    /// its JS callback id, so re-sending the same `Channel` object revokes the
+    /// replacement too — every later chunk then eval's into a dead callback,
+    /// which shows as every pane in that window going blank behind a live
+    /// cursor. Nothing here can undo it, so it's reported where a release build
+    /// can be read.
+    pub fn set_sink(&self, window: &str, sink: PtySink) {
+        let mut routes = self.inner.write_ignore_poison()
+        routes.set_sink_locked(window, sink)
+        routes.reindex()
+    }
+    /// Record `window`'s channel and replace its claimed set in one pass —
+    /// what [`set_sink`](Self::set_sink) + [`claim`](Self::claim) does,
+    /// without taking the write lock and rebuilding `by_tab` twice on every
+    /// tab change while reader threads queue behind it.
+    ///
+    /// Sink before claims: a tab claimed here is routed to the channel from
+    /// its very first chunk.
+    ///
+    /// Returns the tabs `window` did not claim before this call.
+    pub fn claim_with_sink(&self, window: &str, tabs: &[i64], sink: PtySink) -> Vec<i64> {
+        let mut routes = self.inner.write_ignore_poison()
+        routes.set_sink_locked(window, sink)
+        routes.replace_claims(window, tabs)
+    }
+    /// Drop a closed window's claims. Without this a destroyed label keeps
+    /// holding its tabs, and a session shown only there would route to nobody
+    /// instead of falling back to a broadcast.
+    pub fn forget(&self, window: &str) {
+        let mut routes = self.inner.write_ignore_poison()
+        let had_claims = routes.by_window.remove(&window).is_some()
+        // A channel outliving its window sends into a destroyed webview
+        // every chunk — harmless but pure waste.
+        let had_sink = routes.sinks.remove(&window).is_some()
+        if had_claims || had_sink {
+            routes.reindex()
+        }
+    }
+    /// Where `tab`'s output should go.
+    ///
+    /// `Some(labels)` is the routed case — emit to exactly these. `None` means
+    /// no window has claimed the tab, which the caller broadcasts (see the
+    /// module docs).
+    pub fn targets(&self, tab: i64) -> Option<Arc<Vec<Target>>> {
+        let routes = self.inner.read_ignore_poison()
+        routes.by_tab.get(&tab).cloned()
+    }
+    /// Test-only: the derived index as `(tab, sorted labels)`, entries sorted
+    /// by tab.
+    pub fn by_tab_for_test(&self) -> Vec<(i64, Vec<String>)> {
+        let routes = self.inner.read_ignore_poison()
+        let mut derived: Vec<(i64, Vec<String>)> = Vec::new()
+        for (tab, targets) in routes.by_tab.iter() {
+            let mut labels: Vec<String> = Vec::new()
+            for target in targets.iter() {
+                labels.push(target.label.as_str().to_string())
+            }
+            labels.sort()
+            derived.push((*tab, labels))
+        }
+        derived.sort()
+        derived
+    }
+}

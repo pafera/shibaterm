@@ -1,0 +1,676 @@
+//! Live title watcher: finds a session's transcript file (by external id or
+//! cwd probe) and reports new user prompts as titles arrive.
+use std::fs
+use std::io::{Read, Seek, SeekFrom}
+use std::path::PathBuf
+use std::sync::{Mutex, OnceLock}
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH}
+
+use pkg::base::lock_ext::MutexExt
+use pkg::base::paths::resolved_home
+use pkg::base::types::Tool
+use pkg::monitor::conversation::{ReadMode, cutoff_for, find_conversation_file, last_prompt_in_str, prompt_from_document, read_mode}
+use pkg::monitor::state::BackoffState
+use pkg::monitor::title_helpers::{codex_session_files, parse_session_meta}
+
+/// Most bytes one poll will pull out of a conversation file to find a title.
+///
+/// The title is in the last few records, so the first read seeks to this far
+/// from the end rather than reading the whole (possibly multi-gigabyte) file.
+/// The same bound applies to a later read of appended bytes: a burst between
+/// two polls is as unbounded as the file was, and the cursor advances only
+/// over what was actually read, so anything past it arrives next poll.
+///
+/// Renamed per the gate's ceiling rule.
+pub const TITLE_READ_LIMIT: u64 = 64 * 1024
+
+/// Wall-clock gap between cwd re-probes of an unbound session's conversation
+/// file. Not a poll count: fs-wake bursts poll far faster than the nominal
+/// tick, and a counted interval sped up with them.
+pub const RESCAN_INTERVAL: Duration = Duration::from_secs(60)
+
+pub struct LiveTitleWatcher {
+    /// Path to the conversation file, once located.
+    pub path: Option<PathBuf>
+    /// Byte offset of the last read position in the file.
+    pub last_byte_offset: u64
+    /// Last title successfully written to the DB (used to skip redundant writes).
+    pub last_title: Option<String>
+    /// The canonical tool this session runs, used to pick the conversation
+    /// file and the prompt parser.
+    ///
+    /// A `Tool`, not a raw `String`. The enum keeps dispatch in
+    /// `monitor::conversation` an exhaustive match.
+    pub tool: Tool
+    /// Working directory of the session.
+    pub cwd: String
+    /// When the unbound cwd re-probe last ran (or the watcher was built). `pub`
+    /// for the sibling test module.
+    pub last_rescan: Instant
+    /// Cached mtime — skips the open+seek+read on `poll_new_prompt` ticks where
+    /// the conversation file hasn't been touched. Reset to `None` whenever
+    /// `path` is reassigned by the periodic re-scan or by `try_find`.
+    pub last_seen_mtime: Option<SystemTime>
+    /// Session start time as a Unix timestamp (seconds). On the *first* read
+    /// of a bound file, rejects a transcript older than the session — a fresh
+    /// session in a previously-used project would otherwise inherit the
+    /// newest *older* session's title, since the real file doesn't exist
+    /// until the first prompt. Seeks to EOF instead and waits for the
+    /// periodic re-scan. `0` disables the cutoff (unit tests).
+    pub session_started_unix: i64
+    /// External id the row claims. When `Some`, `try_find` binds by id and
+    /// the periodic re-scan does not switch files.
+    pub external_id: Option<String>
+    /// Exponential backoff for `try_find`: reuses `state::BackoffState` so an
+    /// unresolved Codex/pi session doesn't re-walk its whole session tree on
+    /// every tick. `pub` for the sibling test module.
+    pub backoff: BackoffState
+    /// Whether the cwd fallback below may answer, set every tick by
+    /// `PaneTracker`. The probe returns the newest conversation under this
+    /// directory, which is only this session's while it is the sole live
+    /// session there — otherwise the row would take a sibling's title. Owned
+    /// rather than shared because the title watchers are polled on the tick
+    /// thread that sets it.
+    cwd_probe_allowed: bool
+}
+
+impl LiveTitleWatcher {
+    pub fn new(
+        tool: Tool,
+        cwd: String,
+        session_started_unix: i64,
+        external_id: Option<String>,
+    ) -> Self {
+        LiveTitleWatcher {
+            path: None,
+            last_byte_offset: 0,
+            last_title: None,
+            tool,
+            cwd,
+            last_rescan: Instant::now(),
+            last_seen_mtime: None,
+            session_started_unix,
+            external_id,
+            backoff: BackoffState::new(),
+            cwd_probe_allowed: true,
+        }
+    }
+    /// Allow or forbid the cwd fallback. See `cwd_probe_allowed`.
+    pub fn set_cwd_probe_allowed(&mut self, allowed: bool) {
+        self.cwd_probe_allowed = allowed
+    }
+    /// Bind the watcher to `external_id`, dropping any prior path so
+    /// `try_find` re-resolves through the id branch.
+    pub fn ensure_external_id(&mut self, external_id: &str) {
+        if self.external_id.as_deref() == Some(external_id) {
+            return
+        }
+        self.external_id = Some(external_id.to_string())
+        self.path = None
+        self.last_byte_offset = 0
+        self.last_seen_mtime = None
+        // Rebind is a fresh resolution attempt; the new id may land on
+        // the first try, so start from the fastest retry slot.
+        self.backoff.reset()
+    }
+    /// Resolve the transcript file this watcher should tail, prefering the
+    /// path named by `external_id` when the row has one. Falls back to the
+    /// cwd probe for unbound sessions only.
+    fn resolve_bound_file(&self) -> Option<PathBuf> {
+        let id = self.external_id.as_deref()?
+        match &self.tool {
+            Tool::ClaudeCode => claude_code_path_from_external_id(id)
+            Tool::Codex => match id.strip_prefix("codex::") {
+                Some(s) => find_codex_file_by_id(s)
+                None => None
+            }
+            _ => None
+        }
+    }
+    /// Attempt to locate the conversation file. Returns `true` if the file is
+    /// now known (just found, or already set).
+    ///
+    /// Retried every tick for the session's life: the file doesn't exist
+    /// until the first prompt, so giving up after N misses would leave a
+    /// session permanently untitled. Between misses the `BackoffState`
+    /// schedule (1, 2, 4, 8, 16, 32, 60 ticks capped) keeps a Codex or pi
+    /// session tree from being re-walked every tick on the monitor thread.
+    pub fn try_find(&mut self) -> bool {
+        if self.path.is_some() {
+            return true
+        }
+        if !self.backoff.should_attempt() {
+            return false
+        }
+        if self.external_id.is_some() {
+            // Bound sessions do not fall back to the cwd probe — the row
+            // already names the transcript this process is writing.
+            if let Some(path) = self.resolve_bound_file() {
+                self.path = Some(path)
+                self.backoff.reset()
+                return true
+            }
+            self.backoff.record_miss()
+            return false
+        }
+        if self.cwd_probe_allowed {
+            if let Some(path) = find_conversation_file(&self.tool, &self.cwd, None) {
+                self.path = Some(path)
+                self.backoff.reset()
+                return true
+            }
+        }
+        self.backoff.record_miss()
+        false
+    }
+    /// Whether the cwd re-probe is due at `now`; claims the slot if so. `pub`
+    /// for the sibling test module.
+    pub fn rescan_due(&mut self, now: Instant) -> bool {
+        if now.saturating_duration_since(self.last_rescan) < RESCAN_INTERVAL {
+            return false
+        }
+        self.last_rescan = now
+        true
+    }
+    /// Read any new bytes from the conversation file and return the last user prompt
+    /// found in that new content. Returns `None` if there is no new content or no
+    /// user message in the new content.
+    ///
+    /// On the first call (`last_byte_offset == 0`), caps the read at the last 64 KB
+    /// so we don't block on huge pre-existing files.
+    pub fn poll_new_prompt(&mut self) -> Option<String> {
+        // Bound sessions do not re-probe by cwd; rotations are driven from
+        // `PaneTracker`'s rebind pass via `ensure_external_id`.
+        if self.external_id.is_none() && self.cwd_probe_allowed && self.rescan_due(Instant::now()) {
+            if let Some(p) = find_conversation_file(&self.tool, &self.cwd, None) {
+                let same = match &self.path {
+                    Some(cur) => *cur == p
+                    None => false
+                }
+                if !same {
+                    self.path = Some(p)
+                    self.last_byte_offset = 0
+                    self.last_seen_mtime = None
+                    return None  // Don't read old-file content on rotation tick
+                }
+            }
+        }
+        // Owned clone: the polls below assign the other fields while still
+        // reading through this path.
+        let path = self.path.clone()?
+        // Whole-document tools rewrite the file in place each turn — a byte
+        // offset would parse a fragment, so re-read+re-parse on mtime change instead.
+        if read_mode(&self.tool) == ReadMode::WholeDocument {
+            let mtime = match fs::metadata(&path) {
+                Ok(m) => Some(m.modified())
+                Err(_) => None
+            }
+            if mtime.is_some() && mtime == self.last_seen_mtime {
+                return None
+            }
+            self.last_seen_mtime = mtime
+            return prompt_from_document(&self.tool, &path)
+        }
+        // mtime fast path: skip open+read when unchanged since last poll.
+        // Falls through on metadata error.
+        if let Ok(meta) = fs::metadata(&path) {
+            if Some(meta.modified()) == self.last_seen_mtime {
+                return None
+            }
+        }
+        let Ok(mut file) = fs::File::open(&path) else {
+            return None
+        }
+        let Ok(meta) = file.metadata() else {
+            return None
+        }
+        let file_len = meta.len()
+        let file_mtime = meta.modified()
+        let is_first_read = self.last_byte_offset == 0
+        // Stale-file cutoff — see `session_started_unix` doc. Later polls
+        // still see appends since mtime then advances past the cutoff.
+        if is_first_read && self.session_started_unix > 0 {
+            let mtime_unix = match file_mtime.duration_since(UNIX_EPOCH) {
+                Some(d) => Some(i64::saturating_from(d.as_secs()))
+                None => None
+            }
+            if let Some(mtime_unix) = mtime_unix {
+                if mtime_unix < self.session_started_unix {
+                    // Predates the session — seek past it; later appends still land.
+                    self.last_byte_offset = file_len
+                    self.last_seen_mtime = Some(file_mtime)
+                    return None
+                }
+            }
+        }
+        let read_start = if is_first_read {
+            // First read: cap at the last window of existing content
+            file_len.saturating_sub(TITLE_READ_LIMIT)
+        } else {
+            self.last_byte_offset
+        }
+        if file_len <= read_start {
+            // Record mtime so we short-circuit subsequent unchanged ticks.
+            self.last_seen_mtime = Some(file_mtime)
+            return None  // No new bytes
+        }
+        if file.seek(SeekFrom::Start(read_start)).is_err() {
+            return None
+        }
+        // Bounded like the first read, not just seeked like it: a burst
+        // between two polls is as unbounded as an already-enormous file, and
+        // `read_to_end` here would pull all of it into memory at once. The
+        // cursor advances only over what was read, so the remainder is picked
+        // up on the next poll. Shiba has no `Take` adapter, so a bounded
+        // `read` loop stands in for `file.take(to_read).read_to_end()`
+        // (the `jsonl_tail` precedent).
+        let to_read = (file_len - read_start).min(TITLE_READ_LIMIT)
+        let mut raw: Vec<u8> = Vec::new()
+        let mut remaining = to_read
+        while remaining > 0 {
+            let chunk_len = usize::saturating_from(remaining.min(65536))
+            let mut chunk: Vec<u8> = vec![0u8; chunk_len]
+            match file.read(&mut chunk) {
+                Ok(0) => break
+                Ok(n) => {
+                    chunk.truncate(n)
+                    raw.extend_from_slice(&chunk)
+                    remaining -= u64::saturating_from(n)
+                }
+                Err(_) => return None
+            }
+        }
+        // The cursor stops after the last complete line, so a record the tool
+        // is still writing is re-read whole next poll instead of lost. A full
+        // window with no newline is one oversized record: step past it.
+        let mut last_newline: Option<usize> = None
+        for (i, &item) in raw.iter().enumerate() {
+            if item == b'\n' {
+                last_newline = Some(i)
+            }
+        }
+        let consumed: u64 = match last_newline {
+            Some(i) => u64::saturating_from(i + 1)
+            None => {
+                if u64::saturating_from(raw.len()) >= TITLE_READ_LIMIT {
+                    u64::saturating_from(raw.len())
+                } else {
+                    0
+                }
+            }
+        }
+        raw.truncate(usize::saturating_from(consumed))
+        self.last_byte_offset = read_start + consumed
+        // Cache the mtime only once the cursor has caught up to EOF. A capped
+        // read (or a trailing partial record) leaves it behind, and caching
+        // then would arm the fast path against a file not fully read, stranding
+        // the remainder until some later append happens to arrive.
+        if self.last_byte_offset >= file_len {
+            self.last_seen_mtime = Some(file_mtime)
+        }
+        // First read seeked mid-file (64 KB cap): skip to the first newline so
+        // we don't feed a truncated JSON line. from_utf8_lossy tolerates a
+        // mid-character seek.
+        let mut skip: usize = 0
+        if is_first_read && read_start > 0 {
+            for (i, &item) in raw.iter().enumerate() {
+                if item == b'\n' {
+                    skip = i + 1
+                    break
+                }
+            }
+        }
+        let buf = String::from_utf8_lossy(&raw[skip..])
+        last_prompt_in_str(&buf, &self.tool)
+    }
+}
+
+/// Claude Code's name for the `~/.claude/projects` directory holding `cwd`'s
+/// transcripts.
+///
+/// Every character outside `[a-zA-Z0-9]` becomes `-`, measured in UTF-16 code
+/// units — so `/Users/me/.wine/drive_c/Program Files (x86)/Orion 2` is stored
+/// as `-Users-me--wine-drive-c-Program-Files--x86---Orion-2`, `ü` becomes one
+/// `-` and an emoji two. A name longer than 200 units is truncated to 200 and
+/// suffixed with the base-36 of Java's 31-hash over the units.
+///
+/// Taken from the shipped Claude Code binary (2.1.302); the previous version
+/// kept non-ASCII characters and never truncated, so it named a directory that
+/// does not exist for any non-ASCII or deep path.
+///
+/// Lossy in the `-` direction.
+pub fn encode_claude_project_dir(cwd: &str) -> String {
+    // Renamed per the gate's ceiling rule.
+    const ENCODE_LIMIT: usize = 200
+    let mut units: Vec<u32> = Vec::new()
+    for c in cwd.chars() {
+        let cp = c as u32
+        if cp < 0x10000 {
+            units.push(cp)
+        } else {
+            let v = cp - 0x10000
+            units.push(0xd800 + v / 0x400)
+            units.push(0xdc00 + v % 0x400)
+        }
+    }
+    let mut enc = String::new()
+    for u in &units {
+        let ok = (*u >= 48 && *u <= 57) || (*u >= 65 && *u <= 90) || (*u >= 97 && *u <= 122)
+        if ok {
+            match char::from_u32(*u) {
+                Some(ch) => enc.push(ch)
+                None => enc.push('-')
+            }
+        } else {
+            enc.push('-')
+        }
+    }
+    if enc.len() <= ENCODE_LIMIT {
+        return enc
+    }
+    // Java's String.hashCode over UTF-16 units, wrapped to 32 bits. The
+    // i64 mask form is `state::claude_code`'s spelling:
+    // the wrapped value fits an i64, so no overflow trap can fire.
+    let mut h: i64 = 0
+    for u in &units {
+        h = (h << 5) - h + *u as i64 & 0xffffffff
+        if h >= 0x80000000 {
+            h -= 0x100000000
+        }
+    }
+    let mut n: u64 = if h < 0 {
+        u64::saturating_from(-h)
+    } else {
+        u64::saturating_from(h)
+    }
+    let mut digits: Vec<u8> = Vec::new()
+    loop {
+        let d = u8::saturating_from(n % 36)
+        let ch: u8 = if d < 10 {
+            b'0' + d
+        } else {
+            b'a' + d - 10
+        }
+        digits.push(ch)
+        n /= 36
+        if n == 0 {
+            break
+        }
+    }
+    digits.reverse()
+    format("{}-{}", &enc[..ENCODE_LIMIT], String::from_utf8(digits).unwrap())
+}
+
+/// The `~/.claude/projects` directory holding `cwd`'s transcripts, or `None`
+/// when it does not exist yet (no Claude Code session has ever run there).
+pub fn claude_project_dir(cwd: &str) -> Option<PathBuf> {
+    let dir = resolved_home()?.join(".claude").join("projects").join(encode_claude_project_dir(cwd))
+    if dir.is_dir() {
+        Some(dir)
+    } else {
+        None
+    }
+}
+
+/// Path of `claude-code::<enc>::<stem>`:
+/// `~/.claude/projects/<enc>/<stem>.jsonl`. `None` for any other id shape or
+/// a missing home dir.
+pub fn claude_code_path_from_external_id(external_id: &str) -> Option<PathBuf> {
+    let rest = external_id.strip_prefix("claude-code::")?
+    let (enc, stem) = rest.split_once("::")?
+    let home = resolved_home()?
+    Some(home.join(".claude").join("projects").join(enc).join(format("{stem}.jsonl")))
+}
+
+pub fn find_claude_code_file(cwd: &str) -> Option<PathBuf> {
+    let project_dir = claude_project_dir(cwd)?
+    let entries = fs::read_dir(&project_dir).ok()?
+    let mut best: Option<(Option<SystemTime>, PathBuf)> = None
+    for entry in entries {
+        let Ok(entry) = entry else {
+            continue
+        }
+        let path = entry.path()
+        if path.extension() != Some("jsonl") {
+            continue
+        }
+        let mtime = match entry.metadata() {
+            Ok(m) => Some(m.modified())
+            Err(_) => None
+        }
+        let take = match &best {
+            None => true
+            Some((best_mtime, _)) => match (best_mtime, &mtime) {
+                (Some(b), Some(m)) => m >= b
+                (None, Some(_)) => true
+                _ => false
+            }
+        }
+        if take {
+            best = Some((mtime, path))
+        }
+    }
+    match best {
+        Some((_, p)) => Some(p)
+        None => None
+    }
+}
+
+/// Transcripts of the subagents dispatched by the conversation in `main`.
+///
+/// Claude Code files them one level down, at
+/// `<project>/<session-uuid>/subagents/*.jsonl`, so the non-recursive
+/// `read_dir` above never sees them. Their tokens are billed to the same
+/// account as the parent's and are a large fraction of a Task-heavy
+/// session's spend, so the parent session is where they belong.
+///
+/// Empty vector, not `None`, for every failure: a session with no subagents,
+/// a directory that does not exist yet, and an unreadable one are all "there
+/// is nothing extra to tail right now", re-asked on the next rescan.
+pub fn find_claude_subagent_files(main: &PathBuf) -> Vec<PathBuf> {
+    let Some(parent_path) = main.parent() else {
+        return Vec::new()
+    }
+    let parent = parent_path.to_path_buf()
+    let Some(stem_opt) = main.file_stem() else {
+        return Vec::new()
+    }
+    let stem = stem_opt.to_string()
+    let dir = parent.join(stem).join("subagents")
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Vec::new()
+    }
+    let mut out: Vec<PathBuf> = Vec::new()
+    for entry in entries {
+        let Ok(entry) = entry else {
+            continue
+        }
+        let path = entry.path()
+        if path.extension() == Some("jsonl") {
+            out.push(path)
+        }
+    }
+    out
+}
+
+/// Lifetime of a cached `find_codex_file` result. The lookup is a full 4-level
+/// YYYY/MM/DD walk; re-validated on hit by stat'ing the cached path. 30 s
+/// balances "fresh on session rotation" against "rare enough not to dominate
+/// the monitor loop".
+pub const CODEX_FIND_CACHE_TTL: Duration = Duration::from_secs(30)
+
+/// (home_dir, cwd) -> (resolved_path, when_we_validated). Locked behind a Mutex
+/// because multiple monitor-tick watchers may hit it concurrently. `pub` here
+/// for the sibling test module, which seeds and inspects entries. Tests isolate
+/// themselves with per-test unique cwds rather than clearing the shared cache
+/// (which would wipe a sibling test's entry).
+static CODEX_FIND_CACHE: OnceLock<Mutex<Map<
+    (PathBuf, String),
+    (PathBuf, Instant),
+>>> = OnceLock::new()
+
+pub fn codex_find_cache() -> &'static Mutex<Map<(PathBuf, String), (PathBuf, Instant)>> {
+    CODEX_FIND_CACHE.get_or_init(fn() { Mutex::new(Map::new()) })
+}
+
+/// A rollout's first line, memoised by path: ~20 KB of `base_instructions`
+/// that never changes, re-parsed on every cwd probe until the file is found.
+///
+/// Only hits are cached. A `None` is a file still being written, and caching
+/// that would keep it invisible for the life of the process.
+static META_MEMO: OnceLock<Mutex<Map<PathBuf, (String, String)>>> = OnceLock::new()
+
+fn meta_memo() -> &'static Mutex<Map<PathBuf, (String, String)>> {
+    META_MEMO.get_or_init(fn() { Mutex::new(Map::new()) })
+}
+
+fn session_meta_cached(path: &PathBuf) -> Option<(String, String)> {
+    {
+        let memo = meta_memo().lock_ignore_poison()
+        if let Some(hit) = memo.get(path) {
+            return Some(hit.clone())
+        }
+    }
+    let (id, cwd, _) = parse_session_meta(path)?
+    {
+        let mut memo = meta_memo().lock_ignore_poison()
+        // Bounded: the map lives for the process, so a long-lived one would
+        // otherwise hold an entry per rollout ever seen.
+        if memo.len() > 50000 {
+            memo.clear()
+        }
+        let _inserted = memo.insert(path.clone(), (id.clone(), cwd.clone()))
+    }
+    Some((id, cwd))
+}
+
+/// Newest `.jsonl` under `~/.codex/sessions` whose `session_meta` names `id`.
+///
+/// The rollout picker's `external_id` path: matches the row's id verbatim
+/// rather than the cwd, so two concurrent same-cwd sessions no longer collide
+/// on the newest rollout. Not cached — a bound state watcher only calls
+/// `try_find` once, then poll_state reads through the resolved path.
+pub fn find_codex_file_by_id(id: &str) -> Option<PathBuf> {
+    let sessions_dir = resolved_home()?.join(".codex").join("sessions")
+    if !sessions_dir.is_dir() {
+        return None
+    }
+    let mut candidates = codex_session_files(&sessions_dir, &mut fn(_, _) {})
+    // A rollout's file name ends with its session id, so a miss costs no
+    // header parse at all — and each header is ~20 KB of `base_instructions`.
+    // The parse below still confirms the id: a file name is not a contract.
+    // (Manual filter: shiba closures cannot capture `id`.)
+    let mut named: Vec<(SystemTime, PathBuf)> = Vec::new()
+    for (mtime, path) in candidates {
+        let stem_ends = match path.file_stem() {
+            Some(stem) => stem.ends_with(id)
+            None => false
+        }
+        if stem_ends {
+            named.push((mtime, path))
+        }
+    }
+    candidates = named
+    // Newest first.
+    candidates.sort_by(fn(a, b) { b.0.cmp(&a.0) })
+    for (_, path) in candidates.iter() {
+        if let Some((meta_id, _)) = session_meta_cached(path) {
+            if meta_id == id {
+                return Some(path.clone())
+            }
+        }
+    }
+    None
+}
+
+pub fn find_codex_file(cwd: &str, not_before: Option<SystemTime>) -> Option<PathBuf> {
+    let home = resolved_home()?
+    find_codex_file_under_home(&home, cwd, not_before)
+}
+
+/// Whether `path` was last written at or after `cutoff`. A file that cannot be
+/// stat'd reads as too old: the caller re-walks on its next attempt.
+fn written_at_or_after(path: &PathBuf, cutoff: SystemTime) -> bool {
+    match fs::metadata(path) {
+        Ok(m) => m.modified() >= cutoff
+        Err(_) => false
+    }
+}
+
+/// Tests inject their own HOME-equivalent directory; production callers use
+/// `find_codex_file`. The cache key uses the supplied home so a test home
+/// doesn't collide with the user's real `~/.codex/sessions`.
+///
+/// `pub` for the sibling test module.
+pub fn find_codex_file_under_home(
+    home: &PathBuf,
+    cwd: &str,
+    not_before: Option<SystemTime>,
+) -> Option<PathBuf> {
+    let cache_key = (home.clone(), cwd.to_string())
+    let cutoff = cutoff_for(not_before)
+    // Cache hit: within TTL and the cached file still exists (cheap,
+    // protects against mid-run deletion). Same lock, opportunistically
+    // drop every entry that failed either check — without this the map
+    // grew for the process lifetime (one entry per distinct cwd ever
+    // scanned).
+    {
+        let mut cache = codex_find_cache().lock_ignore_poison()
+        cache.retain(fn(_k, v) { v.1.elapsed() < CODEX_FIND_CACHE_TTL && v.0.exists() })
+        if let Some(entry) = cache.get(&cache_key) {
+            let p = entry.0.clone()
+            // The entry is keyed by directory alone, so it may name a file an
+            // earlier (cutoff-free) session cached. The mtime check is what
+            // makes a shared entry safe for a newer session.
+            let admitted = match cutoff {
+                Some(c) => written_at_or_after(&p, c)
+                None => true
+            }
+            if admitted {
+                return Some(p)
+            }
+        }
+    }
+    let sessions_dir = home.join(".codex").join("sessions")
+    if !sessions_dir.is_dir() {
+        return None
+    }
+    // Sort candidates newest-first, then parse cwd metadata only until the
+    // first match — bounds the expensive `parse_session_meta` parses to files
+    // newer than the match, not every session ever recorded.
+    //
+    // Unreadable directories are discarded, not reported: a missing
+    // conversation file is normal pre-first-prompt, and this walk reruns
+    // every tick until it succeeds.
+    let mut candidates = codex_session_files(&sessions_dir, &mut fn(_, _) {})
+    // Newest first. Shiba's `sort_by` here is stable, so files sharing an mtime
+    // keep their directory-walk order.
+    candidates.sort_by(fn(a, b) { b.0.cmp(&a.0) })
+    // Dropped before the parses, not after the match: an old rollout is not a
+    // candidate at all for a session that started later.
+    if let Some(cutoff) = cutoff {
+        let mut kept: Vec<(SystemTime, PathBuf)> = Vec::new()
+        for (mtime, path) in candidates.iter() {
+            if *mtime >= cutoff {
+                kept.push((mtime.clone(), path.clone()))
+            }
+        }
+        candidates = kept
+    }
+    let mut found: Option<PathBuf> = None
+    for (_, path) in candidates.iter() {
+        if let Some((_, meta_cwd)) = session_meta_cached(path) {
+            if meta_cwd == cwd {
+                found = Some(path.clone())
+                break
+            }
+        }
+    }
+    // Populate cache only on hits — caching a miss would block recovery when
+    // a slow filesystem produces the file later (the same failure mode).
+    if let Some(p) = &found {
+        let mut cache = codex_find_cache().lock_ignore_poison()
+        let _inserted = cache.insert(cache_key.clone(), (p.clone(), Instant::now()))
+    }
+    found
+}

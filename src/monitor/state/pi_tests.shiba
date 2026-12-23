@@ -1,0 +1,128 @@
+//! Tests for `pi.shiba`.
+//!
+//! Shiba's equivalent is `std::fs::set_modified` with a `SystemTime::now() +
+//! Duration` stamp.
+use std::fs
+use std::io::Write
+use std::path::PathBuf
+use std::time::{Duration, SystemTime}
+
+use pkg::monitor::state::pi::{classify_pi_line, pi_usage, PiSource}
+use pkg::monitor::state_watcher::{StateSource, ToolState}
+
+fn bump_mtime_forward(path: &PathBuf, secs: u64) {
+    let t = SystemTime::now().checked_add(Duration::from_secs(secs)).unwrap()
+    fs::set_modified(path, t).unwrap()
+}
+
+fn append_line(path: &PathBuf, line: &str) {
+    let mut f = fs::OpenOptions::new().append(true).open(path).unwrap()
+    f.write_all(line.as_bytes()).unwrap()
+    f.write_all(b"\n").unwrap()
+}
+
+#[test]
+fn pi_user_line_is_active() {
+    let line = r#"{"type":"message","message":{"role":"user","content":[{"type":"text","text":"hi"}]}}"#
+    assert_eq(classify_pi_line(line), Some(ToolState::Active))
+}
+
+#[test]
+fn pi_assistant_stop_is_waiting() {
+    let line = r#"{"type":"message","message":{"role":"assistant","stopReason":"stop"}}"#
+    assert_eq(classify_pi_line(line), Some(ToolState::Waiting))
+}
+
+#[test]
+fn pi_assistant_tool_use_is_active_not_waiting() {
+    // Regression: mid-turn tool call must not flip to Waiting.
+    let line = r#"{"type":"message","message":{"role":"assistant","stopReason":"toolUse"}}"#
+    assert_eq(classify_pi_line(line), Some(ToolState::Active))
+}
+
+#[test]
+fn pi_tool_result_is_skipped() {
+    let line = r#"{"type":"message","message":{"role":"toolResult","toolCallId":"x"}}"#
+    assert_eq(classify_pi_line(line), None)
+}
+
+#[test]
+fn pi_non_message_types_are_skipped() {
+    assert_eq(classify_pi_line(r#"{"type":"session","id":"x","cwd":"/p"}"#), None)
+    assert_eq(classify_pi_line(r#"{"type":"model_change","modelId":"m"}"#), None)
+    assert_eq(classify_pi_line("garbage"), None)
+}
+
+#[test]
+fn pi_usage_extracts_all_four_buckets_and_model() {
+    let line = r#"{"type":"message","message":{"role":"assistant","stopReason":"stop","model":"gpt-5-mini","usage":{"input":1060,"output":102,"cacheRead":50,"cacheWrite":4,"totalTokens":1216}}}"#
+    let s = pi_usage(line).unwrap()
+    assert_eq(s.tokens.input, 1060)
+    assert_eq(s.tokens.output, 102)
+    assert_eq(s.tokens.cached, 50)
+    assert_eq(s.tokens.cache_write, 4)
+    assert_eq(s.model.as_deref(), Some("gpt-5-mini"))
+}
+
+#[test]
+fn pi_usage_ignores_non_assistant_and_missing_usage() {
+    assert_eq(pi_usage(r#"{"type":"message","message":{"role":"user","content":[]}}"#), None)
+    assert_eq(pi_usage(r#"{"type":"message","message":{"role":"assistant"}}"#), None)
+    assert_eq(pi_usage("garbage"), None)
+}
+
+#[test]
+fn pi_usage_clamps_negatives_to_zero() {
+    let line = r#"{"type":"message","message":{"role":"assistant","usage":{"input":-5,"output":10}}}"#
+    let s = pi_usage(line).unwrap()
+    assert_eq(s.tokens.input, 0)
+    assert_eq(s.tokens.output, 10)
+}
+
+/// Real-world pi transcript fixture: fresh session appends a user line,
+/// an assistant tool-use, a toolResult, then an assistant final message
+/// with usage. Source drives state transitions and banks the sample.
+#[test]
+fn pi_source_over_a_real_transcript_shape_bank_state_and_usage() {
+    let tmp = fs::TempDir::new().unwrap()
+    let path = tmp.path().join("session.jsonl")
+    fs::write(&path, "").unwrap()
+    let mut src = PiSource::new_with_path("/p".to_string(), path.clone())
+    assert(src.try_find(), &format("try_find"))
+    assert_eq(src.poll_state(), None)
+    bump_mtime_forward(&path, 2)
+    append_line(
+        &path,
+        r#"{"type":"message","id":"a","message":{"role":"user","content":[{"type":"text","text":"do it"}]}}"#,
+    )
+    append_line(
+        &path,
+        r#"{"type":"message","id":"b","message":{"role":"assistant","stopReason":"toolUse","model":"gpt-5-mini","usage":{"input":100,"output":10,"cacheRead":0,"cacheWrite":0}}}"#,
+    )
+    append_line(
+        &path,
+        r#"{"type":"message","id":"c","message":{"role":"toolResult","toolCallId":"x"}}"#,
+    )
+    append_line(
+        &path,
+        r#"{"type":"message","id":"d","message":{"role":"assistant","stopReason":"stop","model":"gpt-5-mini","usage":{"input":50,"output":5,"cacheRead":100,"cacheWrite":0}}}"#,
+    )
+    assert_eq(src.poll_state(), Some(ToolState::Waiting))
+    let sample = src.take_usage().unwrap()
+    assert_eq(sample.tokens.input, 150)
+    assert_eq(sample.tokens.output, 15)
+    assert_eq(sample.tokens.cached, 100)
+    assert_eq(sample.model.as_deref(), Some("gpt-5-mini"))
+}
+
+#[test]
+fn pi_source_first_poll_ignores_pre_existing_stop() {
+    // Regression: a reused pi jsonl must not flip Waiting on tick 1.
+    let tmp = fs::TempDir::new().unwrap()
+    let path = tmp.path().join("session.jsonl")
+    fs::write(&path, "").unwrap()
+    append_line(&path, r#"{"type":"message","message":{"role":"assistant","stopReason":"stop"}}"#)
+    let mut src = PiSource::new_with_path("/p".to_string(), path.clone())
+    assert(src.try_find(), &format("try_find"))
+    assert_eq(src.poll_state(), None)
+}

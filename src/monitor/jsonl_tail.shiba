@@ -1,0 +1,220 @@
+//! Shared JSONL tail-follower: byte-offset cursor, first-poll seek-to-EOF,
+//! mtime fast-path, truncation reset, and partial-line buffering for
+//! append-only JSONL — so per-tool sources keep only their line parsing.
+//!
+//! Used by `claude_code`, `codex`, `copilot`. Not `title_watcher`: its tail
+//! loop diverges (64 KB first-read cap, session-start mtime cutoff, no
+//! partial-line buffering, skip-to-first-newline realignment, no truncation
+//! reset) in ways this can't express without changing its behavior.
+//!
+//! `MAX_POLL_BYTES` lives in `pkg::base::limits`; this module derives its
+//! partial-line cap from it.
+use std::fs
+use std::io::{Read, Seek, SeekFrom}
+use std::path::Path
+use std::time::SystemTime
+
+use pkg::base::limits::MAX_POLL_BYTES
+
+/// Most bytes held for a line that has not seen its `\n` yet.
+pub const PARTIAL_LINE_LIMIT: usize = MAX_POLL_BYTES as usize
+
+/// Follows an append-only, newline-delimited (JSONL) file, yielding each
+/// complete line written since the previous poll. Encapsulates:
+///
+/// * a byte-offset cursor (`last_byte_offset`),
+/// * a first-poll seek-to-EOF, so pre-existing bytes are never yielded
+///   (a new session reusing a prior session's JSONL path must not
+///   classify the previous session's terminal line on tick 1),
+/// * an mtime fast-path that skips the open+read when the file is untouched
+///   since the last successful poll,
+/// * a truncation/rotation reset (file shrank → start over from offset 0), and
+/// * partial trailing-line buffering (a line without a terminating `\n` is held
+///   until its newline arrives on a later poll).
+pub struct JsonlTailFollower {
+    /// Byte offset of the last read position in the file.
+    pub last_byte_offset: u64
+    /// Bytes read after the last complete `\n` — an incomplete line held until
+    /// its newline arrives on a subsequent poll. Bounded by
+    /// `PARTIAL_LINE_LIMIT`.
+    pub partial_line: Vec<u8>
+    /// Set when a line exceeded `PARTIAL_LINE_LIMIT` and was abandoned:
+    /// everything up to the next `\n` belongs to that line and is discarded
+    /// rather than mistaken for the start of the following record.
+    pub skipping_oversized_line: bool
+    /// Cached mtime of the file from the last successful poll. Each poll
+    /// `stat()`s first and skips the open+seek+read when the mtime is
+    /// unchanged.
+    pub last_seen_mtime: Option<SystemTime>
+    /// Set to true after the first poll. Until then the next poll seeks to EOF
+    /// rather than reading existing tail bytes.
+    pub initialised: bool
+}
+
+impl JsonlTailFollower {
+    pub fn new() -> Self {
+        JsonlTailFollower {
+            last_byte_offset: 0,
+            partial_line: Vec::new(),
+            skipping_oversized_line: false,
+            last_seen_mtime: None,
+            initialised: false,
+        }
+    }
+    /// Re-arm the follower for a freshly-bound path: the next poll seeks to EOF
+    /// again (so the existing tail of the new file is not yielded) and all
+    /// cursor/buffer/mtime state is cleared. Callers invoke this when the
+    /// underlying path is first discovered or rotates to a different file.
+    pub fn rearm(&mut self) {
+        self.last_byte_offset = 0
+        self.partial_line.clear()
+        self.skipping_oversized_line = false
+        self.last_seen_mtime = None
+        self.initialised = false
+    }
+    /// Re-arm without the seek-to-EOF: the next poll reads from offset 0.
+    ///
+    /// The rotation path — Claude Code's `/clear` writes a brand-new
+    /// transcript, and the whole file is new content that must be billed
+    /// to the current session. `rearm()` would seek past it and lose up
+    /// to a tick's worth of usage.
+    pub fn rearm_from_start(&mut self) {
+        self.last_byte_offset = 0
+        self.partial_line.clear()
+        self.skipping_oversized_line = false
+        self.last_seen_mtime = None
+        self.initialised = true
+    }
+    /// Poll `path` and return the complete lines appended since the previous
+    /// poll, in order. Each returned line has its terminating `\n` removed and
+    /// any trailing `\r` trimmed; lines that are not valid UTF-8 are skipped
+    /// (but still consumed, i.e. the cursor advances past them). Returns an
+    /// empty `Vec` when there is nothing new to yield: the mtime is unchanged,
+    /// the file can't be opened/stat'd, this is the first poll (seek-to-EOF),
+    /// or no bytes were appended.
+    pub fn poll(&mut self, path: Path) -> Vec<String> {
+        // Fast path: skip open+read when untouched since last poll (one stat vs
+        // open+seek+read). Falls through to slow path on metadata failure —
+        // correctness over micro-perf. Note: shiba's `Metadata::modified`
+        // returns the value directly, so the fast-path arm is unconditional
+        // here.
+        if let Ok(meta) = fs::metadata(path) {
+            let mtime = meta.modified()
+            if self.last_seen_mtime.is_some() && self.last_seen_mtime.unwrap() == mtime {
+                return Vec::new()
+            }
+        }
+        let Ok(mut file) = fs::File::open(path) else {
+            return Vec::new()
+        }
+        let Ok(meta) = file.metadata() else {
+            return Vec::new()
+        }
+        let file_len = meta.len()
+        // First poll: seek to EOF — a reused JSONL path must not emit the
+        // prior session's terminal line as a stale signal on tick 1.
+        if !self.initialised {
+            self.last_byte_offset = file_len
+            self.initialised = true
+            self.last_seen_mtime = Some(meta.modified())
+            return Vec::new()
+        }
+        // Handle truncation / in-place rotation: the file shrank, so our cursor
+        // is past the end — start over.
+        if file_len < self.last_byte_offset {
+            self.last_byte_offset = 0
+            self.partial_line.clear()
+            self.skipping_oversized_line = false
+        }
+        if file_len <= self.last_byte_offset {
+            // No new bytes, but record the new mtime so the fast-path can
+            // short-circuit subsequent ticks until the file is touched again.
+            self.last_seen_mtime = Some(meta.modified())
+            return Vec::new()
+        }
+        if file.seek(SeekFrom::Start(self.last_byte_offset)).is_err() {
+            return Vec::new()
+        }
+        // Read at most MAX_POLL_BYTES. Shiba has no `Take` adapter, so a
+        // bounded `read` loop stands in for `file.take(to_read).read_to_end()`:
+        // it reads exactly `to_read` bytes (or fewer at EOF) and never more.
+        let appended = file_len - self.last_byte_offset
+        let to_read = appended.min(MAX_POLL_BYTES)
+        let mut new_bytes: Vec<u8> = Vec::new()
+        let mut remaining = to_read
+        while remaining > 0 {
+            let chunk_len = remaining.min(65536) as usize
+            let mut chunk: Vec<u8> = vec![0u8; chunk_len]
+            match file.read(&mut chunk) {
+                Ok(0) => break
+                Ok(n) => {
+                    chunk.truncate(n)
+                    new_bytes.extend_from_slice(&chunk)
+                    remaining -= n as u64
+                }
+                Err(_) => return Vec::new()
+            }
+        }
+        self.last_byte_offset += new_bytes.len() as u64
+        // Only cache mtime once caught up to EOF — otherwise the fast-path
+        // would arm against a file not fully read, stalling the remainder.
+        if self.last_byte_offset >= file_len {
+            self.last_seen_mtime = Some(meta.modified())
+        }
+        // Prepend any leftover partial-line bytes from the previous poll.
+        let mut buf: Vec<u8> = Vec::new()
+        buf.extend_from_slice(&self.partial_line)
+        buf.extend_from_slice(&new_bytes)
+        self.partial_line.clear()
+        // Split on '\n'; the last chunk (no trailing '\n') is the new partial
+        // line, held for the next poll.
+        let mut lines: Vec<String> = Vec::new()
+        let mut cursor: usize = 0
+        while cursor < buf.len() {
+            let mut nl_rel: Option<usize> = None
+            for j in cursor..buf.len() {
+                if buf[j] == b'\n' {
+                    nl_rel = Some(j - cursor)
+                    break
+                }
+            }
+            let Some(nl_rel) = nl_rel else {
+                break
+            }
+            let line_end = cursor + nl_rel
+            let line_bytes = &buf[cursor..line_end]
+            cursor = line_end + 1
+            if self.skipping_oversized_line {
+                // That newline terminated the line we gave up on; the next one
+                // starts clean.
+                self.skipping_oversized_line = false
+                continue
+            }
+            // `String::from_utf8_lossy_ref` is shiba's strict-UTF8 probe
+            // (`None` iff invalid).
+            if let Some(s) = String::from_utf8_lossy_ref(line_bytes) {
+                lines.push(s.trim_end_matches('\r').to_string())
+            }
+        }
+        let tail_len = buf.len() - cursor
+        if self.skipping_oversized_line || tail_len > PARTIAL_LINE_LIMIT {
+            // Abandon the line rather than carry it. `partial_line` is already
+            // the empty Vec left by the clear above.
+            self.skipping_oversized_line = true
+        } else if tail_len > 0 {
+            self.partial_line = buf[cursor..].to_vec()
+        }
+        lines
+    }
+    /// Test-only accessor for the cached mtime — lets the per-source tests
+    /// assert the fast-path cache behavior without exposing the field.
+    pub fn last_seen_mtime(&self) -> Option<SystemTime> {
+        self.last_seen_mtime
+    }
+}
+
+impl Default for JsonlTailFollower {
+    fn default() -> Self {
+        JsonlTailFollower::new()
+    }
+}

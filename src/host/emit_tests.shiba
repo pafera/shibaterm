@@ -1,0 +1,210 @@
+use std::json::Value
+use std::sync::Arc
+use std::sync::Notify
+use std::sync::atomic::AtomicUsize
+use std::sync::atomic::Ordering
+use std::time::Duration
+
+use pkg::base::error::ShibatermError
+use pkg::host::emit::{Emitter, WsSink}
+use pkg::host::error::not_found
+
+/// How many rounds the race is run: each is one broadcast, and the bug lost the
+/// late socket in a large share of them.
+const ROUNDS: usize = 200
+
+/// Sockets attaching per round: the more, the likelier one lands inside the
+/// broadcast's window rather than after it.
+const LATE: usize = 8
+
+/// The ceiling every wait gives up at, far past any legitimate wait.
+const CEILING: Duration = Duration::from_secs(30)
+
+/// A sink that holds its first send open until the test releases it, so the
+/// broadcast is still in progress while the other sockets attach. Every later
+/// send returns at once: the round's second emit must reach the late sockets,
+/// and a sink that blocked again would stall it for the whole ceiling.
+struct Slow {
+    entered: Notify
+    release: Notify
+    sends: AtomicUsize
+}
+
+impl Slow {
+    fn new() -> Slow {
+        Slow { entered: Notify::new(), release: Notify::new(), sends: AtomicUsize::new(0) }
+    }
+    /// Block until the broadcast has reached this sink's send.
+    fn wait_entered(&self) {
+        assert(self.entered.notified_timeout(CEILING), "the broadcast never reached the slow sink")
+    }
+    fn let_go(&self) {
+        self.release.notify_waiters()
+    }
+}
+
+impl WsSink for Slow {
+    fn send_text(&self, _text: &str) -> bool {
+        if self.sends.fetch_add(1) > 0 {
+            return true
+        }
+        self.entered.notify_one()
+        let _ = self.release.notified_timeout(CEILING)
+        true
+    }
+    fn send_binary(&self, _bytes: &[u8]) -> bool {
+        true
+    }
+}
+
+/// A sink that records the name of every event it is sent.
+struct Recorder { seen: AtomicUsize }
+
+impl Recorder {
+    fn new() -> Recorder {
+        Recorder { seen: AtomicUsize::new(0) }
+    }
+    fn count(&self) -> usize {
+        self.seen.load()
+    }
+}
+
+impl WsSink for Recorder {
+    fn send_text(&self, text: &str) -> bool {
+        if let Ok(v) = std::json::from_str::<Value>(text) {
+            if let Some(name) = v.get_str("event") {
+                if name == "second" {
+                    self.seen.fetch_add(1)
+                }
+            }
+        }
+        true
+    }
+    fn send_binary(&self, _bytes: &[u8]) -> bool {
+        true
+    }
+}
+
+/// One round: hold a broadcast open, attach `LATE` sockets meanwhile, let it
+/// finish, emit again and report how many of the late sockets got that event.
+fn one_round() -> usize {
+    let emitter = Emitter::new()
+    let slow = Arc::new(Slow::new())
+    emitter.attach(slow.clone())
+    let sending = emitter.clone()
+    let broadcaster = std::thread::spawn(
+        move fn() {
+            let mut frame = std::json::Object::new()
+            let _ = frame.insert("round".to_string(), 1.to_json())
+            sending.emit("first", Value::Object(frame))
+        },
+    )
+    // The broadcast is inside the slow sink's send now, so anything attached
+    // from here on attaches during a broadcast.
+    slow.wait_entered()
+    let mut late: Vec<Arc<Recorder>> = Vec::new()
+    let mut attachers = Vec::new()
+    for _ in 0..LATE {
+        let recorder = Arc::new(Recorder::new())
+        late.push(recorder.clone())
+        let target = emitter.clone()
+        attachers.push(std::thread::spawn(move fn() { target.attach(recorder) }))
+    }
+    slow.let_go()
+    let _ = broadcaster.join()
+    for a in attachers {
+        let _ = a.join()
+    }
+    // The next event reaches every live socket: an event reaches every
+    // webview, and a socket that attached is live.
+    let mut frame = std::json::Object::new()
+    let _ = frame.insert("round".to_string(), 2.to_json())
+    emitter.emit("second", Value::Object(frame))
+    let mut reached = 0
+    for recorder in late.iter() {
+        reached += recorder.count()
+    }
+    reached
+}
+
+#[test]
+fn a_socket_that_attaches_during_a_broadcast_still_gets_the_next_event() {
+    for round in 0..ROUNDS {
+        let reached = one_round()
+        assert_eq(reached, LATE, &format("round {round}: a socket attached during the broadcast"))
+    }
+}
+
+/// A sink that records every text frame verbatim.
+struct Texts { frames: std::sync::Mutex<Vec<String>> }
+
+impl WsSink for Texts {
+    fn send_text(&self, text: &str) -> bool {
+        self.frames.lock().push(text.to_string())
+        true
+    }
+    fn send_binary(&self, _bytes: &[u8]) -> bool {
+        true
+    }
+}
+
+/// A sink that is gone: every write fails.
+struct Dead {}
+
+impl WsSink for Dead {
+    fn send_text(&self, _text: &str) -> bool {
+        false
+    }
+    fn send_binary(&self, _bytes: &[u8]) -> bool {
+        false
+    }
+}
+
+#[test]
+fn an_emit_reaches_every_socket_once_serialized() {
+    let emitter = Emitter::new()
+    let a = Arc::new(Texts { frames: std::sync::Mutex::new(Vec::new()) })
+    let b = Arc::new(Texts { frames: std::sync::Mutex::new(Vec::new()) })
+    emitter.attach(a.clone())
+    emitter.attach(b.clone())
+    let mut payload = std::json::Object::new()
+    let _ = payload.insert("session_id".to_string(), 7.to_json())
+    emitter.emit("session_title_updated", Value::Object(payload))
+    assert_eq(emitter.len(), 2)
+    let fa = a.frames.lock().clone()
+    let fb = b.frames.lock().clone()
+    assert_eq(fa, fb, "one serialization, every socket")
+    assert_eq(fa.len(), 1)
+    assert(fa[0].contains("\"event\":\"session_title_updated\""), &fa[0])
+    assert(fa[0].contains("\"session_id\":7"), &fa[0])
+}
+
+#[test]
+fn a_dead_socket_is_dropped_on_its_first_failed_write() {
+    let emitter = Emitter::new()
+    emitter.attach(Arc::new(Dead {}))
+    let live = Arc::new(Texts { frames: std::sync::Mutex::new(Vec::new()) })
+    emitter.attach(live.clone())
+    emitter.emit("monitor_heartbeat", Value::Null)
+    assert_eq(emitter.len(), 1, "the dead socket is gone after one failure")
+    emitter.emit_binary(vec![1, 2, 3])
+    assert_eq(emitter.len(), 1, "the live socket survives a binary broadcast")
+}
+
+#[test]
+fn a_clone_is_the_same_socket_set() {
+    // A clone is a handle clone: an emit through one reaches sockets attached
+    // through the other (the background-thread case).
+    let emitter = Emitter::new()
+    let other = emitter.clone()
+    let rec = Arc::new(Texts { frames: std::sync::Mutex::new(Vec::new()) })
+    other.attach(rec.clone())
+    emitter.emit("config_changed", Value::Null)
+    assert_eq(rec.frames.lock().len(), 1)
+    // The transport's not-found rides the same error type the router answers
+    // with (pinned by error_tests); referenced here so a rename breaks loudly.
+    match not_found("x") {
+        ShibatermError::Other { message } => assert_eq(message.as_str(), "Command x not found")
+        other => panic(&format("must be Other, got {other:?}"))
+    }
+}

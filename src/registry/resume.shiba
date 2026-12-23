@@ -1,0 +1,924 @@
+//! Tool routing and the argv every session is launched or resumed with.
+//!
+//! Layering forbids importing the real DB, shell, or discovery modules from
+//! here, so the three cross-layer needs are seams owned by this module:
+//! - [`ResumeDb`] — the reads `resume_command_for` needs.
+//! - [`ResumeProbes`] / [`LocalProbes`] — filesystem existence/path probes,
+//!   with `LocalProbes` carrying copies of each discovery tool's layout
+//!   logic.
+use std::env
+use std::ffi::OsString
+use std::fs
+use std::path::PathBuf
+
+use pkg::base::error::ShibatermError
+use pkg::base::limits::ALLOWED_SHELL_PREFIXES
+use pkg::base::paths::resolved_home
+use pkg::base::remote::{ssh_command, validate_host}
+use pkg::base::types::{Project, Session, Tool}
+use pkg::registry::tool_registry::{ToolSpec, spec_for}
+
+/// Database reads [`resume_command_for`] needs. The real impl
+/// runs `SELECT title_is_user_set…` / `SELECT title…` over the `db` layer.
+pub trait ResumeDb {
+    fn get_session(&self, id: i64) -> Result<Session, ShibatermError>
+    fn get_project(&self, id: i64) -> Result<Option<Project>, ShibatermError>
+    fn title_is_user_set(&self, id: i64) -> Result<bool, ShibatermError>
+}
+
+/// This tool's launch spec. `None` for `Tool::Shell` (handled separately)
+/// and for any id nothing has declared.
+pub fn tool_spec(tool: &Tool) -> Option<ToolSpec> {
+    match tool {
+        Tool::Shell => None
+        _ => spec_for(tool.as_str())
+    }
+}
+
+/// Can a session of this tool be branched into a second one? Read from the
+/// spec, not matched on the variant, so a declared tool that forks needs
+/// no code here.
+pub fn tool_supports_fork(tool: &Tool) -> bool {
+    match tool_spec(tool) {
+        Some(s) => s.supports_fork()
+        None => false
+    }
+}
+
+/// Whether `c` is permitted in an externally-sourced resume id.
+fn is_resume_id_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' || c == '/' || c == ':' ||
+        c == '~' ||
+        c == ' '
+}
+
+/// Validate an externally-sourced resume id BEFORE it becomes a process
+/// argv token. Security invariant: the id can NEVER be interpreted as a
+/// CLI flag — the load-bearing rule is the leading-`-` rejection; the
+/// character allowlist is defence-in-depth.
+pub fn validate_resume_id(id: &str) -> Result<(), ShibatermError> {
+    if id.is_empty() {
+        return Err(
+            ShibatermError::InvalidResumeId {
+                id: id.to_string(),
+                reason: "resume id is empty".to_string(),
+            },
+        )
+    }
+    if id.starts_with('-') {
+        return Err(
+            ShibatermError::InvalidResumeId {
+                id: id.to_string(),
+                reason: "resume id may not begin with '-' (would parse as a CLI flag)".to_string(),
+            },
+        )
+    }
+    for c in id.chars() {
+        if !is_resume_id_char(c) {
+            return Err(
+                ShibatermError::InvalidResumeId {
+                    id: id.to_string(),
+                    reason: format("resume id contains disallowed character {c:?}"),
+                },
+            )
+        }
+    }
+    Ok(())
+}
+
+// `ALLOWED_SHELL_PREFIXES`: single definition in `base::limits`, shared with
+// `shell`'s canonical allowlist.
+fn shell_location_is_allowed(literal: &str, canonical: &str) -> bool {
+    let mut lit_ok = false
+    let mut can_ok = false
+    for p in ALLOWED_SHELL_PREFIXES {
+        if literal.starts_with(p) {
+            lit_ok = true
+        }
+        if canonical.starts_with(p) {
+            can_ok = true
+        }
+    }
+    lit_ok && can_ok
+}
+
+fn shell_path_is_allowlisted(path: &str) -> bool {
+    if path.contains("..") || path.contains("//") {
+        return false
+    }
+    match fs::canonicalize(path) {
+        Ok(p) => shell_location_is_allowed(path, &p.to_string_lossy())
+        Err(_) => false
+    }
+}
+
+/// Layering forbids importing it until then; must converge.
+fn resolve_shell() -> Result<String, String> {
+    if let Ok(s) = env::var("SHELL") {
+        let p = PathBuf::from(&s)
+        if !s.is_empty() && p.exists() && shell_path_is_allowlisted(&s) {
+            return Ok(s)
+        }
+        if !s.is_empty() && !shell_path_is_allowlisted(&s) {
+            eprintln(
+                "[startup] $SHELL={s:?} is not under an allowlisted directory; falling back to /bin/zsh",
+            )
+        }
+    }
+    let candidates: &[&str] = &["/bin/zsh", "/bin/bash", "/bin/sh"]
+    for candidate in candidates {
+        if PathBuf::from(candidate).exists() {
+            return Ok(candidate.to_string())
+        }
+    }
+    let shell_var = env::var("SHELL").unwrap_or_default()
+    let shell_note = if shell_var.is_empty() {
+        "$SHELL is unset".to_string()
+    } else {
+        format("$SHELL={shell_var:?} is not a usable, allowlisted shell")
+    }
+    Err(
+        format(
+            "No usable shell found. {shell_note}, and none of these exist: {}.",
+            candidates.join(", "),
+        ),
+    )
+}
+
+/// `resolve_shell` for IPC callers; the message.
+pub fn resolve_shell_for_ipc() -> Result<String, ShibatermError> {
+    match resolve_shell() {
+        Ok(s) => Ok(s)
+        Err(e) => Err(ShibatermError::Other { message: e })
+    }
+}
+
+fn last_segment<'a>(id: &'a str, sep: &'a str) -> &'a str {
+    id.rsplit(sep).next().unwrap_or_else(fn() { id })
+}
+
+/// The argv token pi/shibacode want: an absolute transcript path resolved
+/// by the probes; a `/` in `raw` passes through; an unlocatable uuid also
+/// passes through so the CLI surfaces its own error.
+fn resolve_resume_arg(tool: &Tool, raw: &str, probes: &dyn ResumeProbes) -> String {
+    if raw.contains('/') {
+        return raw.to_string()
+    }
+    match tool {
+        Tool::Pi | Tool::ShibaCode => probes.resume_path(tool, raw).unwrap_or_else(
+            fn() { raw.to_string() },
+        )
+        _ => raw.to_string()
+    }
+}
+
+/// The resume id inside a session's stored `external_id` (last `::` segment).
+pub fn resume_id_of(session: &Session) -> Option<String> {
+    match &session.external_id {
+        Some(id) => Some(last_segment(id, "::").to_string())
+        None => None
+    }
+}
+
+/// How one launch names the conversation it is about to open.
+enum SessionId {
+    Existing(String)
+    Minted(String)
+    Fork {
+        parent: String
+        minted: String
+    }
+}
+
+/// Assemble the argv for `spec`. The single place session ids become flags.
+fn build_cmd(spec: &ToolSpec, id: Option<SessionId>, auto_accept: bool) -> Vec<String> {
+    let mut cmd: Vec<String> = Vec::new()
+    cmd.push(spec.exe.clone())
+    match id {
+        Some(SessionId::Existing(resume_id)) if !spec.resume_args.is_empty() => {
+            if spec.resume_id_inline {
+                let last_index = spec.resume_args.len() - 1
+                for i in 0usize..last_index {
+                    cmd.push(spec.resume_args[i].clone())
+                }
+                cmd.push(format("{}={resume_id}", spec.resume_args[last_index]))
+            } else {
+                for a in &spec.resume_args {
+                    cmd.push(a.clone())
+                }
+                cmd.push(resume_id)
+            }
+        }
+        Some(SessionId::Minted(new_id)) if !spec.new_session_args.is_empty() => {
+            for a in &spec.new_session_args {
+                cmd.push(a.clone())
+            }
+            cmd.push(new_id)
+        }
+        Some(SessionId::Fork { parent, minted }) if !spec.resume_args.is_empty() &&
+            !spec.fork_args.is_empty() &&
+            !spec.new_session_args.is_empty() => {
+            for a in &spec.resume_args {
+                cmd.push(a.clone())
+            }
+            cmd.push(parent)
+            for a in &spec.fork_args {
+                cmd.push(a.clone())
+            }
+            for a in &spec.new_session_args {
+                cmd.push(a.clone())
+            }
+            cmd.push(minted)
+        }
+        _ => {}
+    }
+    if auto_accept {
+        if let Some(flag) = &spec.auto_accept_flag {
+            cmd.push(flag.clone())
+        }
+    }
+    for a in &spec.extra_args {
+        cmd.push(a.clone())
+    }
+    cmd
+}
+
+fn place_on_host(session: &Session, cmd: Vec<String>) -> Result<Vec<String>, ShibatermError> {
+    let Some(h) = &session.remote_host else {
+        return Ok(cmd)
+    }
+    let host = h.clone()
+    match validate_host(&host) {
+        Ok(()) => Ok(ssh_command(&host, &session.cwd, &cmd))
+        Err(reason) => Err(ShibatermError::PathRejected { reason })
+    }
+}
+
+fn append_user_set_title(cmd: &mut Vec<String>, spec: &ToolSpec, user_set_title: Option<&str>) {
+    let Some(t) = user_set_title else {
+        return
+    }
+    let trimmed = t.trim()
+    if trimmed.is_empty() {
+        return
+    }
+    let title = trimmed.to_string()
+    if spec.name_args.is_empty() {
+        return
+    }
+    for a in &spec.name_args {
+        cmd.push(a.clone())
+    }
+    cmd.push(title)
+}
+
+/// What to spawn for `session`, plus the `external_id` this launch minted.
+pub struct SessionLaunch {
+    pub cmd: Vec<String>
+    pub minted_external_id: Option<String>
+    pub lost_conversation: bool
+}
+
+fn tool_spec_err(session: &Session) -> Result<ToolSpec, ShibatermError> {
+    match tool_spec(&session.tool) {
+        Some(s) => Ok(s)
+        None => Err(ShibatermError::ToolNotFound { tool: session.tool.as_str().to_string() })
+    }
+}
+
+fn minted_external_id(session: &Session, minted: &str) -> Option<String> {
+    // Same as `discovery::claude_code::external_id(encode(cwd), minted)`
+    // shape.
+    Some(
+        if session.tool == Tool::ClaudeCode {
+            format("claude-code::{}::{minted}", encode_claude_project_dir(&session.cwd))
+        } else {
+            format("{}::{minted}", session.tool.as_str())
+        },
+    )
+}
+
+fn transcript_is_known_missing(
+    session: &Session,
+    resume_id: &str,
+    probes: &dyn ResumeProbes,
+) -> bool {
+    probes.conversation_exists(session, resume_id) == Some(false)
+}
+
+/// The command that reopens `session` exactly as it stands — no minting,
+/// no filesystem probe.
+pub fn session_resume_command(
+    session: &Session,
+    auto_accept: bool,
+    user_set_title: Option<&str>,
+    probes: &dyn ResumeProbes,
+) -> Result<Vec<String>, ShibatermError> {
+    if session.tool == Tool::Shell {
+        return place_on_host(session, vec![resolve_shell_for_ipc()?])
+    }
+    let spec = tool_spec_err(session)?
+    let resume_owned: Option<String> = match &session.external_id {
+        Some(id) => {
+            let raw = last_segment(id, "::")
+            validate_resume_id(raw)?
+            let arg = resolve_resume_arg(&session.tool, raw, probes)
+            validate_resume_id(&arg)?
+            Some(arg)
+        }
+        None => None
+    }
+    let mut cmd = build_cmd(
+        &spec,
+        match resume_owned {
+            Some(arg) => Some(SessionId::Existing(arg))
+            None => None
+        },
+        auto_accept,
+    )
+    append_user_set_title(&mut cmd, &spec, user_set_title)
+    place_on_host(session, cmd)
+}
+
+/// The command to actually spawn for `session`.
+pub fn session_launch_command(
+    session: &Session,
+    auto_accept: bool,
+    fork_parent: Option<&str>,
+    user_set_title: Option<&str>,
+    probes: &dyn ResumeProbes,
+) -> Result<SessionLaunch, ShibatermError> {
+    if session.tool == Tool::Shell {
+        return Ok(
+            SessionLaunch {
+                cmd: place_on_host(session, vec![resolve_shell_for_ipc()?])?,
+                minted_external_id: None,
+                lost_conversation: false,
+            },
+        )
+    }
+    let spec = tool_spec_err(session)?
+    if let Some(parent) = fork_parent {
+        validate_resume_id(parent)?
+        let minted = std::random::uuid_v4()
+        return Ok(
+            SessionLaunch {
+                cmd: place_on_host(
+                    session,
+                    build_cmd(
+                        &spec,
+                        Some(
+                            SessionId::Fork {
+                                parent: parent.to_string(),
+                                minted: minted.clone(),
+                            },
+                        ),
+                        auto_accept,
+                    ),
+                )?,
+                lost_conversation: false,
+                minted_external_id: minted_external_id(session, &minted),
+            },
+        )
+    }
+    let mut lost_conversation = false
+    if let Some(id) = &session.external_id {
+        let raw = last_segment(id, "::")
+        validate_resume_id(raw)?
+        if transcript_is_known_missing(session, raw, probes) {
+            lost_conversation = true
+        } else {
+            let arg = resolve_resume_arg(&session.tool, raw, probes)
+            validate_resume_id(&arg)?
+            let mut cmd = build_cmd(&spec, Some(SessionId::Existing(arg)), auto_accept)
+            append_user_set_title(&mut cmd, &spec, user_set_title)
+            return Ok(
+                SessionLaunch {
+                    cmd: place_on_host(session, cmd)?,
+                    minted_external_id: None,
+                    lost_conversation: false,
+                },
+            )
+        }
+    }
+    if spec.new_session_args.is_empty() {
+        let mut cmd = build_cmd(&spec, None, auto_accept)
+        append_user_set_title(&mut cmd, &spec, user_set_title)
+        return Ok(
+            SessionLaunch {
+                cmd: place_on_host(session, cmd)?,
+                minted_external_id: None,
+                lost_conversation,
+            },
+        )
+    }
+    let minted = std::random::uuid_v4()
+    let mut cmd = build_cmd(&spec, Some(SessionId::Minted(minted.clone())), auto_accept)
+    append_user_set_title(&mut cmd, &spec, user_set_title)
+    Ok(
+        SessionLaunch {
+            cmd: place_on_host(session, cmd)?,
+            lost_conversation,
+            minted_external_id: minted_external_id(session, &minted),
+        },
+    )
+}
+
+/// Walk `$PATH` and return whether `exe` is present as a file in any entry.
+pub fn exe_on_path(exe: &str) -> bool {
+    let Some(path) = env::var_os("PATH") else {
+        return false
+    }
+    let bytes = path.as_os_str().as_bytes().to_vec()
+    let mut start = 0usize
+    loop {
+        let mut end = start
+        while end < bytes.len() && bytes[end] != b':' {
+            end += 1
+        }
+        let dir = PathBuf::from_os(OsString::from_bytes(&bytes[start..end]))
+        if dir.join(exe).is_file() {
+            return true
+        }
+        if end >= bytes.len() {
+            break
+        }
+        start = end + 1
+    }
+    false
+}
+
+/// Quote one argv token for a POSIX shell, only when needed.
+pub fn shell_quote(token: &str) -> String {
+    let mut safe = !token.is_empty()
+    for c in token.chars() {
+        if !(c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' || c == '/' ||
+            c == ':' ||
+            c == '=' ||
+            c == '@' ||
+            c == ',') {
+            safe = false
+        }
+    }
+    if safe {
+        return token.to_string()
+    }
+    if token.chars().any(fn(c) { c.is_control() && c != '\n' && c != '\t' }) {
+        return ansi_c_quote(token)
+    }
+    format("'{}'", token.replace('\'', "'\\''"))
+}
+
+/// `$'…'` (bash, zsh): control bytes are spelled out, never sent to the terminal.
+fn ansi_c_quote(token: &str) -> String {
+    let mut out = String::from("$'")
+    for c in token.chars() {
+        let cp = c as u32
+        // No raw quote: a shell without `$'…'` would end the string there.
+        if c == '\'' || c == '\\' || cp < 0x20 || cp == 0x7f {
+            out.push_str(&format("\\x{cp:02x}"))
+        } else if cp >= 0x80 && cp <= 0x9f {
+            out.push_str(&format("\\xc2\\x{cp:02x}"))
+        } else {
+            out.push(c)
+        }
+    }
+    out.push('\'')
+    out
+}
+
+/// The title to push into the tool's own picker, or `None`. Built only on
+/// [`ResumeDb`] (`title_is_user_set` + the session row's title).
+pub fn user_set_title_of(db: &dyn ResumeDb, session_id: i64) -> Result<
+    Option<String>,
+    ShibatermError,
+> {
+    if !db.title_is_user_set(session_id)? {
+        return Ok(None)
+    }
+    let session = db.get_session(session_id)?
+    Ok(session.title.clone())
+}
+
+/// The copyable command string, against a database seam.
+pub fn resume_command_for(
+    db: &dyn ResumeDb,
+    session_id: i64,
+    auto_accept_override: Option<bool>,
+) -> Result<String, ShibatermError> {
+    let session = db.get_session(session_id)?
+    let project = db.get_project(session.project_id)?
+    let auto_accept = match auto_accept_override {
+        Some(v) => v
+        None => match project {
+            Some(p) => p.auto_accept
+            None => false
+        }
+    }
+    let user_set_title: Option<String> = if db.title_is_user_set(session_id)? {
+        session.title.clone()
+    } else {
+        None
+    }
+    let argv = session_resume_command(
+        &session,
+        auto_accept,
+        match &user_set_title {
+            Some(t) => Some(t.as_str())
+            None => None
+        },
+        &LocalProbes {},
+    )?
+    let mut parts: Vec<String> = Vec::new()
+    for a in &argv {
+        parts.push(shell_quote(a))
+    }
+    let joined = parts.join(" ")
+    if session.remote_host.is_some() {
+        Ok(joined)
+    } else {
+        Ok(format("cd {} && {joined}", shell_quote(&session.cwd)))
+    }
+}
+
+/// Copy of `monitor::title_watcher::encode_claude_project_dir` (UTF-16
+/// units, alnum kept else `-`, >200 truncated with Java hash).
+pub fn encode_claude_project_dir(cwd: &str) -> String {
+    let mut units: Vec<u32> = Vec::new()
+    for c in cwd.chars() {
+        let cp = c as u32
+        if cp < 0x10000 {
+            units.push(cp)
+        } else {
+            let v = cp - 0x10000
+            units.push(0xd800 + v / 0x400)
+            units.push(0xdc00 + v % 0x400)
+        }
+    }
+    let mut enc = String::new()
+    for u in &units {
+        let ok = (*u >= 48 && *u <= 57) || (*u >= 65 && *u <= 90) || (*u >= 97 && *u <= 122)
+        if ok {
+            match char::from_u32(*u) {
+                Some(ch) => enc.push(ch)
+                None => enc.push('-')
+            }
+        } else {
+            enc.push('-')
+        }
+    }
+    if enc.len() <= 200 {
+        return enc
+    }
+    let mut h: i64 = 0
+    for u in &units {
+        // Per-step signed-32 wrap: mask to unsigned 32-bit, then reinterpret as
+        // signed 32. A single end-of-loop `% 2^32` fixup is NOT equivalent;
+        // this matches `title_watcher`'s arithmetic.
+        h = (h << 5) - h + *u as i64 & 0xffffffff
+        if h >= 0x80000000 {
+            h -= 0x100000000
+        }
+    }
+    let mut n: u64 = if h < 0 {
+        u64::saturating_from(-h)
+    } else {
+        u64::saturating_from(h)
+    }
+    let digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+    let digit_chars: Vec<char> = digits.chars().collect()
+    let mut rev: Vec<char> = Vec::new()
+    loop {
+        rev.push(digit_chars[usize::saturating_from(n % 36)])
+        n /= 36
+        if n == 0 {
+            break
+        }
+    }
+    let mut tail = String::new()
+    let mut i = rev.len()
+    while i > 0 {
+        i -= 1
+        tail.push(rev[i])
+    }
+    format("{}-{tail}", &enc[..200])
+}
+
+fn home_join(parts: &[&str]) -> Option<PathBuf> {
+    match resolved_home() {
+        Some(home) => {
+            let mut p = home
+            for part in parts {
+                p = p.join(part)
+            }
+            Some(p)
+        }
+        None => None
+    }
+}
+
+/// Filesystem probes seam. `None` (unknown) must NEVER be treated as missing.
+pub trait ResumeProbes {
+    fn resume_path(&self, tool: &Tool, raw: &str) -> Option<String>
+    fn conversation_exists(&self, session: &Session, resume_id: &str) -> Option<bool>
+    fn claude_project_dir(&self, cwd: &str) -> Option<String>
+}
+
+/// [`LocalProbes`] filesystem logic, mirrored faithfully.
+pub struct LocalProbes {}
+
+impl ResumeProbes for LocalProbes {
+    fn resume_path(&self, tool: &Tool, raw: &str) -> Option<String> {
+        match tool {
+            Tool::Pi => pi_resume_path_in(&pi_root(), raw)
+            Tool::ShibaCode => shibacode_resume_path_in(&shibacode_root()?, raw)
+            _ => None
+        }
+    }
+    fn conversation_exists(&self, session: &Session, resume_id: &str) -> Option<bool> {
+        if session.remote_host.is_some() {
+            return None
+        }
+        if resume_id.contains('/') {
+            let path = PathBuf::from(resume_id)
+            let parent_ok = match path.parent() {
+                Some(d) => d.is_dir()
+                None => false
+            }
+            if !parent_ok {
+                return None
+            }
+            return Some(path.is_file())
+        }
+        match session.tool {
+            Tool::ClaudeCode => {
+                let dir = self.claude_project_dir(&session.cwd)?
+                Some(PathBuf::from(&dir).join(format("{resume_id}.jsonl")).is_file())
+            }
+            Tool::Codex => codex_session_exists_in(&codex_root(), resume_id)
+            Tool::Copilot => copilot_session_exists_in(&copilot_root(), resume_id)
+            Tool::OpenCode => opencode_session_exists(resume_id)
+            Tool::Pi => {
+                let root = pi_root()
+                if !root.exists() {
+                    None
+                } else {
+                    Some(pi_resume_path_in(&root, resume_id).is_some())
+                }
+            }
+            Tool::ShibaCode => {
+                let root = shibacode_root()?
+                if !root.exists() {
+                    None
+                } else {
+                    Some(shibacode_resume_path_in(&root, resume_id).is_some())
+                }
+            }
+            Tool::Shell => None
+            Tool::Custom(_) => None
+        }
+    }
+    fn claude_project_dir(&self, cwd: &str) -> Option<String> {
+        let dir = home_join(&[".claude", "projects", &encode_claude_project_dir(cwd)])?
+        if dir.is_dir() {
+            Some(dir.to_string_lossy())
+        } else {
+            None
+        }
+    }
+}
+
+fn pi_root() -> PathBuf {
+    home_join(&[".pi", "agent", "sessions"]).unwrap_or_else(
+        fn() { PathBuf::from("~").join(".pi").join("agent").join("sessions") },
+    )
+}
+
+fn codex_root() -> PathBuf {
+    home_join(&[".codex", "sessions"]).unwrap_or_else(
+        fn() { PathBuf::from("~").join(".codex").join("sessions") },
+    )
+}
+
+fn copilot_root() -> PathBuf {
+    home_join(&[".copilot", "session-state"]).unwrap_or_else(
+        fn() { PathBuf::from("~").join(".copilot").join("session-state") },
+    )
+}
+
+fn opencode_root() -> PathBuf {
+    home_join(&[".local", "share", "opencode"]).unwrap_or_else(
+        fn() { PathBuf::from("~").join(".local").join("share").join("opencode") },
+    )
+}
+
+fn shibacode_root() -> Option<PathBuf> {
+    match resolved_home() {
+        Some(home) => Some(
+            home.join("Library").join("Application Support").join("dev.shibacode.shibacode").join(
+                "sessions",
+            ),
+        )
+        None => None
+    }
+}
+
+/// Copy of `discovery::pi::resume_path_in` (two-level walk).
+fn pi_resume_path_in(root: &PathBuf, uuid: &str) -> Option<String> {
+    if !root.exists() {
+        return None
+    }
+    let exact = format("{uuid}.jsonl")
+    let suffix = format("_{uuid}.jsonl")
+    let projects = fs::read_dir(root).ok()?
+    for project_entry in projects {
+        let Ok(project_entry) = project_entry else {
+            continue
+        }
+        let project_dir = project_entry.path()
+        if !project_dir.is_dir() {
+            continue
+        }
+        let Ok(files) = fs::read_dir(&project_dir) else {
+            continue
+        }
+        for file_entry in files {
+            let Ok(file_entry) = file_entry else {
+                continue
+            }
+            let path = file_entry.path()
+            if !path.is_file() {
+                continue
+            }
+            let name = match path.file_name() {
+                Some(n) => n.to_string()
+                None => String::new()
+            }
+            if name == exact || name.ends_with(&suffix) {
+                return Some(path.to_string_lossy())
+            }
+        }
+    }
+    None
+}
+
+/// Copy of the shibacode meta read (`.meta` sidecar, else the
+/// document head; only the `id` is needed here).
+fn shibacode_meta_id(path: &PathBuf) -> Option<String> {
+    let meta = path.with_extension("json.meta")
+    if let Ok(bytes) = fs::read_limited(&meta, 262144) {
+        let text = String::from_utf8_lossy(&bytes)
+        if let Ok(v) = std::json::from_str::<std::json::Value>(&text) {
+            if let Some(id) = v.get_str("id") {
+                return Some(id.to_string())
+            }
+        }
+    }
+    match fs::read_limited(path, 262144) {
+        Ok(bytes) => {
+            let text = String::from_utf8_lossy(&bytes)
+            if let Ok(v) = std::json::from_str::<std::json::Value>(&text) {
+                if let Some(id) = v.get_str("id") {
+                    return Some(id.to_string())
+                }
+            }
+            None
+        }
+        Err(_) => None
+    }
+}
+
+/// Copy of `discovery::shibacode::resume_path_in` (meta scan).
+fn shibacode_resume_path_in(root: &PathBuf, uuid: &str) -> Option<String> {
+    if !root.exists() {
+        return None
+    }
+    let entries = fs::read_dir(root).ok()?
+    for entry in entries {
+        let Ok(entry) = entry else {
+            continue
+        }
+        let path = entry.path()
+        if !path.is_file() {
+            continue
+        }
+        if path.extension() != Some("json") {
+            continue
+        }
+        if let Some(id) = shibacode_meta_id(&path) {
+            if id == uuid {
+                return Some(path.to_string_lossy())
+            }
+        }
+    }
+    None
+}
+
+/// Copy of `discovery::codex::session_exists_in` over
+/// `codex_session_files` (year/month/day `rollout-*.jsonl` only).
+fn codex_session_exists_in(root: &PathBuf, uuid: &str) -> Option<bool> {
+    if !root.exists() {
+        return None
+    }
+    let exact = format("{uuid}.jsonl")
+    let suffix = format("-{uuid}.jsonl")
+    let mut found = false
+    let Ok(years) = fs::read_dir(root) else {
+        return Some(false)
+    }
+    for year in years {
+        let Ok(year) = year else {
+            continue
+        }
+        let year_path = year.path()
+        if !year_path.is_dir() {
+            continue
+        }
+        let Ok(months) = fs::read_dir(&year_path) else {
+            continue
+        }
+        for month in months {
+            let Ok(month) = month else {
+                continue
+            }
+            let month_path = month.path()
+            if !month_path.is_dir() {
+                continue
+            }
+            let Ok(days) = fs::read_dir(&month_path) else {
+                continue
+            }
+            for day in days {
+                let Ok(day) = day else {
+                    continue
+                }
+                let day_path = day.path()
+                if !day_path.is_dir() {
+                    continue
+                }
+                let Ok(files) = fs::read_dir(&day_path) else {
+                    continue
+                }
+                for f in files {
+                    let Ok(f) = f else {
+                        continue
+                    }
+                    let path = f.path()
+                    if path.extension() != Some("jsonl") {
+                        continue
+                    }
+                    if !path.is_file() {
+                        continue
+                    }
+                    let name = match path.file_name() {
+                        Some(n) => n.to_string()
+                        None => String::new()
+                    }
+                    if name == exact || name.ends_with(&suffix) {
+                        found = true
+                    }
+                }
+            }
+        }
+    }
+    Some(found)
+}
+
+/// Copy of `discovery::copilot::session_exists_in`.
+fn copilot_session_exists_in(root: &PathBuf, uuid: &str) -> Option<bool> {
+    if !root.exists() {
+        return None
+    }
+    Some(root.join(uuid).is_dir())
+}
+
+/// Copy of `discovery::opencode::session_exists`: sqlite probe of
+/// root/opencode.db (`SELECT 1 FROM session WHERE id = ?1`). An absent or
+/// unreadable database answers `None`, never `Some(false)`.
+fn opencode_session_exists(id: &str) -> Option<bool> {
+    let db_path = opencode_root().join("opencode.db")
+    if !db_path.exists() {
+        return None
+    }
+    let Ok(conn) = sqlite::Connection::open(
+        &db_path.to_string_lossy(),
+        sqlite::Flags::read_only().or(sqlite::Flags::no_mutex()),
+    ) else {
+        return None
+    }
+    let found: Result<i64, sqlite::Error> = conn.query_row(
+        "SELECT 1 FROM session WHERE id = ?1",
+        &[sqlite::Value::Text(id.to_string())],
+        fn(row) -> Result<i64, sqlite::Error> { Ok(row.i64(0)) },
+    )
+    match found {
+        Ok(_) => Some(true)
+        Err(e) => {
+            if e.code == 101 {
+                Some(false)
+            } else {
+                None
+            }
+        }
+    }
+}

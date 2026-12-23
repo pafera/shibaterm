@@ -1,0 +1,159 @@
+//! Tests for `notify_mac.shiba`, plus checks for the unbundled `send` answer
+//! and the delegate's routing decision (the system default/dismiss actions
+//! included).
+use std::json::Value
+use std::sync::atomic::AtomicBool
+use std::sync::{Arc, Mutex}
+
+use pkg::app::notifications::{NotificationKind, NotificationSink, SessionInput, set_session_input}
+use pkg::app::notify_mac::{ACTION_APPROVE, ACTION_REPLY, action_writes_to_pty, did_receive_notification_response, make_identifier, parse_identifier, send}
+
+/// `parse_identifier` as an owned pair, so assertions can compare against a
+/// `String` kind.
+fn parsed(id: &str) -> Option<(i64, String)> {
+    match parse_identifier(id) {
+        Some((session_id, kind)) => Some((session_id, kind.to_string()))
+        None => None
+    }
+}
+
+#[test]
+fn identifier_round_trips() {
+    let id = make_identifier(42, NotificationKind::Waiting)
+    assert_eq(id, "shiba.waiting.42")
+    assert_eq(parsed(&id), Some((42, "waiting".to_string())))
+    let id = make_identifier(7, NotificationKind::Finished)
+    assert_eq(parsed(&id), Some((7, "finished".to_string())))
+}
+
+#[test]
+fn parse_rejects_foreign_and_malformed_identifiers() {
+    assert_eq(parsed(""), None)
+    assert_eq(parsed("some-other-app"), None)
+    assert_eq(parsed("shiba."), None)
+    assert_eq(parsed("shiba.waiting"), None)  // no session id
+    assert_eq(parsed("shiba.waiting.notanum"), None)  // bad i64
+    assert_eq(parsed("shiba.waiting.0"), None)  // non-positive
+    assert_eq(parsed("shiba.waiting.-3"), None)
+    assert_eq(parsed("shiba.waiting.4.2"), None)  // dotted id fails i64 parse
+}
+
+#[test]
+fn parse_accepts_unknown_kinds() {
+    // The frontend routes on session_id only; kind is informational.
+    // Pin that unknown kinds pass through rather than being rejected.
+    assert_eq(parsed("shiba.bogus.42"), Some((42, "bogus".to_string())))
+}
+
+/// Approve must not be in the set of actions that write raw bytes into a
+/// live PTY — a prompt-injected screen would make that a one-click
+/// approval of whatever it staged. Reply is exempt: the bytes it sends
+/// are what the user actually typed.
+#[test]
+fn approve_does_not_write_to_the_pty_but_reply_does() {
+    assert(!action_writes_to_pty(ACTION_APPROVE))
+    assert(action_writes_to_pty(ACTION_REPLY))
+    assert(!action_writes_to_pty("default"))
+    assert(!action_writes_to_pty("__closed"))
+}
+
+// --- delivery in an unbundled process ---
+/// A bare test binary is unbundled by construction: `is_bundled()` is false and
+/// `UN_ACTIVE` was never set, so `send` answers "not delivered" and the caller
+/// takes its fallback. (In the bundled app `init` sets `UN_ACTIVE` and `send`
+/// delivers through `usernotify`.)
+#[test]
+fn send_reports_not_delivered_in_an_unbundled_test_binary() {
+    assert(
+        !send("summary", "body", 42, NotificationKind::Waiting),
+        "nothing is delivered unbundled",
+    )
+    assert(!send("summary", "body", 0, NotificationKind::Waiting), "non-positive id is refused")
+}
+
+// --- the delegate's routing decision ---
+struct RecordingSink {
+    events: Arc<Mutex<Vec<(String, String)>>>
+    focused: Arc<AtomicBool>
+}
+
+impl RecordingSink {
+    fn new() -> RecordingSink {
+        RecordingSink {
+            events: Arc::new(Mutex::new(Vec::new())),
+            focused: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+impl NotificationSink for RecordingSink {
+    fn emit(&self, event: &str, payload: Value) -> Result<(), String> {
+        self.events.lock().push((event.to_string(), std::json::to_string(&payload)))
+        Ok(())
+    }
+    fn bring_main_window_to_front(&self) {
+        self.focused.store(true)
+    }
+    fn notify_desktop(
+        &self,
+        _summary: &str,
+        _body: &str,
+        _session_id: i64,
+        _kind: NotificationKind,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+    fn handle(&self) -> Arc<dyn NotificationSink> {
+        Arc::new(RecordingSink { events: self.events.clone(), focused: self.focused.clone() })
+    }
+}
+
+#[test]
+fn delegate_reply_writes_the_sanitised_bytes_and_other_actions_route_to_the_window() {
+    let typed = Arc::new(Mutex::new(Vec::new()))
+    let captured = typed.clone()
+    let sink: SessionInput = Box::new(
+        move fn(session_id: i64, bytes: &[u8]) {
+            captured.lock().push((session_id, bytes.to_vec()))
+        },
+    )
+    set_session_input(sink)
+    let recorder = RecordingSink::new()
+    let app: &dyn NotificationSink = &recorder
+    // Reply writes the typed text (sanitised, one Return) into the session's
+    // PTY and routes nothing to the window.
+    did_receive_notification_response(app, "shiba.waiting.42", ACTION_REPLY, Some("yes\ngo"))
+    assert_eq(recorder.events.lock().len(), 0, "reply must not emit a click event")
+    assert(!recorder.focused.load(), "reply must not raise the window")
+    let received = typed.lock()
+    assert_eq(received.len(), 1)
+    let first = &received[0]
+    assert_eq(first.0, 42)
+    assert_eq(first.1, b"yesgo\r".to_vec())
+    drop(received)
+    // Any other action (Approve, default) raises the window and emits the
+    // click payload the frontend routes on.
+    did_receive_notification_response(app, "shiba.waiting.42", ACTION_APPROVE, None)
+    assert(recorder.focused.load(), "click brings the window to front")
+    let events = recorder.events.lock()
+    assert_eq(events.len(), 1)
+    let click = &events[0]
+    assert_eq(click.0, "notification_clicked")
+    assert_eq(click.1, "{\"session_id\":42,\"kind\":\"waiting\"}")
+    drop(events)
+    // The system default (app opened from the notification) and dismiss
+    // actions route exactly like Approve: front+click, never a PTY write.
+    // `usernotify` delivers every response to the closure `init` installs,
+    // so these spellings must not fall out of the routing.
+    assert(!action_writes_to_pty(usernotify::DEFAULT_ACTION))
+    assert(!action_writes_to_pty(usernotify::DISMISS_ACTION))
+    did_receive_notification_response(app, "shiba.waiting.42", usernotify::DEFAULT_ACTION, None)
+    did_receive_notification_response(app, "shiba.waiting.42", usernotify::DISMISS_ACTION, None)
+    assert_eq(typed.lock().len(), 1, "default/dismiss must not write to the PTY")
+    let events = recorder.events.lock()
+    assert_eq(events.len(), 3)
+    assert_eq(events[1].0, "notification_clicked")
+    assert_eq(events[1].1, "{\"session_id\":42,\"kind\":\"waiting\"}")
+    assert_eq(events[2].0, "notification_clicked")
+    assert_eq(events[2].1, "{\"session_id\":42,\"kind\":\"waiting\"}")
+}

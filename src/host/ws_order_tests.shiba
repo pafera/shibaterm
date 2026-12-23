@@ -1,0 +1,169 @@
+//! Order-dependent calls take effect in the order the window sent them.
+use std::fs
+use std::json::Value
+use std::sync::Arc
+use std::time::{Duration, Instant}
+
+use http::ws::Message
+use http::ws::WebSocket
+
+use pkg::app::state::AppState
+use pkg::db::schema::Database
+use pkg::host::ctx::GuiCtx
+use pkg::host::server
+use pkg::host::server::{GuiServer}
+
+fn test_state() -> (Arc<AppState>, fs::TempDir) {
+    let home = fs::TempDir::new().unwrap()
+    let db = Arc::new(Database::open_in_memory().unwrap())
+    let tmp = fs::TempDir::new().unwrap()
+    let state = {
+        let _guard = std::env::scoped_var("HOME", home.path().to_string_lossy().as_str())
+        Arc::new(AppState::new_with_db(db, tmp.path().join("transcripts")))
+    }
+    (state, tmp)
+}
+
+struct Running {
+    srv: GuiServer
+    ctx: Arc<GuiCtx>
+    _dist: fs::TempDir
+    _tmp: fs::TempDir
+}
+
+fn running() -> Running {
+    let (state, tmp) = test_state()
+    let ctx = Arc::new(GuiCtx::new(state))
+    let dist = fs::TempDir::new().unwrap()
+    fs::write(dist.path().join("index.html"), "<!doctype html>").unwrap()
+    let srv = server::start(ctx.clone(), dist.path().as_path().to_path_buf()).unwrap()
+    Running { srv, ctx, _dist: dist, _tmp: tmp }
+}
+
+fn connect_as(srv: &GuiServer, token: &str, label: &str) -> WebSocket {
+    let url = format("ws://{}/ipc?token={token}&label={label}", srv.addr())
+    match http::ws::connect(&url, &[]) {
+        Ok(s) => s
+        Err(e) => panic(&format("the socket did not open: {e:?}"))
+    }
+}
+
+fn wait_ids(socket: &mut WebSocket, want: &[u64]) {
+    let mut left = want.len()
+    while left > 0 {
+        match socket.recv() {
+            Ok(Message::Text(t)) => {
+                let v: Value = std::json::from_str(t.as_str()).unwrap()
+                if let Some(id) = v.get_u64("id") {
+                    if want.contains(&id) {
+                        left -= 1
+                    }
+                }
+            }
+            Ok(_) => continue
+            Err(e) => panic(&format("socket failed: {e:?}"))
+        }
+    }
+}
+
+fn spawn_cat(run: &Running, sid: i64, out: &str) {
+    run.ctx.state.terminals.pty.spawn_raw(
+        sid,
+        vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            format("stty raw -echo; echo up; exec cat > '{out}'"),
+        ],
+        "/tmp".to_string(),
+        run.ctx.state.terminals.capture.clone(),
+    ).unwrap()
+    let until = Instant::now() + Duration::from_secs(10)
+    while Instant::now() < until {
+        if run.ctx.state.terminals.capture.buffer_text(sid).unwrap_or_default().contains("up") {
+            break
+        }
+        std::thread::sleep(Duration::from_millis(20))
+    }
+}
+
+fn inversions(path: &str, count: usize) -> usize {
+    let until = Instant::now() + Duration::from_secs(10)
+    let mut seen: Vec<usize> = Vec::new()
+    while Instant::now() < until && seen.len() < count {
+        std::thread::sleep(Duration::from_millis(50))
+        seen = fs::read_to_string(path).unwrap_or_default().lines().filter_map(
+            fn(l) { l.parse::<usize>().ok() },
+        ).collect()
+    }
+    assert_eq(seen.len(), count, "every write arrived")
+    let mut bad = 0
+    for i in 1..seen.len() {
+        if seen[i] < seen[i - 1] {
+            bad += 1
+        }
+    }
+    bad
+}
+
+#[test]
+fn pty_writes_on_the_socket_stay_in_order() {
+    let run = running()
+    let dir = fs::TempDir::new().unwrap()
+    let out = dir.path().join("typed").display().to_string()
+    spawn_cat(&run, 5, &out)
+    let mut socket = connect_as(&run.srv, &run.srv.token, "main")
+    let count = 1000
+    for i in 0..count {
+        let mut frame: Vec<u8> = vec![2]
+        frame.extend_from_slice(&(i as u64 + 1).to_le_bytes())
+        frame.extend_from_slice(&5i64.to_le_bytes())
+        frame.extend_from_slice(format("{i}\n").as_bytes())
+        socket.send_binary(&frame).unwrap()
+    }
+    wait_ids(&mut socket, &[count as u64])
+    let bad = inversions(&out, count)
+    run.ctx.state.terminals.pty.close(5)
+    assert_eq(bad, 0)
+}
+
+#[test]
+fn the_last_tab_claim_wins() {
+    let run = running()
+    let mut socket = connect_as(&run.srv, &run.srv.token, "main")
+    let rounds: u64 = 400
+    let mut wrong = 0
+    for r in 0..rounds {
+        let a = r * 2 + 1
+        let b = r * 2 + 2
+        socket.send_text(
+            &format(
+                "{{\"id\":{a},\"cmd\":\"set_pty_subscriptions\",\"args\":{{\"tabIds\":[1],\"sink\":{{\"__channel_id\":{a}}}}}}}",
+            ),
+        ).unwrap()
+        socket.send_text(
+            &format(
+                "{{\"id\":{b},\"cmd\":\"set_pty_subscriptions\",\"args\":{{\"tabIds\":[1,2],\"sink\":{{\"__channel_id\":{b}}}}}}}",
+            ),
+        ).unwrap()
+        wait_ids(&mut socket, &[a, b])
+        if run.ctx.routes.by_tab_for_test().len() != 2 {
+            wrong += 1
+        }
+    }
+    assert_eq(wrong, 0)
+}
+
+#[test]
+fn a_malformed_write_frame_closes_the_socket() {
+    let run = running()
+    let mut socket = connect_as(&run.srv, &run.srv.token, "main")
+    socket.send_binary(&[2u8, 0, 0]).unwrap()
+    loop {
+        let Ok(message) = socket.recv() else {
+            break
+        }
+        if let Message::Close(_) = message {
+            break
+        }
+    }
+}

@@ -1,0 +1,252 @@
+//! Tests for `usage_repair.shiba`.
+//!
+//! `shibac test` forks per test, so the swap cannot leak).
+use std::env
+use std::fs
+use std::path::PathBuf
+use std::time::DateTime
+
+use pkg::base::types::TokenTotals
+use pkg::db::metrics::usage_bucket_start
+use pkg::db::schema::Database
+use pkg::db::schema::query_all
+use pkg::db::usage_repair::{retally_transcript, run}
+
+fn line(id: &str, model: &str, input: i64, output: i64) -> String {
+    format(
+        "{{\"type\":\"assistant\",\"message\":{{\"id\":\"{id}\",\"model\":\"{model}\",\"usage\":{{\"input_tokens\":{input},\"output_tokens\":{output}}}}}}}",
+    )
+}
+
+fn line_with_ts(id: &str, model: &str, input: i64, output: i64, ts: &str) -> String {
+    format(
+        "{{\"type\":\"assistant\",\"timestamp\":\"{ts}\",\"message\":{{\"id\":\"{id}\",\"model\":\"{model}\",\"usage\":{{\"input_tokens\":{input},\"output_tokens\":{output}}}}}}}",
+    )
+}
+
+fn bucket_of(ts: &str) -> i64 {
+    usage_bucket_start(DateTime::parse_rfc3339(ts).unwrap().to_utc().unix_seconds())
+}
+
+#[test]
+fn a_response_split_across_blocks_counts_once() {
+    // Claude Code repeats the running usage on each content block of one
+    // response; summing them multiplies the turn by its block count.
+    let dir = fs::TempDir::new().unwrap()
+    let path = dir.path().join("t.jsonl")
+    fs::write(
+        &path,
+        format(
+            "{}\n{}\n{}\n",
+            line("msg_A", "m", 10, 1),
+            line("msg_A", "m", 10, 5),
+            line("msg_A", "m", 10, 9),
+        ),
+    ).unwrap()
+    let out = retally_transcript(path.as_path())
+    assert_eq(out.totals.input, 10)
+    assert_eq(out.totals.output, 9)
+    assert(out.measurable, "a transcript on disk is measurable")
+}
+
+#[test]
+fn distinct_responses_add_up() {
+    let dir = fs::TempDir::new().unwrap()
+    let path = dir.path().join("t.jsonl")
+    fs::write(
+        &path,
+        format("{}\n{}\n", line("msg_A", "m", 10, 3), line("msg_B", "m", 4, 7)),
+    ).unwrap()
+    let out = retally_transcript(path.as_path())
+    assert_eq(out.totals.input, 14)
+    assert_eq(out.totals.output, 10)
+    assert_eq(out.per_model.get(&"m".to_string()).unwrap().output, 10)
+}
+
+#[test]
+fn a_timestamped_transcript_buckets_by_its_own_record_time() {
+    let dir = fs::TempDir::new().unwrap()
+    let path = dir.path().join("t.jsonl")
+    fs::write(
+        &path,
+        format(
+            "{}\n{}\n",
+            line_with_ts("msg_A", "m", 10, 3, "2026-01-01T00:00:00Z"),
+            line_with_ts("msg_B", "m", 4, 7, "2026-01-01T01:00:00Z"),
+        ),
+    ).unwrap()
+    let out = retally_transcript(path.as_path())
+    assert_eq(out.per_bucket.len(), 2, "one bucket per hour apart")
+    let bucket_a = bucket_of("2026-01-01T00:00:00Z")
+    assert_eq(out.per_bucket.get(&(bucket_a, "m".to_string())).unwrap().input, 10)
+}
+
+#[test]
+fn an_undated_transcript_produces_no_buckets() {
+    let dir = fs::TempDir::new().unwrap()
+    let path = dir.path().join("t.jsonl")
+    fs::write(&path, format("{}\n", line("msg_A", "m", 10, 3))).unwrap()
+    let out = retally_transcript(path.as_path())
+    assert(out.per_bucket.is_empty(), "undated lines produce no buckets")
+    assert_eq(out.totals.input, 10, "totals stay trustworthy either way")
+}
+
+#[test]
+fn a_pruned_transcript_is_unmeasurable_not_zero_by_evidence() {
+    let out = retally_transcript(PathBuf::from("/nonexistent/gone.jsonl").as_path())
+    assert(!out.measurable, "a missing transcript is unmeasurable")
+    assert_eq(out.totals, TokenTotals::default())
+}
+
+#[test]
+fn a_session_with_no_transcript_is_skipped_not_zeroed_and_stays_retryable() {
+    let db = Database::open_in_memory().unwrap()
+    let project = db.upsert_project("x", "/code/x", None, false).unwrap()
+    let s = db.create_session(project, "claude-code", None, None, "/code/x").unwrap()
+    db.bind_session_external_id(s, "claude-code::-code-x::gone").unwrap()
+    {
+        let conn = db.conn().unwrap()
+        let result = conn.execute(
+            "UPDATE sessions SET input_tokens = 999, output_tokens = 888 WHERE id = ?1",
+            &[sqlite::Value::Integer(s)],
+        )
+        db.pool.put(conn)
+        result.unwrap()
+    }
+    let first = run(&db).unwrap()
+    assert_eq(first.skipped, 1)
+    assert_eq(first.retallied, 0)
+    assert(!first.already_done, "a skipped pass must not report done")
+    let conn = db.conn().unwrap()
+    let pair = conn.query_row(
+        "SELECT input_tokens, output_tokens FROM sessions WHERE id = ?1",
+        &[sqlite::Value::Integer(s)],
+        fn(r) { Ok((r.i64(0), r.i64(1))) },
+    ).unwrap()
+    let pre_repair_rows = conn.query_row(
+        "SELECT COUNT(*) FROM session_usage_pre_repair WHERE session_id = ?1",
+        &[sqlite::Value::Integer(s)],
+        fn(r) { Ok(r.i64(0)) },
+    ).unwrap()
+    db.pool.put(conn)
+    assert_eq(pair, (999, 888), "a session the repair could not measure keeps its old totals")
+    match (&pre_repair_rows, &0) {
+        (left, right) => {
+            assert(
+                *left == *right,
+                &format(
+                    "assertion `left == right` failed: {}\n  left: {left:?}\n right: {right:?}",
+                    format("nothing was rewritten, so there is nothing to keep a backup of"),
+                ),
+            )
+        }
+    }
+    // Still unmeasurable, so the second run skips it again rather than
+    // reporting done.
+    let second = run(&db).unwrap()
+    assert(!second.already_done, "still retryable on the second run")
+    assert_eq(second.skipped, 1)
+}
+
+#[test]
+fn a_clean_pass_marks_the_repair_done_and_it_does_not_run_again() {
+    // `dirs::home_dir()` (via `claude_code_path_from_external_id`) reads $HOME
+    // fresh on every call.
+    let tmp = fs::TempDir::new().unwrap()
+    let home_text = tmp.path().to_string_lossy()
+    let _home = env::scoped_var("HOME", home_text.as_str())
+    let enc = "-code-x"
+    let stem = "session-1"
+    let proj_dir = tmp.path().join(".claude").join("projects").join(enc)
+    fs::create_dir_all(&proj_dir).unwrap()
+    fs::write(
+        proj_dir.join(format("{stem}.jsonl")),
+        format("{}\n", line_with_ts("msg_A", "m", 10, 3, "2026-01-01T00:00:00Z")),
+    ).unwrap()
+    let db = Database::open_in_memory().unwrap()
+    let project = db.upsert_project("x", "/code/x", None, false).unwrap()
+    let s = db.create_session(project, "claude-code", None, None, "/code/x").unwrap()
+    db.bind_session_external_id(s, &format("claude-code::{enc}::{stem}")).unwrap()
+    // A stale sample under the wrong model, from before the retally.
+    db.add_session_usage(
+        s,
+        TokenTotals { input: 999, ..TokenTotals::default() },
+        Some("stale-model"),
+        0,
+    ).unwrap()
+    let first = run(&db).unwrap()
+    assert_eq(first.skipped, 0)
+    assert_eq(first.retallied, 1)
+    assert(!first.already_done, "the first pass is not already done")
+    assert(run(&db).unwrap().already_done, "a run with nothing to skip must mark itself done")
+    let conn = db.conn().unwrap()
+    let samples = query_all(
+        &conn,
+        "SELECT bucket_start, model, input FROM session_usage_samples
+          WHERE session_id = ?1",
+        &[sqlite::Value::Integer(s)],
+        fn(r) { Ok((r.i64(0), r.text_lossy(1), r.i64(2))) },
+    ).unwrap()
+    db.pool.put(conn)
+    assert_eq(
+        samples,
+        vec![(bucket_of("2026-01-01T00:00:00Z"), "m".to_string(), 10)],
+        "the stale sample is replaced by the transcript's own bucket, not kept alongside it",
+    )
+    // The retally rewrote the samples directly, so the rollup must equal a
+    // rebuild: the stale-model row the pre-repair `add_session_usage` left
+    // behind must be gone.
+    let incremental = db.usage_daily().unwrap()
+    assert(!incremental.is_empty(), "the retally maintained the rollup")
+    db.rebuild_usage_daily().unwrap()
+    assert_eq(db.usage_daily().unwrap(), incremental)
+}
+
+/// An unmeasurable (skipped) session is left with whatever time series it
+/// already had — only a real re-tally rewrites `session_usage_samples`.
+#[test]
+fn a_skipped_retally_leaves_the_stale_usage_sample_series_alone() {
+    let db = Database::open_in_memory().unwrap()
+    let project = db.upsert_project("x", "/code/x", None, false).unwrap()
+    let s = db.create_session(project, "claude-code", None, None, "/code/x").unwrap()
+    db.add_session_usage(
+        s,
+        TokenTotals { input: 999, ..TokenTotals::default() },
+        Some("stale-model"),
+        0,
+    ).unwrap()
+    db.bind_session_external_id(s, "claude-code::-code-x::gone").unwrap()
+    // Unmeasurable (no transcript on disk), so this session is skipped —
+    // its stale samples are left alone, distinct from a real retally.
+    run(&db).unwrap()
+    let conn = db.conn().unwrap()
+    let samples = conn.query_row(
+        "SELECT COUNT(*) FROM session_usage_samples WHERE session_id = ?1",
+        &[sqlite::Value::Integer(s)],
+        fn(r) { Ok(r.i64(0)) },
+    ).unwrap()
+    db.pool.put(conn)
+    match (&samples, &1) {
+        (left, right) => {
+            assert(
+                *left == *right,
+                &format(
+                    "assertion `left == right` failed: {}\n  left: {left:?}\n right: {right:?}",
+                    format("a skipped session's samples are untouched"),
+                ),
+            )
+        }
+    }
+}
+
+#[test]
+fn an_invalid_utf8_byte_costs_one_line_not_the_file() {
+    let dir = fs::TempDir::new().unwrap()
+    let path = dir.path().join("t.jsonl")
+    let mut bytes: Vec<u8> = format("{}\n", line("msg_A", "m", 10, 500)).as_bytes().to_vec()
+    bytes.push(0xffu8)
+    bytes.push(b'\n')
+    bytes.extend_from_slice(format("{}\n", line("msg_B", "m", 10, 700)).as_bytes())
+    fs::write(&path, &bytes).unwrap()
+    assert_eq(retally_transcript(path.as_path()).totals.output, 1200)
+}

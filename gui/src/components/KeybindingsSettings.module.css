@@ -1,0 +1,135 @@
+.row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.rowText {
+  min-width: 0;
+}
+
+.label {
+  color: var(--ui-text-muted);
+  font-size: var(--fs-10);
+  margin-bottom: 2px;
+}
+
+.customTag {
+  color: var(--ui-text-dim);
+  font-size: var(--fs-8);
+}
+
+.description {
+  color: var(--ui-text-dim);
+  font-size: var(--fs-8);
+  line-height: 1.4;
+}
+
+.chord {
+  min-width: 62px;
+  flex-shrink: 0;
+  text-align: center;
+  font-family: var(--ui-mono);
+  font-size: var(--fs-11);
+  padding: 3px 8px;
+  border-radius: 3px;
+  cursor: pointer;
+  border: 1px solid var(--chrome-border);
+  background: var(--ui-control-surface);
+  color: var(--ui-text-secondary);
+}
+
+/* A rebound action reads as accented so the overridden rows are scannable. */
+.chord[data-state='custom'] {
+  color: var(--ui-accent-primary);
+}
+
+.chord:hover {
+  background: var(--ui-hover-bg);
+  color: var(--ui-hover-text);
+}
+
+/* Recording wins over hover: the pointer is almost certainly still on the
+   button that was just clicked, and "Press…" must be unmistakable. */
+.chord[data-state='recording'],
+.chord[data-state='recording']:hover {
+  border-color: var(--ui-accent-selected);
+  background: var(--ui-accent-selected);
+  color: var(--ui-accent-selected-contrast);
+}
+
+/*
+ * Reserves one line so the row below does not jump when the hint is replaced
+ * by an error (both are a single line at this size).
+ */
+.hint {
+  color: var(--ui-text-dim);
+  font-size: var(--fs-8);
+  line-height: 1.5;
+  margin-bottom: 8px;
+  min-height: calc(var(--fs-8) * 1.5);
+}
+
+.hint[data-error='true'] {
+  color: var(--ui-status-error);
+}
+
+.reset {
+  background: transparent;
+  color: var(--ui-text-muted);
+  border: 1px solid var(--chrome-border);
+  border-radius: 3px;
+  padding: 2px 6px;
+  font-size: var(--fs-9);
+  cursor: pointer;
+  margin-bottom: 12px;
+}
+
+.reset:hover:not(:disabled) {
+  background: var(--ui-hover-bg);
+  color: var(--ui-hover-text);
+}
+
+.reset:disabled {
+  cursor: default;
+  opacity: 0.4;
+}
+
+/* Read-only reference groups: the chords that are not rebindable. Deliberately
+   the same row geometry as the editable rows above — they are one list to a
+   reader, and only the chord affordance differs. */
+.refGroup {
+  margin-top: 14px;
+}
+
+.refTitle {
+  color: var(--ui-text-secondary);
+  font-size: var(--fs-9);
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  margin-bottom: 2px;
+}
+
+.refNote {
+  color: var(--ui-text-dim);
+  font-size: var(--fs-8);
+  line-height: 1.4;
+  margin-bottom: 8px;
+}
+
+/* Not a button: nothing happens on click, and a control that looks pressable
+   and is not is worse than plain text. */
+.chordFixed {
+  min-width: 62px;
+  flex-shrink: 0;
+  text-align: center;
+  font-family: var(--ui-mono);
+  font-size: var(--fs-11);
+  padding: 3px 8px;
+  border-radius: 3px;
+  border: 1px dashed var(--chrome-border);
+  color: var(--ui-text-dim);
+}

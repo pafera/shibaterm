@@ -1,0 +1,2313 @@
+//! The single IPC command table + dispatch.
+//!
+//! Every wrapper extracts camelCase wire args from `CommandRequest.args` (the
+//! frontend spelling), calls the plain `pub fn` in `host::commands::<mod>`, and
+//! serializes via `std::json::to_value` (`ok`). Missing/invalid args error
+//! `ShibatermError::Other` naming the command + key; unknown commands likewise.
+//! Raw-body commands (`write_pty`, `save_clipboard_image`) read `req.raw` +
+//! headers. Host seams a command needs but the frame lacks
+//! (`sink`/`show_dialog`/emits/`routes`/`pty_sink`) error `Other` via
+//! `missing_seam`. Nothing runs partially either way. Frame-injected values
+//! (window label, `now_ms`, open-window count, the notify sink) are likewise
+//! required seams — `Option`s a forgotten host injection leaves `None`, never
+//! silent defaults: a heartbeat stamped 0 or a secondary window keyed "main"
+//! would corrupt watchdog/window state invisibly.
+use std::collections::Map
+use std::json::Value
+use std::sync::Arc
+use std::thread
+use std::time::DateTime
+
+use pkg::app::notifications::NotificationSink
+use pkg::app::state::AppState
+use pkg::app::tasks::discovery as task_discovery
+use pkg::base::error::ShibatermError
+use pkg::base::limits::MAX_PTY_WRITE_BYTES
+use pkg::base::remote::RemoteHostProfile
+use pkg::base::types::ModelUsage
+use pkg::base::types::datetime_json
+use pkg::config::budgets::BudgetsConfig
+use pkg::config::dormancy::DormancyConfig
+use pkg::config::loader::{ActionsConfig, AppearanceConfig, NotificationsConfig, SessionDiscoveryConfig, SidebarConfig, TerminalPermissionsConfig, TerminalsConfig, TranscriptsConfig}
+use pkg::config::pricing::{BillingMode, ModelPrice}
+use pkg::config::updates::UpdatesConfig
+use pkg::db::presets::NewSessionPreset
+use pkg::db::prompt_templates::NewPromptTemplate
+use pkg::host::commands::appearance::AppFile
+use pkg::host::commands::sessions::{EmitTagsFn, EmitTitleFn, ShowDialogFn}
+use pkg::host::commands::{advanced, appearance, backup, budgets, conversations, diagnostics, digest, discovery, favorites, git, handoff, integrations, metrics, monitor, pricing, projects, prompt_stats, prompt_templates, pty, sessions, storage, tags, tools, transcripts, trends, window}
+use pkg::pty::reader::ChunkSink
+use pkg::pty::routes::{PtySink, TabRoutes}
+use pkg::registry::tool_registry::ToolSpec
+
+pub struct HostSeams {
+    pub sink: Option<Arc<dyn ChunkSink>>
+    pub show_dialog: Option<ShowDialogFn>
+    pub emit_title: Option<EmitTitleFn>
+    pub emit_tags: Option<EmitTagsFn>
+    pub routes: Option<Arc<TabRoutes>>
+    pub pty_sink: Option<PtySink>
+    pub window_label: Option<String>
+    pub notify: Option<Arc<dyn NotificationSink>>
+    pub now_ms: Option<u64>
+    pub open_windows: Option<usize>
+    pub fonts: Option<appearance::FontsFn>
+    pub reveal: Option<appearance::RevealFn>
+    pub open_window: Option<window::OpenWindowFn>
+}
+
+impl HostSeams {
+    pub fn new() -> HostSeams {
+        HostSeams {
+            sink: None,
+            show_dialog: None,
+            emit_title: None,
+            emit_tags: None,
+            routes: None,
+            pty_sink: None,
+            window_label: None,
+            notify: None,
+            now_ms: None,
+            open_windows: None,
+            fonts: None,
+            reveal: None,
+            open_window: None,
+        }
+    }
+}
+
+/// One invoke frame: app state, host seams, JSON args, raw body, headers.
+/// `raw_is_json` is the wire framing of `raw`: raw-body commands refuse a JSON
+/// framing before anything else.
+pub struct CommandRequest<'a> {
+    pub state: &'a AppState
+    pub seams: HostSeams
+    pub args: Map<String, Value>
+    pub raw: Vec<u8>
+    pub raw_is_json: bool
+    pub headers: Map<String, String>
+}
+
+pub type HandlerFn = fn(&CommandRequest<'_>) -> Result<Value, ShibatermError>
+
+/// One registered command; `args` = accepted camelCase wire keys.
+pub struct CommandSpec {
+    pub name: &'static str
+    pub args: &'static [&'static str]
+    pub handler: HandlerFn
+}
+
+/// Dispatch `name` over `COMMANDS`; unknown names error `Other`.
+pub fn dispatch(req: &CommandRequest<'_>, name: &str) -> Result<Value, ShibatermError> {
+    match spec_for(name) {
+        Some(spec) => (spec.handler)(req)
+        None => Err(ShibatermError::Other { message: format("unknown command: {name}") })
+    }
+}
+
+/// The spec for `name`, if registered.
+pub fn spec_for(name: &str) -> Option<&'static CommandSpec> {
+    for spec in COMMANDS.iter() {
+        if spec.name == name {
+            return Some(spec)
+        }
+    }
+    None
+}
+
+/// Every registered name, sorted.
+pub fn registered_names() -> Vec<String> {
+    let mut names: Vec<String> = Vec::new()
+    for spec in COMMANDS.iter() {
+        names.push(spec.name.to_string())
+    }
+    names.sort()
+    names
+}
+
+/// The table as a `Vec` (the `COMMANDS` slice is the canonical form).
+pub fn command_table() -> Vec<CommandSpec> {
+    let mut out: Vec<CommandSpec> = Vec::new()
+    for spec in COMMANDS.iter() {
+        out.push(CommandSpec { name: spec.name, args: spec.args, handler: spec.handler })
+    }
+    out
+}
+
+use pkg::config::loader::ConfigMergeReport
+use pkg::monitor::state_watcher::Activity
+
+fn config_merge_report_json(report: &ConfigMergeReport) -> std::json::Object {
+    let mut o = std::json::Object::new()
+    let _ = o.insert("added".to_string(), std::json::to_value(&report.added))
+    let _ = o.insert("kept_local".to_string(), std::json::to_value(&report.kept_local))
+    let _ = o.insert("tool_conflicts".to_string(), std::json::to_value(&report.tool_conflicts))
+    let _ = o.insert("tools_declared".to_string(), std::json::to_value(&report.tools_declared))
+    let _ = o.insert(
+        "skipped_builtin_overrides".to_string(),
+        std::json::to_value(&report.skipped_builtin_overrides),
+    )
+    let _ = o.insert("loosened".to_string(), std::json::to_value(&report.loosened))
+    o
+}
+
+fn string_key_map_json(map: &Map<i64, Vec<String>>) -> std::json::Object {
+    let mut o = std::json::Object::new()
+    for (k, v) in map.iter() {
+        let _ = o.insert(k.to_string(), std::json::to_value(v))
+    }
+    o
+}
+
+fn activity_map_json(map: &Map<i64, Activity>) -> std::json::Object {
+    let mut o = std::json::Object::new()
+    for (k, v) in map.iter() {
+        let _ = o.insert(k.to_string(), std::json::to_value(v))
+    }
+    o
+}
+
+fn i64_map_json(map: &Map<i64, i64>) -> std::json::Object {
+    let mut o = std::json::Object::new()
+    for (k, v) in map.iter() {
+        let _ = o.insert(k.to_string(), std::json::to_value(v))
+    }
+    o
+}
+
+fn missing_seam(what: &str) -> ShibatermError {
+    ShibatermError::Other { message: format("missing host seam for {what}") }
+}
+
+fn seam_window_label(req: &CommandRequest<'_>, cmd: &str) -> Result<String, ShibatermError> {
+    match &req.seams.window_label {
+        Some(label) => Ok(label.clone())
+        None => Err(missing_seam(&format("{cmd} window_label")))
+    }
+}
+
+fn seam_now_ms(req: &CommandRequest<'_>, cmd: &str) -> Result<u64, ShibatermError> {
+    match req.seams.now_ms {
+        Some(now) => Ok(now)
+        None => Err(missing_seam(&format("{cmd} now_ms")))
+    }
+}
+
+fn seam_open_windows(req: &CommandRequest<'_>, cmd: &str) -> Result<usize, ShibatermError> {
+    match req.seams.open_windows {
+        Some(n) => Ok(n)
+        None => Err(missing_seam(&format("{cmd} open_windows")))
+    }
+}
+
+fn seam_fonts(req: &CommandRequest<'_>, cmd: &str) -> Result<appearance::FontsFn, ShibatermError> {
+    match req.seams.fonts {
+        Some(f) => Ok(f)
+        None => Err(missing_seam(&format("{cmd} fonts")))
+    }
+}
+
+fn seam_reveal(req: &CommandRequest<'_>, cmd: &str) -> Result<
+    appearance::RevealFn,
+    ShibatermError,
+> {
+    match req.seams.reveal {
+        Some(f) => Ok(f)
+        None => Err(missing_seam(&format("{cmd} reveal")))
+    }
+}
+
+fn seam_open_window(req: &CommandRequest<'_>, cmd: &str) -> Result<
+    window::OpenWindowFn,
+    ShibatermError,
+> {
+    match req.seams.open_window {
+        Some(f) => Ok(f)
+        None => Err(missing_seam(&format("{cmd} open_window")))
+    }
+}
+
+fn arg_missing(cmd: &str, key: &str) -> ShibatermError {
+    ShibatermError::Other { message: format("{cmd}: missing required argument `{key}`") }
+}
+
+fn arg_bad(cmd: &str, key: &str, want: &str) -> ShibatermError {
+    ShibatermError::Other { message: format("{cmd}: argument `{key}` must be {want}") }
+}
+
+fn ok<T>(v: T) -> Result<Value, ShibatermError> where T: std::json::Serialize {
+    Ok(std::json::to_value(&v))
+}
+
+fn arg_string(req: &CommandRequest<'_>, cmd: &str, key: &str) -> Result<String, ShibatermError> {
+    match req.args.get(key) {
+        Some(v) => match v.as_str() {
+            Some(s) => Ok(s.to_string())
+            None => Err(arg_bad(cmd, key, "a string"))
+        }
+        None => Err(arg_missing(cmd, key))
+    }
+}
+
+fn arg_opt_string(req: &CommandRequest<'_>, cmd: &str, key: &str) -> Result<
+    Option<String>,
+    ShibatermError,
+> {
+    match req.args.get(key) {
+        None => Ok(None)
+        Some(v) => {
+            if v.is_null() {
+                Ok(None)
+            } else {
+                match v.as_str() {
+                    Some(s) => Ok(Some(s.to_string()))
+                    None => Err(arg_bad(cmd, key, "a string"))
+                }
+            }
+        }
+    }
+}
+
+/// `Number::is_i64/is_u64` already refuse `Float` reprs, so they are the strict
+/// gate; `Value::as_i64/as_u64` must not be used here (they accept integral
+/// floats via `whole_number`/`unsigned_number`).
+fn wire_i64(v: &Value) -> Option<i64> {
+    match v.as_number() {
+        Some(n) if n.is_i64() => n.as_i64()
+        _ => None
+    }
+}
+
+fn wire_u64(v: &Value) -> Option<u64> {
+    match v.as_number() {
+        Some(n) if n.is_u64() => n.as_u64()
+        _ => None
+    }
+}
+
+fn arg_i64(req: &CommandRequest<'_>, cmd: &str, key: &str) -> Result<i64, ShibatermError> {
+    match req.args.get(key) {
+        Some(v) => match wire_i64(v) {
+            Some(n) => Ok(n)
+            None => Err(arg_bad(cmd, key, "an integer"))
+        }
+        None => Err(arg_missing(cmd, key))
+    }
+}
+
+fn arg_opt_i64(req: &CommandRequest<'_>, cmd: &str, key: &str) -> Result<
+    Option<i64>,
+    ShibatermError,
+> {
+    match req.args.get(key) {
+        None => Ok(None)
+        Some(v) => {
+            if v.is_null() {
+                Ok(None)
+            } else {
+                match wire_i64(v) {
+                    Some(n) => Ok(Some(n))
+                    None => Err(arg_bad(cmd, key, "an integer"))
+                }
+            }
+        }
+    }
+}
+
+fn arg_u32(req: &CommandRequest<'_>, cmd: &str, key: &str) -> Result<u32, ShibatermError> {
+    match req.args.get(key) {
+        Some(v) => match wire_u64(v) {
+            Some(n) => match u32::try_from(n) {
+                Ok(x) => Ok(x)
+                Err(_) => Err(arg_bad(cmd, key, "a uint32"))
+            }
+            None => match wire_i64(v) {
+                Some(n) => match u32::try_from(n) {
+                    Ok(x) => Ok(x)
+                    Err(_) => Err(arg_bad(cmd, key, "a non-negative integer"))
+                }
+                _ => Err(arg_bad(cmd, key, "a non-negative integer"))
+            }
+        }
+        None => Err(arg_missing(cmd, key))
+    }
+}
+
+fn arg_u16(req: &CommandRequest<'_>, cmd: &str, key: &str) -> Result<u16, ShibatermError> {
+    match req.args.get(key) {
+        Some(v) => match wire_u64(v) {
+            Some(n) => match u16::try_from(n) {
+                Ok(x) => Ok(x)
+                Err(_) => Err(arg_bad(cmd, key, "a uint16"))
+            }
+            None => match wire_i64(v) {
+                Some(n) => match u16::try_from(n) {
+                    Ok(x) => Ok(x)
+                    Err(_) => Err(arg_bad(cmd, key, "a non-negative integer"))
+                }
+                _ => Err(arg_bad(cmd, key, "a non-negative integer"))
+            }
+        }
+        None => Err(arg_missing(cmd, key))
+    }
+}
+
+fn arg_u64(req: &CommandRequest<'_>, cmd: &str, key: &str) -> Result<u64, ShibatermError> {
+    match req.args.get(key) {
+        Some(v) => match wire_u64(v) {
+            Some(n) => Ok(n)
+            None => match wire_i64(v) {
+                Some(n) => match u64::try_from(n) {
+                    Ok(x) => Ok(x)
+                    Err(_) => Err(arg_bad(cmd, key, "a non-negative integer"))
+                }
+                _ => Err(arg_bad(cmd, key, "a non-negative integer"))
+            }
+        }
+        None => Err(arg_missing(cmd, key))
+    }
+}
+
+fn arg_usize(req: &CommandRequest<'_>, cmd: &str, key: &str) -> Result<usize, ShibatermError> {
+    match req.args.get(key) {
+        Some(v) => match wire_u64(v) {
+            Some(n) => match usize::try_from(n) {
+                Ok(x) => Ok(x)
+                Err(_) => Err(arg_bad(cmd, key, "a usize"))
+            }
+            None => match wire_i64(v) {
+                Some(n) => match usize::try_from(n) {
+                    Ok(x) => Ok(x)
+                    Err(_) => Err(arg_bad(cmd, key, "a non-negative integer"))
+                }
+                _ => Err(arg_bad(cmd, key, "a non-negative integer"))
+            }
+        }
+        None => Err(arg_missing(cmd, key))
+    }
+}
+
+fn arg_opt_u32(req: &CommandRequest<'_>, cmd: &str, key: &str) -> Result<
+    Option<u32>,
+    ShibatermError,
+> {
+    match req.args.get(key) {
+        None => Ok(None)
+        Some(v) => {
+            if v.is_null() {
+                return Ok(None)
+            }
+            match wire_u64(v) {
+                Some(n) => match u32::try_from(n) {
+                    Ok(x) => Ok(Some(x))
+                    Err(_) => Err(arg_bad(cmd, key, "a uint32"))
+                }
+                None => match wire_i64(v) {
+                    Some(n) => match u32::try_from(n) {
+                        Ok(x) => Ok(Some(x))
+                        Err(_) => Err(arg_bad(cmd, key, "a non-negative integer"))
+                    }
+                    _ => Err(arg_bad(cmd, key, "a non-negative integer"))
+                }
+            }
+        }
+    }
+}
+
+fn arg_opt_usize(req: &CommandRequest<'_>, cmd: &str, key: &str) -> Result<
+    Option<usize>,
+    ShibatermError,
+> {
+    match req.args.get(key) {
+        None => Ok(None)
+        Some(v) => {
+            if v.is_null() {
+                return Ok(None)
+            }
+            match wire_u64(v) {
+                Some(n) => match usize::try_from(n) {
+                    Ok(x) => Ok(Some(x))
+                    Err(_) => Err(arg_bad(cmd, key, "a usize"))
+                }
+                None => match wire_i64(v) {
+                    Some(n) => match usize::try_from(n) {
+                        Ok(x) => Ok(Some(x))
+                        Err(_) => Err(arg_bad(cmd, key, "a non-negative integer"))
+                    }
+                    _ => Err(arg_bad(cmd, key, "a non-negative integer"))
+                }
+            }
+        }
+    }
+}
+
+fn arg_bool(req: &CommandRequest<'_>, cmd: &str, key: &str) -> Result<bool, ShibatermError> {
+    match req.args.get(key) {
+        Some(v) => match v.as_bool() {
+            Some(b) => Ok(b)
+            None => Err(arg_bad(cmd, key, "a boolean"))
+        }
+        None => Err(arg_missing(cmd, key))
+    }
+}
+
+fn arg_opt_bool(req: &CommandRequest<'_>, cmd: &str, key: &str) -> Result<
+    Option<bool>,
+    ShibatermError,
+> {
+    match req.args.get(key) {
+        None => Ok(None)
+        Some(v) => {
+            if v.is_null() {
+                Ok(None)
+            } else {
+                match v.as_bool() {
+                    Some(b) => Ok(Some(b))
+                    None => Err(arg_bad(cmd, key, "a boolean"))
+                }
+            }
+        }
+    }
+}
+
+fn arg_f64(req: &CommandRequest<'_>, cmd: &str, key: &str) -> Result<f64, ShibatermError> {
+    match req.args.get(key) {
+        Some(v) => match v.as_f64() {
+            Some(n) => Ok(n)
+            None => Err(arg_bad(cmd, key, "a number"))
+        }
+        None => Err(arg_missing(cmd, key))
+    }
+}
+
+fn arg_opt_f64(req: &CommandRequest<'_>, cmd: &str, key: &str) -> Result<
+    Option<f64>,
+    ShibatermError,
+> {
+    match req.args.get(key) {
+        None => Ok(None)
+        Some(v) => {
+            if v.is_null() {
+                return Ok(None)
+            }
+            match v.as_f64() {
+                Some(n) => Ok(Some(n))
+                None => Err(arg_bad(cmd, key, "a number"))
+            }
+        }
+    }
+}
+
+fn arg_datetime(req: &CommandRequest<'_>, cmd: &str, key: &str) -> Result<
+    DateTime,
+    ShibatermError,
+> {
+    match req.args.get(key) {
+        Some(v) => match datetime_json::from_json(v) {
+            Ok(d) => Ok(d)
+            Err(_) => Err(arg_bad(cmd, key, "an RFC 3339 timestamp"))
+        }
+        None => Err(arg_missing(cmd, key))
+    }
+}
+
+fn arg_opt_datetime(req: &CommandRequest<'_>, cmd: &str, key: &str) -> Result<
+    Option<DateTime>,
+    ShibatermError,
+> {
+    match req.args.get(key) {
+        None => Ok(None)
+        Some(v) => {
+            if v.is_null() {
+                return Ok(None)
+            }
+            match datetime_json::from_json(v) {
+                Ok(d) => Ok(Some(d))
+                Err(_) => Err(arg_bad(cmd, key, "an RFC 3339 timestamp"))
+            }
+        }
+    }
+}
+
+fn arg_vec_i64(req: &CommandRequest<'_>, cmd: &str, key: &str) -> Result<Vec<i64>, ShibatermError> {
+    match req.args.get(key) {
+        Some(v) => match v.as_array() {
+            Some(items) => {
+                let mut out: Vec<i64> = Vec::new()
+                for item in items.iter() {
+                    let Some(n) = wire_i64(item) else {
+                        return Err(arg_bad(cmd, key, "an array of integers"))
+                    }
+                    out.push(n)
+                }
+                Ok(out)
+            }
+            None => Err(arg_bad(cmd, key, "an array of integers"))
+        }
+        None => Err(arg_missing(cmd, key))
+    }
+}
+
+fn arg_vec_string(req: &CommandRequest<'_>, cmd: &str, key: &str) -> Result<
+    Vec<String>,
+    ShibatermError,
+> {
+    match req.args.get(key) {
+        Some(v) => match v.as_array() {
+            Some(items) => {
+                let mut out: Vec<String> = Vec::new()
+                for item in items.iter() {
+                    let Some(s) = item.as_str() else {
+                        return Err(arg_bad(cmd, key, "an array of strings"))
+                    }
+                    out.push(s.to_string())
+                }
+                Ok(out)
+            }
+            None => Err(arg_bad(cmd, key, "an array of strings"))
+        }
+        None => Err(arg_missing(cmd, key))
+    }
+}
+
+fn arg_positions(req: &CommandRequest<'_>, cmd: &str, key: &str) -> Result<
+    Vec<(i64, i32)>,
+    ShibatermError,
+> {
+    match req.args.get(key) {
+        Some(v) => match v.as_array() {
+            Some(items) => {
+                let mut out: Vec<(i64, i32)> = Vec::new()
+                for item in items.iter() {
+                    let Some(pair) = item.as_array() else {
+                        return Err(arg_bad(cmd, key, "an array of [sessionId, index] pairs"))
+                    }
+                    if pair.len() != 2 {
+                        return Err(arg_bad(cmd, key, "an array of [sessionId, index] pairs"))
+                    }
+                    let (Some(a), Some(b)) = (wire_i64(&pair[0]), wire_i64(&pair[1])) else {
+                        return Err(arg_bad(cmd, key, "an array of [sessionId, index] pairs"))
+                    }
+                    let index = i32::try_from(b).map_err(
+                        fn(_) { arg_bad(cmd, key, "an array of [sessionId, index] pairs") },
+                    )?
+                    out.push((a, index))
+                }
+                Ok(out)
+            }
+            None => Err(arg_bad(cmd, key, "an array of [sessionId, index] pairs"))
+        }
+        None => Err(arg_missing(cmd, key))
+    }
+}
+
+fn arg_json_typed<T>(req: &CommandRequest<'_>, cmd: &str, key: &str) -> Result<
+    T,
+    ShibatermError,
+> where T: std::json::Deserialize {
+    match req.args.get(key) {
+        Some(v) => match std::json::from_value(v) {
+            Ok(x) => Ok(x)
+            Err(_) => Err(arg_bad(cmd, key, "a valid value"))
+        }
+        None => Err(arg_missing(cmd, key))
+    }
+}
+
+fn arg_opt_json<T>(req: &CommandRequest<'_>, cmd: &str, key: &str) -> Result<
+    Option<T>,
+    ShibatermError,
+> where T: std::json::Deserialize {
+    match req.args.get(key) {
+        None => Ok(None)
+        Some(v) => {
+            if v.is_null() {
+                return Ok(None)
+            }
+            match std::json::from_value(v) {
+                Ok(x) => Ok(Some(x))
+                Err(_) => Err(arg_bad(cmd, key, "a valid value"))
+            }
+        }
+    }
+}
+
+fn header_i64(req: &CommandRequest<'_>, name: &str) -> Result<i64, ShibatermError> {
+    match req.headers.get(name) {
+        Some(s) => match s.parse::<i64>() {
+            Ok(n) => Ok(n)
+            Err(_) => Err(
+                ShibatermError::Other { message: format("missing or invalid {name} header") },
+            )
+        }
+        None => Err(ShibatermError::Other { message: format("missing or invalid {name} header") })
+    }
+}
+
+fn header_u32(req: &CommandRequest<'_>, name: &str) -> Result<u32, ShibatermError> {
+    match req.headers.get(name) {
+        Some(s) => match s.parse::<u32>() {
+            Ok(n) => Ok(n)
+            Err(_) => Err(
+                ShibatermError::Other { message: format("missing or invalid {name} header") },
+            )
+        }
+        None => Err(ShibatermError::Other { message: format("missing or invalid {name} header") })
+    }
+}
+
+fn handle_get_config(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    ok(appearance::get_config(req.state))
+}
+
+fn handle_get_config_path(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    ok(appearance::get_config_path())
+}
+
+fn handle_list_monospace_fonts(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let fonts = seam_fonts(req, "list_monospace_fonts")?
+    // Spawning and joining gives the same shape.
+    let worker = thread::spawn(move fn() { fonts() })
+    let faces = worker.join().map_err(
+        fn(e) {
+            ShibatermError::Other { message: format(
+                "background command task failed to join: {}",
+                e.message(),
+            ) }
+        },
+    )?
+    ok(appearance::list_monospace_fonts(&faces)?)
+}
+
+fn handle_reveal_app_file(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_which = arg_json_typed::<AppFile>(req, "reveal_app_file", "which")?
+    let reveal = seam_reveal(req, "reveal_app_file")?
+    appearance::reveal_app_file(v_which, reveal)?
+    Ok(Value::Null)
+}
+
+fn handle_get_integrations(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    ok(integrations::get_integrations(req.state)?)
+}
+
+fn handle_get_claude_hooks_status(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    ok(integrations::get_claude_hooks_status(req.state)?)
+}
+
+fn handle_install_claude_hooks(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    ok(integrations::install_claude_hooks(req.state)?)
+}
+
+fn handle_uninstall_claude_hooks(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    ok(integrations::uninstall_claude_hooks(req.state)?)
+}
+
+fn handle_was_config_corrupted_on_startup(req: &CommandRequest<'_>) -> Result<
+    Value,
+    ShibatermError,
+> {
+    ok(appearance::was_config_corrupted_on_startup(req.state))
+}
+
+fn handle_config_corrupt_backup_path(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    ok(appearance::config_corrupt_backup_path(req.state))
+}
+
+fn handle_get_config_warnings(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    ok(appearance::get_config_warnings(req.state))
+}
+
+fn handle_save_appearance(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_appearance = arg_json_typed::<AppearanceConfig>(req, "save_appearance", "appearance")?
+    appearance::save_appearance(req.state, v_appearance)?
+    Ok(Value::Null)
+}
+
+fn handle_save_notifications(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_notifications = arg_json_typed::<NotificationsConfig>(
+        req,
+        "save_notifications",
+        "notifications",
+    )?
+    appearance::save_notifications(req.state, v_notifications)?
+    Ok(Value::Null)
+}
+
+fn handle_save_transcripts(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_transcripts = arg_json_typed::<TranscriptsConfig>(req, "save_transcripts", "transcripts")?
+    appearance::save_transcripts(req.state, v_transcripts)?
+    Ok(Value::Null)
+}
+
+fn handle_save_dormancy(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_dormancy = arg_json_typed::<DormancyConfig>(req, "save_dormancy", "dormancy")?
+    appearance::save_dormancy(req.state, v_dormancy)?
+    Ok(Value::Null)
+}
+
+fn handle_save_updates(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_updates = arg_json_typed::<UpdatesConfig>(req, "save_updates", "updates")?
+    appearance::save_updates(req.state, v_updates)?
+    Ok(Value::Null)
+}
+
+fn handle_save_billing(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_billing_mode = arg_json_typed::<BillingMode>(req, "save_billing", "billingMode")?
+    let v_monthly_fee_usd = arg_opt_f64(req, "save_billing", "monthlyFeeUsd")?
+    appearance::save_billing(req.state, v_billing_mode, v_monthly_fee_usd)?
+    Ok(Value::Null)
+}
+
+fn handle_save_budgets(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_budgets = arg_json_typed::<BudgetsConfig>(req, "save_budgets", "budgets")?
+    appearance::save_budgets(req.state, v_budgets)?
+    Ok(Value::Null)
+}
+
+fn handle_save_actions(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_actions = arg_json_typed::<ActionsConfig>(req, "save_actions", "actions")?
+    appearance::save_actions(req.state, v_actions)?
+    Ok(Value::Null)
+}
+
+fn handle_save_shortcuts(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_shortcuts = arg_json_typed::<Map<String, String>>(req, "save_shortcuts", "shortcuts")?
+    appearance::save_shortcuts(req.state, v_shortcuts)?
+    Ok(Value::Null)
+}
+
+fn handle_save_sidebar(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_sidebar = arg_json_typed::<SidebarConfig>(req, "save_sidebar", "sidebar")?
+    appearance::save_sidebar(req.state, v_sidebar)?
+    Ok(Value::Null)
+}
+
+fn handle_save_terminal_permissions(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_terminal_permissions = arg_json_typed::<TerminalPermissionsConfig>(
+        req,
+        "save_terminal_permissions",
+        "terminalPermissions",
+    )?
+    appearance::save_terminal_permissions(req.state, v_terminal_permissions)?
+    Ok(Value::Null)
+}
+
+fn handle_set_app_frontmost(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_frontmost = arg_bool(req, "set_app_frontmost", "frontmost")?
+    appearance::set_app_frontmost(req.state, v_frontmost)?
+    Ok(Value::Null)
+}
+
+fn handle_set_focused_sessions(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let window_label = seam_window_label(req, "set_focused_sessions")?
+    let v_session_ids = arg_vec_i64(req, "set_focused_sessions", "sessionIds")?
+    appearance::set_focused_sessions(req.state, &window_label, v_session_ids)
+    Ok(Value::Null)
+}
+
+fn handle_renderer_heartbeat(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let window_label = seam_window_label(req, "renderer_heartbeat")?
+    let now_ms = seam_now_ms(req, "renderer_heartbeat")?
+    appearance::renderer_heartbeat(req.state, &window_label, now_ms)
+    Ok(Value::Null)
+}
+
+fn handle_log_diagnostic(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_payload = arg_string(req, "log_diagnostic", "payload")?
+    appearance::log_diagnostic(&v_payload)
+    Ok(Value::Null)
+}
+
+fn handle_export_settings(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_redact_for_sharing = arg_bool(req, "export_settings", "redactForSharing")?
+    ok(backup::export_settings(req.state, v_redact_for_sharing)?)
+}
+
+fn handle_export_settings_to_path(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_path = arg_string(req, "export_settings_to_path", "path")?
+    let v_redact_for_sharing = arg_bool(req, "export_settings_to_path", "redactForSharing")?
+    backup::export_settings_to_path(req.state, v_path, v_redact_for_sharing)?
+    ok(())
+}
+
+fn handle_import_settings_from_path(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_path = arg_string(req, "import_settings_from_path", "path")?
+    let v_mode = arg_string(req, "import_settings_from_path", "mode")?
+    let v_sha256 = arg_opt_string(req, "import_settings_from_path", "sha256")?
+    ok(backup::import_settings_from_path(req.state, v_path, v_mode, v_sha256)?)
+}
+
+fn handle_inspect_import_file(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_path = arg_string(req, "inspect_import_file", "path")?
+    ok(backup::inspect_import_file(v_path)?)
+}
+
+fn handle_inspect_import_paths_from_path(req: &CommandRequest<'_>) -> Result<
+    Value,
+    ShibatermError,
+> {
+    let v_path = arg_string(req, "inspect_import_paths_from_path", "path")?
+    let v_sha256 = arg_string(req, "inspect_import_paths_from_path", "sha256")?
+    ok(backup::inspect_import_paths_from_path(v_path, v_sha256)?)
+}
+
+fn handle_inspect_import_config_from_path(req: &CommandRequest<'_>) -> Result<
+    Value,
+    ShibatermError,
+> {
+    let v_path = arg_string(req, "inspect_import_config_from_path", "path")?
+    let v_mode = arg_string(req, "inspect_import_config_from_path", "mode")?
+    let v_sha256 = arg_string(req, "inspect_import_config_from_path", "sha256")?
+    let report = backup::inspect_import_config_from_path(req.state, v_path, v_mode, v_sha256)?
+    Ok(Value::object(config_merge_report_json(&report)))
+}
+
+fn handle_import_settings(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_json = arg_string(req, "import_settings", "json")?
+    let v_mode = arg_string(req, "import_settings", "mode")?
+    ok(backup::import_settings(req.state, v_json, v_mode)?)
+}
+
+fn handle_write_export_to_path(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_path = arg_string(req, "write_export_to_path", "path")?
+    let v_contents = arg_string(req, "write_export_to_path", "contents")?
+    backup::write_export_to_path(v_path, v_contents)?
+    Ok(Value::Null)
+}
+
+fn handle_write_data_export_to_path(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_path = arg_string(req, "write_data_export_to_path", "path")?
+    let v_contents = arg_string(req, "write_data_export_to_path", "contents")?
+    backup::write_data_export_to_path(v_path, v_contents)?
+    Ok(Value::Null)
+}
+
+fn handle_read_import_from_path(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_path = arg_string(req, "read_import_from_path", "path")?
+    ok(backup::read_import_from_path(v_path)?)
+}
+
+fn handle_inspect_import_paths(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_json = arg_string(req, "inspect_import_paths", "json")?
+    ok(backup::inspect_import_paths(v_json)?)
+}
+
+fn handle_inspect_import_config(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_json = arg_string(req, "inspect_import_config", "json")?
+    let v_mode = arg_string(req, "inspect_import_config", "mode")?
+    let report = backup::inspect_import_config(req.state, v_json, v_mode)?
+    Ok(Value::object(config_merge_report_json(&report)))
+}
+
+fn handle_get_session_digest(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_since = arg_datetime(req, "get_session_digest", "since")?
+    let v_until = arg_datetime(req, "get_session_digest", "until")?
+    ok(digest::get_session_digest(req.state, v_since, v_until)?)
+}
+
+fn handle_export_digest(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_path = arg_string(req, "export_digest", "path")?
+    let v_since = arg_datetime(req, "export_digest", "since")?
+    let v_until = arg_datetime(req, "export_digest", "until")?
+    ok(digest::export_digest(req.state, &v_path, v_since, v_until)?)
+}
+
+fn handle_digest_markdown(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_since = arg_datetime(req, "digest_markdown", "since")?
+    let v_until = arg_datetime(req, "digest_markdown", "until")?
+    ok(digest::digest_markdown(req.state, v_since, v_until)?)
+}
+
+fn handle_session_handoff_pack(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_session_id = arg_i64(req, "session_handoff_pack", "sessionId")?
+    let v_last_n = arg_opt_usize(req, "session_handoff_pack", "lastN")?
+    ok(handoff::session_handoff_pack(req.state, v_session_id, v_last_n)?)
+}
+
+fn handle_get_budget_status(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    ok(budgets::get_budget_status(req.state)?)
+}
+
+fn handle_list_remote_hosts(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    ok(sessions::list_remote_hosts(req.state)?)
+}
+
+fn handle_list_fan_out_group(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_group = arg_string(req, "list_fan_out_group", "group")?
+    ok(sessions::list_fan_out_group(req.state, &v_group)?)
+}
+
+fn handle_get_fork_lineage(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_session_id = arg_i64(req, "get_fork_lineage", "sessionId")?
+    ok(sessions::get_fork_lineage(req.state, v_session_id)?)
+}
+
+fn handle_set_session_tags(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let Some(emit_tags) = req.seams.emit_tags else {
+        return Err(missing_seam("set_session_tags emit_tags"))
+    }
+    let v_session_id = arg_i64(req, "set_session_tags", "sessionId")?
+    let v_tags = arg_vec_string(req, "set_session_tags", "tags")?
+    ok(sessions::set_session_tags(req.state, emit_tags, v_session_id, &v_tags)?)
+}
+
+fn handle_set_sessions_tags(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let Some(emit_tags) = req.seams.emit_tags else {
+        return Err(missing_seam("set_sessions_tags emit_tags"))
+    }
+    let v_session_ids = arg_vec_i64(req, "set_sessions_tags", "sessionIds")?
+    let v_tags = arg_vec_string(req, "set_sessions_tags", "tags")?
+    let by_session = tags::set_sessions_tags(req.state, emit_tags, v_session_ids, v_tags)?
+    Ok(Value::object(string_key_map_json(&by_session)))
+}
+
+fn handle_list_session_tags(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    ok(sessions::list_session_tags(req.state)?)
+}
+
+fn handle_list_sessions_by_tag(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_tag = arg_string(req, "list_sessions_by_tag", "tag")?
+    let v_limit = arg_opt_u32(req, "list_sessions_by_tag", "limit")?
+    ok(sessions::list_sessions_by_tag(req.state, &v_tag, v_limit)?)
+}
+
+fn handle_list_failed_sessions(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_since = arg_datetime(req, "list_failed_sessions", "since")?
+    let v_limit = arg_opt_u32(req, "list_failed_sessions", "limit")?
+    ok(sessions::list_failed_sessions(req.state, v_since, v_limit)?)
+}
+
+fn handle_list_sessions_by_branch(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_branch = arg_string(req, "list_sessions_by_branch", "branch")?
+    let v_limit = arg_opt_u32(req, "list_sessions_by_branch", "limit")?
+    ok(sessions::list_sessions_by_branch(req.state, &v_branch, v_limit)?)
+}
+
+fn handle_list_session_presets(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_scope = arg_string(req, "list_session_presets", "scope")?
+    ok(sessions::list_session_presets(req.state, &v_scope)?)
+}
+
+fn handle_record_session_preset(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_preset = arg_json_typed::<NewSessionPreset>(req, "record_session_preset", "preset")?
+    sessions::record_session_preset(req.state, &v_preset)?
+    Ok(Value::Null)
+}
+
+fn handle_delete_session_preset(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_id = arg_i64(req, "delete_session_preset", "id")?
+    ok(sessions::delete_session_preset(req.state, v_id)?)
+}
+
+fn handle_export_prompt_stats_csv(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_path = arg_string(req, "export_prompt_stats_csv", "path")?
+    ok(prompt_stats::export_prompt_stats_csv(req.state, &v_path)?)
+}
+
+fn handle_list_prompt_templates(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    ok(prompt_templates::list_prompt_templates(req.state)?)
+}
+
+fn handle_create_prompt_template(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_template = arg_json_typed::<NewPromptTemplate>(req, "create_prompt_template", "template")?
+    ok(prompt_templates::create_prompt_template(req.state, v_template)?)
+}
+
+fn handle_update_prompt_template(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_id = arg_i64(req, "update_prompt_template", "id")?
+    let v_template = arg_json_typed::<NewPromptTemplate>(req, "update_prompt_template", "template")?
+    ok(prompt_templates::update_prompt_template(req.state, v_id, v_template)?)
+}
+
+fn handle_delete_prompt_template(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_id = arg_i64(req, "delete_prompt_template", "id")?
+    ok(prompt_templates::delete_prompt_template(req.state, v_id)?)
+}
+
+fn handle_save_session_discovery(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_discovery = arg_json_typed::<SessionDiscoveryConfig>(
+        req,
+        "save_session_discovery",
+        "discovery",
+    )?
+    advanced::save_session_discovery(req.state, v_discovery)?
+    Ok(Value::Null)
+}
+
+fn handle_save_terminals(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_terminals = arg_json_typed::<TerminalsConfig>(req, "save_terminals", "terminals")?
+    advanced::save_terminals(req.state, v_terminals)?
+    Ok(Value::Null)
+}
+
+fn handle_list_declared_tools(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    ok(advanced::list_declared_tools(req.state)?)
+}
+
+fn handle_save_declared_tool(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_spec = arg_json_typed::<ToolSpec>(req, "save_declared_tool", "spec")?
+    advanced::save_declared_tool(req.state, v_spec)?
+    Ok(Value::Null)
+}
+
+fn handle_remove_declared_tool(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_id = arg_string(req, "remove_declared_tool", "id")?
+    advanced::remove_declared_tool(req.state, v_id)?
+    Ok(Value::Null)
+}
+
+fn handle_validate_declared_tool(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_spec = arg_json_typed::<ToolSpec>(req, "validate_declared_tool", "spec")?
+    ok(advanced::validate_declared_tool(&v_spec))
+}
+
+fn handle_list_favorites(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    ok(favorites::list_favorites(req.state)?)
+}
+
+fn handle_add_favorite(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_project_id = arg_i64(req, "add_favorite", "projectId")?
+    favorites::add_favorite(req.state, v_project_id)?
+    Ok(Value::Null)
+}
+
+fn handle_remove_favorite(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_project_id = arg_i64(req, "remove_favorite", "projectId")?
+    favorites::remove_favorite(req.state, v_project_id)?
+    Ok(Value::Null)
+}
+
+fn handle_get_session_git_context(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_session_id = arg_i64(req, "get_session_git_context", "sessionId")?
+    ok(git::get_session_git_context(req.state, v_session_id)?)
+}
+
+fn handle_get_session_diff(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_session_id = arg_i64(req, "get_session_diff", "sessionId")?
+    ok(git::get_session_diff(req.state, v_session_id)?)
+}
+
+fn handle_revert_session_commits(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_session_id = arg_i64(req, "revert_session_commits", "sessionId")?
+    ok(git::revert_session_commits(req.state, v_session_id)?)
+}
+
+fn handle_open_session_file(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_session_id = arg_i64(req, "open_session_file", "sessionId")?
+    let v_path = arg_string(req, "open_session_file", "path")?
+    let reveal = seam_reveal(req, "open_session_file")?
+    git::open_session_file(req.state, v_session_id, &v_path, reveal)?
+    Ok(Value::Null)
+}
+
+fn handle_edit_session_file(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_session_id = arg_i64(req, "edit_session_file", "sessionId")?
+    let v_path = arg_string(req, "edit_session_file", "path")?
+    git::edit_session_file(req.state, v_session_id, &v_path)?
+    Ok(Value::Null)
+}
+
+fn handle_place_session_file(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_session_id = arg_i64(req, "place_session_file", "sessionId")?
+    let v_path = arg_string(req, "place_session_file", "path")?
+    ok(tools::place_session_file(req.state, v_session_id, &v_path)?)
+}
+
+fn handle_get_session_model_costs(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_session_id = arg_i64(req, "get_session_model_costs", "sessionId")?
+    ok(metrics::get_session_model_costs(req.state, v_session_id)?)
+}
+
+fn handle_get_session_cost_timeline(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_session_id = arg_i64(req, "get_session_cost_timeline", "sessionId")?
+    ok(metrics::get_session_cost_timeline(req.state, v_session_id)?)
+}
+
+fn handle_rescan_external_sessions(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    discovery::rescan_external_sessions(req.state)
+    Ok(Value::Null)
+}
+
+fn handle_scan_external_sessions_now(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let Some(notify) = &req.seams.notify else {
+        return Err(missing_seam("scan_external_sessions_now notify"))
+    }
+    task_discovery::scan_now(req.state, notify.as_ref())
+    Ok(Value::Null)
+}
+
+fn handle_wake_monitor(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    monitor::wake_monitor(req.state)
+    Ok(Value::Null)
+}
+
+fn handle_list_session_activity(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let activity = monitor::list_session_activity(req.state)
+    Ok(Value::object(activity_map_json(&activity)))
+}
+
+fn handle_list_stuck_sessions(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let stuck = monitor::list_stuck_sessions(req.state)
+    Ok(Value::object(i64_map_json(&stuck)))
+}
+
+fn handle_get_pricing_gaps(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    ok(pricing::get_pricing_gaps(req.state)?)
+}
+
+fn handle_set_model_price(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_prefix = arg_string(req, "set_model_price", "prefix")?
+    let v_price = arg_json_typed::<ModelPrice>(req, "set_model_price", "price")?
+    pricing::set_model_price(req.state, v_prefix, v_price)?
+    Ok(Value::Null)
+}
+
+fn handle_clear_model_price(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_prefix = arg_string(req, "clear_model_price", "prefix")?
+    pricing::clear_model_price(req.state, v_prefix)?
+    Ok(Value::Null)
+}
+
+fn handle_check_pricing_against_published(req: &CommandRequest<'_>) -> Result<
+    Value,
+    ShibatermError,
+> {
+    let v_markdown = arg_string(req, "check_pricing_against_published", "markdown")?
+    ok(pricing::check_pricing_against_published(req.state, v_markdown)?)
+}
+
+fn handle_list_priced_models(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    ok(pricing::list_priced_models(req.state)?)
+}
+
+fn handle_reprice_window(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_by_model = arg_json_typed::<Vec<ModelUsage>>(req, "reprice_window", "byModel")?
+    let v_target_model = arg_string(req, "reprice_window", "targetModel")?
+    ok(pricing::reprice_window(req.state, v_by_model, v_target_model)?)
+}
+
+fn handle_list_projects(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    ok(projects::list_projects(req.state)?)
+}
+
+fn handle_list_recent_projects(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_limit = arg_u32(req, "list_recent_projects", "limit")?
+    ok(projects::list_recent_projects(req.state, v_limit)?)
+}
+
+fn handle_update_project_color(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_project_id = arg_i64(req, "update_project_color", "projectId")?
+    let v_color = arg_opt_string(req, "update_project_color", "color")?
+    projects::update_project_color(req.state, v_project_id, v_color)?
+    Ok(Value::Null)
+}
+
+fn handle_set_project_workspace(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_project_id = arg_i64(req, "set_project_workspace", "projectId")?
+    let v_workspace = arg_opt_string(req, "set_project_workspace", "workspace")?
+    projects::set_project_workspace(req.state, v_project_id, v_workspace)?
+    Ok(Value::Null)
+}
+
+fn handle_set_project_archived(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_project_id = arg_i64(req, "set_project_archived", "projectId")?
+    let v_archived = arg_bool(req, "set_project_archived", "archived")?
+    projects::set_project_archived(req.state, v_project_id, v_archived)?
+    Ok(Value::Null)
+}
+
+fn handle_update_project_terminal_theme(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_project_id = arg_i64(req, "update_project_terminal_theme", "projectId")?
+    let v_theme = arg_opt_string(req, "update_project_terminal_theme", "theme")?
+    projects::update_project_terminal_theme(req.state, v_project_id, v_theme)?
+    Ok(Value::Null)
+}
+
+fn handle_set_project_auto_accept(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_project_id = arg_i64(req, "set_project_auto_accept", "projectId")?
+    let v_enabled = arg_bool(req, "set_project_auto_accept", "enabled")?
+    projects::set_project_auto_accept(req.state, v_project_id, v_enabled)?
+    Ok(Value::Null)
+}
+
+fn handle_set_project_transcripts_enabled(req: &CommandRequest<'_>) -> Result<
+    Value,
+    ShibatermError,
+> {
+    let v_project_id = arg_i64(req, "set_project_transcripts_enabled", "projectId")?
+    let v_enabled = arg_opt_bool(req, "set_project_transcripts_enabled", "enabled")?
+    projects::set_project_transcripts_enabled(req.state, v_project_id, v_enabled)?
+    Ok(Value::Null)
+}
+
+fn handle_set_project_notifications(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_project_id = arg_i64(req, "set_project_notifications", "projectId")?
+    let v_mode = arg_opt_string(req, "set_project_notifications", "mode")?
+    projects::set_project_notifications(req.state, v_project_id, v_mode)?
+    Ok(Value::Null)
+}
+
+fn handle_delete_project(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_project_id = arg_i64(req, "delete_project", "projectId")?
+    ok(projects::delete_project(req.state, v_project_id)?)
+}
+
+fn handle_write_pty(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    // An oversized body with a bad header errors on size, not header.
+    if req.raw_is_json {
+        return Err(
+            ShibatermError::Other { message: "write_pty payload must be raw bytes".to_string() },
+        )
+    }
+    if req.raw.len() > MAX_PTY_WRITE_BYTES {
+        return Err(
+            ShibatermError::Other { message: format(
+                "write_pty payload of {} bytes exceeds the {MAX_PTY_WRITE_BYTES} byte maximum",
+                req.raw.len(),
+            ) },
+        )
+    }
+    let session_id = header_i64(req, "x-session-id")?
+    pty::write_pty(req.state, session_id, &req.raw)?
+    Ok(Value::Null)
+}
+
+fn handle_grant_pty_credit(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_session_id = arg_i64(req, "grant_pty_credit", "sessionId")?
+    let v_bytes = arg_u64(req, "grant_pty_credit", "bytes")?
+    pty::grant_pty_credit(req.state, v_session_id, v_bytes)?
+    Ok(Value::Null)
+}
+
+fn handle_resize_pty(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_session_id = arg_i64(req, "resize_pty", "sessionId")?
+    let v_cols = arg_u16(req, "resize_pty", "cols")?
+    let v_rows = arg_u16(req, "resize_pty", "rows")?
+    pty::resize_pty(req.state, v_session_id, v_cols, v_rows)?
+    Ok(Value::Null)
+}
+
+fn handle_get_pty_replay(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_session_id = arg_i64(req, "get_pty_replay", "sessionId")?
+    let v_cols = arg_u16(req, "get_pty_replay", "cols")?
+    let v_rows = arg_u16(req, "get_pty_replay", "rows")?
+    ok(pty::get_pty_replay(req.state, v_session_id, v_cols, v_rows)?)
+}
+
+fn handle_get_pty_scrollback(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_session_id = arg_i64(req, "get_pty_scrollback", "sessionId")?
+    ok(transcripts::get_pty_scrollback(req.state, v_session_id)?)
+}
+
+fn handle_spawn_shell(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let Some(sink) = &req.seams.sink else {
+        return Err(missing_seam("spawn_shell sink"))
+    }
+    let v_session_id = arg_i64(req, "spawn_shell", "sessionId")?
+    ok(pty::spawn_shell(req.state, sink.clone(), v_session_id)?)
+}
+
+fn handle_set_terminal_label(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_terminal_id = arg_i64(req, "set_terminal_label", "terminalId")?
+    let v_label = arg_string(req, "set_terminal_label", "label")?
+    pty::set_terminal_label(req.state, v_terminal_id, &v_label)?
+    Ok(Value::Null)
+}
+
+fn handle_list_supporting_terminals(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_session_id = arg_i64(req, "list_supporting_terminals", "sessionId")?
+    ok(pty::list_supporting_terminals(req.state, v_session_id)?)
+}
+
+fn handle_list_all_supporting_terminals(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    ok(pty::list_all_supporting_terminals(req.state)?)
+}
+
+fn handle_resume_supporting_terminal(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let Some(sink) = &req.seams.sink else {
+        return Err(missing_seam("resume_supporting_terminal sink"))
+    }
+    let v_terminal_id = arg_i64(req, "resume_supporting_terminal", "terminalId")?
+    let v_session_id = arg_i64(req, "resume_supporting_terminal", "sessionId")?
+    pty::resume_supporting_terminal(req.state, sink.clone(), v_terminal_id, v_session_id)?
+    Ok(Value::Null)
+}
+
+fn handle_close_supporting_terminal(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_terminal_id = arg_i64(req, "close_supporting_terminal", "terminalId")?
+    pty::close_supporting_terminal(req.state, v_terminal_id)?
+    Ok(Value::Null)
+}
+
+fn handle_get_terminal_foreground_jobs(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_terminal_ids = arg_vec_i64(req, "get_terminal_foreground_jobs", "terminalIds")?
+    ok(pty::get_terminal_foreground_jobs(req.state, &v_terminal_ids)?)
+}
+
+fn handle_get_pty_diagnostics(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_session_id = arg_i64(req, "get_pty_diagnostics", "sessionId")?
+    ok(pty::get_pty_diagnostics(req.state, v_session_id)?)
+}
+
+fn handle_save_clipboard_image(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    if req.raw_is_json {
+        return Err(
+            ShibatermError::Other { message: "clipboard image payload must be raw pixel bytes".to_string() },
+        )
+    }
+    if req.headers.contains_key("x-image-format") {
+        return ok(pty::save_clipboard_file(&req.raw)?)
+    }
+    let width = header_u32(req, "x-image-width")?
+    let height = header_u32(req, "x-image-height")?
+    ok(pty::save_clipboard_image(&req.raw, width, height)?)
+}
+
+fn handle_list_sessions(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_project_id = arg_i64(req, "list_sessions", "projectId")?
+    ok(sessions::list_sessions(req.state, v_project_id)?)
+}
+
+fn handle_get_active_sessions(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    ok(sessions::get_active_sessions(req.state)?)
+}
+
+fn handle_get_open_tab_sessions(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    ok(sessions::get_open_tab_sessions(req.state)?)
+}
+
+fn handle_start_new_session(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_path = arg_string(req, "start_new_session", "path")?
+    let v_tool = arg_string(req, "start_new_session", "tool")?
+    let v_remote_host = arg_opt_string(req, "start_new_session", "remoteHost")?
+    let v_fan_out_group = arg_opt_string(req, "start_new_session", "fanOutGroup")?
+    ok(sessions::start_new_session(req.state, v_path, v_tool, v_remote_host, v_fan_out_group)?)
+}
+
+fn handle_start_worktree_session(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_path = arg_string(req, "start_worktree_session", "path")?
+    let v_tool = arg_string(req, "start_worktree_session", "tool")?
+    let v_branch = arg_string(req, "start_worktree_session", "branch")?
+    let v_remote_host = arg_opt_string(req, "start_worktree_session", "remoteHost")?
+    let v_fan_out_group = arg_opt_string(req, "start_worktree_session", "fanOutGroup")?
+    ok(
+        sessions::start_worktree_session(
+            req.state,
+            v_path,
+            v_tool,
+            v_branch,
+            v_remote_host,
+            v_fan_out_group,
+        )?,
+    )
+}
+
+fn handle_fork_session(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_session_id = arg_i64(req, "fork_session", "sessionId")?
+    ok(sessions::fork_session(req.state, v_session_id)?)
+}
+
+fn handle_can_fork_session(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_session_id = arg_i64(req, "can_fork_session", "sessionId")?
+    ok(sessions::can_fork_session(req.state, v_session_id)?)
+}
+
+fn handle_create_manual_session(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_project_id = arg_i64(req, "create_manual_session", "projectId")?
+    ok(sessions::create_manual_session(req.state, v_project_id)?)
+}
+
+fn handle_resume_session(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let Some(sink) = &req.seams.sink else {
+        return Err(missing_seam("resume_session sink"))
+    }
+    let Some(show_dialog) = req.seams.show_dialog else {
+        return Err(missing_seam("resume_session show_dialog"))
+    }
+    let v_session_id = arg_i64(req, "resume_session", "sessionId")?
+    let v_auto_accept_override = arg_opt_bool(req, "resume_session", "autoAcceptOverride")?
+    ok(
+        sessions::resume_session(
+            req.state,
+            sink.clone(),
+            show_dialog,
+            v_session_id,
+            v_auto_accept_override,
+        )?,
+    )
+}
+
+fn handle_close_session(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_session_id = arg_i64(req, "close_session", "sessionId")?
+    sessions::close_session(req.state, v_session_id)?
+    Ok(Value::Null)
+}
+
+fn handle_delete_session(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_session_id = arg_i64(req, "delete_session", "sessionId")?
+    ok(sessions::delete_session(req.state, v_session_id)?)
+}
+
+fn handle_undo_delete(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_token = arg_u64(req, "undo_delete", "token")?
+    ok(sessions::undo_delete(req.state, v_token)?)
+}
+
+fn handle_rename_session(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let Some(emit_title) = req.seams.emit_title else {
+        return Err(missing_seam("rename_session emit_title"))
+    }
+    let v_session_id = arg_i64(req, "rename_session", "sessionId")?
+    let v_title = arg_opt_string(req, "rename_session", "title")?
+    sessions::rename_session(req.state, emit_title, v_session_id, v_title)?
+    Ok(Value::Null)
+}
+
+fn handle_save_tab_order(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_positions = arg_positions(req, "save_tab_order", "positions")?
+    sessions::save_tab_order(req.state, &v_positions)?
+    Ok(Value::Null)
+}
+
+fn handle_get_session_metrics(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_project_id = arg_opt_i64(req, "get_session_metrics", "projectId")?
+    ok(sessions::get_session_metrics(req.state, v_project_id)?)
+}
+
+fn handle_list_session_events(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_session_id = arg_i64(req, "list_session_events", "sessionId")?
+    ok(sessions::list_session_events(req.state, v_session_id)?)
+}
+
+fn handle_get_storage_stats(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    ok(storage::get_storage_stats(req.state)?)
+}
+
+fn handle_preview_session_purge(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_older_than_days = arg_u32(req, "preview_session_purge", "olderThanDays")?
+    ok(storage::preview_session_purge(req.state, v_older_than_days)?)
+}
+
+fn handle_purge_sessions_older_than(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_older_than_days = arg_u32(req, "purge_sessions_older_than", "olderThanDays")?
+    ok(storage::purge_sessions_older_than(req.state, v_older_than_days)?)
+}
+
+fn handle_compact_usage_samples(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_older_than_days = arg_u32(req, "compact_usage_samples", "olderThanDays")?
+    ok(storage::compact_usage_samples(req.state, v_older_than_days)?)
+}
+
+fn handle_transcript_retention_notice(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    ok(storage::transcript_retention_notice(req.state)?)
+}
+
+fn handle_get_discovery_scan_stats(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    ok(diagnostics::get_discovery_scan_stats(req.state)?)
+}
+
+fn handle_get_state_source_diagnosis(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_session_id = arg_i64(req, "get_state_source_diagnosis", "sessionId")?
+    ok(diagnostics::get_state_source_diagnosis(req.state, v_session_id)?)
+}
+
+fn handle_list_tool_capabilities(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    ok(tools::list_tool_capabilities(req.state)?)
+}
+
+fn handle_get_session_resume_command(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_session_id = arg_i64(req, "get_session_resume_command", "sessionId")?
+    let v_auto_accept_override = arg_opt_bool(
+        req,
+        "get_session_resume_command",
+        "autoAcceptOverride",
+    )?
+    ok(tools::get_session_resume_command(req.state, v_session_id, v_auto_accept_override)?)
+}
+
+fn handle_get_exclude_dynamic_system_prompt_sections(req: &CommandRequest<'_>) -> Result<
+    Value,
+    ShibatermError,
+> {
+    ok(tools::get_exclude_dynamic_system_prompt_sections(req.state)?)
+}
+
+fn handle_save_exclude_dynamic_system_prompt_sections(req: &CommandRequest<'_>) -> Result<
+    Value,
+    ShibatermError,
+> {
+    let v_enabled = arg_bool(req, "save_exclude_dynamic_system_prompt_sections", "enabled")?
+    tools::save_exclude_dynamic_system_prompt_sections(req.state, v_enabled)?
+    Ok(Value::Null)
+}
+
+fn handle_list_remote_host_profiles(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    ok(tools::list_remote_host_profiles(req.state)?)
+}
+
+fn handle_save_remote_host_profile(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_profile = arg_json_typed::<RemoteHostProfile>(req, "save_remote_host_profile", "profile")?
+    tools::save_remote_host_profile(req.state, v_profile)?
+    Ok(Value::Null)
+}
+
+fn handle_remove_remote_host_profile(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_nickname = arg_string(req, "remove_remote_host_profile", "nickname")?
+    tools::remove_remote_host_profile(req.state, v_nickname)?
+    Ok(Value::Null)
+}
+
+fn handle_check_remote_occupancy(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_host = arg_string(req, "check_remote_occupancy", "host")?
+    let v_cwd = arg_string(req, "check_remote_occupancy", "cwd")?
+    ok(tools::check_remote_occupancy(req.state, &v_host, &v_cwd)?)
+}
+
+fn handle_get_session_transcript(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_session_id = arg_i64(req, "get_session_transcript", "sessionId")?
+    ok(transcripts::get_session_transcript(req.state, v_session_id)?)
+}
+
+fn handle_search_transcripts(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_query = arg_string(req, "search_transcripts", "query")?
+    let v_limit = arg_usize(req, "search_transcripts", "limit")?
+    let v_project_id = arg_opt_i64(req, "search_transcripts", "projectId")?
+    let v_tool = arg_opt_string(req, "search_transcripts", "tool")?
+    let v_since = arg_opt_datetime(req, "search_transcripts", "since")?
+    let v_tag = arg_opt_string(req, "search_transcripts", "tag")?
+    let v_branch = arg_opt_string(req, "search_transcripts", "branch")?
+    let v_regex = arg_opt_bool(req, "search_transcripts", "regex")?
+    let v_case_sensitive = arg_opt_bool(req, "search_transcripts", "caseSensitive")?
+    ok(
+        transcripts::search_transcripts(
+            req.state,
+            &v_query,
+            v_limit,
+            v_project_id,
+            v_tool,
+            v_since,
+            v_tag,
+            v_branch,
+            v_regex,
+            v_case_sensitive,
+        )?,
+    )
+}
+
+fn handle_search_conversations(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_query = arg_string(req, "search_conversations", "query")?
+    let v_role = arg_opt_string(req, "search_conversations", "role")?
+    let v_file = arg_opt_string(req, "search_conversations", "file")?
+    let v_tool = arg_opt_string(req, "search_conversations", "tool")?
+    let v_limit = arg_opt_usize(req, "search_conversations", "limit")?
+    ok(conversations::search_conversations(req.state, &v_query, v_role, v_file, v_tool, v_limit)?)
+}
+
+fn handle_list_conversation_tools(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_session_id = arg_opt_i64(req, "list_conversation_tools", "sessionId")?
+    ok(conversations::list_conversation_tools(req.state, v_session_id)?)
+}
+
+fn handle_preview_transcript_redaction(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_session_id = arg_i64(req, "preview_transcript_redaction", "sessionId")?
+    ok(transcripts::preview_transcript_redaction(req.state, v_session_id)?)
+}
+
+fn handle_session_secret_report(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_session_id = arg_i64(req, "session_secret_report", "sessionId")?
+    ok(transcripts::session_secret_report(req.state, v_session_id)?)
+}
+
+fn handle_purge_session_transcript(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_session_id = arg_i64(req, "purge_session_transcript", "sessionId")?
+    transcripts::purge_session_transcript(req.state, v_session_id)?
+    Ok(Value::Null)
+}
+
+fn handle_export_session_transcript(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_session_id = arg_i64(req, "export_session_transcript", "sessionId")?
+    let v_path = arg_string(req, "export_session_transcript", "path")?
+    ok(transcripts::export_session_transcript(req.state, v_session_id, &v_path)?)
+}
+
+fn handle_session_transcript_markdown(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_session_id = arg_i64(req, "session_transcript_markdown", "sessionId")?
+    ok(transcripts::session_transcript_markdown(req.state, v_session_id)?)
+}
+
+fn handle_export_transcripts(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_dir = arg_string(req, "export_transcripts", "dir")?
+    let v_project_id = arg_opt_i64(req, "export_transcripts", "projectId")?
+    let v_tool = arg_opt_string(req, "export_transcripts", "tool")?
+    let v_since = arg_opt_datetime(req, "export_transcripts", "since")?
+    let v_until = arg_opt_datetime(req, "export_transcripts", "until")?
+    ok(transcripts::export_transcripts(req.state, &v_dir, v_project_id, v_tool, v_since, v_until)?)
+}
+
+fn handle_get_activity_trends(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_since = arg_datetime(req, "get_activity_trends", "since")?
+    let v_until = arg_datetime(req, "get_activity_trends", "until")?
+    ok(trends::get_activity_trends(req.state, v_since, v_until)?)
+}
+
+fn handle_export_trends(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_path = arg_string(req, "export_trends", "path")?
+    let v_since = arg_datetime(req, "export_trends", "since")?
+    let v_until = arg_datetime(req, "export_trends", "until")?
+    ok(trends::export_trends(req.state, v_path, v_since, v_until)?)
+}
+
+fn handle_trends_markdown(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_since = arg_datetime(req, "trends_markdown", "since")?
+    let v_until = arg_datetime(req, "trends_markdown", "until")?
+    ok(trends::trends_markdown(req.state, v_since, v_until)?)
+}
+
+fn handle_get_project_wait_time(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_project_id = arg_i64(req, "get_project_wait_time", "projectId")?
+    ok(trends::get_project_wait_time(req.state, v_project_id)?)
+}
+
+fn handle_open_new_window(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let v_session_id = arg_opt_i64(req, "open_new_window", "sessionId")?
+    let v_open_windows = seam_open_windows(req, "open_new_window")?
+    if v_open_windows >= window::MAX_WINDOWS {
+        return Err(window::too_many_windows_error())
+    }
+    let open = seam_open_window(req, "open_new_window")?
+    ok(window::open_new_window(v_open_windows, v_session_id, open)?)
+}
+
+fn handle_set_pty_subscriptions(req: &CommandRequest<'_>) -> Result<Value, ShibatermError> {
+    let routes = &req.seams.routes
+    let Some(routes) = routes else {
+        return Err(missing_seam("set_pty_subscriptions routes"))
+    }
+    let Some(sink) = &req.seams.pty_sink else {
+        return Err(missing_seam("set_pty_subscriptions pty_sink"))
+    }
+    let window_label = seam_window_label(req, "set_pty_subscriptions")?
+    let v_tab_ids = arg_vec_i64(req, "set_pty_subscriptions", "tabIds")?
+    window::set_pty_subscriptions(req.state, routes, &window_label, &v_tab_ids, sink.clone())
+    Ok(Value::Null)
+}
+
+pub static COMMANDS: &[CommandSpec] = &[
+    CommandSpec { name: "get_config", args: &[], handler: handle_get_config },
+    CommandSpec { name: "get_config_path", args: &[], handler: handle_get_config_path },
+    CommandSpec { name: "list_monospace_fonts", args: &[], handler: handle_list_monospace_fonts },
+    CommandSpec { name: "reveal_app_file", args: &["which"], handler: handle_reveal_app_file },
+    CommandSpec { name: "get_integrations", args: &[], handler: handle_get_integrations },
+    CommandSpec {
+        name: "get_claude_hooks_status",
+        args: &[],
+        handler: handle_get_claude_hooks_status,
+    },
+    CommandSpec { name: "install_claude_hooks", args: &[], handler: handle_install_claude_hooks },
+    CommandSpec {
+        name: "uninstall_claude_hooks",
+        args: &[],
+        handler: handle_uninstall_claude_hooks,
+    },
+    CommandSpec {
+        name: "was_config_corrupted_on_startup",
+        args: &[],
+        handler: handle_was_config_corrupted_on_startup,
+    },
+    CommandSpec {
+        name: "config_corrupt_backup_path",
+        args: &[],
+        handler: handle_config_corrupt_backup_path,
+    },
+    CommandSpec { name: "get_config_warnings", args: &[], handler: handle_get_config_warnings },
+    CommandSpec { name: "save_appearance", args: &["appearance"], handler: handle_save_appearance },
+    CommandSpec {
+        name: "save_notifications",
+        args: &["notifications"],
+        handler: handle_save_notifications,
+    },
+    CommandSpec {
+        name: "save_transcripts",
+        args: &["transcripts"],
+        handler: handle_save_transcripts,
+    },
+    CommandSpec { name: "save_dormancy", args: &["dormancy"], handler: handle_save_dormancy },
+    CommandSpec { name: "save_updates", args: &["updates"], handler: handle_save_updates },
+    CommandSpec {
+        name: "save_billing",
+        args: &["billingMode", "monthlyFeeUsd"],
+        handler: handle_save_billing,
+    },
+    CommandSpec { name: "save_budgets", args: &["budgets"], handler: handle_save_budgets },
+    CommandSpec { name: "save_actions", args: &["actions"], handler: handle_save_actions },
+    CommandSpec { name: "save_shortcuts", args: &["shortcuts"], handler: handle_save_shortcuts },
+    CommandSpec { name: "save_sidebar", args: &["sidebar"], handler: handle_save_sidebar },
+    CommandSpec {
+        name: "save_terminal_permissions",
+        args: &["terminalPermissions"],
+        handler: handle_save_terminal_permissions,
+    },
+    CommandSpec {
+        name: "set_app_frontmost",
+        args: &["frontmost"],
+        handler: handle_set_app_frontmost,
+    },
+    CommandSpec {
+        name: "set_focused_sessions",
+        args: &["sessionIds"],
+        handler: handle_set_focused_sessions,
+    },
+    CommandSpec { name: "renderer_heartbeat", args: &[], handler: handle_renderer_heartbeat },
+    CommandSpec { name: "log_diagnostic", args: &["payload"], handler: handle_log_diagnostic },
+    CommandSpec {
+        name: "export_settings",
+        args: &["redactForSharing"],
+        handler: handle_export_settings,
+    },
+    CommandSpec {
+        name: "export_settings_to_path",
+        args: &["path", "redactForSharing"],
+        handler: handle_export_settings_to_path,
+    },
+    CommandSpec {
+        name: "import_settings_from_path",
+        args: &["path", "mode", "sha256"],
+        handler: handle_import_settings_from_path,
+    },
+    CommandSpec {
+        name: "inspect_import_file",
+        args: &["path"],
+        handler: handle_inspect_import_file,
+    },
+    CommandSpec {
+        name: "inspect_import_paths_from_path",
+        args: &["path", "sha256"],
+        handler: handle_inspect_import_paths_from_path,
+    },
+    CommandSpec {
+        name: "inspect_import_config_from_path",
+        args: &["path", "mode", "sha256"],
+        handler: handle_inspect_import_config_from_path,
+    },
+    CommandSpec {
+        name: "import_settings",
+        args: &["json", "mode"],
+        handler: handle_import_settings,
+    },
+    CommandSpec {
+        name: "write_export_to_path",
+        args: &["path", "contents"],
+        handler: handle_write_export_to_path,
+    },
+    CommandSpec {
+        name: "write_data_export_to_path",
+        args: &["path", "contents"],
+        handler: handle_write_data_export_to_path,
+    },
+    CommandSpec {
+        name: "read_import_from_path",
+        args: &["path"],
+        handler: handle_read_import_from_path,
+    },
+    CommandSpec {
+        name: "inspect_import_paths",
+        args: &["json"],
+        handler: handle_inspect_import_paths,
+    },
+    CommandSpec {
+        name: "inspect_import_config",
+        args: &["json", "mode"],
+        handler: handle_inspect_import_config,
+    },
+    CommandSpec {
+        name: "get_session_digest",
+        args: &["since", "until"],
+        handler: handle_get_session_digest,
+    },
+    CommandSpec {
+        name: "export_digest",
+        args: &["path", "since", "until"],
+        handler: handle_export_digest,
+    },
+    CommandSpec {
+        name: "digest_markdown",
+        args: &["since", "until"],
+        handler: handle_digest_markdown,
+    },
+    CommandSpec {
+        name: "session_handoff_pack",
+        args: &["sessionId", "lastN"],
+        handler: handle_session_handoff_pack,
+    },
+    CommandSpec { name: "get_budget_status", args: &[], handler: handle_get_budget_status },
+    CommandSpec { name: "list_remote_hosts", args: &[], handler: handle_list_remote_hosts },
+    CommandSpec {
+        name: "list_fan_out_group",
+        args: &["group"],
+        handler: handle_list_fan_out_group,
+    },
+    CommandSpec {
+        name: "get_fork_lineage",
+        args: &["sessionId"],
+        handler: handle_get_fork_lineage,
+    },
+    CommandSpec {
+        name: "set_session_tags",
+        args: &["sessionId", "tags"],
+        handler: handle_set_session_tags,
+    },
+    CommandSpec {
+        name: "set_sessions_tags",
+        args: &["sessionIds", "tags"],
+        handler: handle_set_sessions_tags,
+    },
+    CommandSpec { name: "list_session_tags", args: &[], handler: handle_list_session_tags },
+    CommandSpec {
+        name: "list_sessions_by_tag",
+        args: &["tag", "limit"],
+        handler: handle_list_sessions_by_tag,
+    },
+    CommandSpec {
+        name: "list_failed_sessions",
+        args: &["since", "limit"],
+        handler: handle_list_failed_sessions,
+    },
+    CommandSpec {
+        name: "list_sessions_by_branch",
+        args: &["branch", "limit"],
+        handler: handle_list_sessions_by_branch,
+    },
+    CommandSpec {
+        name: "list_session_presets",
+        args: &["scope"],
+        handler: handle_list_session_presets,
+    },
+    CommandSpec {
+        name: "record_session_preset",
+        args: &["preset"],
+        handler: handle_record_session_preset,
+    },
+    CommandSpec {
+        name: "delete_session_preset",
+        args: &["id"],
+        handler: handle_delete_session_preset,
+    },
+    CommandSpec {
+        name: "export_prompt_stats_csv",
+        args: &["path"],
+        handler: handle_export_prompt_stats_csv,
+    },
+    CommandSpec { name: "list_prompt_templates", args: &[], handler: handle_list_prompt_templates },
+    CommandSpec {
+        name: "create_prompt_template",
+        args: &["template"],
+        handler: handle_create_prompt_template,
+    },
+    CommandSpec {
+        name: "update_prompt_template",
+        args: &["id", "template"],
+        handler: handle_update_prompt_template,
+    },
+    CommandSpec {
+        name: "delete_prompt_template",
+        args: &["id"],
+        handler: handle_delete_prompt_template,
+    },
+    CommandSpec {
+        name: "save_session_discovery",
+        args: &["discovery"],
+        handler: handle_save_session_discovery,
+    },
+    CommandSpec { name: "save_terminals", args: &["terminals"], handler: handle_save_terminals },
+    CommandSpec { name: "list_declared_tools", args: &[], handler: handle_list_declared_tools },
+    CommandSpec { name: "save_declared_tool", args: &["spec"], handler: handle_save_declared_tool },
+    CommandSpec {
+        name: "remove_declared_tool",
+        args: &["id"],
+        handler: handle_remove_declared_tool,
+    },
+    CommandSpec {
+        name: "validate_declared_tool",
+        args: &["spec"],
+        handler: handle_validate_declared_tool,
+    },
+    CommandSpec { name: "list_favorites", args: &[], handler: handle_list_favorites },
+    CommandSpec { name: "add_favorite", args: &["projectId"], handler: handle_add_favorite },
+    CommandSpec { name: "remove_favorite", args: &["projectId"], handler: handle_remove_favorite },
+    CommandSpec {
+        name: "get_session_git_context",
+        args: &["sessionId"],
+        handler: handle_get_session_git_context,
+    },
+    CommandSpec {
+        name: "get_session_diff",
+        args: &["sessionId"],
+        handler: handle_get_session_diff,
+    },
+    CommandSpec {
+        name: "revert_session_commits",
+        args: &["sessionId"],
+        handler: handle_revert_session_commits,
+    },
+    CommandSpec {
+        name: "open_session_file",
+        args: &["sessionId", "path"],
+        handler: handle_open_session_file,
+    },
+    CommandSpec {
+        name: "edit_session_file",
+        args: &["sessionId", "path"],
+        handler: handle_edit_session_file,
+    },
+    CommandSpec {
+        name: "place_session_file",
+        args: &["sessionId", "path"],
+        handler: handle_place_session_file,
+    },
+    CommandSpec {
+        name: "get_session_model_costs",
+        args: &["sessionId"],
+        handler: handle_get_session_model_costs,
+    },
+    CommandSpec {
+        name: "get_session_cost_timeline",
+        args: &["sessionId"],
+        handler: handle_get_session_cost_timeline,
+    },
+    CommandSpec {
+        name: "rescan_external_sessions",
+        args: &[],
+        handler: handle_rescan_external_sessions,
+    },
+    CommandSpec {
+        name: "scan_external_sessions_now",
+        args: &[],
+        handler: handle_scan_external_sessions_now,
+    },
+    CommandSpec { name: "wake_monitor", args: &[], handler: handle_wake_monitor },
+    CommandSpec { name: "list_session_activity", args: &[], handler: handle_list_session_activity },
+    CommandSpec { name: "list_stuck_sessions", args: &[], handler: handle_list_stuck_sessions },
+    CommandSpec { name: "get_pricing_gaps", args: &[], handler: handle_get_pricing_gaps },
+    CommandSpec {
+        name: "set_model_price",
+        args: &["prefix", "price"],
+        handler: handle_set_model_price,
+    },
+    CommandSpec { name: "clear_model_price", args: &["prefix"], handler: handle_clear_model_price },
+    CommandSpec {
+        name: "check_pricing_against_published",
+        args: &["markdown"],
+        handler: handle_check_pricing_against_published,
+    },
+    CommandSpec { name: "list_priced_models", args: &[], handler: handle_list_priced_models },
+    CommandSpec {
+        name: "reprice_window",
+        args: &["byModel", "targetModel"],
+        handler: handle_reprice_window,
+    },
+    CommandSpec { name: "list_projects", args: &[], handler: handle_list_projects },
+    CommandSpec {
+        name: "list_recent_projects",
+        args: &["limit"],
+        handler: handle_list_recent_projects,
+    },
+    CommandSpec {
+        name: "update_project_color",
+        args: &["projectId", "color"],
+        handler: handle_update_project_color,
+    },
+    CommandSpec {
+        name: "set_project_workspace",
+        args: &["projectId", "workspace"],
+        handler: handle_set_project_workspace,
+    },
+    CommandSpec {
+        name: "set_project_archived",
+        args: &["projectId", "archived"],
+        handler: handle_set_project_archived,
+    },
+    CommandSpec {
+        name: "update_project_terminal_theme",
+        args: &["projectId", "theme"],
+        handler: handle_update_project_terminal_theme,
+    },
+    CommandSpec {
+        name: "set_project_auto_accept",
+        args: &["projectId", "enabled"],
+        handler: handle_set_project_auto_accept,
+    },
+    CommandSpec {
+        name: "set_project_transcripts_enabled",
+        args: &["projectId", "enabled"],
+        handler: handle_set_project_transcripts_enabled,
+    },
+    CommandSpec {
+        name: "set_project_notifications",
+        args: &["projectId", "mode"],
+        handler: handle_set_project_notifications,
+    },
+    CommandSpec { name: "delete_project", args: &["projectId"], handler: handle_delete_project },
+    CommandSpec { name: "write_pty", args: &[], handler: handle_write_pty },
+    CommandSpec {
+        name: "grant_pty_credit",
+        args: &["sessionId", "bytes"],
+        handler: handle_grant_pty_credit,
+    },
+    CommandSpec {
+        name: "resize_pty",
+        args: &["sessionId", "cols", "rows"],
+        handler: handle_resize_pty,
+    },
+    CommandSpec {
+        name: "get_pty_replay",
+        args: &["sessionId", "cols", "rows"],
+        handler: handle_get_pty_replay,
+    },
+    CommandSpec {
+        name: "get_pty_scrollback",
+        args: &["sessionId"],
+        handler: handle_get_pty_scrollback,
+    },
+    CommandSpec { name: "spawn_shell", args: &["sessionId"], handler: handle_spawn_shell },
+    CommandSpec {
+        name: "set_terminal_label",
+        args: &["terminalId", "label"],
+        handler: handle_set_terminal_label,
+    },
+    CommandSpec {
+        name: "list_supporting_terminals",
+        args: &["sessionId"],
+        handler: handle_list_supporting_terminals,
+    },
+    CommandSpec {
+        name: "list_all_supporting_terminals",
+        args: &[],
+        handler: handle_list_all_supporting_terminals,
+    },
+    CommandSpec {
+        name: "resume_supporting_terminal",
+        args: &["terminalId", "sessionId"],
+        handler: handle_resume_supporting_terminal,
+    },
+    CommandSpec {
+        name: "close_supporting_terminal",
+        args: &["terminalId"],
+        handler: handle_close_supporting_terminal,
+    },
+    CommandSpec {
+        name: "get_terminal_foreground_jobs",
+        args: &["terminalIds"],
+        handler: handle_get_terminal_foreground_jobs,
+    },
+    CommandSpec {
+        name: "get_pty_diagnostics",
+        args: &["sessionId"],
+        handler: handle_get_pty_diagnostics,
+    },
+    CommandSpec { name: "save_clipboard_image", args: &[], handler: handle_save_clipboard_image },
+    CommandSpec { name: "list_sessions", args: &["projectId"], handler: handle_list_sessions },
+    CommandSpec { name: "get_active_sessions", args: &[], handler: handle_get_active_sessions },
+    CommandSpec { name: "get_open_tab_sessions", args: &[], handler: handle_get_open_tab_sessions },
+    CommandSpec {
+        name: "start_new_session",
+        args: &["path", "tool", "remoteHost", "fanOutGroup"],
+        handler: handle_start_new_session,
+    },
+    CommandSpec {
+        name: "start_worktree_session",
+        args: &["path", "tool", "branch", "remoteHost", "fanOutGroup"],
+        handler: handle_start_worktree_session,
+    },
+    CommandSpec { name: "fork_session", args: &["sessionId"], handler: handle_fork_session },
+    CommandSpec {
+        name: "can_fork_session",
+        args: &["sessionId"],
+        handler: handle_can_fork_session,
+    },
+    CommandSpec {
+        name: "create_manual_session",
+        args: &["projectId"],
+        handler: handle_create_manual_session,
+    },
+    CommandSpec {
+        name: "resume_session",
+        args: &["sessionId", "autoAcceptOverride"],
+        handler: handle_resume_session,
+    },
+    CommandSpec { name: "close_session", args: &["sessionId"], handler: handle_close_session },
+    CommandSpec { name: "delete_session", args: &["sessionId"], handler: handle_delete_session },
+    CommandSpec { name: "undo_delete", args: &["token"], handler: handle_undo_delete },
+    CommandSpec {
+        name: "rename_session",
+        args: &["sessionId", "title"],
+        handler: handle_rename_session,
+    },
+    CommandSpec { name: "save_tab_order", args: &["positions"], handler: handle_save_tab_order },
+    CommandSpec {
+        name: "get_session_metrics",
+        args: &["projectId"],
+        handler: handle_get_session_metrics,
+    },
+    CommandSpec {
+        name: "list_session_events",
+        args: &["sessionId"],
+        handler: handle_list_session_events,
+    },
+    CommandSpec { name: "get_storage_stats", args: &[], handler: handle_get_storage_stats },
+    CommandSpec {
+        name: "preview_session_purge",
+        args: &["olderThanDays"],
+        handler: handle_preview_session_purge,
+    },
+    CommandSpec {
+        name: "purge_sessions_older_than",
+        args: &["olderThanDays"],
+        handler: handle_purge_sessions_older_than,
+    },
+    CommandSpec {
+        name: "compact_usage_samples",
+        args: &["olderThanDays"],
+        handler: handle_compact_usage_samples,
+    },
+    CommandSpec {
+        name: "transcript_retention_notice",
+        args: &[],
+        handler: handle_transcript_retention_notice,
+    },
+    CommandSpec {
+        name: "get_discovery_scan_stats",
+        args: &[],
+        handler: handle_get_discovery_scan_stats,
+    },
+    CommandSpec {
+        name: "get_state_source_diagnosis",
+        args: &["sessionId"],
+        handler: handle_get_state_source_diagnosis,
+    },
+    CommandSpec {
+        name: "list_tool_capabilities",
+        args: &[],
+        handler: handle_list_tool_capabilities,
+    },
+    CommandSpec {
+        name: "get_session_resume_command",
+        args: &["sessionId", "autoAcceptOverride"],
+        handler: handle_get_session_resume_command,
+    },
+    CommandSpec {
+        name: "get_exclude_dynamic_system_prompt_sections",
+        args: &[],
+        handler: handle_get_exclude_dynamic_system_prompt_sections,
+    },
+    CommandSpec {
+        name: "save_exclude_dynamic_system_prompt_sections",
+        args: &["enabled"],
+        handler: handle_save_exclude_dynamic_system_prompt_sections,
+    },
+    CommandSpec {
+        name: "list_remote_host_profiles",
+        args: &[],
+        handler: handle_list_remote_host_profiles,
+    },
+    CommandSpec {
+        name: "save_remote_host_profile",
+        args: &["profile"],
+        handler: handle_save_remote_host_profile,
+    },
+    CommandSpec {
+        name: "remove_remote_host_profile",
+        args: &["nickname"],
+        handler: handle_remove_remote_host_profile,
+    },
+    CommandSpec {
+        name: "check_remote_occupancy",
+        args: &["host", "cwd"],
+        handler: handle_check_remote_occupancy,
+    },
+    CommandSpec {
+        name: "get_session_transcript",
+        args: &["sessionId"],
+        handler: handle_get_session_transcript,
+    },
+    CommandSpec {
+        name: "search_transcripts",
+        args: &[
+            "query",
+            "limit",
+            "projectId",
+            "tool",
+            "since",
+            "tag",
+            "branch",
+            "regex",
+            "caseSensitive",
+        ],
+        handler: handle_search_transcripts,
+    },
+    CommandSpec {
+        name: "search_conversations",
+        args: &["query", "role", "file", "tool", "limit"],
+        handler: handle_search_conversations,
+    },
+    CommandSpec {
+        name: "list_conversation_tools",
+        args: &["sessionId"],
+        handler: handle_list_conversation_tools,
+    },
+    CommandSpec {
+        name: "preview_transcript_redaction",
+        args: &["sessionId"],
+        handler: handle_preview_transcript_redaction,
+    },
+    CommandSpec {
+        name: "session_secret_report",
+        args: &["sessionId"],
+        handler: handle_session_secret_report,
+    },
+    CommandSpec {
+        name: "purge_session_transcript",
+        args: &["sessionId"],
+        handler: handle_purge_session_transcript,
+    },
+    CommandSpec {
+        name: "export_session_transcript",
+        args: &["sessionId", "path"],
+        handler: handle_export_session_transcript,
+    },
+    CommandSpec {
+        name: "session_transcript_markdown",
+        args: &["sessionId"],
+        handler: handle_session_transcript_markdown,
+    },
+    CommandSpec {
+        name: "export_transcripts",
+        args: &["dir", "projectId", "tool", "since", "until"],
+        handler: handle_export_transcripts,
+    },
+    CommandSpec {
+        name: "get_activity_trends",
+        args: &["since", "until"],
+        handler: handle_get_activity_trends,
+    },
+    CommandSpec {
+        name: "export_trends",
+        args: &["path", "since", "until"],
+        handler: handle_export_trends,
+    },
+    CommandSpec {
+        name: "trends_markdown",
+        args: &["since", "until"],
+        handler: handle_trends_markdown,
+    },
+    CommandSpec {
+        name: "get_project_wait_time",
+        args: &["projectId"],
+        handler: handle_get_project_wait_time,
+    },
+    CommandSpec { name: "open_new_window", args: &["sessionId"], handler: handle_open_new_window },
+    CommandSpec {
+        name: "set_pty_subscriptions",
+        args: &["tabIds", "sink"],
+        handler: handle_set_pty_subscriptions,
+    },
+]

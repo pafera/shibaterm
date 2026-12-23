@@ -1,0 +1,1092 @@
+//! Tests for `metrics.shiba`.
+use std::time::SystemTime
+
+use pkg::base::types::{CostEstimate, ModelUsage, SessionStatus, TokenTotals}
+use pkg::config::pricing::PricingConfig
+use pkg::db::metrics::{IMPORTED_TOKEN_LIMIT, ResponseEntry, USAGE_BUCKET_SECS, rate_spike, usage_bucket_start, usage_day_label, usage_day_start}
+use pkg::db::schema::Database
+use pkg::db::test_support::{create_session_fixture_for_tests, seed_finished_session, session_fixture, setup, upsert_project_for_tests}
+use pkg::db::trends::LocalOffsets
+
+fn tok(input: i64, output: i64, cached: i64, cache_write: i64, cache_write_1h: i64) -> TokenTotals {
+    TokenTotals { input, output, cached, cache_write, cache_write_1h }
+}
+
+fn conn_exec(db: &Database, sql: &str, params: &[sqlite::Value]) {
+    let conn = db.conn().unwrap()
+    let result = conn.execute(sql, params)
+    db.pool.put(conn)
+    let _ = result.unwrap()
+}
+
+fn session_row(db: &Database, sid: i64) -> (TokenTotals, Option<String>, i64, String) {
+    let conn = db.conn().unwrap()
+    let row = conn.query_row(
+        "SELECT input_tokens, output_tokens, cached_tokens, cache_write_tokens, 0, model, subagent_tokens, status FROM sessions WHERE id = ?1",
+        &[sqlite::Value::Integer(sid)],
+        fn(r) {
+            let model = if r.is_null(5) {
+                None
+            } else {
+                Some(r.text_lossy(5))
+            }
+            Ok(
+                (
+                    tok(r.i64(0), r.i64(1), r.i64(2), r.i64(3), r.i64(4)),
+                    model,
+                    r.i64(6),
+                    r.text_lossy(7),
+                ),
+            )
+        },
+    ).unwrap()
+    db.pool.put(conn)
+    row
+}
+
+fn usage_of(db: &Database, sid: i64) -> TokenTotals {
+    session_row(db, sid).0
+}
+
+fn model_of(db: &Database, sid: i64) -> Option<String> {
+    session_row(db, sid).1
+}
+
+fn exec_batch(db: &Database, sql: &str) {
+    let conn = db.conn().unwrap()
+    let result = conn.exec(sql)
+    db.pool.put(conn)
+    result.unwrap()
+}
+
+fn db_with_session() -> (Database, i64) {
+    let (db, proj) = setup().unwrap()
+    let sid = create_session_fixture_for_tests(
+        &db,
+        proj,
+        "claude-code",
+        None,
+        None,
+        "/tmp/p",
+    ).unwrap()
+    (db, sid)
+}
+
+fn project_of(db: &Database, sid: i64) -> i64 {
+    let conn = db.conn().unwrap()
+    let pid = conn.query_row(
+        "SELECT project_id FROM sessions WHERE id = ?1",
+        &[sqlite::Value::Integer(sid)],
+        fn(r) { Ok(r.i64(0)) },
+    ).unwrap()
+    db.pool.put(conn)
+    pid
+}
+
+#[test]
+fn session_metrics_counts_statuses_and_averages_only_finished_sessions() {
+    let (db, proj) = setup().unwrap()
+    seed_finished_session(&db, proj, "claude-code", 1, 10).unwrap()
+    seed_finished_session(&db, proj, "claude-code", 2, 30).unwrap()
+    create_session_fixture_for_tests(
+        &db,
+        proj,
+        "claude-code",
+        None,
+        None,
+        "/code/testproj",
+    ).unwrap()
+    let m = db.session_metrics(Some(proj), LocalOffsets::from_minutes(0)).unwrap()
+    assert_eq(m.total, 3)
+    assert_eq(m.live, 1)
+    assert_eq(m.ended, 2)
+    assert_eq(m.crashed, 0)
+    assert_eq(m.avg_duration_secs, Some(20 * 60))
+    assert_eq(m.total_duration_secs, 40 * 60)
+}
+
+#[test]
+fn session_metrics_groups_by_tool_most_used_first() {
+    let (db, proj) = setup().unwrap()
+    seed_finished_session(&db, proj, "claude-code", 1, 10).unwrap()
+    seed_finished_session(&db, proj, "claude-code", 1, 20).unwrap()
+    seed_finished_session(&db, proj, "codex", 1, 5).unwrap()
+    let m = db.session_metrics(Some(proj), LocalOffsets::from_minutes(0)).unwrap()
+    assert_eq(m.by_tool.len(), 2)
+    assert_eq(m.by_tool[0].tool, "claude-code")
+    assert_eq(m.by_tool[0].sessions, 2)
+    assert_eq(m.by_tool[0].avg_duration_secs, Some(15 * 60))
+    assert_eq(m.by_tool[1].tool, "codex")
+}
+
+#[test]
+fn session_metrics_reports_no_average_when_nothing_has_finished() {
+    let (db, proj) = setup().unwrap()
+    create_session_fixture_for_tests(&db, proj, "shell", None, None, "/code/testproj").unwrap()
+    let m = db.session_metrics(Some(proj), LocalOffsets::from_minutes(0)).unwrap()
+    assert_eq(m.avg_duration_secs, None)
+    assert_eq(m.by_tool[0].avg_duration_secs, None)
+}
+
+#[test]
+fn session_metrics_scopes_to_one_project_or_all_of_them() {
+    let (db, proj_a) = setup().unwrap()
+    let proj_b = upsert_project_for_tests(&db, "other", "/code/other", None, true).unwrap()
+    seed_finished_session(&db, proj_a, "claude-code", 1, 10).unwrap()
+    seed_finished_session(&db, proj_b, "codex", 1, 10).unwrap()
+    assert_eq(db.session_metrics(Some(proj_a), LocalOffsets::from_minutes(0)).unwrap().total, 1)
+    assert_eq(db.session_metrics(Some(proj_b), LocalOffsets::from_minutes(0)).unwrap().total, 1)
+    assert_eq(db.session_metrics(None, LocalOffsets::from_minutes(0)).unwrap().total, 2)
+}
+
+#[test]
+fn week_bucket_matches_trends() {
+    let (db, proj) = setup().unwrap()
+    let pid = create_session_fixture_for_tests(
+        &db,
+        proj,
+        "claude-code",
+        None,
+        None,
+        "/code/testproj",
+    ).unwrap()
+    let now_secs = SystemTime::now().unix_seconds()
+    let today_days = pkg::db::trends::floor_div(now_secs, 86_400)
+    let this_monday = pkg::db::trends::week_start_of(today_days)
+    let past_monday = this_monday - 14
+    let expected_local_week = pkg::db::trends::date_label(past_monday - 7)
+    let started = format("{} 02:00:00", pkg::db::trends::date_label(past_monday))
+    let ended = format("{} 02:30:00", pkg::db::trends::date_label(past_monday))
+    conn_exec(
+        &db,
+        "UPDATE sessions SET started_at = ?1, ended_at = ?2, status = 'ended' WHERE id = ?3",
+        &[
+            sqlite::Value::Text(started.clone()),
+            sqlite::Value::Text(ended.clone()),
+            sqlite::Value::Integer(pid),
+        ],
+    )
+    let offset = LocalOffsets::from_minutes(-420)
+    let m = db.session_metrics(Some(proj), LocalOffsets::from_minutes(-420)).unwrap()
+    let mut metrics_bucket = ""
+    for w in m.by_week.iter() {
+        if w.sessions > 0 {
+            metrics_bucket = w.week_start.as_str()
+        }
+    }
+    assert(!metrics_bucket.is_empty(), &format("session lands in some week"))
+    let since_secs = (past_monday - 28) * 86_400
+    let until_secs = (past_monday + 14) * 86_400
+    let cells = db.project_week_usage(
+        &pkg::db::trends::rfc3339(since_secs),
+        &pkg::db::trends::rfc3339(until_secs),
+        offset,
+    ).unwrap()
+    let mut trend_week = ""
+    for c in cells.iter() {
+        if c.project_id == proj {
+            trend_week = c.week_start.as_str()
+        }
+    }
+    assert_eq(
+        metrics_bucket,
+        trend_week,
+        "metrics and trends must file this session in the same week",
+    )
+    assert_eq(trend_week, expected_local_week.as_str())
+}
+
+#[test]
+fn session_metrics_emits_eight_contiguous_weeks_including_empty_ones() {
+    let (db, proj) = setup().unwrap()
+    seed_finished_session(&db, proj, "claude-code", 0, 5).unwrap()
+    seed_finished_session(&db, proj, "claude-code", 21, 5).unwrap()
+    let m = db.session_metrics(Some(proj), LocalOffsets::from_minutes(0)).unwrap()
+    assert_eq(m.by_week.len(), 8)
+    let mut sorted: Vec<String> = Vec::new()
+    for w in m.by_week.iter() {
+        sorted.push(w.week_start.clone())
+    }
+    sorted.sort()
+    let mut weeks: Vec<String> = Vec::new()
+    for w in m.by_week.iter() {
+        weeks.push(w.week_start.clone())
+    }
+    assert_eq(weeks, sorted, "oldest first")
+    let mut has_empty = false
+    let mut total = 0
+    for w in m.by_week.iter() {
+        if w.sessions == 0 {
+            has_empty = true
+        }
+        total += w.sessions
+    }
+    assert(has_empty, &format("empty weeks are present"))
+    assert_eq(total, 2, "both sessions land in the 8-week window")
+    for w in m.by_week.iter() {
+        let d = pkg::db::trends::parse_secs(&format("{}T00:00:00Z", w.week_start))
+        let days = pkg::db::trends::floor_div(d, 86_400)
+        assert_eq(pkg::db::trends::weekday_from_monday(days), 0, "{} is not a Monday", w.week_start)
+    }
+}
+
+#[test]
+fn add_session_usage_accumulates_across_calls() {
+    let (db, sid) = session_fixture().unwrap()
+    let delta = tok(10, 20, 30, 0, 0)
+    db.add_session_usage(sid, delta, Some("claude-opus-4-6"), 0).unwrap()
+    db.add_session_usage(sid, delta, Some("claude-opus-4-6"), 0).unwrap()
+    let usage = usage_of(&db, sid)
+    assert_eq(usage.input, 20)
+    assert_eq(usage.output, 40)
+    assert_eq(usage.cached, 60)
+    assert_eq(model_of(&db, sid), Some("claude-opus-4-6".to_string()))
+}
+
+#[test]
+fn an_absurd_live_token_count_is_clamped_so_a_stored_total_never_overflows() {
+    let (db, sid) = session_fixture().unwrap()
+    let absurd = i64::MAX
+    let stored = fn(db: &Database, sid: i64) -> (String, i64) {
+        let conn = db.conn().unwrap()
+        let row = conn.query_row(
+            "SELECT typeof(output_tokens), output_tokens FROM sessions WHERE id = ?1",
+            &[sqlite::Value::Integer(sid)],
+            fn(r) { Ok((r.text_lossy(0), r.i64(1))) },
+        ).unwrap()
+        db.pool.put(conn)
+        row
+    }
+    assert(absurd > IMPORTED_TOKEN_LIMIT, &format("the fixture must parse above the ceiling"))
+    db.add_session_usage(sid, tok(0, absurd, 0, 0, 0), Some("m"), 0).unwrap()
+    assert_eq(
+        stored(&db, sid),
+        ("integer".to_string(), IMPORTED_TOKEN_LIMIT),
+        "one absurd line must not push the stored total past the ceiling or into a REAL",
+    )
+    db.add_session_usage(sid, tok(0, absurd, 0, 0, 0), Some("m"), 0).unwrap()
+    assert_eq(
+        stored(&db, sid),
+        ("integer".to_string(), IMPORTED_TOKEN_LIMIT),
+        "a second absurd line must not overflow the column",
+    )
+}
+
+#[test]
+fn the_subagent_share_accumulates_inside_the_totals() {
+    let (db, sid) = session_fixture().unwrap()
+    let delta = tok(10, 20, 0, 0, 0)
+    db.add_session_usage(sid, delta, Some("claude-opus-4-6"), 12).unwrap()
+    db.add_session_usage(sid, delta, Some("claude-opus-4-6"), 0).unwrap()
+    let row = session_row(&db, sid)
+    assert_eq(row.2, 12, "only the tick that saw one counts")
+    assert(row.2 <= row.0.total(), "assertion failed: row.2 <= row.0.total()")
+}
+
+#[test]
+fn a_session_that_switched_models_is_priced_at_both_of_them() {
+    let (db, sid) = session_fixture().unwrap()
+    db.add_session_usage(sid, tok(1_000_000, 200_000, 0, 0, 0), Some("claude-opus-5"), 0).unwrap()
+    db.add_session_usage(sid, tok(40_000, 6_000, 0, 0, 0), Some("claude-haiku-4-5"), 0).unwrap()
+    let ledger = db.session_model_usage(sid).unwrap()
+    assert_eq(ledger.len(), 2, "one row per distinct model")
+    assert_eq(
+        ledger[0].model,
+        Some("claude-opus-5".to_string()),
+        "the model that spent the most leads",
+    )
+    let pricing = PricingConfig::default()
+    let actual = pricing.cost_of_ledger(&ledger).expect("both are priced")
+    let last_model_only = pricing.cost_of(&model_of(&db, sid).unwrap(), usage_of(&db, sid)).unwrap()
+    assert(
+        actual > last_model_only * 3.0,
+        &format("pricing everything at the trailing model understates by several times"),
+    )
+    let expected = pricing.cost_of("claude-opus-5", tok(1_000_000, 200_000, 0, 0, 0)).unwrap() +
+        pricing.cost_of("claude-haiku-4-5", tok(40_000, 6_000, 0, 0, 0)).unwrap()
+    assert((actual - expected).abs() < 1e-9, "assertion failed: (actual - expected).abs() < 1e-9")
+}
+
+#[test]
+fn the_ledger_sums_to_the_flat_totals() {
+    let (db, sid) = session_fixture().unwrap()
+    for (model, n) in [("claude-opus-5", 7), ("claude-sonnet-5", 3)] {
+        for _ in 0..n {
+            db.add_session_usage(sid, tok(11, 22, 33, 44, 0), Some(model), 0).unwrap()
+        }
+    }
+    let flat = usage_of(&db, sid)
+    let mut summed = TokenTotals::default()
+    for row in db.session_model_usage(sid).unwrap().iter() {
+        summed.add(row.usage)
+    }
+    assert_eq(flat, summed)
+}
+
+#[test]
+fn unattributed_tokens_are_reported_as_unattributed_not_guessed() {
+    let (db, sid) = session_fixture().unwrap()
+    db.add_session_usage(sid, tok(100, 0, 0, 0, 0), Some("claude-opus-5"), 0).unwrap()
+    db.add_session_usage(sid, tok(900, 0, 0, 0, 0), None, 0).unwrap()
+    let by_model = db.session_usage_by_model(None).unwrap()
+    let mut attributed = 0
+    let mut unattributed = 0
+    for b in by_model.iter() {
+        match &b.model {
+            Some(_) => attributed += b.usage.input
+            None => unattributed += b.usage.input
+        }
+    }
+    assert_eq(attributed, 100, "only what the sample named")
+    assert_eq(unattributed, 900, "the rest is visible, not silently dropped")
+    assert_eq(
+        attributed + unattributed,
+        usage_of(&db, sid).input,
+        "the rollup must account for every token the session recorded",
+    )
+}
+
+#[test]
+fn a_usage_write_without_a_model_keeps_the_last_one_known() {
+    let (db, sid) = session_fixture().unwrap()
+    db.add_session_usage(sid, TokenTotals::default(), Some("gpt-5.5"), 0).unwrap()
+    db.add_session_usage(sid, tok(5, 0, 0, 0, 0), None, 0).unwrap()
+    assert_eq(model_of(&db, sid), Some("gpt-5.5".to_string()))
+}
+
+#[test]
+fn a_later_model_supersedes_an_earlier_one() {
+    let (db, sid) = session_fixture().unwrap()
+    db.add_session_usage(sid, TokenTotals::default(), Some("first"), 0).unwrap()
+    db.add_session_usage(sid, TokenTotals::default(), Some("second"), 0).unwrap()
+    assert_eq(model_of(&db, sid), Some("second".to_string()))
+}
+
+#[test]
+fn session_metrics_sums_tokens_including_live_sessions() {
+    let (db, sid) = session_fixture().unwrap()
+    db.add_session_usage(sid, tok(100, 50, 900, 0, 0), Some("claude-opus-4-6"), 0).unwrap()
+    let row = session_row(&db, sid)
+    assert_eq(
+        SessionStatus::from(row.3.as_str()),
+        SessionStatus::WaitingForInput,
+        "fixture session is live",
+    )
+    let metrics = db.session_metrics(None, LocalOffsets::from_minutes(0)).unwrap()
+    assert_eq(metrics.usage.input, 100)
+    assert_eq(metrics.usage.output, 50)
+    assert_eq(metrics.usage.cached, 900)
+    assert_eq(metrics.avg_duration_secs, None, "nothing has finished")
+    assert_eq(metrics.by_tool[0].usage.input, 100)
+}
+
+#[test]
+fn session_usage_by_model_groups_and_skips_zero_token_sessions() {
+    let db = Database::open_in_memory().unwrap()
+    let project = upsert_project_for_tests(&db, "p", "/tmp/p", None, false).unwrap()
+    let with_model = create_session_fixture_for_tests(
+        &db,
+        project,
+        "claude-code",
+        None,
+        None,
+        "/tmp/p",
+    ).unwrap()
+    let without_model = create_session_fixture_for_tests(
+        &db,
+        project,
+        "codex",
+        None,
+        None,
+        "/tmp/p",
+    ).unwrap()
+    create_session_fixture_for_tests(&db, project, "shell", None, None, "/tmp/p").unwrap()
+    let some = tok(10, 10, 0, 0, 0)
+    db.add_session_usage(with_model, some, Some("claude-opus-4-6"), 0).unwrap()
+    db.add_session_usage(without_model, some, None, 0).unwrap()
+    let buckets = db.session_usage_by_model(None).unwrap()
+    assert_eq(buckets.len(), 2, "the idle shell is excluded")
+    let mut has_opus = false
+    let mut has_none = false
+    for b in buckets.iter() {
+        match &b.model {
+            Some(m) => {
+                if m == "claude-opus-4-6" {
+                    has_opus = true
+                }
+            }
+            None => has_none = true
+        }
+    }
+    assert(has_opus, "assertion failed: has_opus")
+    assert(has_none, &format("a session with tokens but no model id keeps its own bucket"))
+}
+
+#[test]
+fn session_usage_by_model_respects_the_project_scope() {
+    let db = Database::open_in_memory().unwrap()
+    let mine = upsert_project_for_tests(&db, "mine", "/tmp/mine", None, false).unwrap()
+    let theirs = upsert_project_for_tests(&db, "theirs", "/tmp/theirs", None, false).unwrap()
+    let some = tok(1, 1, 0, 0, 0)
+    for project in [mine, theirs] {
+        let sid = create_session_fixture_for_tests(
+            &db,
+            project,
+            "claude-code",
+            None,
+            None,
+            "/tmp/x",
+        ).unwrap()
+        db.add_session_usage(sid, some, Some("claude-opus-4-6"), 0).unwrap()
+    }
+    let scoped = db.session_usage_by_model(Some(mine)).unwrap()
+    assert_eq(scoped.len(), 1)
+    assert_eq(scoped[0].sessions, 1)
+    assert_eq(db.session_usage_by_model(None).unwrap()[0].sessions, 2)
+}
+
+#[test]
+fn a_tick_spanning_two_models_writes_two_ledger_rows() {
+    let db = Database::open_in_memory().unwrap()
+    let project = upsert_project_for_tests(&db, "p", "/tmp/p", None, false).unwrap()
+    let sid = create_session_fixture_for_tests(
+        &db,
+        project,
+        "claude-code",
+        None,
+        None,
+        "/tmp/p",
+    ).unwrap()
+    let opus = tok(100, 20, 0, 0, 0)
+    let haiku = tok(5, 1, 0, 0, 0)
+    let mut by_model: Map<String, TokenTotals> = Map::new()
+    by_model.insert("claude-opus-4-6".to_string(), opus)
+    by_model.insert("claude-haiku-4-6".to_string(), haiku)
+    let mut tick_total = opus
+    tick_total.add(haiku)
+    db.add_session_usage_by_model(sid, tick_total, Some("claude-haiku-4-6"), 0, &by_model).unwrap()
+    let ledger = db.session_model_usage(sid).unwrap()
+    assert_eq(ledger.len(), 2, "each model kept its own row")
+    for row in ledger.iter() {
+        match row.model.as_deref() {
+            Some("claude-opus-4-6") => assert_eq(row.usage.input, 100)
+            Some("claude-haiku-4-6") => assert_eq(row.usage.input, 5)
+            other => panic(&format("unexpected model {other:?}"))
+        }
+    }
+}
+
+#[test]
+fn by_model_empty_falls_back_to_the_single_model_row() {
+    let db = Database::open_in_memory().unwrap()
+    let project = upsert_project_for_tests(&db, "p", "/tmp/p", None, false).unwrap()
+    let sid = create_session_fixture_for_tests(
+        &db,
+        project,
+        "claude-code",
+        None,
+        None,
+        "/tmp/p",
+    ).unwrap()
+    let tokens = tok(7, 3, 0, 0, 0)
+    db.add_session_usage_by_model(sid, tokens, Some("claude-opus-4-6"), 0, &Map::new()).unwrap()
+    let ledger = db.session_model_usage(sid).unwrap()
+    assert_eq(ledger.len(), 1)
+    assert_eq(ledger[0].model, Some("claude-opus-4-6".to_string()))
+    assert_eq(ledger[0].usage.input, 7)
+}
+
+#[test]
+fn a_surcharged_write_leaves_the_session_model_plain() {
+    let (db, sid) = session_fixture().unwrap()
+    db.add_session_usage(sid, tok(100, 0, 0, 0, 0), Some("claude-opus-5-5#fast"), 0).unwrap()
+    assert_eq(
+        model_of(&db, sid),
+        Some("claude-opus-5-5".to_string()),
+        "the display column omits the qualifier",
+    )
+    let ledger = db.session_model_usage(sid).unwrap()
+    assert_eq(
+        ledger[0].model,
+        Some("claude-opus-5-5#fast".to_string()),
+        "the ledger keeps it, so the cost is charged at the surcharge",
+    )
+}
+
+#[test]
+fn a_fast_and_a_standard_tick_keep_separate_ledger_rows() {
+    let (db, sid) = session_fixture().unwrap()
+    let one = tok(10, 0, 0, 0, 0)
+    db.add_session_usage(sid, one, Some("claude-opus-5-5#fast"), 0).unwrap()
+    db.add_session_usage(sid, one, Some("claude-opus-5-5"), 0).unwrap()
+    let ledger = db.session_model_usage(sid).unwrap()
+    assert_eq(ledger.len(), 2)
+}
+
+fn response_entry(id: &str, output: i64) -> ResponseEntry {
+    ResponseEntry {
+        id: id.to_string(),
+        totals: tok(4, output, 137961, 0, 532),
+        model: Some("claude-opus-4-6".to_string()),
+        at: None,
+        subagent: false,
+    }
+}
+
+#[test]
+fn the_same_message_id_banks_once_however_many_times_it_is_seen() {
+    let (db, sid) = session_fixture().unwrap()
+    let entry = response_entry("msg_X", 1940)
+    let first = db.bank_responses(sid, &[entry.clone()]).unwrap()
+    assert_eq(first[0].output, 1940, "the first sighting banks in full")
+    let second = db.bank_responses(sid, &[entry.clone()]).unwrap()
+    assert_eq(second[0], TokenTotals::default(), "the second sighting banks nothing")
+    assert_eq(db.bank_responses(sid, &[entry.clone()]).unwrap()[0], TokenTotals::default())
+}
+
+#[test]
+fn a_growing_response_banks_only_its_growth() {
+    let (db, sid) = session_fixture().unwrap()
+    let entry = fn(output: i64) -> ResponseEntry { response_entry("msg_Y", output) }
+    assert_eq(db.bank_responses(sid, &[entry(2)]).unwrap()[0].output, 2)
+    assert_eq(db.bank_responses(sid, &[entry(1940)]).unwrap()[0].output, 1938)
+    assert_eq(db.bank_responses(sid, &[entry(1940)]).unwrap()[0].output, 0)
+}
+
+#[test]
+fn a_response_banked_in_one_session_is_not_billed_to_another() {
+    let (db, a) = session_fixture().unwrap()
+    let b = create_session_fixture_for_tests(
+        &db,
+        project_of(&db, a),
+        "claude-code",
+        None,
+        None,
+        "/tmp/p",
+    ).unwrap()
+    let entry = ResponseEntry {
+        id: "msg_Z".to_string(),
+        totals: tok(0, 500, 0, 0, 0),
+        model: Some("claude-opus-4-6".to_string()),
+        at: None,
+        subagent: false,
+    }
+    assert_eq(db.bank_responses(a, &[entry.clone()]).unwrap()[0].output, 500)
+    assert_eq(db.bank_responses(b, &[entry.clone()]).unwrap()[0].output, 0)
+    let conn = db.conn().unwrap()
+    let owner = conn.query_row(
+        "SELECT session_id FROM response_usage WHERE message_id = ?1",
+        &[sqlite::Value::Text("msg_Z".to_string())],
+        fn(r) { Ok(r.i64(0)) },
+    ).unwrap()
+    db.pool.put(conn)
+    assert_eq(owner, a, "the row keeps its first owner")
+}
+
+#[test]
+fn deleting_a_session_takes_its_response_ledger_rows() {
+    let (db, sid) = session_fixture().unwrap()
+    let entry = response_entry("msg_D", 10)
+    db.bank_responses(sid, &[entry.clone()]).unwrap()
+    assert_eq(db.response_usage_count().unwrap(), 1)
+    conn_exec(&db, "DELETE FROM sessions WHERE id = ?1", &[sqlite::Value::Integer(sid)])
+    assert_eq(db.response_usage_count().unwrap(), 0)
+}
+
+#[test]
+fn response_ledger_by_session_aggregates_per_session_with_its_model_split() {
+    let (db, a) = session_fixture().unwrap()
+    let b = create_session_fixture_for_tests(
+        &db,
+        project_of(&db, a),
+        "claude-code",
+        None,
+        None,
+        "/tmp/p",
+    ).unwrap()
+    let e1 = ResponseEntry {
+        id: "m1".to_string(),
+        totals: tok(0, 100, 0, 0, 0),
+        model: Some("opus".to_string()),
+        at: None,
+        subagent: false,
+    }
+    let e2 = ResponseEntry {
+        id: "m2".to_string(),
+        totals: tok(0, 10, 0, 0, 0),
+        model: Some("haiku".to_string()),
+        at: None,
+        subagent: false,
+    }
+    let e3 = ResponseEntry {
+        id: "m3".to_string(),
+        totals: tok(0, 7, 0, 0, 0),
+        model: Some("opus".to_string()),
+        at: None,
+        subagent: false,
+    }
+    db.bank_responses(a, &[e1, e2]).unwrap()
+    db.bank_responses(b, &[e3]).unwrap()
+    let rows = db.response_ledger_by_session().unwrap()
+    assert_eq(rows.len(), 2)
+    assert_eq(rows[0].session_id, a)
+    assert_eq(rows[0].responses, 2)
+    assert_eq(rows[0].usage.output, 110)
+    assert_eq(rows[0].by_model.len(), 2)
+    assert_eq(rows[1].session_id, b)
+    assert_eq(rows[1].responses, 1)
+}
+
+#[test]
+fn response_ledger_by_session_omits_sessions_with_no_responses() {
+    let (_db, _sid) = session_fixture().unwrap()
+    assert(
+        _db.response_ledger_by_session().unwrap().is_empty(),
+        "assertion failed: _db.response_ledger_by_session().unwrap().is_empty()",
+    )
+}
+
+#[test]
+fn reported_cost_by_model_groups_the_tools_own_figure() {
+    let (db, sid) = session_fixture().unwrap()
+    conn_exec(
+        &db,
+        "UPDATE sessions SET reported_cost_cents = 42, input_tokens = 100, model = 'm' WHERE id = ?1",
+        &[sqlite::Value::Integer(sid)],
+    )
+    let rows = db.reported_cost_by_model().unwrap()
+    assert_eq(rows.len(), 1)
+    assert_eq(rows[0].model, Some("m".to_string()))
+    assert_eq(rows[0].reported_cents, 42)
+    assert_eq(rows[0].sessions, 1)
+    assert_eq(rows[0].usage.input, 100, "the tokens the estimate is priced from ride along")
+}
+
+#[test]
+fn reported_cost_by_model_skips_sessions_that_reported_nothing() {
+    let db = Database::open_in_memory().unwrap()
+    let proj = upsert_project_for_tests(&db, "p", "/p", None, false).unwrap()
+    let sid = create_session_fixture_for_tests(&db, proj, "claude-code", None, None, "/p").unwrap()
+    db.add_session_usage(sid, tok(1, 0, 0, 0, 0), Some("m"), 0).unwrap()
+    assert(
+        db.reported_cost_by_model().unwrap().is_empty(),
+        "assertion failed: db.reported_cost_by_model().unwrap().is_empty()",
+    )
+}
+
+#[test]
+fn a_bucket_is_floored_against_the_epoch() {
+    assert_eq(usage_bucket_start(0), 0)
+    assert_eq(usage_bucket_start(1), 0)
+    assert_eq(usage_bucket_start(USAGE_BUCKET_SECS - 1), 0)
+    assert_eq(usage_bucket_start(USAGE_BUCKET_SECS), USAGE_BUCKET_SECS)
+    assert_eq(usage_bucket_start(USAGE_BUCKET_SECS + 7), USAGE_BUCKET_SECS)
+    assert_eq(usage_bucket_start(1_000_000), usage_bucket_start(1_000_100))
+}
+
+#[test]
+fn a_pre_epoch_instant_does_not_round_the_wrong_way() {
+    assert(usage_bucket_start(-1) <= -1, "assertion failed: usage_bucket_start(-1) <= -1")
+}
+
+#[test]
+fn too_little_history_has_no_opinion() {
+    assert_eq(rate_spike(&[]), None)
+    assert_eq(rate_spike(&[100]), None)
+    assert_eq(rate_spike(&[100, 100, 100]), None)
+}
+
+#[test]
+fn a_steady_session_is_not_a_spike() {
+    assert_eq(rate_spike(&[100, 110, 90, 105]), Some(false))
+}
+
+#[test]
+fn a_sudden_multiple_of_the_baseline_is_a_spike() {
+    assert_eq(rate_spike(&[100, 100, 100, 400]), Some(true))
+    assert_eq(rate_spike(&[100, 100, 100, 399]), Some(false))
+}
+
+#[test]
+fn an_earlier_spike_does_not_raise_the_bar_against_the_next_one() {
+    assert_eq(rate_spike(&[100, 100, 10_000, 1_000]), Some(true))
+}
+
+#[test]
+fn a_zero_baseline_has_no_opinion() {
+    assert_eq(rate_spike(&[0, 0, 0, 5_000]), None)
+}
+
+#[test]
+fn a_huge_baseline_cannot_overflow_the_comparison() {
+    assert_eq(rate_spike(&[i64::MAX, i64::MAX, i64::MAX, 1]), Some(false))
+}
+
+fn input_tokens(n: i64) -> TokenTotals {
+    tok(n, 0, 0, 0, 0)
+}
+
+#[test]
+fn banked_usage_lands_in_a_bucket_and_accumulates() {
+    let (db, sid) = db_with_session()
+    db.add_session_usage(sid, input_tokens(100), Some("claude-opus-5"), 0).unwrap()
+    db.add_session_usage(sid, input_tokens(50), Some("claude-opus-5"), 0).unwrap()
+    assert_eq(db.session_usage_rate(sid, 12).unwrap(), vec![150])
+}
+
+#[test]
+fn a_sample_without_a_model_still_records_a_rate() {
+    let (db, sid) = db_with_session()
+    db.add_session_usage(sid, input_tokens(70), None, 0).unwrap()
+    assert_eq(db.session_usage_rate(sid, 12).unwrap(), vec![70])
+}
+
+#[test]
+fn a_zero_delta_writes_no_sample() {
+    let (db, sid) = db_with_session()
+    db.add_session_usage(sid, TokenTotals::default(), Some("claude-opus-5"), 0).unwrap()
+    assert(
+        db.session_usage_rate(sid, 12).unwrap().is_empty(),
+        "assertion failed: db.session_usage_rate(sid, 12).unwrap().is_empty()",
+    )
+}
+
+#[test]
+fn a_session_with_no_usage_has_no_rate_rather_than_a_zero_one() {
+    let (db, sid) = db_with_session()
+    assert(
+        db.session_usage_rate(sid, 12).unwrap().is_empty(),
+        "assertion failed: db.session_usage_rate(sid, 12).unwrap().is_empty()",
+    )
+}
+
+#[test]
+fn deleting_a_session_takes_its_samples_with_it() {
+    let (db, sid) = db_with_session()
+    db.add_session_usage(sid, input_tokens(10), None, 0).unwrap()
+    conn_exec(&db, "DELETE FROM sessions WHERE id = ?1", &[sqlite::Value::Integer(sid)])
+    assert(
+        db.session_usage_rate(sid, 12).unwrap().is_empty(),
+        "assertion failed: db.session_usage_rate(sid, 12).unwrap().is_empty()",
+    )
+}
+
+#[test]
+fn a_bucket_that_saw_two_models_prices_both_of_them() {
+    let (db, sid) = db_with_session()
+    db.add_session_usage(sid, input_tokens(100), Some("claude-opus-5"), 0).unwrap()
+    db.add_session_usage(sid, input_tokens(50), Some("claude-haiku-4-5"), 0).unwrap()
+    let now = SystemTime::now().unix_seconds()
+    let window = db.window_usage_by_model_secs(now - 3600, now + 3600).unwrap()
+    assert_eq(window.len(), 2, "one row per model in the bucket")
+    let pricing = PricingConfig::default()
+    let estimate = pricing.estimate(&window)
+    let opus = pricing.cost_of("claude-opus-5", input_tokens(100)).unwrap()
+    let haiku = pricing.cost_of("claude-haiku-4-5", input_tokens(50)).unwrap()
+    assert(
+        (estimate.usd - (opus + haiku)).abs() < 1e-9,
+        &format("window must price each model at its own rate"),
+    )
+    assert_eq(db.session_usage_rate(sid, 12).unwrap(), vec![150])
+}
+
+#[test]
+fn session_usage_timeline_returns_one_row_per_bucket_and_model_ascending() {
+    let (db, sid) = db_with_session()
+    exec_batch(
+        &db,
+        &format(
+            "INSERT INTO session_usage_samples
+            (session_id, bucket_start, model, tokens, input, output, cached, cache_write)
+         VALUES ({sid}, 600, 'claude-opus-5', 100, 100, 0, 0, 0),
+                ({sid}, 300, 'claude-haiku-4-5', 50, 50, 0, 0, 0)",
+        ),
+    )
+    let timeline = db.session_usage_timeline(sid).unwrap()
+    assert_eq(timeline.len(), 2)
+    assert_eq(timeline[0].bucket_start, 300, "ascending, oldest first")
+    assert_eq(timeline[0].model, Some("claude-haiku-4-5".to_string()))
+    assert_eq(timeline[0].usage.input, 50)
+    assert_eq(timeline[1].bucket_start, 600)
+    assert_eq(timeline[1].model, Some("claude-opus-5".to_string()))
+    assert_eq(timeline[1].usage.input, 100)
+}
+
+#[test]
+fn the_unattributed_remainder_of_a_split_tick_keeps_its_own_row() {
+    let (db, sid) = db_with_session()
+    let mut by_model: Map<String, TokenTotals> = Map::new()
+    by_model.insert("claude-haiku-4-5".to_string(), input_tokens(40))
+    db.add_session_usage_by_model(
+        sid,
+        input_tokens(100),
+        Some("claude-haiku-4-5"),
+        0,
+        &by_model,
+    ).unwrap()
+    let now = SystemTime::now().unix_seconds()
+    let window = db.window_usage_by_model_secs(now - 3600, now + 3600).unwrap()
+    assert_eq(window.len(), 2)
+    let mut attributed_input = -1
+    let mut unattributed_input = -1
+    let mut total = 0
+    for b in window.iter() {
+        total += b.usage.input
+        match &b.model {
+            Some(m) => {
+                if m == "claude-haiku-4-5" {
+                    attributed_input = b.usage.input
+                }
+            }
+            None => unattributed_input = b.usage.input
+        }
+    }
+    assert_eq(attributed_input, 40)
+    assert_eq(unattributed_input, 60)
+    assert_eq(total, 100)
+    assert_eq(usage_of(&db, sid).input, 100)
+}
+
+#[test]
+fn a_session_needs_usage_until_its_tokens_are_banked() {
+    let (db, sid) = db_with_session()
+    assert(
+        db.session_needs_usage("claude-code::x::y"),
+        &format("an absent row still needs its usage"),
+    )
+    conn_exec(
+        &db,
+        "UPDATE sessions SET external_id = ?1 WHERE id = ?2",
+        &[sqlite::Value::Text("claude-code::x::y".to_string()), sqlite::Value::Integer(sid)],
+    )
+    assert(
+        db.session_needs_usage("claude-code::x::y"),
+        &format("a present but untallied row still needs its usage"),
+    )
+    db.add_session_usage(sid, input_tokens(10), Some("m"), 0).unwrap()
+    assert(
+        !db.session_needs_usage("claude-code::x::y"),
+        &format("a tallied row needs nothing from the transcript"),
+    )
+}
+
+#[test]
+fn session_usage_by_model_scales_to_a_five_thousand_session_install() {
+    // Full scale: 5000 sessions and 5000 ledger rows.
+    let db = Database::open_in_memory().unwrap()
+    let project = upsert_project_for_tests(&db, "p", "/tmp/p", None, false).unwrap()
+    exec_batch(
+        &db,
+        &format(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 5000)
+         INSERT INTO sessions (project_id, tool, cwd, started_at, ended_at, status,
+                               model, input_tokens, output_tokens, cached_tokens,
+                               cache_write_tokens)
+         SELECT {project}, 'claude-code', '/tmp/p', '2026-01-01T00:00:00Z',
+                '2026-01-01T01:00:00Z', 'ended', 'claude-opus-4-6', 1000, 200, 5000, 0
+           FROM n;
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 5000)
+         INSERT INTO session_model_usage
+             (session_id, model, input, output, cached, cache_write)
+         SELECT i, 'claude-opus-4-6', 1000, 200, 5000, 0 FROM n;",
+        ),
+    )
+    let rows = db.session_usage_by_model(None).unwrap()
+    assert_eq(rows.len(), 1)
+    assert_eq(rows[0].sessions, 5000)
+    assert_eq(rows[0].usage.input, 5_000_000)
+}
+
+#[test]
+fn the_rollup_agrees_with_a_rebuild_from_the_samples() {
+    let (db, sid) = session_fixture().unwrap()
+    let project = project_of(&db, sid)
+    let other = create_session_fixture_for_tests(
+        &db,
+        project,
+        "claude-code",
+        None,
+        None,
+        "/tmp/p",
+    ).unwrap()
+    db.add_session_usage(sid, tok(100, 0, 0, 0, 0), Some("claude-opus-4-6"), 0).unwrap()
+    db.add_session_usage(sid, tok(40, 0, 0, 0, 0), Some("claude-haiku-4-5"), 0).unwrap()
+    db.add_session_usage(other, tok(7, 0, 0, 0, 0), Some("claude-opus-4-6"), 0).unwrap()
+    let incremental = db.usage_daily().unwrap()
+    assert(!incremental.is_empty(), &format("the writer maintained the rollup"))
+    db.rebuild_usage_daily().unwrap()
+    assert_eq(
+        db.usage_daily().unwrap(),
+        incremental,
+        "the incremental rollup must equal the rebuild, or the cache has drifted",
+    )
+}
+
+#[test]
+fn the_targeted_resync_equals_a_full_rebuild() {
+    let (db, sid) = session_fixture().unwrap()
+    let project = project_of(&db, sid)
+    let other = create_session_fixture_for_tests(
+        &db,
+        project,
+        "claude-code",
+        None,
+        None,
+        "/tmp/p",
+    ).unwrap()
+    exec_batch(
+        &db,
+        &format(
+            "INSERT INTO session_usage_samples
+            (session_id, bucket_start, model, tokens, input, output, cached, cache_write, cache_write_1h)
+        VALUES ({sid}, 1700000000, 'm', 5, 5, 0, 0, 0, 0),
+               ({other}, 1700000000, 'm', 3, 3, 0, 0, 0, 0);",
+        ),
+    )
+    let day = usage_day_label(usage_day_start(1_700_000_000))
+    db.resync_usage_daily_days(sid, vec![day]).unwrap()
+    let resynced = db.usage_daily().unwrap()
+    assert(!resynced.is_empty(), &format("the resync rebuilt the partition"))
+    db.rebuild_usage_daily().unwrap()
+    assert_eq(db.usage_daily().unwrap(), resynced)
+}
+
+#[test]
+fn the_rollup_totals_match_the_samples() {
+    let (db, sid) = session_fixture().unwrap()
+    db.add_session_usage(sid, tok(100, 0, 0, 0, 0), Some("claude-opus-4-6"), 0).unwrap()
+    db.add_session_usage(sid, tok(40, 0, 0, 0, 0), Some("claude-haiku-4-5"), 0).unwrap()
+    let mut rollup_input = 0
+    for r in db.usage_daily().unwrap().iter() {
+        rollup_input += r.usage.input
+    }
+    let conn = db.conn().unwrap()
+    let sample_input = conn.query_row(
+        "SELECT COALESCE(SUM(input), 0) FROM session_usage_samples",
+        &[],
+        fn(r) { Ok(r.i64(0)) },
+    ).unwrap()
+    db.pool.put(conn)
+    assert_eq(rollup_input, sample_input)
+    assert_eq(rollup_input, 140)
+}
+
+#[test]
+fn the_rollup_counts_each_session_once_per_day() {
+    let (db, sid) = session_fixture().unwrap()
+    let project = project_of(&db, sid)
+    let other = create_session_fixture_for_tests(
+        &db,
+        project,
+        "claude-code",
+        None,
+        None,
+        "/tmp/p",
+    ).unwrap()
+    for _ in 0..3 {
+        db.add_session_usage(sid, tok(10, 0, 0, 0, 0), Some("claude-opus-4-6"), 0).unwrap()
+    }
+    db.add_session_usage(other, tok(10, 0, 0, 0, 0), Some("claude-opus-4-6"), 0).unwrap()
+    let rows = db.usage_daily().unwrap()
+    assert_eq(rows.len(), 1, "one (day, project, branch, model) bucket")
+    assert_eq(rows[0].sessions, 2, "two distinct sessions, not four ticks")
+    assert_eq(rows[0].usage.input, 40)
+}
+
+#[test]
+fn compaction_preserves_the_total_and_the_per_model_split() {
+    let (db, sid) = session_fixture().unwrap()
+    let base = 1_700_000_000_i64
+    exec_batch(
+        &db,
+        &format(
+            "INSERT INTO session_usage_samples
+            (session_id, bucket_start, model, tokens, input, output, cached, cache_write, cache_write_1h)
+        VALUES ({sid}, {base}, 'claude-opus-4-6', 10, 10, 0, 0, 0, 0),
+               ({sid}, {}, 'claude-haiku-4-5', 20, 20, 0, 0, 0, 0),
+               ({sid}, {}, 'claude-opus-4-6', 30, 30, 0, 0, 0, 0);",
+            base + 300,
+            base + 600,
+        ),
+    )
+    let conn = db.conn().unwrap()
+    let count_all = fn(c: &sqlite::Connection) -> i64 {
+        c.query_row(
+            "SELECT COUNT(*) FROM session_usage_samples",
+            &[],
+            fn(r) { Ok(r.i64(0)) },
+        ).unwrap()
+    }
+    let sum_model = fn(c: &sqlite::Connection, m: &str) -> i64 {
+        c.query_row(
+            "SELECT COALESCE(SUM(input), 0) FROM session_usage_samples WHERE model = ?1",
+            &[sqlite::Value::Text(m.to_string())],
+            fn(r) { Ok(r.i64(0)) },
+        ).unwrap()
+    }
+    let opus_before = sum_model(&conn, "claude-opus-4-6")
+    let haiku_before = sum_model(&conn, "claude-haiku-4-5")
+    let rows_before = count_all(&conn)
+    db.pool.put(conn)
+    let removed = db.compact_usage_samples_before(base + 86_400).unwrap()
+    let conn = db.conn().unwrap()
+    let rows_after = count_all(&conn)
+    let opus_after = sum_model(&conn, "claude-opus-4-6")
+    let haiku_after = sum_model(&conn, "claude-haiku-4-5")
+    let off_hour = conn.query_row(
+        "SELECT COUNT(*) FROM session_usage_samples WHERE bucket_start % 3600 <> 0",
+        &[],
+        fn(r) { Ok(r.i64(0)) },
+    ).unwrap()
+    db.pool.put(conn)
+    assert(rows_after < rows_before, &format("compaction must remove rows"))
+    assert_eq(rows_before - rows_after, removed)
+    assert_eq(opus_after, opus_before, "opus total kept")
+    assert_eq(haiku_after, haiku_before, "haiku total kept")
+    assert_eq(off_hour, 0, "every compacted row is hourly")
+}
+
+#[test]
+fn compaction_is_idempotent() {
+    let (db, sid) = session_fixture().unwrap()
+    let base = 1_700_000_000_i64
+    exec_batch(
+        &db,
+        &format(
+            "INSERT INTO session_usage_samples
+            (session_id, bucket_start, model, tokens, input, output, cached, cache_write, cache_write_1h)
+        VALUES ({sid}, {base}, 'm', 10, 10, 0, 0, 0, 0),
+               ({sid}, {}, 'm', 20, 20, 0, 0, 0, 0);",
+            base + 300,
+        ),
+    )
+    db.compact_usage_samples_before(base + 86_400).unwrap()
+    let second = db.compact_usage_samples_before(base + 86_400).unwrap()
+    assert_eq(second, 0, "compacting hourly rows again removes nothing")
+}
+
+#[test]
+fn compaction_leaves_recent_buckets_untouched() {
+    let (db, sid) = session_fixture().unwrap()
+    let base = 1_700_000_000_i64
+    exec_batch(
+        &db,
+        &format(
+            "INSERT INTO session_usage_samples
+            (session_id, bucket_start, model, tokens, input, output, cached, cache_write, cache_write_1h)
+        VALUES ({sid}, {base}, 'm', 10, 10, 0, 0, 0, 0),
+               ({sid}, {}, 'm', 20, 20, 0, 0, 0, 0);",
+            base + 300,
+        ),
+    )
+    let removed = db.compact_usage_samples_before(base - 1).unwrap()
+    assert_eq(removed, 0)
+    let conn = db.conn().unwrap()
+    let rows = conn.query_row(
+        "SELECT COUNT(*) FROM session_usage_samples",
+        &[],
+        fn(r) { Ok(r.i64(0)) },
+    ).unwrap()
+    db.pool.put(conn)
+    assert_eq(rows, 2, "both five-minute buckets survive")
+}

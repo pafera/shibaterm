@@ -1,0 +1,170 @@
+/*
+ * A popover over the status bar, anchored to the Actions button. Mirrors
+ * NotificationCenter's geometry so the two open in the same place.
+ */
+.panel {
+  position: absolute;
+  right: 8px;
+  bottom: 100%;
+  margin-bottom: 4px;
+  width: min(720px, 94vw);
+  max-height: 60vh;
+  display: flex;
+  flex-direction: column;
+  background: var(--chrome-bg-surface);
+  border: 1px solid var(--chrome-border);
+  border-radius: 6px;
+  box-shadow: 0 6px 24px #00000060;
+  z-index: 60;
+}
+
+.header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--chrome-border);
+  flex-shrink: 0;
+}
+
+.title {
+  color: var(--ui-text-secondary);
+  font-size: var(--fs-10);
+  font-weight: 600;
+}
+
+.customize {
+  background: transparent;
+  border: 1px solid var(--chrome-border);
+  border-radius: 3px;
+  color: var(--ui-text-dim);
+  font-size: var(--fs-8);
+  padding: 1px 6px;
+  cursor: pointer;
+}
+
+.customize:hover {
+  background: var(--ui-hover-bg);
+  color: var(--ui-hover-text);
+}
+
+/* Three columns, so the two short lists are not a preamble the user scrolls
+   past to reach the long one. Each scrolls on its own: All actions is 19 rows
+   and the other two are at most five, and a shared scroller would drag the
+   short columns' headings off screen. */
+.body {
+  display: flex;
+  align-items: stretch;
+  min-height: 0;
+  padding: 4px 0;
+}
+
+.section {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+}
+
+.section + .section {
+  border-left: 1px solid var(--chrome-border);
+}
+
+/* Held open even when empty: the columns must not reshuffle under the cursor
+   the moment a pin is added or removed. */
+.empty {
+  color: var(--ui-text-dim);
+  font-size: var(--fs-9);
+  padding: 3px 10px;
+}
+
+/* One column once three would each be too narrow to show a label beside its
+   chord. `.panel` is already capped at 94vw, so this is the small-window case. */
+@media (max-width: 720px) {
+  .body {
+    flex-direction: column;
+    overflow-y: auto;
+  }
+
+  .section + .section {
+    border-left: none;
+    border-top: 1px solid var(--chrome-border);
+    margin-top: 4px;
+    padding-top: 4px;
+  }
+}
+
+.sectionLabel {
+  color: var(--ui-text-dim);
+  font-size: var(--fs-8);
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  padding: 2px 10px;
+  position: sticky;
+  top: 0;
+  background: var(--chrome-bg-surface);
+}
+
+.row {
+  display: flex;
+  align-items: center;
+}
+
+.row:hover {
+  background: var(--ui-hover-bg);
+}
+
+.rowBody {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  flex: 1;
+  min-width: 0;
+  background: none;
+  border: none;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  padding: 3px 4px 3px 10px;
+}
+
+.label {
+  color: var(--ui-text-primary);
+  font-size: var(--fs-11);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chord {
+  background: var(--ui-control-surface);
+  border-radius: 3px;
+  color: var(--ui-text-muted);
+  font-size: var(--fs-10);
+  padding: 1px 5px;
+  white-space: nowrap;
+}
+
+/* Dim until pinned or hovered: nineteen bright stars would read as the
+   content rather than the control. */
+.star {
+  background: none;
+  border: none;
+  cursor: pointer;
+  color: var(--ui-text-dim);
+  font-size: var(--fs-10);
+  padding: 0 8px 0 4px;
+  opacity: 0.4;
+}
+
+.row:hover .star,
+.star[data-pinned='true'] {
+  opacity: 1;
+}
+
+.star[data-pinned='true'] {
+  color: var(--ui-accent-primary);
+}

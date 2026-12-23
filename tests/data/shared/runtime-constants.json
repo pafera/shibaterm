@@ -1,0 +1,18 @@
+{
+  "_readme": "Constants that more than one side of the app must agree on. `src/lib/runtimeConstants.ts` imports them; the shiba side states each value where it uses it, so change both. `gui/shared` and `tests/data/shared` hold the same bytes.",
+
+  "monitor_tick_active_secs": 2,
+  "monitor_tick_idle_secs": 30,
+  "renderer_heartbeat_ms": 3000,
+  "transcript_search_min_query_len": 3,
+  "max_prompt_chars": 4000,
+
+  "_update_manifest_url": "The origin of the daily version check. `example.com` is IANA-reserved for documentation and is the deliberate sentinel for 'no release channel has been chosen yet': while the host is example.com the check never runs and Settings says why. Publishing a channel means changing this value and adding the matching connect-src entry to CSP in src/host/server.shiba in the same change — cspAllowsExactlyTheUpdateOrigin in src/lib/updateCheck.test.ts fails if only one of them moves, and it requires connect-src to name only the price page as external origin while this value is still the sentinel.",
+  "update_manifest_url": "https://updates.example.com/shibaterm/latest.json",
+
+  "_pricing_page_url": "The published rate card, read only when the user asks Settings → Pricing to check for updates — never on a timer, unlike update_manifest_url. The matching connect-src entry of CSP in src/host/server.shiba is asserted by cspAllowsExactlyTheUpdateOrigin in src/lib/updateCheck.test.ts, so moving one without the other fails the suite.",
+  "pricing_page_url": "https://platform.claude.com/docs/en/about-claude/pricing.md",
+
+  "_update_check_interval_hours": "How long a fetched answer is reused before the renderer asks again. A day, because the question is 'has a release happened', and releases are not hourly; the cost of being a day late to a fix is far smaller than the cost of an app that talks to a server every time a window opens.",
+  "update_check_interval_hours": 24
+}

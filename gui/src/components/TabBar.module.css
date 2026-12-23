@@ -1,0 +1,143 @@
+/*
+ * Tab strip. Colours mirror the Sidebar's convention so tabs and sidebar rows
+ * read as one visual system.
+ */
+
+.strip {
+  display: flex;
+  background: var(--chrome-bg-bar);
+  border-bottom: 1px solid var(--chrome-border);
+  overflow-x: auto;
+  flex-shrink: 0;
+}
+
+.tab {
+  padding: 6px 14px;
+  font-size: var(--fs-11);
+  cursor: pointer;
+  white-space: nowrap;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--ui-text-muted);
+  border-top: 2px solid transparent;
+  touch-action: none;
+}
+
+/* A split pane gets the same rule as the focused tab, dimmed: on screen, but
+   not where your keystrokes are going. */
+.tab[data-pane='true'] {
+  border-top-color: var(--ui-status-inactive);
+  background: var(--chrome-bg-surface);
+}
+
+.tab[aria-selected='true'] {
+  border-top-color: var(--ui-accent-selected);
+  background: var(--chrome-bg-surface);
+  color: var(--ui-accent-selected);
+}
+
+/* Hover after the selected rules, so it wins at equal specificity. */
+.tab:hover {
+  background: var(--ui-hover-bg);
+  color: var(--ui-hover-text);
+}
+
+.tab[data-dragging='true'] {
+  cursor: grabbing;
+  opacity: 0.5;
+  /* Raise the dragged row above its neighbours so the border doesn't get
+     clipped by the next tab during the drag-follow animation. */
+  z-index: 1;
+}
+
+.close {
+  color: inherit;
+  font-size: var(--fs-18);
+  line-height: 1;
+  margin-left: 4px;
+  cursor: pointer;
+  padding: 2px 6px;
+  min-width: 28px;
+  min-height: 28px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  background: none;
+}
+
+/* --- Labels ------------------------------------------------------------ */
+
+/* Ended and crashed both read as the neutral grey base. */
+.statusDot {
+  color: var(--ui-status-inactive);
+}
+
+.statusDot[data-status='active'] {
+  color: var(--ui-accent-primary);
+}
+
+.statusDot[data-status='waiting'] {
+  color: var(--ui-status-waiting);
+}
+
+.statusDot[data-status='approval'] {
+  color: var(--ui-status-approval);
+}
+
+/* Wider than .terminalTitle because it carries two joined parts ("project —
+   Tool") rather than one. Truncation order is deliberate: the project name
+   leads, so it is the tool name that gets cut on a long project name — see
+   `sessionLabel` in lib/tool.ts. */
+.sessionTitle {
+  display: inline-block;
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: bottom;
+}
+
+.autoAcceptWarning {
+  color: var(--ui-status-warning);
+  margin-left: 5px;
+}
+
+/* Prompts waiting to be delivered. The queue used to be visible only in the
+   session detail panel, which is unmounted whenever tabs are on screen. */
+.queueBadge {
+  color: var(--ui-status-info);
+  margin-left: 5px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* A stalled queue, not merely a busy one: the last delivery failed. */
+.queueBadge[data-failed] {
+  color: var(--ui-status-error);
+  font-weight: 600;
+}
+
+/* Inline-flex keeps the activity dot from shifting the label baseline. */
+.terminalLabel {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  vertical-align: bottom;
+}
+
+.activityDot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ui-status-info);
+  flex-shrink: 0;
+}
+
+.terminalTitle {
+  display: inline-block;
+  max-width: 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

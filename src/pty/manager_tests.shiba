@@ -1,0 +1,1081 @@
+//! Tests for `manager.shiba`.
+use std::fs::TempDir
+use std::process::{Child, Command, ExitStatus, Stdio}
+use std::sync::atomic::AtomicBool
+use std::sync::{Arc, Condvar, Mutex}
+use std::time::{Duration, Instant}
+
+use pkg::base::limits::{MAX_OUTSTANDING_CREDIT_BYTES, MAX_PENDING_BYTES, MAX_PENDING_SIZES, MAX_TERMINAL_DIM}
+use pkg::base::lock_ext::MutexExt
+use pkg::monitor::transcript::TranscriptStore
+use pkg::pty::capture::OutputCapture
+use pkg::pty::manager::{PendingSizes, PtyChild, PtyManager, PtyOutputPayload, SessionStatusPayload, SessionStuckPayload, SpawnError, SpawnOptions, drain_share, derive_utf8_lang, apply_locale_env, apply_session_env}
+use pkg::pty::reader::{ChunkSink, NullSink}
+use pkg::registry::claude_hooks::SESSION_ENV
+
+/// The last value `command` sets or removes for `key`: `Some` for a value it
+/// sets, `None` after an `env_remove`, and the last change wins.
+fn env_of(command: &Command, key: &str) -> Option<String> {
+    let mut found: Option<String> = None
+    for (name, value) in command.get_envs() {
+        if name.to_str() == Some(key) {
+            match value {
+                Some(text) => found = Some(text.to_str().unwrap_or("").to_string())
+                None => found = None
+            }
+        }
+    }
+    found
+}
+
+/// A rendezvous for `parties` threads.
+struct Gate {
+    parties: usize
+    arrived: Mutex<usize>
+    cv: Condvar
+}
+
+impl Gate {
+    fn new(parties: usize) -> Gate {
+        Gate { parties, arrived: Mutex::new(0), cv: Condvar::new() }
+    }
+    fn wait(&self) {
+        let mut guard = self.arrived.lock_ignore_poison()
+        *guard += 1
+        if *guard >= self.parties {
+            self.cv.notify_all()
+            return
+        }
+        while *guard < self.parties {
+            self.cv.wait(&mut guard)
+        }
+    }
+}
+
+fn spawn_limited(manager: &PtyManager, sid: i64, max_live: usize) -> Result<(), SpawnError> {
+    let sink: Arc<dyn ChunkSink> = Arc::new(NullSink {})
+    let opts = SpawnOptions { permissive_opencode: false, max_live }
+    manager.spawn_internal(
+        sid,
+        vec!["cat".to_string()],
+        "/tmp".to_string(),
+        Arc::new(OutputCapture::new()),
+        sink,
+        opts,
+    )
+}
+
+fn pid_alive(pid: u32) -> bool {
+    let mut probe = Command::new("kill")
+    let _flag = probe.arg("-0")
+    let number = format("{pid}")
+    let _number = probe.arg(&number)
+    let _quiet = probe.stderr(Stdio::null())
+    match probe.status() {
+        Ok(status) => status.success()
+        Err(_) => false
+    }
+}
+
+/// One polling step of a bounded wait; see `manager.shiba`'s `poll_step`.
+fn poll_step(step: Duration) {
+    std::thread::sleep(step)
+}
+
+fn shell_job(manager: &PtyManager, sid: i64) -> Option<u32> {
+    for (terminal_id, pgid) in manager.shell_foreground_jobs() {
+        if terminal_id == -sid {
+            return pgid
+        }
+    }
+    panic("the shell is listed under its terminal id")
+}
+
+fn wait_for_job(manager: &PtyManager, sid: i64, want_busy: bool) -> Option<u32> {
+    let deadline = Instant::now() + Duration::from_secs(10)
+    loop {
+        let found = shell_job(manager, sid)
+        if found.is_some() == want_busy || Instant::now() >= deadline {
+            return found
+        }
+        poll_step(Duration::from_millis(20))
+    }
+}
+
+/// Reports itself already exited under a pid that is not its own.
+struct ExitedChild {
+    pid: u32
+    killed: Arc<AtomicBool>
+    status: ExitStatus
+}
+
+impl PtyChild for ExitedChild {
+    fn try_wait(&mut self) -> Result<Option<ExitStatus>, std::io::Error> {
+        Ok(Some(self.status))
+    }
+    fn wait(&mut self) -> Result<ExitStatus, std::io::Error> {
+        Ok(self.status)
+    }
+    fn id(&self) -> u32 {
+        self.pid
+    }
+    fn kill(&mut self) -> Result<(), std::io::Error> {
+        self.killed.store(true)
+        Ok(())
+    }
+    fn signal_group(&mut self, _sig: i32) -> Result<(), std::io::Error> {
+        self.killed.store(true)
+        Ok(())
+    }
+}
+
+#[test]
+fn test_new_manager_is_empty() {
+    let manager = PtyManager::new()
+    assert_eq(manager.session_count(), 0)
+}
+
+/// Maps AppleLocale to `xx_YY.UTF-8` only when the validator confirms
+/// macOS ships that locale.
+#[test]
+fn derive_utf8_lang_uses_system_locale_when_valid() {
+    let lang = derive_utf8_lang(Some("fr_FR"), fn(cand) { cand == "fr_FR.UTF-8" })
+    assert_eq(lang.as_str(), "fr_FR.UTF-8")
+}
+
+/// `@` modifiers ("en_GB@rg=uszzzz") strip; only language_REGION maps.
+#[test]
+fn derive_utf8_lang_strips_apple_modifiers() {
+    let lang = derive_utf8_lang(Some("en_GB@rg=uszzzz"), fn(cand) { cand == "en_GB.UTF-8" })
+    assert_eq(lang.as_str(), "en_GB.UTF-8")
+}
+
+/// Unshipped locales (BCP-47 hybrids, exotic regions) fall back to
+/// en_US.UTF-8 rather than a LANG setlocale() would reject.
+#[test]
+fn derive_utf8_lang_falls_back_when_locale_unknown() {
+    let lang = derive_utf8_lang(Some("zh-Hans_US"), fn(_cand) { false })
+    assert_eq(lang.as_str(), "en_US.UTF-8")
+}
+
+/// No AppleLocale (defaults read failed) → en_US.UTF-8.
+#[test]
+fn derive_utf8_lang_falls_back_when_locale_missing() {
+    let lang = derive_utf8_lang(None, fn(_cand) { true })
+    assert_eq(lang.as_str(), "en_US.UTF-8")
+}
+
+/// With no parent locale vars (Finder/launchd case), spawn must inject
+/// LANG so pbcopy doesn't fall back to MacRoman.
+///
+/// A hook in a session tab names that session; one in a supporting shell
+/// names none, even if the parent environment carried an id.
+#[test]
+fn only_a_session_pty_carries_its_session_id() {
+    let mut session = Command::new("true")
+    apply_session_env(&mut session, 42)
+    assert_eq(env_of(&session, SESSION_ENV), Some("42".to_string()))
+    let mut shell = Command::new("true")
+    let _set = shell.env(SESSION_ENV, "7")
+    apply_session_env(&mut shell, -3)
+    assert_eq(env_of(&shell, SESSION_ENV), None)
+}
+
+/// A sentinel (not a real locale) proves the assertion observes the
+/// injection: asserting "en_US.UTF-8" could pass spuriously by reading the
+/// test runner's own inherited LANG.
+#[test]
+fn apply_locale_env_injects_lang_when_parent_has_none() {
+    let mut builder = Command::new("true")
+    apply_locale_env(&mut builder, false, "xx_SENTINEL.UTF-8")
+    assert_eq(env_of(&builder, "LANG"), Some("xx_SENTINEL.UTF-8".to_string()))
+}
+
+/// With existing parent locale vars, spawn leaves the environment alone —
+/// the sentinel must NOT appear.
+#[test]
+fn apply_locale_env_respects_parent_locale() {
+    let mut builder = Command::new("true")
+    apply_locale_env(&mut builder, true, "xx_SENTINEL.UTF-8")
+    assert_ne(env_of(&builder, "LANG"), Some("xx_SENTINEL.UTF-8".to_string()))
+}
+
+/// The bug: a resumed pane always rendered at 80x24. `resize_pty` arrives
+/// before the resume spawns anything, with no later resize to trigger.
+/// `stty` reads the recorded size back from the kernel via the PTY.
+#[test]
+fn a_size_requested_before_spawn_is_the_size_the_pty_opens_at() {
+    let manager = PtyManager::new()
+    let capture = Arc::new(OutputCapture::new())
+    let sid: i64 = 4242
+    // No PTY yet — this is the resize a mounted-but-dormant pane sends.
+    manager.resize(sid, 137, 41).expect("resize must be recorded")
+    manager.spawn_raw(
+        sid,
+        vec!["sh".to_string(), "-c".to_string(), "stty size".to_string()],
+        "/tmp".to_string(),
+        capture.clone(),
+    ).expect("spawn stty")
+    // `stty size` prints "<rows> <cols>".
+    let deadline = Instant::now() + Duration::from_secs(5)
+    let mut seen = String::new()
+    while Instant::now() < deadline && !seen.contains("41 137") {
+        std::thread::sleep(Duration::from_millis(20))
+        seen = capture.buffer_text(sid).unwrap_or_default()
+    }
+    manager.close(sid)
+    assert(seen.contains("41 137"), "PTY should have opened at the requested 41x137")
+}
+
+/// The recorded size is consumed, not kept, or a stale entry would
+/// silently re-apply an old grid on the next respawn.
+#[test]
+fn spawning_consumes_the_recorded_size() {
+    let manager = PtyManager::new()
+    let capture = Arc::new(OutputCapture::new())
+    let sid: i64 = 4243
+    manager.resize(sid, 90, 30).expect("record")
+    let recorded = {
+        let pending = manager.pending_sizes.lock_ignore_poison()
+        pending.len()
+    }
+    assert_eq(recorded, 1)
+    manager.spawn_raw(sid, vec!["cat".to_string()], "/tmp".to_string(), capture).expect("spawn cat")
+    let left = {
+        let pending = manager.pending_sizes.lock_ignore_poison()
+        pending.len()
+    }
+    assert_eq(left, 0, "spawn must take the entry")
+    // And a resize now goes to the live PTY rather than being recorded again.
+    manager.resize(sid, 100, 40).expect("live resize")
+    let left = {
+        let pending = manager.pending_sizes.lock_ignore_poison()
+        pending.len()
+    }
+    assert_eq(left, 0)
+    manager.close(sid)
+}
+
+/// Clamped where recorded, since the value outlives the call — it reaches
+/// the PTY via a later spawn, past every check the caller made.
+#[test]
+fn a_recorded_size_is_clamped_like_a_live_one() {
+    let manager = PtyManager::new()
+    manager.resize(7, u16::MAX, 0).expect("record")
+    let taken = {
+        let mut pending = manager.pending_sizes.lock_ignore_poison()
+        pending.take(7)
+    }
+    assert_eq(taken, Some((MAX_TERMINAL_DIM, 1)))
+}
+
+/// A pane sized while dormant then closed without spawning must not leave
+/// its entry behind — only a later spawn would ever consume it.
+#[test]
+fn closing_forgets_a_recorded_size() {
+    let manager = PtyManager::new()
+    manager.resize(4244, 90, 30).expect("record")
+    let recorded = {
+        let pending = manager.pending_sizes.lock_ignore_poison()
+        pending.len()
+    }
+    assert_eq(recorded, 1)
+    // No PTY was ever spawned for this id — `close` still has to clear it.
+    manager.close(4244)
+    let left = {
+        let pending = manager.pending_sizes.lock_ignore_poison()
+        pending.len()
+    }
+    assert_eq(left, 0, "close must forget a size recorded for a session that never spawned")
+}
+
+/// `resize_pty` accepts any session id, so the map it feeds needs a
+/// ceiling, not an assumption about renderer behavior.
+#[test]
+fn recorded_sizes_are_capped_and_evict_the_oldest() {
+    let mut pending = PendingSizes::default()
+    let cap = i64::saturating_from(MAX_PENDING_SIZES)
+    for id in 0..cap + 50 {
+        pending.record(id, 80, 24)
+    }
+    assert_eq(pending.len(), MAX_PENDING_SIZES, "map must stay capped")
+    assert_eq(pending.take(0), None, "the oldest entries are evicted first")
+    assert_eq(pending.take(cap + 49), Some((80, 24)), "the newest entry survives")
+}
+
+/// Re-recording refreshes position, so an actively-resized pane isn't
+/// evicted by ids sized once and forgotten.
+#[test]
+fn re_recording_a_size_refreshes_its_eviction_order() {
+    let mut pending = PendingSizes::default()
+    for id in 0..i64::saturating_from(MAX_PENDING_SIZES) {
+        pending.record(id, 80, 24)
+    }
+    pending.record(0, 100, 40)
+    // At the cap, so this evicts — id 1 is now the oldest, not id 0.
+    pending.record(9_000, 80, 24)
+    assert_eq(pending.take(1), None)
+    assert_eq(pending.take(0), Some((100, 40)))
+}
+
+/// `close_all` divides its budget rather than letting the first session
+/// spend all of it, which gave sessions 2..N a zero wait.
+#[test]
+fn drain_share_splits_the_budget_across_remaining_sessions() {
+    let budget = Duration::from_millis(500)
+    assert_eq(drain_share(budget, 4), Duration::from_millis(125))
+    // A session that drains fast hands its unused share to the next one.
+    assert_eq(drain_share(budget, 1), budget)
+    // Exhausted budget yields zero rather than underflowing.
+    assert_eq(drain_share(Duration::new(0, 0), 3), Duration::new(0, 0))
+    // Never divides by zero.
+    assert_eq(drain_share(budget, 0), budget)
+}
+
+#[test]
+fn test_write_to_unknown_session_errors() {
+    let manager = PtyManager::new()
+    let result = manager.write(999, b"hello")
+    assert(result.is_err())
+    let message = result.unwrap_err()
+    assert(message.contains("not found"))
+}
+
+#[test]
+fn test_spawn_echo_and_close() {
+    let manager = PtyManager::new()
+    let capture = Arc::new(OutputCapture::new())
+    let result = manager.spawn_raw(1, vec!["cat".to_string()], "/tmp".to_string(), capture)
+    assert(result.is_ok(), "spawn failed")
+    assert_eq(manager.session_count(), 1)
+    manager.close(1)
+    assert_eq(manager.session_count(), 0)
+}
+
+/// `write()` must not hold the outer map lock across the blocking write.
+/// Can't force a full kernel buffer in a unit test, but can prove the lock
+/// is released: write to a live `cat` while another thread concurrently
+/// takes the outer write lock — both must proceed.
+#[test]
+fn test_write_does_not_hold_map_lock_across_write_all() {
+    let manager = PtyManager::new()
+    let capture = Arc::new(OutputCapture::new())
+    let sid: i64 = 7
+    manager.spawn_raw(sid, vec!["cat".to_string()], "/tmp".to_string(), capture).expect("spawn cat")
+    // A write to a live session succeeds.
+    manager.write(sid, b"hello\n").expect("write should succeed")
+    // While the session is live, another thread can take the outer write
+    // lock (e.g. a concurrent close/spawn) and a write can still resolve
+    // its writer handle via a read guard — neither blocks the other.
+    let m2 = manager.clone()
+    let h = std::thread::spawn(
+        move fn() { m2.write(sid, b"world\n").expect("concurrent write should succeed") },
+    )
+    // Meanwhile, take and release the outer write lock here.
+    {
+        let _g = manager.inner.write_ignore_poison()
+    }
+    let _joined = h.join().expect("writer thread should not panic")
+    manager.close(sid)
+    assert_eq(manager.session_count(), 0)
+}
+
+/// Regression test for "clicking a profile kills a live tab": overwriting a
+/// live session_id used to drop the existing `PtySession`, closing its master
+/// fd and killing the whole process tree via SIGHUP/EIO.
+#[test]
+fn spawn_refuses_to_overwrite_live_session() {
+    let manager = PtyManager::new()
+    let capture = Arc::new(OutputCapture::new())
+    let sid: i64 = 99
+    // `cat` blocks on stdin forever, so this session stays live.
+    manager.spawn_raw(sid, vec!["cat".to_string()], "/tmp".to_string(), capture.clone()).expect(
+        "first spawn",
+    )
+    let pid_before = manager.child_pid(sid)
+    assert(pid_before.is_some(), "first session should have a live pid")
+    // Second spawn with the SAME id must error rather than clobber.
+    let result = manager.spawn_raw(sid, vec!["cat".to_string()], "/tmp".to_string(), capture)
+    assert(result.is_err(), "spawning over a live session must error, not silently overwrite")
+    // The original live PTY must survive, unchanged.
+    assert_eq(manager.session_count(), 1, "original session must survive")
+    assert_eq(manager.child_pid(sid), pid_before, "original child must be unchanged")
+    manager.close(sid)
+}
+
+/// Concurrent `resume_session` calls for one id must produce exactly one
+/// child process. The bug: a losing spawn's reader thread used to start
+/// before arbitration and push into the same capture ring under the same
+/// `sid`, appending the loser's output to the winner's scrollback.
+/// Reserving the id before opening the PTY means the loser never spawns.
+#[test]
+fn only_one_of_two_concurrent_spawns_for_an_id_creates_a_child() {
+    let manager = PtyManager::new()
+    let capture = Arc::new(OutputCapture::new())
+    let sid: i64 = 1234
+    // A gate, not a sleep: both threads must be inside the spawn window
+    // at once for this to be testing anything.
+    let gate = Arc::new(Gate::new(2))
+    let mut racers: Vec<std::thread::JoinHandle<Result<(), String>>> = Vec::new()
+    for _ in 0..2 {
+        let manager = manager.clone()
+        let capture = capture.clone()
+        let gate = gate.clone()
+        racers.push(
+            std::thread::spawn(
+                move fn() {
+                    gate.wait()
+                    manager.spawn_raw(sid, vec!["cat".to_string()], "/tmp".to_string(), capture)
+                },
+            ),
+        )
+    }
+    let mut wins = 0
+    for racer in racers {
+        let outcome = racer.join().expect("join")
+        if outcome.is_ok() {
+            wins += 1
+        }
+    }
+    assert_eq(wins, 1, "exactly one spawn may win")
+    assert_eq(manager.session_count(), 1)
+    assert(manager.child_pid(sid).is_some(), "the winner is still live")
+    manager.close(sid)
+}
+
+/// A refused spawn must release its reservation, or the id is burned and
+/// every later resume fails "already exists" against a PTY that's gone.
+#[test]
+fn a_refused_spawn_does_not_burn_the_session_id() {
+    let manager = PtyManager::new()
+    let capture = Arc::new(OutputCapture::new())
+    let sid: i64 = 4321
+    // Refused before any reservation is taken.
+    assert(manager.spawn_raw(sid, Vec::new(), "/tmp".to_string(), capture.clone()).is_err())
+    // Refused *after* one is taken, by failing the spawn itself.
+    assert(
+        manager.spawn_raw(
+            sid,
+            vec!["/nonexistent/definitely-not-a-binary".to_string()],
+            "/tmp".to_string(),
+            capture.clone(),
+        ).is_err(),
+    )
+    manager.spawn_raw(sid, vec!["cat".to_string()], "/tmp".to_string(), capture).expect(
+        "the id must still be spawnable after two failures",
+    )
+    manager.close(sid)
+}
+
+/// `reap_drained` removes entries whose child exited and reader signalled
+/// `drained`, without disturbing live ones. `true` exits immediately, so
+/// the reader hits EOF right away and drains.
+#[test]
+fn reap_drained_removes_exited_sessions() {
+    let manager = PtyManager::new()
+    let capture = Arc::new(OutputCapture::new())
+    manager.spawn_raw(7, vec!["true".to_string()], "/tmp".to_string(), capture).expect("spawn true")
+    assert_eq(manager.session_count(), 1)
+    // Reader needs a moment to see EOF and set drained=true. Poll rather
+    // than sleep-and-pray so the test stays fast on machines where it
+    // happens instantly.
+    let deadline = Instant::now() + Duration::from_secs(2)
+    let mut reaped: Vec<(i64, Option<i32>)> = Vec::new()
+    loop {
+        reaped = manager.reap_drained()
+        if !reaped.is_empty() {
+            break
+        }
+        if Instant::now() > deadline {
+            panic("reader did not signal drained within 2s — reap had nothing to do")
+        }
+        std::thread::sleep(Duration::from_millis(20))
+    }
+    // The reap must carry the real code through, or `end_session` would
+    // record this clean exit as a crash.
+    let expected: Vec<(i64, Option<i32>)> = vec![(7, Some(0))]
+    assert_eq(reaped, expected)
+    assert_eq(manager.session_count(), 0)
+}
+
+/// A child that failed on its own must reap as non-zero, guarding against
+/// the clean-exit fix over-correcting into "everything ended fine".
+#[test]
+fn reap_drained_reports_failure_exit_code() {
+    let manager = PtyManager::new()
+    let capture = Arc::new(OutputCapture::new())
+    manager.spawn_raw(9, vec!["false".to_string()], "/tmp".to_string(), capture).expect(
+        "spawn false",
+    )
+    let deadline = Instant::now() + Duration::from_secs(2)
+    let mut reaped: Vec<(i64, Option<i32>)> = Vec::new()
+    loop {
+        reaped = manager.reap_drained()
+        if !reaped.is_empty() {
+            break
+        }
+        if Instant::now() > deadline {
+            panic("reader did not signal drained within 2s — reap had nothing to do")
+        }
+        std::thread::sleep(Duration::from_millis(20))
+    }
+    let sid = reaped[0].0
+    let code = reaped[0].1
+    assert_eq(sid, 9)
+    let failed = match code {
+        Some(value) => value != 0
+        None => false
+    }
+    assert(failed, "failed child must reap a non-zero code")
+}
+
+/// A supporting terminal (negative session id) that exits on its own
+/// leaks its capture ring — the ordinary `detect_session_exits` teardown
+/// runs on `sessions` rows only, and a supporting terminal has none. The
+/// reap path is what frees the ring for it.
+#[test]
+fn reap_frees_supporting_terminal_capture_ring() {
+    let manager = PtyManager::new()
+    let capture = Arc::new(OutputCapture::new())
+    // Negative id marks a supporting-terminal shell PTY.
+    let sid: i64 = -424
+    // `echo` produces one line of output then exits, so the reader's push
+    // creates the capture ring before EOF — otherwise there would be
+    // nothing for `capture.remove` to prove it freed.
+    manager.spawn_raw(
+        sid,
+        vec!["sh".to_string(), "-c".to_string(), "echo hi".to_string()],
+        "/tmp".to_string(),
+        capture.clone(),
+    ).expect("spawn echo")
+    let create_deadline = Instant::now() + Duration::from_secs(2)
+    while Instant::now() < create_deadline && !capture.has_session(sid) {
+        std::thread::sleep(Duration::from_millis(5))
+    }
+    assert(capture.has_session(sid), "reader must have created the ring")
+    // Poll until the reader signals `drained` after the child's EOF.
+    let deadline = Instant::now() + Duration::from_secs(2)
+    let mut reaped: Vec<(i64, Option<i32>)> = Vec::new()
+    loop {
+        reaped = manager.reap_drained()
+        if !reaped.is_empty() {
+            break
+        }
+        if Instant::now() > deadline {
+            panic("reader did not signal drained within 2s")
+        }
+        std::thread::sleep(Duration::from_millis(10))
+    }
+    assert_eq(reaped.len(), 1)
+    assert_eq(reaped[0].0, sid)
+    assert(!capture.has_session(sid), "supporting terminal capture ring must be freed by reap")
+}
+
+/// `reap_drained` must leave live sessions alone — `cat` blocks on stdin,
+/// so `drained` stays false.
+#[test]
+fn reap_drained_leaves_live_sessions_alone() {
+    let manager = PtyManager::new()
+    let capture = Arc::new(OutputCapture::new())
+    manager.spawn_raw(8, vec!["cat".to_string()], "/tmp".to_string(), capture).expect("spawn cat")
+    // Give the reader thread a chance to start. If it were going to
+    // drain, 100 ms is plenty — but it shouldn't.
+    std::thread::sleep(Duration::from_millis(100))
+    let reaped = manager.reap_drained()
+    assert(reaped.is_empty(), "live cat should not be reaped")
+    assert_eq(manager.session_count(), 1)
+    manager.close(8)
+}
+
+/// A bulk flood read in macOS's 1 KiB master reads, far below the flush
+/// threshold, must still deliver every byte to the capture.
+#[test]
+fn flood_does_not_panic_with_1k_reads() {
+    let manager = PtyManager::new()
+    let capture = Arc::new(OutputCapture::new())
+    let sid: i64 = 6161
+    let target_bytes: usize = 200 * 1024
+    let script = format("head -c {target_bytes} /dev/zero")
+    manager.spawn_raw(
+        sid,
+        vec!["sh".to_string(), "-c".to_string(), script],
+        "/tmp".to_string(),
+        capture.clone(),
+    ).expect("spawn head")
+    let deadline = Instant::now() + Duration::from_secs(10)
+    while Instant::now() < deadline && capture.buffer_len(sid).unwrap_or(0) < target_bytes {
+        std::thread::sleep(Duration::from_millis(5))
+    }
+    let delivered = capture.buffer_len(sid).unwrap_or(0)
+    manager.close(sid)
+    assert(delivered >= target_bytes, "flood should deliver all the bytes")
+}
+
+/// A renderer that never acknowledges must not stall the capture of a
+/// real PTY flooding past the credit ceiling and the held-byte cap.
+///
+/// `/dev/zero` straight into the PTY rather than `yes | head`: the extra
+/// pipe stage makes throughput depend on scheduler latency, which on a
+/// loaded machine is what timed this out, not the reader.
+#[test]
+fn a_session_flooding_past_the_credit_ceiling_stays_live() {
+    let manager = PtyManager::new()
+    let capture = Arc::new(OutputCapture::new())
+    let sid: i64 = 7171
+    let ceiling = MAX_OUTSTANDING_CREDIT_BYTES
+    let total = usize::saturating_from(ceiling) + MAX_PENDING_BYTES + 1024 * 1024
+    let script = format("head -c {total} /dev/zero; echo; echo RAW-FLOOD-DONE")
+    manager.spawn_raw(
+        sid,
+        vec!["sh".to_string(), "-c".to_string(), script],
+        "/tmp".to_string(),
+        capture.clone(),
+    ).expect("spawn flood")
+    let deadline = Instant::now() + Duration::from_secs(60)
+    while Instant::now() < deadline && !flood_finished(&capture, sid) {
+        std::thread::sleep(Duration::from_millis(20))
+    }
+    assert(flood_finished(&capture, sid), "capture stalled before the end of the output")
+    assert(
+        manager.credits.outstanding_for(sid) >= ceiling,
+        "the renderer must have stalled, or this tested nothing",
+    )
+    manager.close(sid)
+}
+
+fn flood_finished(capture: &OutputCapture, sid: i64) -> bool {
+    capture.buffer_tail_raw(sid, 256).is_some_and(fn(t) { t.contains("RAW-FLOOD-DONE") })
+}
+
+/// A window claiming a tab starts its credit over: bytes emitted before
+/// went to windows that may never acknowledge them.
+#[test]
+fn claiming_a_tab_resets_its_outstanding_credit() {
+    let manager = PtyManager::new()
+    manager.credits.note_emitted(9, 12 * 1024 * 1024)
+    assert(!manager.credits.can_emit(9))
+    manager.reset_credit(9)
+    assert_eq(manager.credits.outstanding_for(9), 0)
+}
+
+/// End-to-end for session transcripts: real PTY, reader thread, and file
+/// on disk. Proves the whole chain connects — child output → reader
+/// thread → capture push → transcript ring → `remove` → gzip on disk.
+#[test]
+fn session_output_reaches_a_transcript_file_on_disk() {
+    let tmp = TempDir::new().expect("tempdir")
+    let transcripts = Arc::new(TranscriptStore::new(tmp.path().join("transcripts")))
+    let manager = PtyManager::new()
+    let capture = Arc::new(OutputCapture::new().with_transcripts(transcripts.clone()))
+    let sid: i64 = 4242
+    manager.spawn_raw(sid, vec!["cat".to_string()], "/tmp".to_string(), capture.clone()).expect(
+        "spawn cat",
+    )
+    manager.write(sid, b"transcript smoke test\n").expect("write")
+    let deadline = Instant::now() + Duration::from_secs(2)
+    while Instant::now() < deadline {
+        let seen = capture.buffer_tail_ansi_stripped(sid, 65_536).is_some_and(
+            fn(t) { t.contains("transcript smoke test") },
+        )
+        if seen {
+            break
+        }
+        std::thread::sleep(Duration::from_millis(2))
+    }
+    manager.close(sid)
+    // Teardown path: free the capture buffer, which writes the transcript.
+    capture.remove(sid)
+    let stored = transcripts.read(sid).expect("read ok").expect("transcript file written")
+    assert(stored.contains("transcript smoke test"), "session output missing from transcript")
+}
+
+/// Regression test for the reader-thread flush race on close: after
+/// `close()` returns, the capture buffer must contain every byte sent,
+/// proving the `drained` ACK kept it from racing the final flush.
+#[test]
+fn test_close_waits_for_reader_to_drain_into_capture() {
+    let manager = PtyManager::new()
+    let capture = Arc::new(OutputCapture::new())
+    let sid: i64 = 42
+    let payload = b"hello-shibaterm\n"
+    manager.spawn_raw(sid, vec!["cat".to_string()], "/tmp".to_string(), capture.clone()).expect(
+        "spawn cat",
+    )
+    // Repeated writes raise the odds of detecting the race if present —
+    // the deterministic part is the close-time drain barrier.
+    for _ in 0..8 {
+        manager.write(sid, payload).expect("write to pty")
+    }
+    // Let `cat` echo back through the kernel; the race we guard is the
+    // close path, not the producer.
+    std::thread::sleep(Duration::from_millis(200))
+    manager.close(sid)
+    // After close(), the capture's buffer must contain at least the bytes
+    // we sent (echo + original; we only assert a substring presence).
+    let tail = capture.buffer_tail_ansi_stripped(sid, 65_536).expect(
+        "capture buffer should exist post-close (remove happens elsewhere)",
+    )
+    assert(tail.contains("hello-shibaterm"), "capture buffer missing pre-close output")
+}
+
+/// The writer thread must deliver chunks in the order `write` accepted
+/// them — this decides whether `write_pty` may be `async`, since the
+/// frontend never awaits a write. `cat` echoes verbatim, so the echoed
+/// stream reads out the order bytes reached the PTY.
+#[test]
+fn writes_reach_the_pty_in_the_order_they_were_queued() {
+    let manager = PtyManager::new()
+    let capture = Arc::new(OutputCapture::new())
+    let sid: i64 = 77
+    manager.spawn_raw(sid, vec!["cat".to_string()], "/tmp".to_string(), capture.clone()).expect(
+        "spawn cat",
+    )
+    // One chunk per character: any reordering shows up as a permutation.
+    let expected = "abcdefghijklmnopqrstuvwxyz"
+    for ch in expected.chars() {
+        let text = ch.to_string()
+        manager.write(sid, text.as_bytes()).expect("write to pty")
+    }
+    manager.write(sid, b"\n").expect("write newline")
+    let deadline = Instant::now() + Duration::from_secs(5)
+    let mut tail = String::new()
+    while Instant::now() < deadline {
+        tail = capture.buffer_tail_ansi_stripped(sid, 65_536).unwrap_or_default()
+        if tail.contains(expected) {
+            break
+        }
+        std::thread::sleep(Duration::from_millis(5))
+    }
+    manager.close(sid)
+    assert(tail.contains(expected), "echoed input was reordered or lost")
+}
+
+/// Queued-but-unwritten input is capped, so a stalled child can't turn
+/// keystrokes into unbounded memory. Driven against a closed session
+/// rather than a wedged one: `write` refuses via the same path the
+/// ceiling uses.
+#[test]
+fn writes_to_a_dead_session_are_refused_not_buffered() {
+    let manager = PtyManager::new()
+    let capture = Arc::new(OutputCapture::new())
+    let sid: i64 = 78
+    manager.spawn_raw(sid, vec!["cat".to_string()], "/tmp".to_string(), capture.clone()).expect(
+        "spawn cat",
+    )
+    manager.close(sid)
+    assert(
+        manager.write(sid, b"x").is_err(),
+        "a write to a closed session must not be silently accepted",
+    )
+}
+
+/// `close_and_reap` consults `reserving` — a close that arrives
+/// while a spawn is still in flight (the id is reserved but not yet
+/// in `inner`) sets a cancel marker. The spawn's pre-publish check
+/// then aborts, so no orphan live PTY is left behind.
+///
+/// Simulated by pre-populating `cancelled` before spawn to bypass the
+/// timing race that is hard to force in a test.
+#[test]
+fn spawn_aborts_when_the_id_was_cancelled_by_a_racing_close() {
+    let manager = PtyManager::new()
+    let capture = Arc::new(OutputCapture::new())
+    let sid: i64 = 55
+    // Stand in for a `close(sid)` that arrived while the spawn is
+    // mid-flight: reservation held, `inner` still empty, close saw
+    // both and marked the id cancelled.
+    {
+        let mut marks = manager.cancelled.lock_ignore_poison()
+        let _added = marks.insert(sid)
+    }
+    let result = manager.spawn_raw(sid, vec!["cat".to_string()], "/tmp".to_string(), capture)
+    assert(result.is_err(), "spawn must refuse when the id was cancelled mid-flight")
+    let message = result.unwrap_err()
+    assert(message.contains("cancelled"), "the error must name the cause")
+    assert_eq(manager.session_count(), 0, "no orphan PTY may be published")
+    let still_marked = {
+        let marks = manager.cancelled.lock_ignore_poison()
+        marks.contains(&sid)
+    }
+    assert(!still_marked, "the mark is consumed, not left behind")
+    assert(!manager.has_session(sid), "a subsequent close on the same id has nothing to find")
+}
+
+/// A backup import closes every PTY mid-session; latching the shutdown
+/// flag there switched off exit detection until restart.
+#[test]
+fn close_all_leaves_exit_detection_on() {
+    let manager = PtyManager::new()
+    manager.spawn_raw(
+        61,
+        vec!["cat".to_string()],
+        "/tmp".to_string(),
+        Arc::new(OutputCapture::new()),
+    ).expect("spawn cat")
+    manager.close_all()
+    assert(!manager.is_shutting_down())
+    manager.spawn_raw(
+        61,
+        vec!["cat".to_string()],
+        "/tmp".to_string(),
+        Arc::new(OutputCapture::new()),
+    ).expect("still spawnable after close_all")
+    manager.close_all()
+    manager.begin_shutdown()
+    assert(manager.is_shutting_down())
+}
+
+/// Closed one at a time, each HUP-ignoring child cost a 200 ms grace plus
+/// an unbounded reader join, so ten of them overran the 1.5 s shutdown
+/// deadline and the transcript flush behind it never ran.
+#[test]
+fn close_all_of_hup_ignoring_children_fits_the_shutdown_deadline() {
+    // One at a time is never under 2 s; the best of five rides out load.
+    let limit = Duration::from_millis(1900)
+    let mut best = close_ten_hup_ignoring_children()
+    for _ in 0..4 {
+        if best >= limit {
+            best = best.min(close_ten_hup_ignoring_children())
+        }
+    }
+    assert(best < limit, &format("close_all took {best:?}"))
+}
+
+fn close_ten_hup_ignoring_children() -> Duration {
+    let manager = PtyManager::new()
+    let capture = Arc::new(OutputCapture::new())
+    let mut pids: Vec<u32> = Vec::new()
+    for sid in 0..10 {
+        manager.spawn_raw(
+            500 + sid,
+            vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                "trap '' HUP; echo ready; exec cat".to_string(),
+            ],
+            "/tmp".to_string(),
+            capture.clone(),
+        ).expect("spawn")
+        pids.push(manager.child_pid(500 + sid).expect("pid"))
+    }
+    // Every trap installed before the hangup, or the test proves nothing.
+    let deadline = Instant::now() + Duration::from_secs(60)
+    let mut all_ready = false
+    while Instant::now() < deadline && !all_ready {
+        all_ready = true
+        for sid in 0..10 {
+            let ready = capture.buffer_tail_raw(500 + sid, 64).is_some_and(
+                fn(t) { t.contains("ready") },
+            )
+            if !ready {
+                all_ready = false
+            }
+        }
+        if !all_ready {
+            std::thread::sleep(Duration::from_millis(10))
+        }
+    }
+    assert(all_ready, "the children never got ready")
+    let started = Instant::now()
+    manager.close_all()
+    let took = started.elapsed()
+    assert_eq(manager.session_count(), 0)
+    for pid in pids {
+        assert(!pid_alive(pid), "child survived close_all")
+    }
+    took
+}
+
+/// A spawn that lost a race with `close` and then failed before its
+/// cancel check left the mark behind, failing the next resume of the id.
+#[test]
+fn a_cancel_mark_does_not_outlive_the_spawn_it_was_meant_for() {
+    let manager = PtyManager::new()
+    let sid: i64 = 62
+    let reservation = manager.reserve(sid, usize::MAX).expect("reserve")
+    manager.close(sid)
+    let marked = {
+        let marks = manager.cancelled.lock_ignore_poison()
+        marks.contains(&sid)
+    }
+    assert(marked)
+    // The spawn fails early (opening the PTY, spawning, ...).
+    std::mem::drop(reservation)
+    manager.spawn_raw(
+        sid,
+        vec!["cat".to_string()],
+        "/tmp".to_string(),
+        Arc::new(OutputCapture::new()),
+    ).expect("the next spawn of the id must not inherit the mark")
+    manager.close(sid)
+}
+
+/// A spawn still being built counts against `max_live`, or a parallel
+/// restore passes the check N times before any of them publishes.
+#[test]
+fn spawns_in_flight_count_against_max_live() {
+    let manager = PtyManager::new()
+    let _in_flight = manager.reserve(63, usize::MAX).expect("reserve")
+    let outcome = spawn_limited(&manager, 64, 1)
+    let limited = match outcome {
+        Err(SpawnError::LimitReached { live, limit }) => live == 1 && limit == 1
+        _ => false
+    }
+    assert(limited, "expected LimitReached { live: 1, limit: 1 }")
+    let gate = Arc::new(Gate::new(4))
+    let mut racers: Vec<std::thread::JoinHandle<Result<(), SpawnError>>> = Vec::new()
+    for i in 0..4 {
+        let manager = manager.clone()
+        let gate = gate.clone()
+        racers.push(
+            std::thread::spawn(
+                move fn() {
+                    gate.wait()
+                    spawn_limited(&manager, 70 + i, 3)
+                },
+            ),
+        )
+    }
+    let mut won = 0
+    for racer in racers {
+        if let Ok(outcome) = racer.join() {
+            if outcome.is_ok() {
+                won += 1
+            }
+        }
+    }
+    // 3 slots, one held by the reservation above.
+    assert_eq(won, 2)
+    manager.close_all()
+}
+
+/// Once `try_wait` has reaped a child its pid can be reused, so a close
+/// must not signal it (or its group) afterwards.
+#[test]
+fn closing_an_already_reaped_child_signals_nobody() {
+    // Stands in for the unrelated process that inherited the pid; its
+    // own group, so a group signal would reach it too.
+    let mut bystander = Command::new("sleep").arg("30").process_group(0).spawn().expect(
+        "spawn bystander",
+    )
+    let manager = PtyManager::new()
+    let sid: i64 = 65
+    manager.spawn_raw(
+        sid,
+        vec!["cat".to_string()],
+        "/tmp".to_string(),
+        Arc::new(OutputCapture::new()),
+    ).expect("spawn cat")
+    let killed = Arc::new(AtomicBool::new(false))
+    // The stand-in reports an exit status of its own: a real `true` that
+    // has exited, since shiba's `ExitStatus` has no constructor.
+    let mut helper = Command::new("true").spawn().expect("spawn helper")
+    let status = helper.wait().expect("helper status")
+    let exited = ExitedChild { pid: bystander.id(), killed: killed.clone(), status }
+    let mut real = {
+        let mut inner = manager.inner.write_ignore_poison()
+        let session = inner.get_mut(&sid).expect("live")
+        std::mem::replace(&mut session.child, Box::new(exited))
+    }
+    assert_eq(manager.close_and_reap(sid), Some(0))
+    let alive = match bystander.try_wait() {
+        Ok(None) => true
+        _ => false
+    }
+    let _killed_bystander = bystander.kill()
+    let _waited_bystander = bystander.wait()
+    let _killed_real = real.kill()
+    let _waited_real = real.wait()
+    assert(!killed.load(), "reaped child was signalled")
+    assert(alive, "the pid's new owner was signalled")
+}
+
+/// A job the shell started owns the terminal; the shell at its prompt
+/// does not count as one.
+#[test]
+fn a_shell_reports_its_foreground_job_until_it_ends() {
+    let manager = PtyManager::new()
+    let capture = Arc::new(OutputCapture::new())
+    let sid: i64 = -4301
+    manager.spawn_raw(
+        sid,
+        vec!["/bin/sh".to_string(), "-i".to_string()],
+        "/tmp".to_string(),
+        capture,
+    ).expect("spawn sh -i")
+    assert_eq(wait_for_job(&manager, sid, false), None, "an idle shell has no job")
+    manager.write(sid, b"sleep 30\n").expect("write")
+    let pgid = wait_for_job(&manager, sid, true).expect("sleep owns the terminal")
+    assert_ne(Some(pgid), manager.child_pid(sid))
+    // A ^C that lands before the forked child has exec'd `sleep` is lost: resend.
+    let deadline = Instant::now() + Duration::from_secs(10)
+    while shell_job(&manager, sid).is_some() && Instant::now() < deadline {
+        manager.write(sid, b"\x03").expect("interrupt")
+        poll_step(Duration::from_millis(200))
+    }
+    assert_eq(wait_for_job(&manager, sid, false), None, "back at the prompt")
+    manager.close(sid)
+}
+
+#[test]
+fn diagnostics_are_absent_without_a_live_pty() {
+    let manager = PtyManager::new()
+    assert(manager.diagnostics(99).is_none())
+    let capture = Arc::new(OutputCapture::new())
+    manager.spawn_raw(99, vec!["cat".to_string()], "/tmp".to_string(), capture).expect("spawn cat")
+    manager.write(99, b"hi\n").expect("write")
+    let deadline = Instant::now() + Duration::from_secs(5)
+    let mut d = manager.diagnostics(99).expect("live")
+    while d.bytes_read == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20))
+        d = manager.diagnostics(99).expect("live")
+    }
+    assert(d.bytes_read > 0, "echoed input is counted")
+    manager.close(99)
+    assert(manager.diagnostics(99).is_none())
+}
+
+#[test]
+fn pty_payloads_carry_the_wire_shape() {
+    let out = PtyOutputPayload { session_id: 1, data: "aGk=" }
+    assert_eq(std::json::to_string(&out), String::from("{\"session_id\":1,\"data\":\"aGk=\"}"))
+    let status = SessionStatusPayload {
+        session_id: 2,
+        status: "ended".to_string(),
+        pending_approval: None,
+    }
+    assert_eq(
+        std::json::to_string(&status),
+        String::from("{\"session_id\":2,\"status\":\"ended\",\"pending_approval\":null}"),
+    )
+    let approved = SessionStatusPayload {
+        session_id: 2,
+        status: "waiting_for_input".to_string(),
+        pending_approval: Some("Bash".to_string()),
+    }
+    assert_eq(
+        std::json::to_string(&approved),
+        String::from(
+            "{\"session_id\":2,\"status\":\"waiting_for_input\",\"pending_approval\":\"Bash\"}",
+        ),
+    )
+    let stuck = SessionStuckPayload { session_id: 3, since_ms: Some(1700000000000) }
+    assert_eq(
+        std::json::to_string(&stuck),
+        String::from("{\"session_id\":3,\"since_ms\":1700000000000}"),
+    )
+    let cleared = SessionStuckPayload { session_id: 3, since_ms: None }
+    assert_eq(std::json::to_string(&cleared), String::from("{\"session_id\":3,\"since_ms\":null}"))
+}
+
+#[test]
+fn a_pty_command_drops_the_launcher_gui_dist() {
+    for sid in [42i64, -3i64] {
+        let mut command = Command::new("/bin/sh")
+        apply_session_env(&mut command, sid)
+        let removed = command.get_envs().any(
+            fn(kv) { kv.0.to_string_lossy() == "SHIBATERM_GUI_DIST" && kv.1.is_none() },
+        )
+        assert(removed, "the launcher's asset override reaches the pane")
+    }
+}

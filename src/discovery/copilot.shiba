@@ -1,0 +1,135 @@
+//! GitHub Copilot session discovery.
+//!
+//! Root: `~/.copilot/session-state/<uuid>/workspace.yaml`; `git_root` is
+//! preferred over `cwd` for the project path.
+use std::fs
+use std::io
+use std::path::PathBuf
+use std::time::DateTime
+
+use pkg::base::types::Tool
+use pkg::db::r#import::ExternalSession
+use pkg::db::schema::Database
+use pkg::discovery::{ScanTally, ScanWatermark, SessionSource, home_fallback, project_name_of}
+
+pub struct CopilotSource { pub root: PathBuf }
+
+impl CopilotSource {
+    pub fn new_default() -> CopilotSource {
+        CopilotSource { root: home_fallback().join(".copilot").join("session-state") }
+    }
+}
+
+/// Parse a single field from a simple YAML file (key: value pairs).
+/// Strips surrounding whitespace and optional surrounding quotes from the value.
+fn parse_yaml_field(contents: &str, field: &str) -> Option<String> {
+    for line in contents.lines() {
+        let trimmed = line.trim()
+        let prefix = format("{field}:")
+        if let Some(rest) = trimmed.strip_prefix(prefix.as_str()) {
+            let val = rest.trim().trim_matches('"').trim_matches('\'').to_string()
+            if !val.is_empty() {
+                return Some(val)
+            }
+        }
+    }
+    None
+}
+
+/// Whether Copilot still holds this session's state directory, or `None`
+/// when its store cannot answer — an absent root is not evidence the session
+/// was deleted.
+pub fn session_exists(uuid: &str) -> Option<bool> {
+    session_exists_in(&CopilotSource::new_default().root, uuid)
+}
+
+pub fn session_exists_in(root: &PathBuf, uuid: &str) -> Option<bool> {
+    if !root.exists() {
+        return None
+    }
+    Some(root.join(uuid).is_dir())
+}
+
+impl SessionSource for CopilotSource {
+    fn name(&self) -> &str {
+        "GitHub Copilot"
+    }
+    fn id_prefix(&self) -> &'static str {
+        "copilot::"
+    }
+    fn scan(&self, db: &Database) -> Result<ScanTally, io::Error> {
+        if !self.root.exists() {
+            return Ok(ScanTally::default())
+        }
+        let mut tally = ScanTally::default()
+        let mut watermark = ScanWatermark::load(db, self.name(), self.id_prefix())
+        let entries = match fs::read_dir(&self.root) {
+            Ok(e) => e
+            Err(e) => {
+                eprintln("[copilot] cannot read {}: {e}", self.root.to_string_lossy())
+                return Ok(ScanTally::default())
+            }
+        }
+        for entry in entries {
+            let Ok(entry) = entry else {
+                continue
+            }
+            let entry_path = entry.path()
+            if !entry_path.is_dir() {
+                continue
+            }
+            let uuid = match entry_path.file_name() {
+                Some(n) => n.to_string()
+                None => String::new()
+            }
+            let workspace_yaml = entry_path.join("workspace.yaml")
+            let external_id = format("copilot::{uuid}")
+            let Some(yaml_mtime) = watermark.must_process(&workspace_yaml, &external_id) else {
+                continue
+            }
+            let contents = match fs::read_to_string(&workspace_yaml) {
+                Ok(c) => c
+                Err(e) => {
+                    eprintln("[copilot] cannot read {}: {e}", workspace_yaml.to_string_lossy())
+                    tally.failed += 1
+                    continue
+                }
+            }
+            let git_root = parse_yaml_field(&contents, "git_root")
+            let cwd = parse_yaml_field(&contents, "cwd")
+            let Some(project_path) = git_root.clone().or_else(fn() { cwd.clone() }) else {
+                eprintln("[copilot] skipping {}: no git_root or cwd", entry_path.to_string_lossy())
+                tally.failed += 1
+                continue
+            }
+            let session_cwd = match &cwd {
+                Some(c) => c.clone()
+                None => project_path.clone()
+            }
+            let project_name = project_name_of(&project_path)
+            let started_at = match parse_yaml_field(&contents, "created_at") {
+                Some(v) => match DateTime::parse_rfc3339(&v) {
+                    Ok(dt) => dt.to_utc()
+                    Err(_) => yaml_mtime.clone()
+                }
+                None => yaml_mtime.clone()
+            }
+            tally.record(
+                self.name(),
+                &external_id,
+                db.insert_external_session(
+                    ExternalSession::new(
+                        &project_path,
+                        &project_name,
+                        Tool::Copilot,
+                        &session_cwd,
+                        started_at,
+                        &external_id,
+                    ).title(None),
+                ),
+            )
+        }
+        watermark.commit(db, &tally)
+        Ok(tally)
+    }
+}

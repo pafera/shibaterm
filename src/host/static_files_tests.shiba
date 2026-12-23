@@ -1,0 +1,360 @@
+use std::fs
+use std::io::Read
+use std::io::Write
+use std::net::TcpStream
+use std::path::PathBuf
+use std::sync::Arc
+
+use pkg::app::state::AppState
+use pkg::db::schema::Database
+use pkg::host::ctx::GuiCtx
+use pkg::host::server
+use pkg::host::static_files
+
+/// A temp dist holding one file, plus the deleted-on-drop spelling of where.
+fn dist_with(name: &str, body: &str) -> (fs::TempDir, PathBuf) {
+    let dir = fs::TempDir::new().unwrap()
+    fs::create_dir_all(dir.path().join("assets")).unwrap()
+    fs::write(dir.path().join(name), body).unwrap()
+    (dir, dir.path().as_path().to_path_buf())
+}
+
+#[test]
+fn a_path_that_climbs_out_of_the_dist_is_refused() {
+    assert(static_files::allowed("index.html"))
+    assert(static_files::allowed("assets/app.js"))
+    assert(static_files::allowed(""))
+    assert(!static_files::allowed("../etc/passwd"))
+    assert(!static_files::allowed("assets/../../etc/passwd"))
+    assert(!static_files::allowed("a/./b"))
+    assert(!static_files::allowed(".env"))
+    assert(!static_files::allowed("assets\\app.js"))
+}
+
+#[test]
+fn a_percent_encoded_climb_is_decoded_before_it_is_judged() {
+    assert_eq(static_files::percent_decode("%2e%2e/etc").unwrap().as_str(), "../etc")
+    assert(!static_files::allowed(&static_files::percent_decode("%2e%2e/etc").unwrap()))
+    assert_eq(static_files::percent_decode("a%00b"), None, "a NUL is refused")
+    assert_eq(static_files::percent_decode("%zz"), None, "a bad escape is refused")
+    assert_eq(static_files::percent_decode("%4"), None, "a short escape is refused")
+    assert_eq(static_files::percent_decode("a%20b").unwrap().as_str(), "a b")
+}
+
+#[test]
+fn a_content_type_follows_the_extension() {
+    assert_eq(static_files::content_type("index.html"), "text/html; charset=utf-8")
+    assert_eq(static_files::content_type("assets/a.js"), "text/javascript; charset=utf-8")
+    assert_eq(static_files::content_type("assets/a.css"), "text/css; charset=utf-8")
+    assert_eq(static_files::content_type("a.woff2"), "font/woff2")
+    assert_eq(static_files::content_type("a.unknown"), "application/octet-stream")
+    assert_eq(static_files::content_type("favicon.ico"), "image/x-icon")
+}
+
+#[test]
+fn the_missing_dist_message_names_the_build_command() {
+    let text = static_files::missing_text()
+    assert(text.contains("npm --prefix gui run build"), text)
+    assert(text.contains("SHIBATERM_GUI_DIST"), text)
+}
+
+#[test]
+fn read_serves_only_what_is_inside_the_dist() {
+    let (_dir, dist) = dist_with("index.html", "<title>x</title>")
+    fs::write(dist.join("assets/app.js"), "var x = 1").unwrap()
+    fs::write(dist.join(".env"), "SECRET=1").unwrap()
+    let index = static_files::read(dist.as_path(), "/").unwrap()
+    assert_eq(String::from_utf8_lossy(&index.bytes).as_ref(), "<title>x</title>")
+    assert_eq(index.content_type, "text/html; charset=utf-8")
+    let js = static_files::read(dist.as_path(), "/assets/app.js").unwrap()
+    assert_eq(js.content_type, "text/javascript; charset=utf-8")
+    assert(
+        static_files::read(dist.as_path(), "/../shiba.toml").is_none(),
+        "a traversal reads nothing",
+    )
+    assert(
+        static_files::read(dist.as_path(), "/assets/%2e%2e/.env").is_none(),
+        "an encoded traversal reads nothing",
+    )
+    assert(static_files::read(dist.as_path(), "/.env").is_none(), "a dotfile reads nothing")
+    assert(static_files::read(dist.as_path(), "/nope.js").is_none(), "a missing file reads nothing")
+    assert(static_files::read(dist.as_path(), "/assets").is_none(), "a directory is never served")
+}
+
+#[test]
+fn locate_prefers_the_env_dist() {
+    let (_dir, dist) = dist_with("index.html", "x")
+    let exe = dist.join("nowhere")
+    let _guard = std::env::scoped_var("SHIBATERM_GUI_DIST", dist.to_string_lossy().as_str())
+    assert_eq(static_files::locate(exe.as_path()), Some(dist.clone()))
+}
+
+#[test]
+fn locate_finds_the_bundle_resources_dist() {
+    let _unset = std::env::scoped_unset("SHIBATERM_GUI_DIST")
+    let (dir, _dist) = dist_with("index.html", "x")
+    let macos = dir.path().join("Contents").join("MacOS")
+    let resources = dir.path().join("Contents").join("Resources").join("gui-dist")
+    fs::create_dir_all(&macos).unwrap()
+    fs::create_dir_all(&resources).unwrap()
+    fs::write(resources.join("index.html"), "x").unwrap()
+    assert_eq(
+        static_files::locate(macos.as_path()),
+        Some(macos.join("..").join("Resources").join("gui-dist")),
+    )
+}
+
+#[test]
+fn locate_ignores_an_empty_env_dist_and_prefers_resources() {
+    let (dir, _dist) = dist_with("index.html", "x")
+    let macos = dir.path().join("Contents").join("MacOS")
+    let resources = dir.path().join("Contents").join("Resources").join("gui-dist")
+    let packaged = macos.join("gui-dist")
+    fs::create_dir_all(&macos).unwrap()
+    fs::create_dir_all(&resources).unwrap()
+    fs::create_dir_all(&packaged).unwrap()
+    fs::write(resources.join("index.html"), "x").unwrap()
+    fs::write(packaged.join("index.html"), "x").unwrap()
+    let _guard = std::env::scoped_var("SHIBATERM_GUI_DIST", "")
+    assert_eq(
+        static_files::locate(macos.as_path()),
+        Some(macos.join("..").join("Resources").join("gui-dist")),
+        "an empty env dist is ignored and Resources wins over a packaged copy",
+    )
+}
+
+#[test]
+fn read_refuses_a_symlinked_dist_root() {
+    let (_dir, dist) = dist_with("index.html", "x")
+    let link = _dir.path().join("link-dist")
+    fs::symlink(&dist, &link).unwrap()
+    assert(
+        static_files::read(link.as_path(), "/").is_none(),
+        "a symlinked dist root must not be served through",
+    )
+}
+
+#[test]
+fn read_refuses_symlink_spellings_and_intermediate_components() {
+    let (_dir, dist) = dist_with("index.html", "x")
+    let link = _dir.path().join("link-dist")
+    fs::symlink(&dist, &link).unwrap()
+    let trailing_s = format("{}/", link.display())
+    let dot_s = format("{}/.", link.display())
+    let trailing = PathBuf::from(&trailing_s)
+    let dot = PathBuf::from(&dot_s)
+    assert(
+        static_files::read(trailing.as_path(), "/").is_none(),
+        "a trailing-slash symlink root must not be served through",
+    )
+    assert(
+        static_files::read(dot.as_path(), "/").is_none(),
+        "a `link/.` symlink root must not be served through",
+    )
+    let under = link.join("assets")
+    assert(
+        static_files::read(under.as_path(), "/app.js").is_none(),
+        "a symlinked intermediate component must not be served through",
+    )
+}
+
+#[test]
+fn locate_fails_closed_on_a_set_but_broken_env_dist() {
+    let (dir, _dist) = dist_with("index.html", "x")
+    let macos = dir.path().join("Contents").join("MacOS")
+    let resources = dir.path().join("Contents").join("Resources").join("gui-dist")
+    fs::create_dir_all(&macos).unwrap()
+    fs::create_dir_all(&resources).unwrap()
+    fs::write(resources.join("index.html"), "x").unwrap()
+    let _guard = std::env::scoped_var("SHIBATERM_GUI_DIST", "   ")
+    assert_eq(
+        static_files::locate(macos.as_path()),
+        None,
+        "a whitespace-only env dist fails closed, not a fallback",
+    )
+}
+
+#[test]
+fn locate_fails_closed_on_an_env_dist_without_an_index_file() {
+    let (dir, dist) = dist_with("index.html", "x")
+    let _guard = std::env::scoped_var(
+        "SHIBATERM_GUI_DIST",
+        dist.join("nowhere").to_string_lossy().as_str(),
+    )
+    assert_eq(
+        static_files::locate(dist.as_path()),
+        None,
+        "a set-but-broken env dist fails closed, not a fallback",
+    )
+}
+
+#[test]
+fn locate_skips_a_candidate_whose_index_is_a_directory() {
+    let _unset = std::env::scoped_unset("SHIBATERM_GUI_DIST")
+    let (dir, _dist) = dist_with("index.html", "x")
+    let macos = dir.path().join("Contents").join("MacOS")
+    let resources = dir.path().join("Contents").join("Resources").join("gui-dist")
+    let packaged = macos.join("gui-dist")
+    fs::create_dir_all(&macos).unwrap()
+    fs::create_dir_all(resources.join("index.html")).unwrap()
+    fs::create_dir_all(&packaged).unwrap()
+    fs::write(packaged.join("index.html"), "x").unwrap()
+    assert_eq(
+        static_files::locate(macos.as_path()),
+        Some(packaged),
+        "a directory at index.html must not shadow a good fallback",
+    )
+}
+
+// ------------------------------------------------------------ over the wire
+fn complete_len(raw: &[u8]) -> Option<usize> {
+    let text = std::str::from_utf8(raw).ok()?
+    let split = text.find("\r\n\r\n")?
+    let mut length = 0usize
+    for line in text[..split].split("\r\n") {
+        if let Some(at) = line.find(':') {
+            if line[..at].eq_ignore_ascii_case("content-length") {
+                length = line[at + 1..].trim().parse::<usize>().unwrap_or(0)
+            }
+        }
+    }
+    Some(split + 4 + length)
+}
+
+struct Reply {
+    status: u16
+    headers: Vec<(String, String)>
+    body: String
+}
+
+impl Reply {
+    fn header(&self, name: &str) -> Option<&str> {
+        for (key, value) in self.headers.iter() {
+            if key == name {
+                return Some(value.as_str())
+            }
+        }
+        None
+    }
+}
+
+fn exchange(addr: &str, request: &str) -> Reply {
+    let mut stream = match TcpStream::connect(addr) {
+        Ok(s) => s
+        Err(e) => panic(&format("connect {addr}: {e}"))
+    }
+    if let Err(e) = stream.write_all(request.as_bytes()) {
+        panic(&format("write: {e}"))
+    }
+    let _ = stream.flush()
+    let mut raw: Vec<u8> = Vec::new()
+    let mut chunk = [0u8; 4096]
+    let mut want: Option<usize> = None
+    loop {
+        if let Some(total) = want {
+            if raw.len() >= total {
+                break
+            }
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => break
+            Ok(n) => {
+                for byte in &chunk[..n] {
+                    raw.push(*byte)
+                }
+                if want.is_none() {
+                    want = complete_len(raw.as_slice())
+                }
+            }
+            Err(_) => break
+        }
+    }
+    let Ok(t) = std::str::from_utf8(raw.as_slice()) else {
+        panic("the response is not UTF-8")
+    }
+    let text = t.to_string()
+    let Some(split) = text.find("\r\n\r\n") else {
+        panic(&format("no header terminator in {text:?}"))
+    }
+    let head = &text[..split]
+    let body = &text[split + 4..]
+    let mut lines = head.split("\r\n")
+    let status_line = lines.next().unwrap_or("")
+    let status = match status_line.split(' ').nth(1) {
+        Some(code) => code.parse::<u16>().unwrap_or_else(
+            fn(_) { panic(&format("bad status line {status_line:?}")) },
+        )
+        None => panic(&format("bad status line {status_line:?}"))
+    }
+    let mut headers: Vec<(String, String)> = Vec::new()
+    for line in lines {
+        if let Some(at) = line.find(':') {
+            headers.push((line[..at].to_ascii_lowercase(), line[at + 1..].trim().to_string()))
+        }
+    }
+    Reply { status, headers, body: body.to_string() }
+}
+
+fn get(addr: &str, path: &str) -> Reply {
+    let request = format("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
+    exchange(addr, &request)
+}
+
+fn running() -> (server::GuiServer, fs::TempDir, PathBuf) {
+    let home = fs::TempDir::new().unwrap()
+    let db = Arc::new(Database::open_in_memory().unwrap())
+    let tmp = fs::TempDir::new().unwrap()
+    let state = {
+        let _guard = std::env::scoped_var("HOME", home.path().to_string_lossy().as_str())
+        Arc::new(AppState::new_with_db(db, tmp.path().join("transcripts")))
+    }
+    let (_dd, dist) = dist_with("index.html", "<!doctype html><title>shibaterm</title>")
+    let keep = fs::TempDir::new().unwrap()
+    fs::write(keep.path().join("index.html"), "<!doctype html><title>shibaterm</title>").unwrap()
+    let served = keep.path().as_path().to_path_buf()
+    let ctx = Arc::new(GuiCtx::new(state))
+    let srv = server::start(ctx, served.clone()).unwrap()
+    (srv, keep, served)
+}
+
+#[test]
+fn a_path_traversal_is_not_found() {
+    let (srv, _keep, _dist) = running()
+    let addr = srv.addr()
+    let reply = get(&addr, "/../shiba.toml")
+    assert_eq(reply.status, 404, "a traversal is not found")
+    assert(!reply.body.contains("[package]"), "the traversal served the manifest")
+    let nested = get(&addr, "/assets/../../shiba.toml")
+    assert_eq(nested.status, 404, "a nested traversal is not found")
+    srv.stop()
+}
+
+#[test]
+fn a_dotfile_is_not_found() {
+    let (srv, _keep, _dist) = running()
+    let addr = srv.addr()
+    let reply = get(&addr, "/.gitignore")
+    assert_eq(reply.status, 404, "a dotfile is not found")
+    let dotdot = get(&addr, "/.env")
+    assert_eq(dotdot.status, 404, "a dotfile is not found")
+    srv.stop()
+}
+
+#[test]
+fn index_is_no_cache_and_a_hashed_asset_is_immutable() {
+    let (srv, _keep, dist) = running()
+    let addr = srv.addr()
+    let index = get(&addr, "/")
+    assert_eq(index.status, 200, "the page is served")
+    assert_eq(index.header("cache-control"), Some("no-cache"), "the page is never cached")
+    fs::create_dir_all(dist.join("assets")).unwrap()
+    fs::write(dist.join("assets/app.js"), "var x = 1").unwrap()
+    let asset = get(&addr, "/assets/app.js")
+    assert_eq(asset.status, 200)
+    assert_eq(
+        asset.header("cache-control"),
+        Some("max-age=31536000, immutable"),
+        "a hashed asset may be cached for ever",
+    )
+    srv.stop()
+}

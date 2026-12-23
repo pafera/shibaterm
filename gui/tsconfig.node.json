@@ -1,0 +1,18 @@
+{
+  "compilerOptions": {
+    "composite": true,
+    "target": "ES2022",
+    "lib": ["ES2023"],
+    "module": "ESNext",
+    "skipLibCheck": true,
+    "moduleResolution": "bundler",
+    "allowImportingTsExtensions": true,
+    "strict": true,
+    // `vite.config.ts` reads `process.env`, and this project's other tsconfig
+    // deliberately has no node types — the app runs in a WebView. Scoping them
+    // to this project is what lets the build config use node globals without
+    // making them reachable from `src/`.
+    "types": ["node"]
+  },
+  "include": ["vite.config.ts", "e2e/dev-harness/**/*.ts", "e2e/port-harness/**/*.ts"]
+}

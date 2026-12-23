@@ -1,0 +1,435 @@
+//! Teardown on process exit: the last window's destruction, the host's exit
+//! request (Cmd+Q, logout, `quit app`), and a SIGTERM/SIGHUP routed through
+//! the run loop — all funnelling into one `Once`-guarded drain.
+//!
+//! The decisions live here; the host supplies the rest as parameters:
+//!
+//! * [`MidTurnInputs`] carries what decides which sessions are mid-turn.
+//! * [`QuitDialog`] is the assembled dialog, answered with a [`DialogResult`].
+//! * [`on_window_event`] maps a [`WindowEvent`] to a [`CloseAction`], and
+//!   [`on_exit_requested`] returns the mid-turn list when the exit must be
+//!   held back. Showing the dialog and holding the exit are the host's.
+use std::collections::Map
+use std::marker::Static
+use std::sync::atomic::AtomicBool
+use std::sync::{Arc, Once, OnceLock}
+use std::thread
+use std::thread::JoinHandle
+use std::time::{Duration, Instant}
+
+use pkg::base::trash::{CwdOfFn, DeleteManyFn, Trash}
+use pkg::db::schema::Database
+use pkg::monitor::process::ProcessMonitor
+use pkg::monitor::state_watcher::{Activity, ActivityKind}
+use pkg::monitor::transcript::TranscriptStore
+use pkg::pty::manager::PtyManager
+use pkg::pty::routes::TabRoutes
+
+/// Wall-clock ceiling on how long the shutdown drain may block. Past this
+/// the main thread returns even if the worker is still running — the OS
+/// watchdog will otherwise kill the process for us and the drain we cannot
+/// finish gets less than nothing done.
+///
+/// Transcripts are flushed before `close_all` as well as after, so the
+/// deadline cutting off a slow close costs at most the closing sessions'
+/// last bytes, not everything since the periodic flush.
+pub const SHUTDOWN_DRAIN_DEADLINE: Duration = Duration::from_millis(1500)
+
+/// The process-wide drain guard. Every exit path funnels through
+/// [`drain_once`]; the first to arrive does the work, the rest are no-ops, so
+/// a Cmd+Q racing a last-window close cannot drain twice.
+static DRAIN_ONCE: Once = Once::new()
+
+/// The window events the shutdown path cares about.
+pub enum WindowEvent {
+    Destroyed
+    CloseRequested
+}
+
+/// What the host must do about a window event.
+pub enum CloseAction {
+    /// Let the event through: nothing to hold back.
+    Allow
+    /// `api.prevent_close()`, then show [`quit_dialog`] for these and route
+    /// the answer through [`on_quit_dialog_result`].
+    Hold(Vec<MidTurnSession>)
+}
+
+/// Release a destroyed window's claims, and hold a last-window close back
+/// while sessions are mid-turn.
+///
+/// Deliberately does **not** drain on `Destroyed`: the window-event listeners
+/// run before the runtime raises `ExitRequested` for the last window, so a
+/// drain here would kill every PTY before the confirmation could ask about
+/// them. The host's exit event drains, once, on every path.
+pub fn on_window_event(
+    event: &WindowEvent,
+    window: &str,
+    routes: &TabRoutes,
+    windows_left: usize,
+    inputs: &MidTurnInputs,
+) -> CloseAction {
+    match event {
+        WindowEvent::Destroyed => {
+            // Claims must be released regardless of survivors, or a session
+            // shown only here stays claimed by a dead label.
+            routes.forget(window)
+            CloseAction::Allow
+        }
+        WindowEvent::CloseRequested => {
+            let mid = mid_turn_sessions(inputs)
+            // The closing window is still in the map here, so one entry means
+            // this is the last one — the close that ends the app.
+            if should_hold_close(windows_left, QUIT_CONFIRMED.load(), mid.len()) {
+                CloseAction::Hold(mid)
+            } else {
+                CloseAction::Allow
+            }
+        }
+    }
+}
+
+/// Whether closing a window must be held back for confirmation.
+///
+/// Pure so the rule is testable without an `AppHandle`: only the last window
+/// ends the app, a quit the user already confirmed must not prompt again, and
+/// a close with nothing in flight must not be held at all.
+pub fn should_hold_close(windows_left: usize, confirmed: bool, mid_turn: usize) -> bool {
+    windows_left <= 1 && should_prompt(confirmed, mid_turn)
+}
+
+/// Run the shutdown drain exactly once per process, on whichever exit path
+/// reaches it first.
+///
+/// The last window's `WindowEvent::Destroyed` is only one of them: Cmd+Q,
+/// logout, `quit app` and SIGTERM/SIGHUP all end the process through the
+/// host's exit event without destroying a window. Without this the drain —
+/// transcript flush, PTY teardown, trash commit — was skipped entirely on
+/// those paths, losing unflushed transcripts and leaving children unreaped.
+pub fn drain_once(targets: &DrainTargets) {
+    let handed = targets.clone()
+    run_once(
+        &DRAIN_ONCE,
+        move fn() {
+            // Before the worker starts draining the map, so a monitor tick racing
+            // it cannot find every PID gone and record live sessions crashed.
+            handed.pty.begin_shutdown()
+            drain_with_deadline(&handed)
+        },
+    )
+}
+
+/// Whether the user has already confirmed a quit, so the exit *we* trigger does
+/// not prompt a second time.
+static QUIT_CONFIRMED: AtomicBool = AtomicBool::new(false)
+
+/// One session a quit would interrupt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MidTurnSession {
+    /// The session id, or a shell tab's terminal id — the tab id, not its
+    /// shell's.
+    pub session_id: i64
+    /// The session's name, or its cwd when untitled.
+    pub label: String
+    /// The foreground command, when this is a shell tab running a job.
+    pub shell_command: Option<String>
+}
+
+/// Whether a quit should be held back for confirmation.
+///
+/// Pure so the already-confirmed rule is testable without an `AppHandle`: a
+/// quit the user confirmed must not prompt again, and a quit with nothing in
+/// flight must not be held at all.
+pub fn should_prompt(confirmed: bool, mid_turn: usize) -> bool {
+    !confirmed && mid_turn > 0
+}
+
+/// Hold a quit back with a confirmation when sessions are mid-turn.
+///
+/// Returns the sessions to ask about — the host calls `api.prevent_exit()`
+/// and shows [`quit_dialog`] — or `None` when the quit goes through. On
+/// confirmation the app exits through the ordinary exit event, whose
+/// `Once`-guarded [`drain_once`] is the single teardown, so a quit the user
+/// confirmed is still exactly one drain however many exit paths reached it.
+/// `QUIT_CONFIRMED` is what stops our own exit from prompting again.
+pub fn on_exit_requested(inputs: &MidTurnInputs) -> Option<Vec<MidTurnSession>> {
+    let mid = mid_turn_sessions(inputs)
+    if !should_prompt(QUIT_CONFIRMED.load(), mid.len()) {
+        return None
+    }
+    Some(mid)
+}
+
+/// What [`mid_turn_sessions`] reads out of the (not yet existing) `AppState`.
+pub struct MidTurnInputs<'a> {
+    /// Ids from [`mid_turn_active_ids`], collected under the `session_activity`
+    /// lock so the guard is not held across the DB query and the process probe.
+    pub active_ids: &'a Vec<i64>
+    /// `state.storage.db`.
+    pub db: &'a Database
+    /// `state.terminals.pty.shell_foreground_jobs()`.
+    pub shell_jobs: &'a Vec<(i64, Option<u32>)>
+}
+
+/// The ids of the sessions that are thinking or running a tool — the ones a
+/// quit would interrupt. Take this under the `session_activity` lock and hand
+/// the result to [`mid_turn_sessions`].
+pub fn mid_turn_active_ids(activity: &Map<i64, Activity>) -> Vec<i64> {
+    let mut active: Vec<i64> = Vec::new()
+    for (id, a) in activity.iter() {
+        if a.kind == ActivityKind::Thinking || a.kind == ActivityKind::RunningTool {
+            active.push(*id)
+        }
+    }
+    active
+}
+
+/// The sessions a quit would interrupt: those thinking or running a tool, and
+/// shell tabs with a foreground job. A session merely waiting for the user is
+/// not mid-turn.
+pub fn mid_turn_sessions(inputs: &MidTurnInputs) -> Vec<MidTurnSession> {
+    let mut out: Vec<MidTurnSession> = Vec::new()
+    let active: &[i64] = inputs.active_ids.as_slice()
+    if !active.is_empty() {
+        // A failed query leaves every label at its `session {id}` fallback.
+        let mut labels: Map<i64, String> = Map::new()
+        if let Ok(found) = inputs.db.get_sessions_by_ids(active) {
+            for (id, s) in found {
+                let label = match &s.title {
+                    Some(title) => title.clone()
+                    None => s.cwd.clone()
+                }
+                labels.insert(id, label)
+            }
+        }
+        for id in active.iter() {
+            let id = *id
+            let label = match labels.get(&id) {
+                Some(l) => l.clone()
+                None => format("session {id}")
+            }
+            out.push(MidTurnSession { session_id: id, label, shell_command: None })
+        }
+    }
+    let mut jobs: Vec<(i64, u32)> = Vec::new()
+    for (tid, pg) in inputs.shell_jobs {
+        if let Some(pgid) = *pg {
+            jobs.push((*tid, pgid))
+        }
+    }
+    if !jobs.is_empty() {
+        let mut pgids: Vec<u32> = Vec::new()
+        for pair in jobs.iter() {
+            pgids.push(pair.1)
+        }
+        let names = ProcessMonitor::for_pids(&pgids)
+        for (terminal_id, pg) in jobs {
+            let command = names.command_line(pg).unwrap_or_else(
+                fn() { format("process group {pg}") },
+            )
+            out.push(
+                MidTurnSession {
+                    session_id: terminal_id,
+                    label: format("shell {terminal_id}"),
+                    shell_command: Some(command),
+                },
+            )
+        }
+    }
+    out
+}
+
+/// The text the quit confirmation shows: how many sessions are mid-turn, and
+/// which.
+pub fn quit_confirmation_message(mid: &[MidTurnSession]) -> String {
+    let n = mid.len()
+    let (verb, plural) = if n == 1 {
+        ("is", "")
+    } else {
+        ("are", "s")
+    }
+    let mut out = format(
+        "{n} session{plural} {verb} mid-turn.\n\nQuitting now ends them and the work in progress.\n\n",
+    )
+    for m in mid {
+        match m.shell_command.as_ref() {
+            Some(cmd) => out.push_str(&format("• shell tab {}: {cmd}\n", m.session_id))
+            None => out.push_str(&format("• {}\n", m.label))
+        }
+    }
+    out
+}
+
+/// Buttons for the quit confirmation. The first is the default (Return), so
+/// the safe choice — keep running — is what a stray keystroke picks.
+pub const CANCEL_LABEL: &str = "Keep Running"
+
+pub const QUIT_LABEL: &str = "Quit Anyway"
+
+/// Which buttons a dialog shows.
+pub enum DialogButtons {
+    OkCancelCustom(String, String)
+}
+
+/// How a dialog was answered.
+pub enum DialogResult {
+    Custom(String)
+    Cancel
+}
+
+/// A dialog's severity.
+pub enum DialogKind {
+    Warning
+}
+
+/// The title the quit confirmation shows.
+pub const QUIT_DIALOG_TITLE: &str = "ShibaTerm: quit with sessions running?"
+
+/// A quit confirmation, assembled and ready for the host to show.
+pub struct QuitDialog {
+    pub title: &'static str
+    pub kind: DialogKind
+    pub message: String
+    pub buttons: DialogButtons
+}
+
+pub fn quit_dialog_buttons() -> DialogButtons {
+    DialogButtons::OkCancelCustom(String::from(CANCEL_LABEL), String::from(QUIT_LABEL))
+}
+
+/// Whether the button the user pressed was the one that quits.
+pub fn quit_was_accepted(result: &DialogResult) -> bool {
+    match result {
+        DialogResult::Custom(label) => label.as_str() == QUIT_LABEL
+        _ => false
+    }
+}
+
+/// Ask before tearing down, and on confirmation exit through the ordinary
+/// exit event. Asynchronous, not `blocking_show`: the run loop must not block
+/// on a dialog — so the host shows this and calls
+/// [`on_quit_dialog_result`] with the answer.
+pub fn quit_dialog(mid: &[MidTurnSession]) -> QuitDialog {
+    QuitDialog {
+        title: QUIT_DIALOG_TITLE,
+        kind: DialogKind::Warning,
+        message: quit_confirmation_message(mid),
+        buttons: quit_dialog_buttons(),
+    }
+}
+
+/// Apply the dialog's answer. `true` means "exit now" (the host's
+/// `handle.exit(0)`); a decline leaves the app running.
+pub fn on_quit_dialog_result(result: &DialogResult) -> bool {
+    if !quit_was_accepted(result) {
+        eprintln("[shutdown] quit declined with sessions mid-turn")
+        return false
+    }
+    // Set before exiting: the exit below raises another exit request, and
+    // this is what lets it through unprompted.
+    QUIT_CONFIRMED.store(true)
+    true
+}
+
+/// Run `f` at most once, whichever caller reaches `guard` first. Pure so the
+/// once-only contract is testable without an `AppHandle`.
+pub fn run_once<F>(guard: &Once, f: F) where F: FnOnce() {
+    guard.call_once(f)
+}
+
+#[derive(Clone)]
+pub struct DrainTargets {
+    pub pty: PtyManager
+    pub transcripts: Arc<TranscriptStore>
+    pub trash: Arc<Trash>
+    pub delete_many: DeleteManyFn
+    pub cwd_of: CwdOfFn
+}
+
+/// The drain body, reused between the worker and the no-thread fallback so the
+/// fallback branch cannot silently skip a step. All three inputs are cheap to
+/// clone (Arc-backed handles).
+pub fn drain(targets: &DrainTargets) {
+    // `flush_all`, not `flush_dirty` — this is the only write path for a session
+    // the user quit on. First so the deadline can't skip it; again after
+    // `close_all`, whose drain pushes each session's final bytes (the second
+    // pass writes only those).
+    targets.transcripts.flush_all()
+    targets.pty.close_all()
+    targets.transcripts.flush_all()
+    // Commit deletes still inside their undo window: quitting isn't undo, and
+    // leaving them orphans transcript files until the next startup sweep.
+    for entry in targets.trash.take_all() {
+        entry.commit_with(targets.delete_many, targets.cwd_of)
+    }
+}
+
+/// Spawn the drain on a worker thread bounded by [`SHUTDOWN_DRAIN_DEADLINE`].
+///
+/// Off the main/UI thread: `close_all` waits on children and readers,
+/// `flush_all` gzips megabytes, and trash commit does filesystem work — all of
+/// which the OS watchdog will kill the process for if we run them here.
+/// `join_with_deadline` bounds the wait so shutdown returns even when a session
+/// refuses to exit.
+///
+/// Running inline` fallback and the inline `drain` it guards have no
+/// counterpart here.
+pub fn drain_with_deadline(targets: &DrainTargets) {
+    let handed = targets.clone()
+    let worker = thread::spawn(move fn() { drain(&handed) })
+    if !join_with_deadline(worker, SHUTDOWN_DRAIN_DEADLINE) {
+        eprintln(
+            "[shutdown] drain still running after {SHUTDOWN_DRAIN_DEADLINE:?}; returning to process exit anyway",
+        )
+    }
+}
+
+/// The exit callback the SIGTERM/SIGHUP handler routes through. A bare
+/// `extern "C"` handler can capture nothing, so the callback lives in a static
+/// set once at startup.
+pub type ExitFn = fn()
+
+static SIGNAL_EXIT: OnceLock<ExitFn> = OnceLock::new()
+
+/// Route SIGTERM/SIGHUP into the run loop's exit path.
+///
+/// Their default action terminates the process without running the exit event,
+/// so the drain never ran on logout or `kill`. A handler that asks the app to
+/// exit instead funnels them through [`drain_once`]. The `libc::signal`
+/// registration itself is the host's: it installs a bare `extern "C"` fn that
+/// calls [`on_signal`].
+pub fn install_signal_handlers(exit: ExitFn) {
+    let _ = SIGNAL_EXIT.set(exit)
+}
+
+/// Signal-handler body. The exit callback only records the code and wakes the
+/// event loop — no user code runs in the signal context; the drain happens
+/// later on the exit event.
+pub fn on_signal(_sig: i32) {
+    if let Some(exit) = SIGNAL_EXIT.get() {
+        (*exit)()
+    }
+}
+
+/// Wait for a `JoinHandle` up to `deadline`, without blocking longer.
+///
+/// Poll-based rather than a `Condvar`: a JoinHandle exposes no
+/// wake-on-finish signal, and grafting one on would move the responsibility
+/// for the poll into the worker. Returns true if the worker finished
+/// within the window, false on timeout.
+pub fn join_with_deadline<T>(
+    handle: JoinHandle<T>,
+    deadline: Duration,
+) -> bool where T: Send + Static {
+    let start = Instant::now()
+    let poll = Duration::from_millis(10)
+    while !handle.is_finished() {
+        if start.elapsed() >= deadline {
+            return false
+        }
+        thread::sleep(poll)
+    }
+    // Drop the join result — the drain has no return value the caller reads.
+    let _ = handle.join()
+    true
+}

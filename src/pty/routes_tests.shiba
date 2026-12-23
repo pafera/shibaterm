@@ -1,0 +1,152 @@
+//! Tests for `routes.shiba`.
+use std::sync::{Arc, Mutex}
+
+use pkg::base::limits::SESSION_ID_HEADER_BYTES
+use pkg::pty::routes::{PtySink, TabRoutes, frame}
+
+/// The routed labels for `tab`, sorted so assertions do not depend on
+/// `Map` iteration order.
+fn labels(routes: &TabRoutes, tab: i64) -> Option<Vec<String>> {
+    let targets = routes.targets(tab)?
+    let mut out: Vec<String> = Vec::new()
+    for target in targets.iter() {
+        out.push(target.label.as_str().to_string())
+    }
+    out.sort()
+    Some(out)
+}
+
+#[test]
+fn a_frame_carries_its_session_id_ahead_of_the_bytes() {
+    let framed = frame(-4_242, b"hello")
+    assert_eq(framed.len(), SESSION_ID_HEADER_BYTES + 5)
+    let header = &framed[..SESSION_ID_HEADER_BYTES]
+    let body = &framed[SESSION_ID_HEADER_BYTES..]
+    // 8]`; the header is exactly 8.
+    let mut bytes: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    for i in 0..SESSION_ID_HEADER_BYTES {
+        bytes[i] = header[i]
+    }
+    assert_eq(
+        i64::from_le_bytes(bytes),
+        -4_242,
+        "the renderer reads this with getBigInt64(0, true)",
+    )
+    assert_eq(body, b"hello")
+}
+
+#[test]
+fn an_empty_chunk_still_frames_to_exactly_the_header() {
+    assert_eq(frame(1, &[]).len(), SESSION_ID_HEADER_BYTES)
+}
+
+#[test]
+fn an_unclaimed_tab_has_no_targets_so_the_caller_broadcasts() {
+    let routes = TabRoutes::default()
+    assert_eq(labels(&routes, 1), None)
+    // Still unclaimed once a window has registered a *different* tab: the
+    // fallback is per tab, not "has anyone registered at all".
+    routes.claim("main", &[2])
+    assert_eq(labels(&routes, 1), None)
+}
+
+#[test]
+fn a_tab_routes_only_to_the_windows_holding_it() {
+    let routes = TabRoutes::default()
+    routes.claim("main", &[1, 2])
+    routes.claim("shiba-1", &[3])
+    assert_eq(labels(&routes, 1), Some(vec![String::from("main")]))
+    assert_eq(labels(&routes, 3), Some(vec![String::from("shiba-1")]))
+}
+
+/// A session opened in two windows is one process being viewed twice so both
+/// windows must keep getting its bytes.
+#[test]
+fn a_tab_open_in_two_windows_routes_to_both() {
+    let routes = TabRoutes::default()
+    routes.claim("main", &[7])
+    routes.claim("shiba-1", &[7])
+    let both: Option<Vec<String>> = Some(vec!["main", "shiba-1"])
+    assert_eq(labels(&routes, 7), both)
+}
+
+/// Drives the credit reset: only a tab this window was not already
+/// showing starts its credit over.
+#[test]
+fn a_claim_reports_only_the_tabs_it_newly_claims() {
+    let routes = TabRoutes::default()
+    let mut first = routes.claim("main", &[1, 2])
+    first.sort_unstable()
+    assert_eq(first, vec![1, 2])
+    assert_eq(routes.claim("main", &[2, 3]), vec![3])
+    assert_eq(routes.claim("shiba-1", &[2]), vec![2], "per window")
+    assert(routes.claim("main", &[2, 3]).is_empty(), "an unchanged claim adds nothing")
+}
+
+#[test]
+fn a_claim_replaces_the_windows_previous_set() {
+    let routes = TabRoutes::default()
+    routes.claim("main", &[1, 2])
+    routes.claim("main", &[2])
+    assert_eq(labels(&routes, 1), None, "closed tab no longer claimed")
+    assert_eq(labels(&routes, 2), Some(vec![String::from("main")]))
+}
+
+/// A destroyed label keeping its claims would route to a window that no
+/// longer exists, and suppress the broadcast that would otherwise reach
+/// survivors.
+#[test]
+fn forgetting_a_window_releases_its_tabs() {
+    let routes = TabRoutes::default()
+    routes.claim("shiba-1", &[5])
+    routes.forget("shiba-1")
+    assert_eq(labels(&routes, 5), None)
+}
+
+/// Derived state that drifts is the failure mode; every mutation must
+/// leave `by_tab` agreeing with `by_window`, the authority.
+#[test]
+fn the_index_stays_consistent_with_the_claims_it_is_derived_from() {
+    let routes = TabRoutes::default()
+    routes.claim("main", &[1, 2, 3])
+    routes.claim("shiba-1", &[2])
+    routes.claim("shiba-2", &[3])
+    routes.forget("shiba-2")
+    routes.claim("main", &[2])
+    let derived = routes.by_tab_for_test()
+    let expected: Vec<(i64, Vec<String>)> = vec![(2, vec!["main", "shiba-1"])]
+    assert_eq(derived, expected, "tabs 1 and 3 were released and must leave no index entry behind")
+}
+
+/// The sink is attached by the claim and receives the framed bytes, and a send
+/// failure is returned to the caller.
+#[test]
+fn claim_with_sink_attaches_the_channel_and_returns_send_failures() {
+    let sent = Arc::new(Mutex::new(Vec::<u8>::new()))
+    let sink_bytes = sent.clone()
+    let sink = PtySink::new(
+        7,
+        Arc::new(
+            move fn(bytes: Vec<u8>) -> Result<(), String> {
+                let mut out = sink_bytes.lock()
+                out.extend_from_slice(bytes.as_slice())
+                Ok(())
+            },
+        ),
+    )
+    let routes = TabRoutes::default()
+    assert_eq(routes.claim_with_sink("main", &[4], sink.clone()), vec![4])
+    let targets = routes.targets(4).unwrap()
+    assert_eq(targets.len(), 1)
+    assert_eq(targets[0].label.as_str(), "main")
+    assert(targets[0].sink.is_some(), "the claim carries the sink")
+    let _ok = targets[0].sink.as_ref().unwrap().send(frame(4, b"hi"))
+    assert_eq(*sent.lock(), frame(4, b"hi"))
+    // A failing transport surfaces its message rather than swallowing it.
+    let broken = PtySink::new(
+        9,
+        Arc::new(fn(_bytes: Vec<u8>) -> Result<(), String> { Err("socket gone".to_string()) }),
+    )
+    let failed = broken.send(frame(4, b"hi"))
+    assert_eq(failed, Err("socket gone".to_string()))
+}

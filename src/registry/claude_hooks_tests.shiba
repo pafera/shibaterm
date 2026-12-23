@@ -1,0 +1,514 @@
+//! Tests for `claude_hooks.shiba`, plus the `hooks` vector family
+//! (`tests/vectors/hooks.json`). Every path is under a temp dir; the real
+//! `~/.claude` is never touched.
+use std::env
+use std::fs
+use std::path::{Path, PathBuf}
+
+use pkg::base::paths::PRIVATE_FILE_MODE
+use pkg::registry::claude_hooks::{HookKind, HookReport, HookStatus, HOOK_EVENTS, HOOK_SUBCOMMAND, SESSION_ENV, backup_path, hook_command, install, is_ours, read_settings, session_from_env, settings_path, status, uninstall, write_settings}
+
+const CMD: &str = "'/Applications/ShibaTerm.app/Contents/MacOS/shibaterm-cli' hook"
+
+fn parse(text: &str) -> std::json::Value {
+    std::json::from_str(text).unwrap()
+}
+
+fn user_settings() -> std::json::Value {
+    parse(
+        "{\"model\": \"opus\", \"hooks\": {\"Stop\": [{\"hooks\": [{\"type\": \"command\", \"command\": \"say done\"}]}], \"PreToolUse\": [{\"matcher\": \"Bash\", \"hooks\": [{\"type\": \"command\", \"command\": \"audit\"}]}]}}",
+    )
+}
+
+fn mode_of(path: &PathBuf) -> u32 {
+    fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+fn hook_command_at(settings: &std::json::Value, event: &str, group: usize) -> String {
+    String::from(
+        settings.get("hooks").unwrap().get(event).unwrap().at(group).unwrap().get(
+            "hooks",
+        ).unwrap().at(0).unwrap().get_str("command").unwrap(),
+    )
+}
+
+#[test]
+fn install_adds_both_events_beside_the_users_hooks() {
+    let mut s = user_settings()
+    install(&mut s, CMD).unwrap()
+    assert_eq(status(&s, CMD), HookStatus::Installed)
+    assert_eq(s.get_str("model"), Some("opus"))
+    assert_eq(hook_command_at(&s, "Stop", 0), "say done")
+    assert_eq(s.get("hooks").unwrap().get("Stop").unwrap().as_array().unwrap().len(), 2)
+    assert_eq(
+        s.get("hooks").unwrap().get("PreToolUse").unwrap().at(0).unwrap().get_str("matcher"),
+        Some("Bash"),
+    )
+    assert_eq(hook_command_at(&s, "Notification", 0), CMD)
+}
+
+#[test]
+fn installing_twice_or_from_a_moved_cli_leaves_one_entry_per_event() {
+    let mut s = user_settings()
+    install(&mut s, "'/old/shibaterm-cli' hook").unwrap()
+    assert_eq(status(&s, CMD), HookStatus::Outdated)
+    install(&mut s, CMD).unwrap()
+    install(&mut s, CMD).unwrap()
+    // `Installed` means exactly one of ours per event, pointing at CMD.
+    assert_eq(status(&s, CMD), HookStatus::Installed)
+}
+
+#[test]
+fn uninstall_restores_the_users_file_exactly() {
+    let original = user_settings()
+    let mut s = original.clone()
+    install(&mut s, CMD).unwrap()
+    assert(uninstall(&mut s))
+    assert_eq(s, original)
+    assert(!uninstall(&mut s), "nothing left to remove")
+}
+
+#[test]
+fn uninstall_from_a_file_that_had_no_hooks_drops_the_key() {
+    let mut s = parse("{\"model\": \"opus\"}")
+    install(&mut s, CMD).unwrap()
+    uninstall(&mut s)
+    assert_eq(s, parse("{\"model\": \"opus\"}"))
+}
+
+#[test]
+fn a_group_the_user_shares_with_our_entry_keeps_the_users_hook() {
+    let mut s = parse(
+        "{\"hooks\": {\"Stop\": [{\"hooks\": [{\"type\": \"command\", \"command\": \"say done\"}, {\"type\": \"command\", \"command\": \"'/Applications/ShibaTerm.app/Contents/MacOS/shibaterm-cli' hook\"}]}]}}",
+    )
+    uninstall(&mut s)
+    assert_eq(
+        s,
+        parse(
+            "{\"hooks\": {\"Stop\": [{\"hooks\": [{\"type\": \"command\", \"command\": \"say done\"}]}]}}",
+        ),
+    )
+}
+
+#[test]
+fn a_hooks_shape_it_does_not_understand_is_refused_not_rewritten() {
+    let mut s = parse("{\"hooks\": [\"weird\"]}")
+    assert(install(&mut s, CMD).is_err())
+    assert_eq(s, parse("{\"hooks\": [\"weird\"]}"))
+    let mut s2 = parse("{\"hooks\": {\"Stop\": \"nope\"}}")
+    assert(install(&mut s2, CMD).is_err())
+    let mut s3 = parse("[1]")
+    assert(install(&mut s3, CMD).is_err())
+}
+
+#[test]
+fn only_shibaterm_cli_hook_commands_are_ours() {
+    assert(is_ours(CMD))
+    assert(is_ours("/usr/local/bin/shibaterm-cli hook"))
+    assert(!is_ours("shibaterm-cli ls"))
+    assert(!is_ours("my-hook"))
+}
+
+/// A user hook that merely mentions the CLI name is not ShibaTerm's, so an
+/// uninstall (or the install that uninstalls first) must not delete it.
+#[test]
+fn a_user_hook_that_merely_mentions_shibaterm_cli_is_not_ours() {
+    assert(!is_ours("~/bin/shibaterm-cli-audit.sh --log hook"))
+    assert(!is_ours("/usr/bin/shibaterm-cli-wrapper hook --extra"))
+    assert(is_ours(CMD))
+}
+
+#[test]
+fn a_new_settings_file_is_owner_only() {
+    let dir = std::fs::TempDir::new().unwrap()
+    let path = dir.path().join("settings.json")
+    write_settings(&path, &parse("{\"model\": \"opus\"}")).unwrap()
+    assert_eq(
+        mode_of(&path),
+        PRIVATE_FILE_MODE,
+        "a fresh settings.json holds API keys, so owner-only",
+    )
+}
+
+/// The old writer used a predictable temp name and `fs::write`, so a
+/// symlink planted there received the JSON and became settings.json. The
+/// temp name is now random and opened `O_EXCL`.
+#[test]
+fn a_planted_temp_symlink_is_not_written_through() {
+    let dir = std::fs::TempDir::new().unwrap()
+    let victim = dir.path().join("victim.txt")
+    fs::write(&victim, "original").unwrap()
+    let planted = dir.path().join(format(".settings.json.shibaterm-{}", std::process::id()))
+    fs::symlink(&victim, &planted).unwrap()
+    let path = dir.path().join("settings.json")
+    write_settings(&path, &parse("{\"a\": 1}")).unwrap()
+    assert_eq(
+        fs::read_to_string(&victim).unwrap(),
+        "original",
+        "a planted temp symlink must not receive the JSON",
+    )
+    assert_eq(read_settings(&path).unwrap(), parse("{\"a\": 1}"))
+}
+
+/// A settings.json that is a dangling symlink into a dotfiles repo not yet
+/// checked out must be written through, not replaced by a regular file.
+#[test]
+fn write_settings_writes_through_a_dangling_symlink_without_replacing_it() {
+    let dir = std::fs::TempDir::new().unwrap()
+    let target = dir.path().join("dotfiles").join("settings.json")
+    let link = dir.path().join("settings.json")
+    fs::symlink(&target, &link).unwrap()
+    write_settings(&link, &parse("{\"a\": 1}")).unwrap()
+    assert(fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "the link must survive")
+    assert_eq(read_settings(&target).unwrap(), parse("{\"a\": 1}"))
+}
+
+/// The backup must hold the pre-ShibaTerm original, not our own previous
+/// output: the second write must not overwrite it.
+#[test]
+fn the_settings_backup_keeps_the_first_generation() {
+    let dir = std::fs::TempDir::new().unwrap()
+    let path = dir.path().join("settings.json")
+    write_settings(&path, &parse("{\"original\": true}")).unwrap()
+    write_settings(&path, &parse("{\"v\": 2}")).unwrap()
+    assert_eq(read_settings(&backup_path(&path)).unwrap(), parse("{\"original\": true}"))
+}
+
+#[test]
+fn the_command_survives_a_quote_in_the_path() {
+    assert_eq(hook_command("/a b/it's/shibaterm-cli"), "'/a b/it'\\''s/shibaterm-cli' hook")
+}
+
+#[test]
+fn payloads_map_to_reports() {
+    let permission = parse(
+        "{\"hook_event_name\": \"Notification\", \"session_id\": \"abc\", \"notification_type\": \"permission_prompt\", \"message\": \"Claude needs your permission to use Bash\"}",
+    )
+    assert_eq(
+        HookReport::from_payload(&permission),
+        Some(
+            HookReport {
+                kind: HookKind::Approval,
+                claude_session_id: Some("abc"),
+                message: Some("Claude needs your permission to use Bash"),
+                tool: None,
+                transcript_path: None,
+                transcript_len: None,
+            },
+        ),
+    )
+    let stop = parse("{\"hook_event_name\": \"Stop\", \"session_id\": \"abc\"}")
+    assert_eq(HookReport::from_payload(&stop).unwrap().kind, HookKind::TurnEnded)
+    let idle = parse(
+        "{\"hook_event_name\": \"Notification\", \"notification_type\": \"idle_prompt\"}",
+    )
+    assert_eq(HookReport::from_payload(&idle).unwrap().kind, HookKind::Idle)
+    let legacy = parse(
+        "{\"hook_event_name\": \"Notification\", \"message\": \"Claude needs your permission to use Edit\"}",
+    )
+    assert_eq(HookReport::from_payload(&legacy).unwrap().kind, HookKind::Approval)
+    let legacy_idle = parse(
+        "{\"hook_event_name\": \"Notification\", \"message\": \"Claude is waiting for your input\"}",
+    )
+    assert_eq(HookReport::from_payload(&legacy_idle).unwrap().kind, HookKind::Idle)
+    for ignored_text in [
+        "{\"hook_event_name\": \"Notification\", \"notification_type\": \"auth_success\"}",
+        "{\"hook_event_name\": \"Notification\", \"message\": \"something else\"}",
+        "{\"hook_event_name\": \"PreToolUse\"}",
+        "{}",
+    ] {
+        let ignored = parse(ignored_text)
+        assert_eq(HookReport::from_payload(&ignored), None, "{ignored}")
+    }
+}
+
+#[test]
+fn measuring_names_the_pending_tool_call_and_the_length() {
+    let dir = std::fs::TempDir::new().unwrap()
+    let path = dir.path().join("t.jsonl")
+    let tool_use = "{\"type\":\"assistant\",\"message\":{\"stop_reason\":\"tool_use\",\"content\":[{\"type\":\"tool_use\",\"name\":\"Bash\",\"input\":{\"command\":\"rm -rf build\"}}]}}"
+    fs::write(&path, format("{{\"type\":\"mode\"}}\n{tool_use}\n")).unwrap()
+    let payload = parse(
+        &format(
+            "{{\"hook_event_name\": \"Notification\", \"notification_type\": \"permission_prompt\", \"transcript_path\": \"{}\"}}",
+            path.to_string_lossy(),
+        ),
+    )
+    let mut report = HookReport::from_payload(&payload).unwrap()
+    report.measure_transcript()
+    assert_eq(report.tool.as_deref(), Some("Bash: rm -rf build"))
+    assert_eq(report.transcript_len, Some(fs::metadata(&path).unwrap().len()))
+    let end_turn = "{\"type\":\"assistant\",\"message\":{\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"text\",\"text\":\"Done.\"}]}}"
+    fs::write(&path, format("{tool_use}\n{end_turn}\n")).unwrap()
+    let mut report2 = HookReport::from_payload(&payload).unwrap()
+    report2.measure_transcript()
+    assert_eq(report2.tool, None, "the transcript no longer ends on a tool call")
+}
+
+#[test]
+fn only_a_positive_session_id_in_the_env_counts() {
+    assert_eq(session_from_env(Some("42")), Some(42))
+    assert_eq(session_from_env(Some("-3")), None)
+    assert_eq(session_from_env(Some("x")), None)
+    assert_eq(session_from_env(None), None)
+}
+
+#[test]
+fn writing_keeps_a_backup_and_follows_a_symlink() {
+    let dir = std::fs::TempDir::new().unwrap()
+    let real = dir.path().join("dotfiles-settings.json")
+    fs::write(&real, "{\"model\":\"opus\"}").unwrap()
+    let link = dir.path().join("settings.json")
+    fs::symlink(&real, &link).unwrap()
+    let mut s = read_settings(&link).unwrap()
+    install(&mut s, CMD).unwrap()
+    write_settings(&link, &s).unwrap()
+    assert(fs::symlink_metadata(&link).unwrap().file_type().is_symlink())
+    let target = fs::canonicalize(&link).unwrap()
+    assert_eq(read_settings(&target).unwrap(), s)
+    assert_eq(fs::read_to_string(backup_path(&target)).unwrap(), "{\"model\":\"opus\"}")
+}
+
+#[test]
+fn a_missing_file_reads_as_empty_and_a_broken_one_is_refused() {
+    let dir = std::fs::TempDir::new().unwrap()
+    let path = dir.path().join("settings.json")
+    assert_eq(read_settings(&path).unwrap(), parse("{}"))
+    fs::write(&path, "{ not json").unwrap()
+    assert(read_settings(&path).is_err())
+}
+
+fn status_text(s: HookStatus) -> &'static str {
+    match s {
+        HookStatus::Installed => "installed"
+        HookStatus::Outdated => "outdated"
+        HookStatus::NotInstalled => "not_installed"
+    }
+}
+
+fn err_text(result: &Result<(), String>) -> String {
+    match result {
+        Ok(_) => "ok"
+        Err(e) => e.clone()
+    }
+}
+
+fn report_value(report: &Option<HookReport>) -> std::json::Value {
+    match report {
+        Some(r) => std::json::to_value(r)
+        None => std::json::Value::Null
+    }
+}
+
+fn check(name: &str, got: &std::json::Value, want: &std::json::Value, failures: &mut Vec<String>) {
+    if got != want {
+        failures.push(format("{name}: got {got} want {want}"))
+    }
+}
+
+#[test]
+fn hooks_vectors_match_the_oracle() {
+    let text = fs::read_to_string("tests/vectors/hooks.json").unwrap()
+    let root: std::json::Value = std::json::from_str(&text).unwrap()
+    let cases = root.get("cases").unwrap().as_array().unwrap()
+    let mut n = 0usize
+    let mut failures: Vec<String> = Vec::new()
+    let cmd = hook_command("/usr/local/bin/shibaterm-cli")
+    let mut settings = parse(
+        "{\"theme\": \"dark\", \"hooks\": {\"PreToolUse\": [{\"hooks\": [{\"type\": \"command\", \"command\": \"other\"}]}]}}",
+    )
+    let scratch = std::fs::TempDir::new().unwrap()
+    let scratch_text = scratch.path().to_string_lossy()
+    for case in cases.iter() {
+        n += 1
+        let name = case.get_str("name").unwrap()
+        if name.starts_with("env-") {
+            let raw: Option<String> = match name {
+                "env-42" => Some("42")
+                "env-spaces" => Some(" 7 ")
+                "env-zero" => Some("0")
+                "env-neg" => Some("-3")
+                "env-junk" => Some("abc")
+                _ => None
+            }
+            let got = match session_from_env(raw.as_deref()) {
+                Some(v) => v.to_json()
+                None => std::json::Value::Null
+            }
+            check(name, &got, case.get("output").unwrap(), &mut failures)
+        } else if name == "hook-command" {
+            let got = std::json::Value::text(&hook_command("/opt/my bin/shibaterm-cli"))
+            check(name, &got, case.get("output").unwrap(), &mut failures)
+        } else if name.starts_with("is-ours:") {
+            let command = name.slice_range(8, name.len())
+            let got = std::json::Value::boolean(is_ours(command))
+            check(name, &got, case.get("output").unwrap(), &mut failures)
+        } else if name == "stop" || name == "approval" || name == "idle" ||
+            name == "legacy-approval" ||
+            name == "other-notif" ||
+            name == "unknown-event" {
+            let payload_text = match name {
+                "stop" => "{\"hook_event_name\":\"Stop\",\"session_id\":\"s1\",\"transcript_path\":\"/oracle/t.jsonl\"}"
+                "approval" => "{\"hook_event_name\":\"Notification\",\"notification_type\":\"permission_prompt\",\"session_id\":\"s2\",\"message\":\"Claude needs your permission to use Bash\"}"
+                "idle" => "{\"hook_event_name\":\"Notification\",\"notification_type\":\"idle_prompt\",\"session_id\":\"s3\",\"message\":\"waiting for your input\"}"
+                "legacy-approval" => "{\"hook_event_name\":\"Notification\",\"message\":\"needs your permission\"}"
+                "other-notif" => "{\"hook_event_name\":\"Notification\",\"notification_type\":\"auth_success\"}"
+                _ => "{\"hook_event_name\":\"PreToolUse\"}"
+            }
+            let payload = parse(payload_text)
+            let got = report_value(&HookReport::from_payload(&payload))
+            check(name, &got, case.get("output").unwrap(), &mut failures)
+        } else if name == "measure" {
+            let tpath = scratch.path().join("hook-session.jsonl")
+            fs::write(
+                &tpath,
+                "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"Bash\",\"input\":{\"command\":\"ls\"}}]}}\n",
+            ).unwrap()
+            let payload = parse(
+                &format(
+                    "{{\"hook_event_name\":\"Notification\",\"notification_type\":\"permission_prompt\",\"transcript_path\":\"{}\"}}",
+                    tpath.to_string_lossy(),
+                ),
+            )
+            let mut rep = HookReport::from_payload(&payload).unwrap()
+            rep.measure_transcript()
+            let len_ok = rep.transcript_len == case.get_u64("transcript_len")
+            let tool_ok = rep.tool.as_deref() == case.get_str("tool")
+            let kind_got = std::json::to_value(&rep.kind)
+            let kind_ok = &kind_got == case.get("kind").unwrap()
+            if !(len_ok && tool_ok && kind_ok) {
+                failures.push(
+                    format(
+                        "{name}: got len {:?} tool {:?} kind {kind_got} want len {:?} tool {:?}",
+                        rep.transcript_len,
+                        rep.tool,
+                        case.get("transcript_len"),
+                        case.get("tool"),
+                    ),
+                )
+            }
+        } else if name == "status-before" {
+            let got = std::json::Value::text(status_text(status(&settings, &cmd)))
+            check(name, &got, case.get("output").unwrap(), &mut failures)
+        } else if name == "install" {
+            let result = install(&mut settings, &cmd)
+            if err_text(&result) != case.get_str("result").unwrap() {
+                failures.push(
+                    format(
+                        "{name}: result {} want {}",
+                        err_text(&result),
+                        case.get_str("result").unwrap(),
+                    ),
+                )
+            }
+            let got_status = std::json::Value::text(status_text(status(&settings, &cmd)))
+            check(name, &got_status, case.get("status").unwrap(), &mut failures)
+            check(name, &settings, case.get("settings").unwrap(), &mut failures)
+        } else if name == "install-bad-shape" {
+            let mut bad = parse("{\"hooks\": \"nope\"}")
+            let result = install(&mut bad, &cmd)
+            let got = match &result {
+                Ok(_) => std::json::Value::text("ok")
+                Err(e) => {
+                    let mut outer = std::json::Object::new()
+                    outer.insert("error", std::json::Value::text(e))
+                    std::json::Value::object(outer)
+                }
+            }
+            check(name, &got, case.get("output").unwrap(), &mut failures)
+        } else if name == "uninstall" {
+            let changed = uninstall(&mut settings)
+            if std::json::Value::boolean(changed) != *case.get("changed").unwrap() {
+                failures.push(format("{name}: changed {changed}"))
+            }
+            let got_status = std::json::Value::text(status_text(status(&settings, &cmd)))
+            check(name, &got_status, case.get("status").unwrap(), &mut failures)
+            check(name, &settings, case.get("settings").unwrap(), &mut failures)
+        } else if name == "events" {
+            let want_events = case.get("output").unwrap().as_array().unwrap()
+            let events_ok = want_events.len() == HOOK_EVENTS.len() &&
+                want_events[0].as_str() == Some(HOOK_EVENTS[0]) &&
+                want_events[1].as_str() == Some(HOOK_EVENTS[1])
+            if !events_ok {
+                failures.push(format("{name}: events mismatch"))
+            }
+            if case.get_str("env") != Some(SESSION_ENV) {
+                failures.push(format("{name}: env mismatch"))
+            }
+            if case.get_str("subcommand") != Some(HOOK_SUBCOMMAND) {
+                failures.push(format("{name}: subcommand mismatch"))
+            }
+            let home = std::fs::TempDir::new().unwrap()
+            let home_text = home.path().to_string_lossy()
+            let _guard = env::scoped_var("HOME", home_text.as_str())
+            let want_path = case.get_str("settings_path").unwrap().replacen(
+                "/oracle/home",
+                home_text.as_str(),
+                1,
+            )
+            match settings_path() {
+                Some(p) => {
+                    if p.to_string_lossy() != want_path {
+                        failures.push(
+                            format("{name}: settings_path {} want {want_path}", p.to_string_lossy()),
+                        )
+                    }
+                }
+                None => failures.push(format("{name}: settings_path None want {want_path}"))
+            }
+        } else if name == "read-write" {
+            let sp = scratch.path().join("settings.json")
+            fs::write(&sp, "{\"a\":1}").unwrap()
+            match read_settings(&sp) {
+                Ok(v) => check(name, &v, case.get("read_back").unwrap(), &mut failures)
+                Err(e) => failures.push(format("{name}: read_back error {e}"))
+            }
+            if let Err(e) = write_settings(&sp, &parse("{\"b\": 2}")) {
+                failures.push(format("{name}: write error {e}"))
+            }
+            let after = fs::read_to_string(&sp).unwrap_or_default()
+            if after != case.get_str("after").unwrap() {
+                failures.push(
+                    format("{name}: after {after:?} want {:?}", case.get_str("after").unwrap()),
+                )
+            }
+            let backup = fs::read_to_string(backup_path(&sp)).unwrap_or_default()
+            if backup != case.get_str("backup").unwrap() {
+                failures.push(
+                    format("{name}: backup {backup:?} want {:?}", case.get_str("backup").unwrap()),
+                )
+            }
+        } else if name == "read-missing" {
+            match read_settings(&scratch.path().join("nope.json")) {
+                Ok(v) => check(name, &v, case.get("output").unwrap(), &mut failures)
+                Err(e) => failures.push(format("{name}: error {e}"))
+            }
+        } else if name == "read-bad" {
+            let badp = scratch.path().join("bad.json")
+            fs::write(&badp, "not json").unwrap()
+            let want = case.get("output").unwrap().get_str("error").unwrap().replacen(
+                "/oracle",
+                scratch_text.as_str(),
+                1,
+            )
+            match read_settings(&badp) {
+                Ok(_) => failures.push(format("{name}: expected error"))
+                Err(e) => {
+                    if e != want {
+                        failures.push(format("{name}: got {e:?} want {want:?}"))
+                    }
+                }
+            }
+        } else {
+            failures.push(format("{name}: unknown vector case"))
+        }
+    }
+    assert(n > 0, "hooks vectors must be non-empty")
+    assert_eq(i64::saturating_from(n), root.get_i64("count").unwrap())
+    let shown = failures.len().min(5)
+    for i in 0usize..shown {
+        println("{}", failures[i])
+    }
+    assert(failures.is_empty(), "hooks vector mismatches (see above)")
+    let _keep: Path = scratch.path()
+}

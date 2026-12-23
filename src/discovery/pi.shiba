@@ -1,0 +1,196 @@
+//! pi session discovery.
+//!
+//! Root: `~/.pi/agent/sessions/<encoded-project>/<timestamp>_<uuid>.jsonl`.
+//! The external id keys on the header `id`, so file copies dedupe.
+use std::fs
+use std::io
+use std::json
+use std::path::PathBuf
+use std::time::DateTime
+
+use pkg::base::types::Tool
+use pkg::db::r#import::ExternalSession
+use pkg::db::schema::Database
+use pkg::discovery::title::extract_pi_title
+use pkg::discovery::{ScanTally, ScanWatermark, SessionSource, home_fallback, project_name_of, unparseable_log}
+use pkg::monitor::title_helpers::read_first_line
+
+pub struct PiSource { pub root: PathBuf }
+
+impl PiSource {
+    pub fn new_default() -> PiSource {
+        PiSource { root: home_fallback().join(".pi").join("agent").join("sessions") }
+    }
+}
+
+/// Parse the session-header payload from the first line of a pi JSONL file.
+/// Returns (id, cwd, timestamp) if the first line is a valid `type:"session"` record.
+pub fn parse_session_header(path: &PathBuf) -> Option<(String, String, Option<DateTime>)> {
+    let first_line = read_first_line(path)?
+    let value: json::Value = json::from_str(&first_line).ok()?
+    if value.get("type")?.as_str()? != "session" {
+        return None
+    }
+    let id = value.get("id")?.as_str()?.to_string()
+    let cwd = value.get("cwd")?.as_str()?.to_string()
+    let timestamp = value.get("timestamp").and_then(fn(v) { v.as_str() }).and_then(
+        fn(s) {
+            match DateTime::parse_rfc3339(s) {
+                Ok(dt) => Some(dt.to_utc())
+                Err(_) => None
+            }
+        },
+    )
+    Some((id, cwd, timestamp))
+}
+
+/// The `version` a pi session records, best-effort. Returns `None` when the
+/// first line isn't JSON or omits the field.
+pub fn extract_version(path: &PathBuf) -> Option<String> {
+    let first = read_first_line(path)?
+    let value: json::Value = json::from_str(&first).ok()?
+    match value.get("version") {
+        Some(v) => Some(json::to_string(v))
+        None => None
+    }
+}
+
+/// Locate the transcript file for a pi session id.
+pub fn resume_path(uuid: &str) -> Option<PathBuf> {
+    resume_path_in(&PiSource::new_default().root, uuid)
+}
+
+pub fn resume_path_in(root: &PathBuf, uuid: &str) -> Option<PathBuf> {
+    if !root.exists() {
+        return None
+    }
+    let exact = format("{uuid}.jsonl")
+    let suffix = format("_{uuid}.jsonl")
+    let project_entries = fs::read_dir(root).ok()?
+    for project_entry in project_entries {
+        let Ok(project_entry) = project_entry else {
+            continue
+        }
+        let project_dir = project_entry.path()
+        if !project_dir.is_dir() {
+            continue
+        }
+        let Ok(files) = fs::read_dir(&project_dir) else {
+            continue
+        }
+        for file_entry in files {
+            let Ok(file_entry) = file_entry else {
+                continue
+            }
+            let path = file_entry.path()
+            if !path.is_file() {
+                continue
+            }
+            let name = match path.file_name() {
+                Some(n) => n.to_string()
+                None => String::new()
+            }
+            if name == exact || name.ends_with(suffix.as_str()) {
+                return Some(path)
+            }
+        }
+    }
+    None
+}
+
+/// Whether pi still holds this session, or `None` when its store cannot answer.
+pub fn session_exists(uuid: &str) -> Option<bool> {
+    let root = PiSource::new_default().root
+    if !root.exists() {
+        return None
+    }
+    Some(resume_path_in(&root, uuid).is_some())
+}
+
+impl SessionSource for PiSource {
+    fn name(&self) -> &str {
+        "pi"
+    }
+    fn id_prefix(&self) -> &'static str {
+        "pi::"
+    }
+    fn scan(&self, db: &Database) -> Result<ScanTally, io::Error> {
+        if !self.root.exists() {
+            return Ok(ScanTally::default())
+        }
+        let mut tally = ScanTally::default()
+        let mut watermark = ScanWatermark::load(db, self.name(), self.id_prefix())
+        let project_dirs = match fs::read_dir(&self.root) {
+            Ok(e) => e
+            Err(e) => {
+                eprintln("[pi] cannot read {}: {e}", self.root.to_string_lossy())
+                return Ok(ScanTally::default())
+            }
+        }
+        for project_entry in project_dirs {
+            let Ok(project_entry) = project_entry else {
+                continue
+            }
+            let project_dir = project_entry.path()
+            if !project_dir.is_dir() {
+                continue
+            }
+            let file_entries = match fs::read_dir(&project_dir) {
+                Ok(e) => e
+                Err(e) => {
+                    eprintln("[pi] cannot read {}: {e}", project_dir.to_string_lossy())
+                    continue
+                }
+            }
+            for file_entry in file_entries {
+                let Ok(file_entry) = file_entry else {
+                    continue
+                }
+                let file_path = file_entry.path()
+                if !file_path.is_file() {
+                    continue
+                }
+                if file_path.extension() != Some("jsonl") {
+                    continue
+                }
+                let header = parse_session_header(&file_path)
+                let external_id = match &header {
+                    Some((id, _, _)) => format("pi::{id}")
+                    None => format("pi::{}", file_path.to_string_lossy())
+                }
+                let Some(file_mtime) = watermark.must_process(&file_path, &external_id) else {
+                    continue
+                }
+                let Some((_id, cwd, timestamp)) = header else {
+                    let version = extract_version(&file_path)
+                    eprintln("{}", unparseable_log("pi", file_path.as_path(), version.as_deref()))
+                    tally.failed += 1
+                    continue
+                }
+                let project_path = cwd.clone()
+                let project_name = project_name_of(&project_path)
+                let started_at = match timestamp {
+                    Some(t) => t
+                    None => file_mtime.clone()
+                }
+                let title = extract_pi_title(&file_path)
+                tally.record(
+                    self.name(),
+                    &external_id,
+                    db.insert_external_session(
+                        ExternalSession::new(
+                            &project_path,
+                            &project_name,
+                            Tool::Pi,
+                            &cwd,
+                            started_at,
+                            &external_id,
+                        ).title(title.as_deref()),
+                    ),
+                )
+            }
+        }
+        watermark.commit(db, &tally)
+        Ok(tally)
+    }
+}

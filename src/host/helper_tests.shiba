@@ -1,0 +1,495 @@
+//! The rest are new for the multi-window wire and the probe amendments.
+use std::collections::Map
+use std::fs
+use std::json::Value
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering}
+use std::sync::{Arc, Mutex}
+use std::time::{Duration, Instant}
+
+use pkg::app::state::AppState
+use pkg::db::schema::Database
+use pkg::host::ctx::{GuiCtx, HelperLink}
+use pkg::host::emit::WsSink
+use pkg::host::helper
+use pkg::host::helper::{Event}
+
+fn test_state() -> (Arc<AppState>, fs::TempDir) {
+    let home = fs::TempDir::new().unwrap()
+    let db = Arc::new(Database::open_in_memory().unwrap())
+    let tmp = fs::TempDir::new().unwrap()
+    let state = {
+        let _guard = std::env::scoped_var("HOME", home.path().to_string_lossy().as_str())
+        AppState::new_with_db(db, tmp.path().join("transcripts"))
+    }
+    (Arc::new(state), tmp)
+}
+
+fn test_ctx() -> (Arc<GuiCtx>, fs::TempDir) {
+    let (state, tmp) = test_state()
+    (Arc::new(GuiCtx::new(state)), tmp)
+}
+
+/// DialogSeam.show_dialog is a plain `fn` pointer, so prompt-counting stubs
+/// are named fns over statics (statics reset per forked test).
+static PROMPT_COUNT: AtomicUsize = AtomicUsize::new(0)
+
+static HOOK_COUNT: AtomicUsize = AtomicUsize::new(0)
+
+static MENU_COUNT: AtomicUsize = AtomicUsize::new(0)
+
+static LAST_MENU_ID: Mutex<Vec<String>> = Mutex::new(Vec::new())
+
+fn declining_prompt(
+    _d: &pkg::host::commands::sessions::ImportedToolDialog,
+) -> pkg::app::shutdown::DialogResult {
+    PROMPT_COUNT.fetch_add(1)
+    pkg::app::shutdown::DialogResult::Custom("Keep Running".to_string())
+}
+
+fn accepting_prompt(
+    _d: &pkg::host::commands::sessions::ImportedToolDialog,
+) -> pkg::app::shutdown::DialogResult {
+    PROMPT_COUNT.fetch_add(1)
+    pkg::app::shutdown::DialogResult::Custom("Quit Anyway".to_string())
+}
+
+fn counting_hook(_c: &GuiCtx, _w: &str, _last: bool) {
+    let _ = HOOK_COUNT.fetch_add(1)
+}
+
+fn counting_menu_hook(_c: &GuiCtx, id: &str) {
+    let _ = MENU_COUNT.fetch_add(1)
+    LAST_MENU_ID.lock().clear()
+    LAST_MENU_ID.lock().push(id.to_string())
+}
+
+fn ctx_with_prompt(prompt: pkg::host::commands::sessions::ShowDialogFn) -> Arc<GuiCtx> {
+    let (state, _tmp) = test_state()
+    let mut ctx = GuiCtx::new(state)
+    ctx.dialog.show_dialog = Some(prompt)
+    ctx.set_on_last_closed(counting_hook)
+    Arc::new(ctx)
+}
+
+fn arm_mid_turn(ctx: &GuiCtx, session: i64) {
+    let mut held = ctx.state.monitor.session_activity.lock()
+    held.insert(
+        session,
+        pkg::monitor::state_watcher::Activity {
+            kind: pkg::monitor::state_watcher::ActivityKind::Thinking,
+            detail: None,
+        },
+    )
+}
+
+/// Counts (and keeps) the frames it is handed, so a test can assert what
+/// reached the page.
+struct Counter {
+    seen: AtomicUsize
+    frames: Mutex<Vec<String>>
+}
+
+impl Counter {
+    fn new() -> Counter {
+        Counter { seen: AtomicUsize::new(0), frames: Mutex::new(Vec::new()) }
+    }
+}
+
+impl WsSink for Counter {
+    fn send_text(&self, text: &str) -> bool {
+        self.seen.fetch_add(1)
+        self.frames.lock().push(text.to_string())
+        true
+    }
+    fn send_binary(&self, _bytes: &[u8]) -> bool {
+        true
+    }
+}
+
+#[test]
+fn every_helper_line_decodes() {
+    assert_eq(helper::decode("{\"event\":\"ready\"}"), Some(Event::Ready))
+    assert_eq(
+        helper::decode("{\"event\":\"closed\",\"window\":\"main\"}"),
+        Some(Event::Closed { window: "main".to_string() }),
+    )
+    assert_eq(
+        helper::decode("{\"event\":\"close_requested\",\"window\":\"shiba-2\"}"),
+        Some(Event::CloseRequested { window: "shiba-2".to_string() }),
+    )
+    assert_eq(
+        helper::decode(
+            "{\"event\":\"drag\",\"window\":\"main\",\"type\":\"enter\",\"x\":3,\"y\":-4}",
+        ),
+        Some(Event::Drag { window: "main".to_string(), kind: "enter".to_string(), x: 3, y: -4 }),
+    )
+    assert_eq(
+        helper::decode(
+            "{\"event\":\"drop\",\"window\":\"shiba-1\",\"paths\":[\"/a\",\"/b\"],\"x\":1,\"y\":2}",
+        ),
+        Some(
+            Event::Drop {
+                window: "shiba-1".to_string(),
+                paths: vec!["/a".to_string(), "/b".to_string()],
+                x: 1,
+                y: 2,
+            },
+        ),
+    )
+    assert_eq(
+        helper::decode(
+            "{\"event\":\"blocked\",\"window\":\"main\",\"url\":\"https://a.example/\"}",
+        ),
+        Some(Event::Blocked { window: "main".to_string(), url: "https://a.example/".to_string() }),
+    )
+    assert_eq(
+        helper::decode("{\"event\":\"menu\",\"id\":\"quit\"}"),
+        Some(Event::Menu { id: "quit".to_string() }),
+    )
+}
+
+/// A future helper's new event, a stray page write, a blank line, a reply
+/// (the pump routes those elsewhere), and a malformed event are all ignored.
+#[test]
+fn an_unknown_or_blank_line_is_ignored() {
+    for line in [
+        "",
+        "   ",
+        "{}",
+        "{\"event\":\"future\"}",
+        "not json",
+        "{\"event\":\"drop\"}",
+        "{\"event\":\"closed\"}",
+        "{\"event\":\"reply\",\"id\":1,\"ok\":true}",
+        "{\"event\":\"menu\"}",
+        "{\"event\":\"drag\",\"type\":\"enter\"}",
+        "{\"event\":\"drop\",\"window\":\"main\",\"paths\":[1],\"x\":1,\"y\":2}",
+    ] {
+        match (&helper::decode(line), &None) {
+            (left, right) => {
+                assert(
+                    *left == *right,
+                    &format(
+                        "assertion `left == right` failed: {}\n  left: {left:?}\n right: {right:?}",
+                        format("{line}"),
+                    ),
+                )
+            }
+        }
+    }
+}
+
+/// The drop payload is the frontend's `DragDropEvent` shape (`type`/`paths`/
+/// `position`) plus `window`; an unknown drag kind reads as `leave`, and a
+/// drag carries no paths.
+#[test]
+fn a_drop_is_recorded_and_emitted_in_tauri_s_shape() {
+    let (ctx, _tmp) = test_ctx()
+    let sink = Arc::new(Counter::new())
+    ctx.events.attach(sink.clone())
+    // Drag/drop is targeted: register the labeled sockets it delivers to.
+    ctx.register_socket("main", sink.clone())
+    ctx.register_socket("shiba-1", sink.clone())
+    helper::handle_event(
+        &ctx,
+        &Event::Drop {
+            window: "main".to_string(),
+            paths: vec!["/a.png".to_string()],
+            x: 5,
+            y: 6,
+        },
+    )
+    assert_eq(sink.seen.load(), 1, "one event reached the page")
+    let frame: Value = std::json::parse(&sink.frames.lock()[0]).unwrap()
+    let payload = frame.get("payload").unwrap()
+    assert_eq(payload.get_str("type"), Some("drop"))
+    assert_eq(payload.get("paths").unwrap().as_array().unwrap().len(), 1)
+    assert_eq(payload.get("position").unwrap().get_i64("x"), Some(5))
+    assert_eq(payload.get("position").unwrap().get_i64("y"), Some(6))
+    assert_eq(payload.get_str("window"), Some("main"))
+    helper::handle_event(
+        &ctx,
+        &Event::Drag {
+            window: "shiba-1".to_string(),
+            kind: "sideways".to_string(),
+            x: 0,
+            y: 0,
+        },
+    )
+    let frame2: Value = std::json::parse(&sink.frames.lock()[1]).unwrap()
+    let payload2 = frame2.get("payload").unwrap()
+    assert_eq(payload2.get_str("type"), Some("leave"), "an unknown drag kind is leave")
+    assert_eq(payload2.get("paths").unwrap().as_array().unwrap().len(), 0)
+}
+
+/// `host:ready` reports the native flag.
+#[test]
+fn a_ready_line_attaches_the_native_flag() {
+    let (ctx, _tmp) = test_ctx()
+    let sink = Arc::new(Counter::new())
+    ctx.events.attach(sink.clone())
+    helper::handle_event(&ctx, &Event::Ready)
+    let frame: Value = std::json::parse(&sink.frames.lock()[0]).unwrap()
+    assert_eq(frame.get_str("event"), Some("host:ready"))
+    assert_eq(frame.get("payload").unwrap().get_bool("native"), Some(true))
+}
+
+/// A command goes into the record a test reads (detached: no pipe behind it).
+#[test]
+fn a_fake_link_records_what_a_window_would_be_told() {
+    let link = HelperLink::fake()
+    link.send("focus")
+    link.send("quit")
+    assert_eq(link.sent().len(), 2)
+    assert_eq(link.sent()[0], "{\"cmd\":\"focus\"}")
+    assert_eq(link.sent()[1], "{\"cmd\":\"quit\"}")
+    assert(!link.attached(), "the fake has no process")
+}
+
+/// A command carrying a quote must still be a line the helper can parse.
+#[test]
+fn a_command_with_a_quote_stays_parseable() {
+    let link = HelperLink::fake()
+    link.send("a\"b")
+    let line = link.sent()[0].clone()
+    let parsed = std::json::parse(&line).expect("the line is valid JSON")
+    assert_eq(parsed.get_str("cmd"), Some("a\"b"))
+    let link2 = HelperLink::fake()
+    helper::set_window_title(&link2, "main", "a \"title\"")
+    let parsed2 = std::json::parse(&link2.sent()[0]).expect("the title line is valid JSON")
+    assert_eq(parsed2.get_str("cmd"), Some("window.set_title"))
+    assert_eq(parsed2.get_str("title"), Some("a \"title\""))
+}
+
+#[test]
+fn the_helper_argv_carries_the_url_the_origin_and_the_state() {
+    let argv = helper::argv(
+        "/bin/h",
+        "http://127.0.0.1:9/#token=ab&label=main",
+        "http://127.0.0.1:9",
+        "/tmp/s.json",
+        "",
+    )
+    assert_eq(
+        argv,
+        vec![
+            "/bin/h".to_string(),
+            "--url".to_string(),
+            "http://127.0.0.1:9/#token=ab&label=main".to_string(),
+            "--allow-origin".to_string(),
+            "http://127.0.0.1:9".to_string(),
+            "--state".to_string(),
+            "/tmp/s.json".to_string(),
+            "--title".to_string(),
+            "ShibaTerm".to_string(),
+            "--width".to_string(),
+            "1200".to_string(),
+            "--height".to_string(),
+            "800".to_string(),
+        ],
+    )
+}
+
+/// The state file lives under the data dir, so windows share one frame map.
+#[test]
+fn the_window_state_lives_under_the_data_dir() {
+    let home = fs::TempDir::new().unwrap()
+    let _guard = std::env::scoped_var("HOME", home.path().to_string_lossy().as_str())
+    let path = helper::state_path().expect("a data dir")
+    assert(path.ends_with("/gui-window-state.json"), path.as_str())
+}
+
+/// A reply delivered to a waiter lands; a late reply (nobody waiting) is
+/// consumed and dropped, not an error; a non-reply line is not consumed.
+#[test]
+fn a_reply_reaches_its_waiter_and_a_late_one_is_dropped() {
+    let (ctx, _tmp) = test_ctx()
+    let link = ctx.helper.clone()
+    assert(!link.deliver("{\"event\":\"ready\"}"), "not a reply")
+    assert(!link.deliver(""), "blank")
+    assert(!link.deliver("not json"), "garbage")
+    assert(!link.deliver("{\"event\":\"reply\",\"ok\":true}"), "no id")
+    // A late reply with no waiter: consumed, dropped.
+    assert(link.deliver("{\"event\":\"reply\",\"id\":99,\"ok\":true}"))
+    assert_eq(link.pending_len(), 0)
+}
+
+/// Requests to a detached link fail at once (Gone), and never register.
+#[test]
+fn a_request_without_a_helper_is_gone_immediately() {
+    let link = HelperLink::fake()
+    let mut fields = std::json::Object::new()
+    let _ = fields.insert("label".to_string(), Value::text("shiba-2"))
+    match helper::open_window(&link, "shiba-2", "http://127.0.0.1/x", Duration::from_secs(1)) {
+        Err(text) => assert_eq(text, "helper unavailable")
+        Ok(v) => panic(&format("expected Gone, got {v:?}"))
+    }
+    assert_eq(link.pending_len(), 0)
+}
+
+/// After `abandon` (pump EOF) a request fails Gone at once instead of
+/// waiting out its deadline.
+#[test]
+fn abandon_fails_waiters_and_new_requests() {
+    let link = HelperLink::fake()
+    link.abandon()
+    match link.request("window.open", std::json::Object::new(), Duration::from_secs(1)) {
+        Err(pkg::host::ctx::HelperError::Gone) => {}
+        other => panic(&format("expected Gone, got {other:?}"))
+    }
+}
+
+fn script_in(dir: &str, name: &str, body: &str) -> String {
+    let path = format("{dir}/{name}")
+    fs::write(path.as_str(), body).unwrap()
+    let _ = std::process::Command::new("chmod").arg("+x").arg(&path).output()
+    path
+}
+
+/// The pump reads a real child's lines (regression: the descriptor bug that
+/// closed stdout before the first read), and `request`/`reply` correlate
+/// over the same pipe: the helper answers `window.open` with its own id.
+#[test]
+fn the_pump_reads_a_real_childs_lines() {
+    let (ctx, _tmp) = test_ctx()
+    let sink = Arc::new(Counter::new())
+    ctx.events.attach(sink.clone())
+    let dir = fs::TempDir::new().unwrap()
+    let root = fs::canonicalize(dir.path()).unwrap().to_string_lossy()
+    // Echoes every line back as a reply carrying its id (1), like the real
+    // helper's window.open answer, then says ready and drops.
+    let script = script_in(
+        &root,
+        "fake-helper.sh",
+        "#!/bin/sh\nIFS= read -r line\nprintf '%s\\n' '{\"event\":\"reply\",\"id\":1,\"ok\":true}'\necho '{\"event\":\"ready\"}'\necho '{\"event\":\"drop\",\"window\":\"main\",\"paths\":[],\"x\":1,\"y\":2}'\nsleep 1\n",
+    )
+    let state = format("{root}/state.json")
+    let child = helper::start(
+        &ctx,
+        &script,
+        "http://127.0.0.1:9/#token=x&label=main",
+        "http://127.0.0.1:9",
+        &state,
+        "",
+    )
+    let mut child = child.expect("the fake helper started")
+    assert(ctx.helper.attached(), "the link is attached after start")
+    // The request registers id 1 and waits; the helper's first line is the
+    // ready/drop pair, its reply line answers us.
+    let answer = helper::open_window(
+        &ctx.helper,
+        "shiba-2",
+        "http://127.0.0.1:9/#token=x&label=shiba-2",
+        Duration::from_secs(5),
+    )
+    match answer {
+        Ok(v) => assert_eq(v, Value::boolean(true))
+        Err(e) => panic(&format("the reply must reach its waiter: {e}"))
+    }
+    let deadline = Instant::now() + Duration::from_secs(20)
+    while Instant::now() < deadline {
+        if sink.seen.load() >= 2 {
+            break
+        }
+        std::thread::sleep(Duration::from_millis(20))
+    }
+    let _ = child.wait_timeout(Duration::from_secs(2))
+    let _ = child.kill()
+    assert(
+        sink.seen.load() >= 2,
+        format("both lines reached the page, saw {} frame(s)", sink.seen.load()).as_str(),
+    )
+    let sent = ctx.helper.sent()
+    assert(
+        sent.iter().any(fn(l) { l.contains("\"cmd\":\"window.open\"") }),
+        format("the open command was written: {sent:?}"),
+    )
+    // The script's stdin read got our line; the pump delivered the rest.
+}
+
+/// A helper that dies with a request in flight: the waiter wakes Gone, not
+/// on its deadline.
+#[test]
+fn a_dead_helper_fails_its_waiters() {
+    let (ctx, _tmp) = test_ctx()
+    let dir = fs::TempDir::new().unwrap()
+    let root = fs::canonicalize(dir.path()).unwrap().to_string_lossy()
+    let script = script_in(&root, "dying-helper.sh", "#!/bin/sh\nsleep 0.2\n")
+    let mut child = helper::start(
+        &ctx,
+        &script,
+        "http://127.0.0.1:9/#token=x&label=main",
+        "http://127.0.0.1:9",
+        &format("{root}/state.json"),
+        "",
+    ).expect("the fake helper started")
+    let began = Instant::now()
+    let err = helper::open_window(
+        &ctx.helper,
+        "shiba-2",
+        "http://127.0.0.1:9/",
+        Duration::from_secs(10),
+    ).unwrap_err()
+    assert(elapsed_under(&began, Duration::from_secs(5)), &err)
+    assert_eq(err, "helper unavailable")
+    let _ = child.kill()
+    let _ = child.wait()
+    assert_eq(ctx.helper.sent().len(), 1, "the open command was written before the helper died")
+}
+
+fn elapsed_under(began: &Instant, limit: Duration) -> bool {
+    began.elapsed() < limit
+}
+
+/// The close policy with no veto: a last-window close with a mid-turn session
+/// prompts (decline stub answers), the window is gone, the hook does NOT run,
+/// and the following `closed` does not prompt again.
+#[test]
+fn a_declined_quit_prompt_keeps_the_host_headless() {
+    let live = ctx_with_prompt(declining_prompt)
+    arm_mid_turn(&live, 7)
+    helper::handle_event(&live, &Event::CloseRequested { window: "main".to_string() })
+    assert_eq(PROMPT_COUNT.load(), 1, "the mid-turn prompt ran")
+    assert_eq(HOOK_COUNT.load(), 0, "declined: no drain hook")
+    helper::handle_event(&live, &Event::Closed { window: "main".to_string() })
+    assert_eq(PROMPT_COUNT.load(), 1, "the following closed does not prompt again")
+    assert_eq(HOOK_COUNT.load(), 0, "still headless, helper alive, zero windows")
+    assert_eq(live.open_window_count(), 0)
+}
+
+/// The accepted prompt runs the hook exactly once (at close_requested), and
+/// the following `closed` only finishes the bookkeeping.
+#[test]
+fn an_accepted_quit_prompt_runs_the_hook_once() {
+    let live = ctx_with_prompt(accepting_prompt)
+    arm_mid_turn(&live, 9)
+    helper::handle_event(&live, &Event::CloseRequested { window: "main".to_string() })
+    assert_eq(PROMPT_COUNT.load(), 1)
+    assert_eq(HOOK_COUNT.load(), 1, "accepted: the exit hook ran at the prompt")
+    helper::handle_event(&live, &Event::Closed { window: "main".to_string() })
+    assert_eq(HOOK_COUNT.load(), 1, "the following closed does not run it again")
+    assert_eq(live.open_window_count(), 0)
+}
+
+/// A non-last close never prompts and never runs the hook.
+#[test]
+fn a_non_last_close_never_prompts() {
+    let live = ctx_with_prompt(accepting_prompt)
+    live.add_window("shiba-1")
+    arm_mid_turn(&live, 3)
+    helper::handle_event(&live, &Event::CloseRequested { window: "shiba-1".to_string() })
+    assert_eq(PROMPT_COUNT.load(), 0, "two windows: should_hold_close is false")
+    helper::handle_event(&live, &Event::Closed { window: "shiba-1".to_string() })
+    assert_eq(HOOK_COUNT.load(), 0)
+    assert_eq(live.open_window_count(), 1, "main survives")
+}
+
+/// A menu event reaches the installed menu hook with its id.
+#[test]
+fn a_menu_event_reaches_the_menu_hook() {
+    let (ctx, _tmp) = test_ctx()
+    ctx.set_on_menu(counting_menu_hook)
+    helper::handle_event(&ctx, &Event::Menu { id: "new_window".to_string() })
+    assert_eq(MENU_COUNT.load(), 1)
+    assert_eq(LAST_MENU_ID.lock()[0], "new_window")
+}

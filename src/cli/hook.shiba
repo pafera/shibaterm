@@ -1,0 +1,72 @@
+//! `shibaterm hook`: what Claude Code's `Notification` and `Stop` hooks run.
+//!
+//! Always exits 0 and prints nothing. A hook that fails, or writes to stdout,
+//! changes what Claude Code does, and nothing that goes wrong here is worth
+//! that. The one effect is a row in the mailbox the app drains.
+use std::io
+use std::io::{Read}
+
+use pkg::base::limits::MAX_HOOK_PAYLOAD_BYTES
+use pkg::db::inbox::McpRequestKind
+use pkg::db::schema::Database
+use pkg::registry::claude_hooks::{HookReport, session_from_env}
+
+/// The opener `run` defers to, so a hook outside ShibaTerm never touches the
+/// database. A `pub type` alias is required for the fn-type field.
+pub type HookOpener = fn() -> Result<Database, String>
+
+/// File one hook report. `env_session` is `$SHIBATERM_SESSION_ID`; `open`
+/// is deferred so a hook outside ShibaTerm never touches the database.
+///
+/// Returns the mailbox row id when a report was filed, for tests.
+pub fn run(stdin_text: &str, env_session: Option<&str>, open: HookOpener) -> Option<i64> {
+    // Drained before deciding, so Claude Code never sees a closed pipe: the
+    // caller has already read stdin (bounded); the drain happened there.
+    let raw = stdin_text
+    let session_id = session_from_env(env_session)?
+    let payload: std::json::Value = std::json::from_str(raw).ok()?
+    let mut report = HookReport::from_payload(&payload)?
+    report.measure_transcript()
+    let body = std::json::to_string(&report)
+    let db = open().ok()?
+    match db.enqueue_mcp_request(McpRequestKind::Hook, session_id, &body) {
+        Ok(id) => Some(id)
+        Err(_) => None
+    }
+}
+
+/// The bin hands the drained text to [`run`]; reading here (in the library)
+/// keeps the bound in one place.
+///
+/// `None` on invalid UTF-8 and on a read error other than `Interrupted`: a
+/// lossy decode could still parse a report out of replacement characters (or a
+/// multibyte char split at the cap), and a partial payload truncated by an
+/// error must not be filed as if complete.
+pub fn drain_stdin<R>(reader: &mut R) -> Option<String> where R: Read {
+    let mut buf: Vec<u8> = Vec::new()
+    let mut chunk: [u8; 8192] = [0; 8192]
+    loop {
+        if buf.len() >= MAX_HOOK_PAYLOAD_BYTES {
+            break
+        }
+        match reader.read(&mut chunk) {
+            Ok(0) => break
+            Ok(n) => {
+                let room = MAX_HOOK_PAYLOAD_BYTES - buf.len()
+                let take = if n < room {
+                    n
+                } else {
+                    room
+                }
+                buf.extend_from_slice(&chunk[..take])
+            }
+            Err(e) => {
+                if e.kind() == io::ErrorKind::Interrupted {
+                    continue
+                }
+                return None
+            }
+        }
+    }
+    String::from_utf8(buf).ok()
+}

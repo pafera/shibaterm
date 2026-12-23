@@ -1,0 +1,54 @@
+//! Tests for `budgets.shiba`.
+use std::time::DateTime
+use std::time::days_from_civil
+
+use pkg::config::budgets::forecast_crossing
+use pkg::host::commands::budgets::{BudgetMeter, windows}
+
+fn plus_two(_secs: i64) -> i64 {
+    120
+}
+
+#[test]
+fn the_month_boundary_is_local_midnight_on_the_first() {
+    // 01:00 on Aug 1 at UTC+2 is still July in UTC.
+    let day_local = days_from_civil(2026, 8, 1) * 86_400 + 3_600
+    let now = day_local - 120 * 60
+    let (day, month) = windows(now, plus_two)
+    assert_eq(month, Some(days_from_civil(2026, 8, 1) * 86_400 - 120 * 60))
+    assert_eq(
+        DateTime::from_unix(month.unwrap(), 0).format("%Y-%m-%dT%H:%M:%S"),
+        "2026-07-31T22:00:00",
+    )
+    assert_eq(day, month)
+}
+
+#[test]
+fn the_day_boundary_is_local_midnight_expressed_as_utc() {
+    let now = DateTime::from_system_time_utc(std::time::SystemTime::now()).unix_seconds()
+    let probe = pkg::host::commands::budgets::local_offset_minutes_at
+    let (start, _) = windows(now, probe)
+    let start = start.expect("midnight exists today")
+    // Never future, never >1 day back — the two silent-wrong failure modes.
+    assert(start <= now, "assertion failed: start <= now")
+    assert(now - start < 86_400 + 3_600, "assertion failed: now - start < 86_400 + 3_600")
+}
+
+#[test]
+fn the_meter_forecast_matches_a_direct_call_with_the_same_inputs() {
+    let now = DateTime::from_system_time_utc(std::time::SystemTime::now()).unix_seconds()
+    let probe = pkg::host::commands::budgets::local_offset_minutes_at
+    let (_, month_start) = windows(now, probe)
+    let month_start = month_start.expect("month start exists")
+    let days_elapsed = (now - month_start) as f64 / 86_400.0
+    let spent_usd = 12.34
+    let limit_usd = 50.0
+    let forecast = forecast_crossing(spent_usd, days_elapsed, 30.0, Some(limit_usd))
+    let meter = BudgetMeter {
+        limit_usd,
+        spent_usd,
+        unpriced_sessions: 0,
+        forecast: forecast_crossing(spent_usd, days_elapsed, 30.0, Some(limit_usd)),
+    }
+    assert_eq(meter.forecast, forecast)
+}

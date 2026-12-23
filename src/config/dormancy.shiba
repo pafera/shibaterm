@@ -1,0 +1,165 @@
+//! Ending the process behind a session nobody has touched in hours, while
+//! keeping its tab.
+//!
+//! Reclaims the process, its PTY pair, capture ring, and monitor slot — not the
+//! renderer. Safe to end an AI session because the conversation, not the
+//! process, is durable. Not true of a shell, which is why `[dormancy]` never
+//! touches one.
+use std::time::{Duration, Instant, SystemTime}
+
+/// Off unless a threshold is set: `None` disables, and a zero is refused
+/// rather than obeyed.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct DormancyConfig {
+    /// Minutes a session must sit waiting, with no input, before its process
+    /// is ended and its tab parked dormant. `None` (default) disables reaping.
+    #[json(default)]
+    pub end_idle_sessions_after_mins: Option<u64>
+}
+
+impl DormancyConfig {
+    /// The threshold in force, or `None` when nothing is being reaped. Zero
+    /// is refused rather than clamped: it would reap every waiting session
+    /// on the next tick.
+    pub fn idle_threshold(&self) -> Option<Duration> {
+        if let Some(m) = self.end_idle_sessions_after_mins {
+            if m > 0 {
+                // Saturating: unbounded input could otherwise wrap to a
+                // small threshold and reap everything on the next tick.
+                return Some(Duration::from_secs(m.saturating_mul(60)))
+            }
+        }
+        None
+    }
+    pub fn warnings(&self) -> Vec<String> {
+        if self.end_idle_sessions_after_mins == Some(0) {
+            return vec![
+                "dormancy.end_idle_sessions_after_mins = 0 would end every waiting session on the next tick — reaping is disabled until it is at least 1.".to_string(),
+            ]
+        }
+        Vec::new()
+    }
+}
+
+/// Minimum wall-clock gap over monotonic elapsed that reads as OS
+/// sleep/wake. Sub-second gaps are ordinary scheduling noise.
+pub const SLEEP_WAKE_GAP_MIN: Duration = Duration::from_secs(1)
+
+/// Track wall-clock vs monotonic time so a sleep/wake can be observed.
+///
+/// For an `Instant` that freezes across sleep: Linux's does, macOS's does
+/// not (see `SleepGap`); the wall clock advances on both. When the wall clock advances more than the monotonic
+/// clock did between calls, the difference is the sleep duration.
+#[derive(Debug, Clone)]
+pub struct SleepWakeDetector {
+    last_wall: SystemTime
+    last_mono: Instant
+}
+
+impl SleepWakeDetector {
+    pub fn new(wall: SystemTime, mono: Instant) -> Self {
+        SleepWakeDetector {
+            last_wall: wall,
+            last_mono: mono,
+        }
+    }
+    /// Feed the current wall + monotonic clocks, and return the observed
+    /// sleep gap when one is present. `None` on the ordinary case and on a
+    /// backwards wall-clock step — an unexplained *rewind* is not a sleep.
+    pub fn tick(&mut self, wall: SystemTime, mono: Instant) -> Option<Duration> {
+        let wall_gap = wall.duration_since(self.last_wall)?
+        let mono_gap = mono.saturating_duration_since(self.last_mono)
+        self.last_wall = wall
+        self.last_mono = mono
+        let diff = wall_gap.checked_sub(mono_gap)?
+        if diff >= SLEEP_WAKE_GAP_MIN {
+            Some(diff)
+        } else {
+            None
+        }
+    }
+}
+
+/// Sleep that `Instant` counted since the last call.
+///
+/// On macOS `Instant` is `CLOCK_MONOTONIC`, which runs through sleep, so every
+/// idle, dwell and cooldown stamp ages overnight; `CLOCK_UPTIME_RAW` stops.
+#[derive(Debug, Clone)]
+pub struct SleepGap {
+    last: Instant
+    last_awake: Duration
+}
+
+impl SleepGap {
+    pub fn new(now: Instant, awake: Duration) -> Self {
+        SleepGap { last: now, last_awake: awake }
+    }
+    /// `awake` is `awake_time()`, read together with `now`.
+    pub fn tick(&mut self, now: Instant, awake: Duration) -> Option<Duration> {
+        let ran = now.saturating_duration_since(self.last)
+        let awake_for = awake.checked_sub(self.last_awake).unwrap_or_default()
+        self.last = now
+        self.last_awake = awake
+        let gap = ran.checked_sub(awake_for)?
+        if gap >= SLEEP_WAKE_GAP_MIN {
+            Some(gap)
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+extern "c" {
+    fn clock_gettime_nsec_np(clock: i32) -> u64
+}
+
+/// How long the machine has been awake since boot.
+#[cfg(target_os = "macos")]
+pub fn awake_time() -> Duration {
+    // 8 is CLOCK_UPTIME_RAW.
+    Duration::from_nanos(
+        unsafe {
+            clock_gettime_nsec_np(8)
+        },
+    )
+}
+
+/// `stamp` moved past a sleep of `gap`, but never into the future: one made
+/// since the wake is already right.
+pub fn past_sleep(stamp: Instant, gap: Duration, now: Instant) -> Instant {
+    match stamp.checked_add(gap) {
+        Some(moved) if moved < now => moved
+        _ => now
+    }
+}
+
+/// Has this session been idle long enough to reap? Pure: every input,
+/// including `now`, is something the caller measured. `waiting_since` is
+/// `None` for a session ShibaTerm cannot observe authoritatively, and such a
+/// session is never reaped. The idle clock runs from the later of
+/// `waiting_since` and `unattended_since`: "waiting *and* unwatched this
+/// long", not merely unwatched this instant.
+pub fn should_reap(
+    now: Instant,
+    waiting_since: Option<Instant>,
+    last_input: Option<Instant>,
+    unattended_since: Instant,
+    threshold: Duration,
+) -> bool {
+    let Some(since) = waiting_since else {
+        return false
+    }
+    let start = if since > unattended_since {
+        since
+    } else {
+        unattended_since
+    }
+    if now.duration_since(start) < threshold {
+        return false
+    }
+    match last_input {
+        Some(t) => now.duration_since(t) >= threshold
+        None => true
+    }
+}

@@ -1,0 +1,308 @@
+//! Git-context IPC: what branch a session ran on, what landed while it ran,
+//! and what it changed.
+//!
+//! All git work goes through `pkg::gitctx`
+//! (`session_context`/`diff_patch`/`revert_range`/`repo_root`).
+//!
+//! With no seam the router errors `missing host seam` before any of this runs.
+use std::fs
+use std::path::{Path, PathBuf}
+
+use pkg::app::state::AppState
+use pkg::base::error::ShibatermError
+use pkg::base::lock_ext::RwLockExt
+use pkg::base::remote::validate_host
+use pkg::base::types::ModelUsage
+use pkg::config::pricing::PricingConfig
+use pkg::db::schema::chrono_rfc3339
+use pkg::gitctx::{GitWorktree, RevertOutcome, SessionDiff, SessionGitContext, SessionSpend}
+use pkg::host::commands::helpers::{db_error, offload}
+
+/// Record the branch and HEAD a session is starting on, in the background.
+///
+/// The branch fills in or the column stays NULL.
+///
+/// DB write is `COALESCE`-guarded (`Database::set_session_git_start`), so a
+/// slow capture landing after a fast resume can't overwrite an earlier base
+/// commit with a later one.
+pub fn capture_start_context(state: &AppState, session_id: i64, cwd: &str) {
+    let (branch, head) = pkg::gitctx::start_context(GitWorktree::local(Path::new(cwd)))
+    if branch.is_none() && head.is_none() {
+        // Not a git worktree — common for a shell session; not worth a
+        // DB write or log line.
+        return
+    }
+    if let Err(e) = state.storage.db.set_session_git_start(
+        session_id,
+        branch.as_deref(),
+        head.as_deref(),
+    ) {
+        eprintln("[git] recording start context for session {session_id} failed: {e}")
+    }
+}
+
+/// IPC: the git panel for one session.
+///
+/// Timestamps go to `git log` as the RFC3339 strings the session row stores
+/// (no conversion) — `--since`/`--until` parse them directly.
+///
+/// Wire args: `sessionId`.
+pub fn get_session_git_context(state: &AppState, session_id: i64) -> Result<
+    SessionGitContext,
+    ShibatermError,
+> {
+    offload(state, fn(s) { get_session_git_context_blocking(s, session_id) })
+}
+
+pub fn get_session_git_context_blocking(state: &AppState, session_id: i64) -> Result<
+    SessionGitContext,
+    ShibatermError,
+> {
+    let session = state.storage.db.get_session(session_id).map_err(db_error)?
+    // Read before the blocking hop: cheap indexed reads, keeping the
+    // blocking work to the part that shells out to git.
+    let by_model = state.storage.db.session_model_usage(session_id).map_err(db_error)?
+    let pricing = state.config.current.read_ignore_poison().pricing.clone()
+    // Host re-validated here, not trusted from the row: the row travels
+    // through backup export/import and can arrive from another machine's
+    // file. Same rule as `resume::place_on_host`.
+    if let Some(host) = &session.remote_host {
+        validate_host(host).map_err(fn(reason) { ShibatermError::PathRejected { reason } })?
+    }
+    let ended = match &session.ended_at {
+        Some(d) => Some(chrono_rfc3339(d))
+        None => None
+    }
+    let mut context = pkg::gitctx::session_context(
+        GitWorktree::at(Path::new(&session.cwd), session.remote_host.as_deref()),
+        &chrono_rfc3339(&session.started_at),
+        ended.as_deref(),
+        session.git_head_start.as_deref(),
+    )
+    context.spend = session_spend(&pricing, &by_model, &context)
+    Ok(context)
+}
+
+/// Join what a session spent to what it committed.
+///
+/// `None` when the session recorded no usage — an unmeasured tool or no API
+/// calls — deliberately distinct from `$0`; the panel shows nothing rather
+/// than claim the session was free (same distinction `hasUsage` draws).
+///
+/// Pure and separate from the command so the one rule worth pinning — a
+/// per-commit figure exists only for a single-commit session — is testable
+/// without a git worktree.
+pub fn session_spend(
+    pricing: &PricingConfig,
+    by_model: &[ModelUsage],
+    context: &SessionGitContext,
+) -> Option<SessionSpend> {
+    if by_model.is_empty() {
+        return None
+    }
+    let usd = pricing.cost_of_ledger(by_model)
+    let commits = context.commits.len() as i64
+    // Exactly one commit, or nothing — dividing across several would be
+    // an average presented as a measurement. Truncated lists refused too:
+    // their length is a cap, not a count.
+    let per_commit_usd = match (usd, commits, context.commits_truncated) {
+        (Some(u), 1, false) => Some(u)
+        _ => None
+    }
+    Some(
+        SessionSpend {
+            usd,
+            commits,
+            per_commit_usd,
+            by_model: by_model.to_vec(),
+        },
+    )
+}
+
+/// IPC: the patch a session produced, for the diff viewer.
+///
+/// Separate from `get_session_git_context`, not a field on it: the panel is
+/// fetched on every session selection, and a patch can be half a megabyte —
+/// shipping it unasked taxes every sidebar click for a viewer nobody opened.
+///
+/// Wire args: `sessionId`.
+pub fn get_session_diff(state: &AppState, session_id: i64) -> Result<SessionDiff, ShibatermError> {
+    offload(state, fn(s) { get_session_diff_blocking(s, session_id) })
+}
+
+pub fn get_session_diff_blocking(state: &AppState, session_id: i64) -> Result<
+    SessionDiff,
+    ShibatermError,
+> {
+    let session = state.storage.db.get_session(session_id).map_err(db_error)?
+    let Some(b) = &session.git_head_start else {
+        return Err(
+            ShibatermError::NotFound { resource: format(
+                "a recorded start commit for session {session_id}",
+            ) },
+        )
+    }
+    let base = b.clone()
+    if let Some(host) = &session.remote_host {
+        validate_host(host).map_err(fn(reason) { ShibatermError::PathRejected { reason } })?
+    }
+    pkg::gitctx::diff_patch(
+        GitWorktree::at(Path::new(&session.cwd), session.remote_host.as_deref()),
+        &base,
+    ).map_err(fn(reason) { ShibatermError::Other { message: reason.to_string() } })
+}
+
+/// IPC: reveal one of a session's changed files in the OS file manager.
+///
+/// The renderer passes a **repository-relative** path; this resolves it
+/// against the worktree root and requires the result stay inside that root
+/// after canonicalisation — same rule `validate_user_file_path` applies, so
+/// the renderer can never name an arbitrary path. (`opener:allow-open-path`
+/// with a `**` scope would defeat this.)
+///
+/// **Reveal, not open.** The OS default handler *runs* `.command`, `.terminal`,
+/// `.app`, `.jar`, `.scpt` instead of displaying them — reachable here when an
+/// AI agent or pulled branch writes e.g. `deploy.command` into the repo and it
+/// shows up in the changed-files list. Revealing in the file manager removes
+/// the bug class instead of blocklisting extensions.
+///
+/// Containment is checked after canonicalisation, so a symlink pointing
+/// outside the repo resolves to its real location and is refused.
+///
+/// Wire args: `sessionId`, `path`.
+pub fn open_session_file(
+    state: &AppState,
+    session_id: i64,
+    path: &str,
+    reveal: pkg::host::commands::appearance::RevealFn,
+) -> Result<(), ShibatermError> {
+    open_session_file_blocking(state, session_id, path, reveal)
+}
+
+/// IPC: open a changed file in the default text editor.
+pub fn edit_session_file(state: &AppState, session_id: i64, path: &str) -> Result<
+    (),
+    ShibatermError,
+> {
+    let target = resolve_session_file(state, session_id, path)?
+    open_in_text_editor(&target).map_err(
+        fn(e) { ShibatermError::Other { message: format("could not open {path}: {e}") } },
+    )
+}
+
+/// `-t` never runs a `.command` as the default handler would; directories
+/// (`.app` bundles) are refused.
+fn open_in_text_editor(target: Path) -> Result<(), String> {
+    if !target.is_file() {
+        return Err("only a regular file can be opened in the editor".to_string())
+    }
+    let argv = vec!["/usr/bin/open".to_string(), "-t".to_string(), target.display().to_string()]
+    let limit = std::time::Duration::from_secs(pkg::base::limits::GUI_HELPER_TIMEOUT_SECS)
+    pkg::host::plugins::run_os_helper(argv, None, limit).map(fn(_) { () })
+}
+
+/// Resolve `path` inside the session's repository and reveal it via the
+/// host's opener seam (see the module header).
+pub fn open_session_file_blocking(
+    state: &AppState,
+    session_id: i64,
+    path: &str,
+    reveal: pkg::host::commands::appearance::RevealFn,
+) -> Result<(), ShibatermError> {
+    let target = resolve_session_file(state, session_id, path)?
+    // The host's opener seam performs it here.
+    match reveal(&target) {
+        Ok(()) => Ok(())
+        Err(e) => Err(ShibatermError::Other { message: format("could not reveal {path}: {e}") })
+    }
+}
+
+/// The canonical form of `path`, refused unless inside the session's worktree.
+fn resolve_session_file(state: &AppState, session_id: i64, path: &str) -> Result<
+    PathBuf,
+    ShibatermError,
+> {
+    let session = state.storage.db.get_session(session_id).map_err(db_error)?
+    let reject = fn(reason: &str) -> ShibatermError {
+        ShibatermError::PathRejected { reason: reason.to_string() }
+    }
+    let p = Path::new(path)
+    let mut has_parent = false
+    for c in p.components() {
+        if let std::path::Component::ParentDir = c {
+            has_parent = true
+        }
+    }
+    if p.is_absolute() || has_parent {
+        return Err(reject("a changed-file path must be relative to the repository"))
+    }
+    // Refused for a remote session: the caller's next move opens this path
+    // with the OS, and a path from another machine doesn't exist here.
+    if session.remote_host.is_some() {
+        return Err(reject("this session ran on another machine, so its files are not on this one"))
+    }
+    let Some(root) = pkg::gitctx::repo_root(GitWorktree::local(Path::new(&session.cwd))) else {
+        return Err(reject("this session did not run inside a git worktree"))
+    }
+    let root_buf = PathBuf::from(&root)
+    let root_canon = match fs::canonicalize(&root_buf) {
+        Ok(c) => c
+        Err(e) => return Err(reject(&format("cannot resolve the repository root: {e}")))
+    }
+    let joined = root_canon.join(path)
+    let target = match fs::canonicalize(&joined) {
+        Ok(c) => c
+        Err(e) => return Err(reject(&format("cannot resolve {path}: {e}")))
+    }
+    if !target.starts_with(&root_canon) {
+        return Err(reject("that file resolves outside the session's repository"))
+    }
+    Ok(target)
+}
+
+/// IPC: undo a session's commits by committing their inverse.
+///
+/// The one command in this module that changes the user's repository.
+/// Preconditions and the roll-back-on-conflict rule live in
+/// `pkg::gitctx::revert_range`; this is the plumbing. A refusal comes back as a
+/// populated `refused`, not an error — it's a sentence the panel shows the
+/// user, not a failure to report.
+///
+/// Wire args: `sessionId`.
+pub fn revert_session_commits(state: &AppState, session_id: i64) -> Result<
+    RevertOutcome,
+    ShibatermError,
+> {
+    offload(state, fn(s) { revert_session_commits_blocking(s, session_id) })
+}
+
+pub fn revert_session_commits_blocking(state: &AppState, session_id: i64) -> Result<
+    RevertOutcome,
+    ShibatermError,
+> {
+    let session = state.storage.db.get_session(session_id).map_err(db_error)?
+    let Some(b) = &session.git_head_start else {
+        return Err(
+            ShibatermError::NotFound { resource: format(
+                "a recorded start commit for session {session_id}",
+            ) },
+        )
+    }
+    let base = b.clone()
+    if let Some(host) = &session.remote_host {
+        validate_host(host).map_err(fn(reason) { ShibatermError::PathRejected { reason } })?
+    }
+    let wt = GitWorktree::at(Path::new(&session.cwd), session.remote_host.as_deref())
+    // Resolved here, not from the caller: the frontend's HEAD is as old
+    // as its last panel fetch, and a stale HEAD would leave newest
+    // commits unreverted.
+    let Some(head) = pkg::gitctx::head_commit(wt.clone()) else {
+        return Ok(
+            RevertOutcome {
+                reverted: 0,
+                refused: Some("this is not a git repository with any commits".to_string()),
+            },
+        )
+    }
+    Ok(pkg::gitctx::revert_range(wt, &base, &head))
+}
